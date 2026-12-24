@@ -132,6 +132,7 @@ device.mkdir(parents=True, exist_ok=True)
 (device / "BoardConfig.mk").write_text(
     "TARGET_CPU_ABI := x86_64\nTARGET_ARCH := x86_64\n"
     "TARGET_ARCH_VARIANT := x86_64\nTARGET_CPU_VARIANT := generic\n"
+    "TARGET_COPY_OUT_VENDOR := vendor\n"
     "TARGET_NO_KERNEL := true\nTARGET_NO_BOOTLOADER := true\nWITH_DEXPREOPT := false\n"
 )
 (device / "modavd_guest_vulkan_qa.mk").write_text(

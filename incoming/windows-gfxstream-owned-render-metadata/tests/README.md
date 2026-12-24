@@ -14,3 +14,7 @@
 - 语义由自有 renderer 明确提交，而不是根据纹理格式猜测。真正 D32 深度、当前到上一帧的未抖动 pixel-space motion、抖动、场景重置、曝光、HUD/有效性等字段由同帧 GPU 附件和 fence 约束，host 完成同设备、布局、格式、访问权限和资源租约检查。此版本 72 字节固定自有 fixture 协议，不是通用公开游戏 API。
 - 现有 stock Android 17 Google Play Vulkan 驱动的 debug tag 入口是 guest-local no-op；旧 GPU 实测自有 app 四帧的 guest 输出没有传到 host。单独 host DLL 或 Fishtank 更新不解决 stock 驱动这一限制；普通游戏没有必然暴露可识别的 motion、jitter 或对应最终合成的深度。
 - 已实际验证：V3 宿主 Windows Gfxstream完整构建（V2增量cache）；V2 private receiver 链接；guest Vulkan 样例/Shader 构建；guest forwarding source/wire单测以及 host capset/资源协议检查。**尚未编出匹配 guest vendor 驱动镜像，未完成 V3 guest→host→DLSS 真正端到端，未证明普通游戏可使用游戏原生向量，不提供游戏性能数字。** 不把静态/单元测试假称运行验证。
+
+## 显式渲染输入
+
+`mesa-android17-production-render-input-command-v2.patch` 定义 renderer/frame submit、资源与队列身份、fence 生命周期和独立版本协商。已通过 1942 项 C++ 协议检查。当前 HAL 构建目标仍使用 V1；新命令须完成 Android HAL 编译及可信 SurfaceFlinger/host 资源绑定后启用生产 capability。

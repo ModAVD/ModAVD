@@ -50,7 +50,9 @@ if [[ "$product" == modavd_guest_vulkan_qa && -f frameworks/native/services/seri
     trap 'mv "$excluded" "$omitted"' EXIT
 fi
 product_out="$(get_build_var PRODUCT_OUT)"
-hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
+vendor_path="$(get_build_var TARGET_COPY_OUT_VENDOR)"
+test "$vendor_path" = vendor
+hal="$product_out/$vendor_path/lib64/hw/vulkan.ranchu.so"
 m -j2 --skip-ninja "$hal"
 # Allow missing *unrelated* AOSP modules during analysis, but reject missing leaves in the actual selected HAL graph.
 python3 "$tools/scripts/check_ninja_inputs.py" \

@@ -16,7 +16,7 @@ permissions:
 
 concurrency:
   group: guest-hal-qa-pr-806
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   android-guest-hal:
