@@ -33,7 +33,10 @@ markers = top / ".modavd-guest-source-checks"
 markers.mkdir(exist_ok=True)
 def one(p, clang=(), rust=()):
     assert sha.fullmatch(p["commit"])
-    assert p["url"].startswith("https://android.googlesource.com/platform/")
+    assert (
+        p["url"].startswith("https://android.googlesource.com/platform/")
+        or (p["path"] == "toolchain/pgo-profiles" and p["url"] == "https://android.googlesource.com/toolchain/pgo-profiles")
+    )
     path = pathlib.PurePosixPath(p["path"])
     assert not path.is_absolute() and ".." not in path.parts
     marker = markers / p["path"].replace("/", "__")
