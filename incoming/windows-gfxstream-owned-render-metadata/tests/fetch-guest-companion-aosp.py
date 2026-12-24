@@ -35,6 +35,13 @@ if native_deps["android17_superproject"] != lock["android17_superproject"]:
 locked_projects = lock["projects"] + native_deps["projects"]
 projects = {x["id"]: x for x in locked_projects}
 assert len(projects) == len(locked_projects)
+supplements = {x["id"]: x for x in native_deps.get("supplements", [])}
+assert len(supplements) == len(native_deps.get("supplements", []))
+assert not (set(supplements) & set(projects))
+for partial in supplements.values():
+    owner = next((x for x in projects.values() if x["path"] == partial["path"]), None)
+    if owner is None or any(owner[key] != partial[key] for key in ("path", "url", "commit")):
+        raise RuntimeError("Partial source pin does not match selected project: "+partial["id"])
 markers = overlay / ".sources"
 markers.mkdir(exist_ok=True)
 installed = top / ".modavd-companion-source-checks"
@@ -103,6 +110,33 @@ def merge_one(project):
     if source.exists():
         shutil.rmtree(source)
     mark.write_text(marker_value(project)+"\n")
+
+def fetch_supplement(partial):
+    ident=partial["id"]
+    root=overlay/".native-supplements"/ident
+    marker=markers/ident
+    if marker.is_file() and marker.read_text().strip()==marker_value(partial) and (root/partial["path"]).is_dir():
+        return
+    guard()
+    fetch.fetch_project(root,partial,clang,rust)
+    marker.write_text(marker_value(partial)+"\n")
+
+def merge_supplement(partial):
+    ident=partial["id"]
+    mark=installed/ident
+    if mark.is_file() and mark.read_text().strip()==marker_value(partial):
+        return
+    root=overlay/".native-supplements"/ident
+    source=root/partial["path"]
+    marker=markers/ident
+    if not marker.is_file() or marker.read_text().strip()!=marker_value(partial) or not source.is_dir():
+        raise RuntimeError("Supplemental pinned sources not verified: "+ident)
+    guard()
+    merge_directory(source,top/partial["path"])
+    if root.exists():
+        shutil.rmtree(root)
+    mark.write_text(marker_value(partial)+"\n")
+    print("Materialized precise partial-owner dependency:",ident,flush=True)
 
 def materialize_product_makefiles():
     product_lock=json.loads((here/"guest-companion-product-lock.json").read_text())
@@ -297,9 +331,12 @@ elif a.action == "product":
 elif a.action == "fetch":
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(a.jobs,1),4)) as pool:
         list(pool.map(fetch_one,initial))
+        list(pool.map(fetch_supplement,[x for x in supplements.values() if x["initial"]]))
     print("Pinned Android companion source overlay fetched.",flush=True)
 elif a.action == "merge":
     for project in initial: merge_one(project)
+    for partial in supplements.values():
+        if partial["initial"]: merge_supplement(partial)
     print("Pinned Android companion source overlay materialized.",flush=True)
 else:
     if not a.missing:
@@ -309,9 +346,12 @@ else:
     blocked=[]
     for module in missing:
         namespace, separator, name = module[2:].rpartition(":") if module.startswith("//") else ("", "", module)
-        owners=[x for x in projects.values()
-                if (not separator or namespace == x["path"] or namespace.startswith(x["path"]+"/"))
-                and any(re.search(pattern,name) for pattern in x["modules"])]
+        def matches(x):
+            return (not separator or namespace == x["path"] or namespace.startswith(x["path"]+"/")) and any(re.search(pattern,name) for pattern in x["modules"])
+        # Exact supplement matches take precedence over generic owner patterns.
+        owners=[x for x in supplements.values() if matches(x)]
+        if not owners:
+            owners=[x for x in projects.values() if matches(x)]
         # No guessed repository fetch. The actual graph must name a module with
         # one known, not-yet-materialized pinned owner.
         candidates=[x for x in owners if not (installed / x["id"]).is_file()]
@@ -324,6 +364,10 @@ else:
             print(f"Unresolved selected module {module}: pinned owners {owners}",file=sys.stderr)
         sys.exit("Cannot resolve all missing companion modules from the pinned source lock")
     for project in new.values():
-        fetch_one(project)
-        merge_one(project)
-        print("Materialized selected graph dependency:",project["id"],flush=True)
+        if project["id"] in supplements:
+            fetch_supplement(project)
+            merge_supplement(project)
+        else:
+            fetch_one(project)
+            merge_one(project)
+            print("Materialized selected graph dependency:",project["id"],flush=True)

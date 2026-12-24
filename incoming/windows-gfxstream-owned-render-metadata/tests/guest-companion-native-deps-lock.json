@@ -27,5 +27,38 @@
         "/libflags/"
       ]
     }
+  ],
+  "supplements": [
+    {
+      "id": "framework-jni-display-flags",
+      "path": "frameworks/base",
+      "url": "https://android.googlesource.com/platform/frameworks/base",
+      "commit": "94b4c163b7dfe5ce3607f7bb8456f9573f7de57d",
+      "modules": [
+        "^display_flags$",
+        "^libmedia_jni_utils$",
+        "^core_jni_flags$",
+        "^libcore_jni_flags_c$"
+      ],
+      "initial": true,
+      "patterns": [
+        "/core/jni/",
+        "/services/core/java/com/android/server/display/feature/Android.bp",
+        "/services/core/java/com/android/server/display/feature/*.aconfig"
+      ]
+    },
+    {
+      "id": "hardware-media-hidl",
+      "path": "hardware/interfaces",
+      "url": "https://android.googlesource.com/platform/hardware/interfaces",
+      "commit": "0162af698935100a590b7359581ac8b1b80693e5",
+      "modules": [
+        "^android\\.hardware\\.media@1\\.0($|_)"
+      ],
+      "initial": true,
+      "patterns": [
+        "/media/1.0/"
+      ]
+    }
   ]
 }
