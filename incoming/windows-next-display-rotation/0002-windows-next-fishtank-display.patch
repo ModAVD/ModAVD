@@ -1,0 +1,1768 @@
+From b764c175d99e97d6d0c8a842149e698ea558cbec Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:02:06 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=AB=96=E5=B1=8F=E6=89=93?=
+ =?UTF-8?q?=E5=BC=80=E6=A8=AA=E5=B1=8F=E5=BA=94=E7=94=A8=E6=97=B6=EF=BC=8C?=
+ =?UTF-8?q?=E8=AE=A9=E7=94=BB=E9=9D=A2=E5=92=8C=E7=82=B9=E5=87=BB=E4=B8=80?=
+ =?UTF-8?q?=E8=B5=B7=E8=BD=AC=E6=AD=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+应用可以临时改变安卓主屏的方向，重力传感器仍然朝着原来的方向。窗口按主屏和每帧已转过的角度计算差值，只有用户选择方向时才保存设置。
+
+安卓有时会先把新应用转到旧屏幕里，再通知主屏转向。这段时间保留上一张画面并收起触点。等显示和输入方向一致且新画面已画好，再接受坐标。接入已运行的实例时保留它的方向和重力。
+
+新引擎可以和窗口配合使用两块共享内存。旧引擎随帧返回像素，两种情况都能把像素和对应的角度一起交给绘制线程。
+---
+ android/android-ui/apps/fishtank/main.cpp     |   8 +
+ .../android/skin/qt/SharedStreamEmulator.cpp  | 101 +++++-
+ .../android/skin/qt/SharedStreamEmulator.h    |  28 +-
+ .../android/skin/qt/emulator-qt-window.cpp    | 331 ++++++++++++++++--
+ .../src/android/skin/qt/emulator-qt-window.h  |  19 +-
+ .../android/skin/qt/fishtank-presentation.h   | 189 ++++++++++
+ .../src/android/skin/qt/fishtank-rgb.h        |  66 ++++
+ .../android/skin/qt/lean-display-rotation.cpp | 162 +++++++--
+ .../android/skin/qt/lean-display-rotation.h   |  16 +
+ .../src/android/skin/qt/lean-rotate.cpp       |  72 ++--
+ .../src/android/skin/qt/lean-rotate.h         |  43 +--
+ .../src/android/skin/qt/tool-window.cpp       |  43 ++-
+ 12 files changed, 957 insertions(+), 121 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h
+
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 1845f4f009f78b3dd78545a57eb7dae0822ff70c..ae31b0706fae107530f27135b68f76f971307b9e 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -685,9 +685,11 @@ int main(int argc, char* argv[]) {
+     }
+
+     startFishtankGrpc(opts);
+
++#ifndef _WIN32
+     android::files::TemporaryFile pixels;
++#endif
+     EmulatorQtWindow* window = EmulatorQtWindow::getInstance();
+     if (window) {
+         if (opts->grpc_ui && !opts->qt_hide_window) {
+             window->setHostImeTransport(android::fishtank::createImeAgent(
+@@ -725,16 +727,22 @@ int main(int argc, char* argv[]) {
+             }
+         });
+     }
+     if (!opts->qt_hide_window) {
++#ifdef _WIN32
++        // Negotiate exclusive RGB slots per connection. Older engines
++        // send inline pixels so a reused mapping cannot change under Qt.
++        window->initializeStreamer({}, StreamTransport::Standard);
++#else
+         if (!pixels.valid()) {
+             LOG(ERROR) << "Failed to create temporary file for screenshot stream";
+         } else {
+             LOG(INFO) << "Visible ui, initializing MMAP pixel streamer at: "
+                       << pixels.path();
+             window->initializeStreamer("file:///" + pixels.path(),
+                                        StreamTransport::MMAP);
+         }
++#endif
+     } else {
+         LOG(INFO) << "No visible ui, not initializing pixel streamer";
+     }
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+index f47bb39813553fd83e315a7ec3a1e7df2cfb0c5b..630b7350b5ba4da51a6c9df0cf405b1483092981 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+@@ -14,14 +14,51 @@
+ #include "android/skin/qt/SharedStreamEmulator.h"
+ #include "android/skin/qt/guest-present-fps-wire.h"
+
+ #include <algorithm>
++#include <chrono>
+ #include <limits>
+
+ #include "aemu/base/logging/Log.h"
+ #include "android/emulation/control/utils/EmulatorGrcpClient.h"
+ #include "emulator_controller.grpc.pb.h"
+
++#ifdef _WIN32
++#include <windows.h>
++
++#include "aemu/base/Uuid.h"
++#include "android/skin/qt/fishtank-rgb.h"
++
++namespace {
++
++// NamedSharedMemory on the engine side adds the SHM_ prefix. A fresh
++// page-file mapping for each connection survives a late server write, but
++// leaves no temporary file when a window closes before the server does.
++std::shared_ptr<fishtank::RgbSlots> createRgbSlots(const std::string& id, size_t capacity) {
++    const size_t size = fishtank::RgbSlots::kHeader + 2 * capacity;
++    const std::string name = "SHM_modavd-fishtank-" + id;
++    HANDLE mapping = CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
++                                        static_cast<DWORD>(size), name.c_str());
++    if (!mapping) return {};
++    if (GetLastError() == ERROR_ALREADY_EXISTS) {
++        CloseHandle(mapping);
++        return {};
++    }
++    void* data = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, size);
++    if (!data) {
++        CloseHandle(mapping);
++        return {};
++    }
++    return {new fishtank::RgbSlots(data, capacity), [mapping, data](fishtank::RgbSlots* slots) {
++        delete slots;
++        UnmapViewOfFile(data);
++        CloseHandle(mapping);
++    }};
++}
++
++}  // namespace
++#endif
++
+ using android::emulation::control::EmulatorController;
+
+ struct SharedStreamEmulator::Stub {
+     std::unique_ptr<EmulatorController::Stub> stub;
+@@ -96,14 +133,12 @@ void SharedStreamEmulator::stopStream() {
+     }
+ }
+
+ void SharedStreamEmulator::setPaused(bool paused) {
+-    if (mPaused == paused) {
+-        return;
+-    }
+-    mPaused = paused;
+     {
+         std::lock_guard<std::mutex> lock(mMutex);
++        if (mPaused == paused) return;
++        mPaused = paused;
+         mOpenStream = !paused;
+         if (paused && mContext) {
+             mContext->TryCancel();
+         }
+@@ -122,15 +157,26 @@ void SharedStreamEmulator::streamLoop() {
+         // In place before the lock is released, so that whoever ends the
+         // stream from now on finds something to cancel.
+         mContext = mClient->newContext();
+         lock.unlock();
+-        readStream(mContext.get());
++        const bool fallback = readStream(mContext.get());
+         lock.lock();
+         mContext.reset();
++        if (fallback && !mPaused) mOpenStream = true;
++#ifdef _WIN32
++        // Do not keep a disconnected primary display interactive. Back off
++        // after an unexpected end, waking immediately for pause or shutdown.
++        if (mRgbCallback &&
++            mIsStreaming && !mPaused && !mOpenStream) {
++            mWake.wait_for(lock, std::chrono::seconds(1),
++                    [this] { return !mIsStreaming || mPaused || mOpenStream; });
++            mOpenStream = !mPaused;
++        }
++#endif
+     }
+ }
+
+-void SharedStreamEmulator::readStream(grpc::ClientContext* context) {
++bool SharedStreamEmulator::readStream(grpc::ClientContext* context) {
+     // An opted-in consumer must start each connection without a prior sample.
+     if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+     android::emulation::control::ImageFormat request;
+     request.set_format(android::emulation::control::ImageFormat::RGB888);
+@@ -152,21 +198,64 @@ void SharedStreamEmulator::readStream(grpc::ClientContext* context) {
+         transport->set_channel(android::emulation::control::ImageTransport::
+                                        TRANSPORT_CHANNEL_UNSPECIFIED);
+     }
+
++#ifdef _WIN32
++    bool fallback = false;
++    bool negotiated = false;
++    std::shared_ptr<fishtank::RgbSlots> rgb;
++    if (mSlotCapacity && mSlotCapacity <= fishtank::RgbSlots::kMaxCapacity) {
++        const auto id = android::base::Uuid::generate().toString();
++        rgb = createRgbSlots(id, mSlotCapacity);
++        if (rgb) {
++            context->AddMetadata("x-modavd-rgb-slots-v1", std::to_string(mSlotCapacity));
++            transport->set_handle(id);
++        }
++    }
++#endif
+     auto reader = mStub->stub->streamScreenshot(context, request);
+
+     android::emulation::control::Image image;
+     while (mIsStreaming && reader->Read(&image)) {
++#ifdef _WIN32
++        if (mRgbCallback && image.has_format()) {
++            if (rgb) {
++                const auto& reply = image.format().transport();
++                if (reply.channel() != android::emulation::control::ImageTransport::MMAP) {
++                    // A legacy engine has already sent the actual pixels.
++                    LOG(INFO) << "Screenshot stream using inline RGB instead of shared slots";
++                    rgb.reset();
++                    mSlotCapacity = 0;
++                } else if (reply.handle() != transport->handle() ||
++                           fishtank::RgbSlots::ticketOf(image.image()) <= 0) {
++                    context->TryCancel();
++                    fallback = true;
++                    break;
++                } else if (!std::exchange(negotiated, true)) {
++                    LOG(INFO) << "Screenshot stream negotiated shared RGB slots";
++                }
++            }
++            mRgbCallback(&image, rgb);
++            continue;
++        }
++#endif
+         if (mFrameCallback) {
+             mFrameCallback(&image);
+         }
+     }
+
+     if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+     auto status = reader->Finish();
++#ifdef _WIN32
++    if (rgb && (fallback || (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED))) {
++        LOG(INFO) << "Screenshot stream using inline RGB instead of shared slots";
++        mSlotCapacity = 0;
++        return true;
++    }
++#endif
+     if (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED) {
+         LOG(ERROR) << "Screenshot stream finished with error: "
+                    << status.error_code()
+                    << ", msg: " << status.error_message();
+     }
++    return false;
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+index df38c43e61c315730558fd36b63793660c60a910..247494ab3193e63904bd8a63f0059c453f957ebf 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+@@ -21,8 +21,13 @@
+ #include <mutex>
+ #include <string>
+ #include <string_view>
+ #include <thread>
++#include <utility>
++
++namespace fishtank {
++class RgbSlots;
++}
+
+ namespace android {
+ namespace emulation {
+ namespace control {
+@@ -65,9 +70,10 @@ class SharedStreamEmulator {
+ public:
+     /**
+      * @brief A callback function that is invoked when a new frame is available.
+      *
+-     * @param image A pointer to the Image protobuf message containing frame
++     * @param image A borrowed Image, or null at a reporting stream boundary.
++     *              The message contains frame
+      *              metadata and potentially pixel data (if using Standard
+      *              transport).
+      */
+     using FrameCallback =
+@@ -131,11 +137,22 @@ public:
+      * thread that starts and stops the stream.
+      */
+     void setPaused(bool paused);
+
++#ifdef _WIN32
++    // Before startStream: negotiate exclusive RGB slots on this window's
++    // primary stream. A legacy engine falls back to inline pixels.
++    using RgbCallback = std::function<void(android::emulation::control::Image*,
++                                           std::shared_ptr<fishtank::RgbSlots>)>;
++    void enableRgbSlots(size_t capacity, RgbCallback callback) {
++        mSlotCapacity = capacity;
++        mRgbCallback = std::move(callback);
++    }
++#endif
++
+ private:
+     void streamLoop();
+-    void readStream(grpc::ClientContext* context);
++    bool readStream(grpc::ClientContext* context);
+
+     int mWidth;
+     int mHeight;
+     uint32_t mDisplayId;
+@@ -143,8 +160,12 @@ private:
+     std::shared_ptr<android::emulation::control::EmulatorGrpcClient> mClient;
+     std::string mHandle;
+     StreamTransport mTransport;
+     FrameCallback mFrameCallback;
++#ifdef _WIN32
++    size_t mSlotCapacity = 0;
++    RgbCallback mRgbCallback;
++#endif
+
+     // We use a pimpl-like approach for the gRPC stub to avoid including
+     // heavy headers in this header.
+     struct Stub;
+@@ -158,8 +179,7 @@ private:
+     std::condition_variable mWake;
+     // Guarded by mMutex. mIsStreaming is cleared under it too, so that the
+     // background thread cannot miss that.
+     std::shared_ptr<grpc::ClientContext> mContext;
+-    // The background thread is to open a stream. Not the same as "not paused":
+-    // a stream that the emulator ended is not opened again by itself.
++    // A start/resume request or a standalone RGB stream retry.
+     bool mOpenStream = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 29f37717627d76951f42a51e5ee862b0125591c8..9c4b894f85f8558ef9b51b18fbd958c294a91489 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -10,8 +10,13 @@
+  ** GNU General Public License for more details.
+  */
+
+ #include "android/skin/qt/emulator-qt-window.h"
++#ifdef _WIN32
++#include "android/skin/qt/fishtank-presentation.h"
++#include "android/skin/qt/lean-display-rotation.h"
++#include "android/skin/qt/lean-title-bar.h"
++#endif
+
+ #include "aemu/base/Optional.h"
+ #include "aemu/base/async/ThreadLooper.h"
+ #include "aemu/base/files/PathUtils.h"
+@@ -972,11 +977,16 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+                 if (isDecoupledClient()) {
+                     const int adbPort = decoupledAdbServerPort();
+                     actions.adbServerPort = [adbPort] { return adbPort; };
+                 }
+-                // The display rotation the rotate button set would be the
+-                // next boot's start (ModAVD#225): put it back first.
++                // Managed Next windows save the user's new preference. Only
++                // restore a rotation that was meant for this boot (#225).
+                 actions.beforeSync = [this] {
++#ifdef _WIN32
++                    if (mFishtankView && !qEnvironmentVariableIsEmpty("MODAVD_CLI")) {
++                        return std::vector<std::string>{};
++                    }
++#endif
+                     return android::lean_title_bar::resetUserRotationWords(
+                             mLeanGuestUserRotation, mInitialOrientation);
+                 };
+                 return actions;
+@@ -2241,10 +2251,19 @@ void EmulatorQtWindow::maskWindowFrame() {
+     }
+ }
+
+ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
++#ifdef _WIN32
++    if (mFishtankView) updateFishtankFrame();
++    const int turns = mFishtankView ? mFishtankView->turns : 0;
++#endif
+     QPainter painter(this);
+-    const auto r = (mBackingSurface && mDeviceGeometry.isValid()) ? mDeviceGeometry : contentsRect();
++    auto r = (mBackingSurface && mDeviceGeometry.isValid()) ? mDeviceGeometry : contentsRect();
++#ifdef _WIN32
++    if (attachedToRunningGuest() && hasPortraitBootFrame() && !mFishtankView->fresh) {
++        r = contentsRect();
++    }
++#endif
+     // The guest screen is placed in pixels of the device that is painted. With 125 % scaling the
+     // painter's own units are 1.25 pixels, and Qt then draws an image pixel by pixel, which takes
+     // much longer than copying its rows, even if nothing is left to scale.
+     const QTransform toPixels = painter.deviceTransform();
+@@ -2261,22 +2280,25 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         QSize drawSize = pixelSize;
+         QPointF topLeft = target.topLeft();
+ #ifdef _WIN32
+         if (mStreamer && !pixelSize.isEmpty()) {
+-            // The guest's rotation notification can resize the window before
+-            // the screenshot stream delivers a frame in the new orientation.
+-            // Keep the old frame proportional until the stream catches up.
+-            const QSize frame = mGuestScreen.frameSize();
+-            if ((frame.width() > frame.height() && pixelSize.width() < pixelSize.height()) ||
+-                (frame.width() < frame.height() && pixelSize.width() > pixelSize.height())) {
+-                drawSize = frame.scaled(pixelSize, Qt::KeepAspectRatio);
++            const QSize frame = fishtank::turned(mGuestScreen.frameSize(), turns);
++            const QSize fit = frame.scaled(pixelSize, Qt::KeepAspectRatio);
++            if (pixelSize.width() - fit.width() > 1 ||
++                pixelSize.height() - fit.height() > 1) {
++                drawSize = fit;
+                 topLeft += QPointF((pixelSize.width() - drawSize.width()) / 2.0,
+                                    (pixelSize.height() - drawSize.height()) / 2.0);
+             }
++            drawSize = fishtank::turned(drawSize, turns);
+         }
+ #endif
+         guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+-        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), guestScreen->size());
++        QSize shownSize = guestScreen->size();
++#ifdef _WIN32
++        shownSize = fishtank::turned(shownSize, turns);
++#endif
++        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), shownSize);
+     }
+
+     // Nothing shows through the guest screen, so the rest is only painted around it. That is
+     // worked out in pixels too, or a row or column at an edge could be left out.
+@@ -2309,10 +2331,25 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         painter.restore();
+     }
+     if (guestScreen) {
+         painter.save();
+-        painter.setWorldTransform(inPixels);
+-        painter.drawImage(guestPixels.topLeft(), *guestScreen);
++#ifdef _WIN32
++        if (mFishtankView) {
++            painter.setWorldTransform(fishtank::toDisplay(guestPixels, turns) * inPixels);
++            painter.drawImage(QPoint(), *guestScreen);
++            auto& view = *mFishtankView;
++            // The skin already maps guest coordinates. Do not apply the
++            // painter's rotation a second time, or hit bars around old frames.
++            const QRect area = view.hitArea(inPixels.mapRect(guestPixels), r,
++                    android::lean_title_bar::guestUserRotation(mOrientation));
++            if (area != view.content && view.content.isValid()) invalidateFishtankInput();
++            view.content = area;
++        } else
++#endif
++        {
++            painter.setWorldTransform(inPixels);
++            painter.drawImage(guestPixels.topLeft(), *guestScreen);
++        }
+         painter.restore();
+         if (mScreenMaskChanged) {
+             updateScreenMask();
+         }
+@@ -2398,8 +2435,21 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+     const auto fps = isDecoupledClient()
+             ? std::make_shared<std::atomic<int>>(guest_present_fps_wire::kUnknownRate)
+             : nullptr;
+     if (fps) mGameFps = std::make_unique<FishtankGameFps>(this, fps);
++#ifdef _WIN32
++    if (isDecoupledClient() && transport_type == StreamTransport::Standard) {
++        mFishtankView = std::make_unique<FishtankView>();
++        if (auto* adb = getAdbInterface()) {
++            mFishtankView->attached = attachedLeanDisplay(
++                    QString::fromStdString(adb->adbPath()), QString::fromStdString(adbServerPort()),
++                    QString::fromStdString(adb->serialString()));
++        }
++        mFishtankView->refresh.setSingleShot(true);
++        connect(&mFishtankView->refresh, &QTimer::timeout,
++                this, &EmulatorQtWindow::sampleFishtankLayout);
++    }
++#endif
+     mStreamer = std::make_unique<SharedStreamEmulator>(
+             shm_handle,
+             [this, transport_type, fps](const Image* image) {
+                 if (fps && !image) {
+@@ -2409,8 +2459,16 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                 image->has_format(), image->image())) {
+                         fps->store(*rate, std::memory_order_relaxed);
+                     }
+                 }
++#ifdef _WIN32
++                if (!image && mFishtankView) {
++                    mFishtankView->pending.disconnect();
++                    QMetaObject::invokeMethod(this, [this] {
++                        if (mFishtankView && !mFishtankView->connected()) resetFishtankLayout();
++                    }, Qt::QueuedConnection);
++                }
++#endif
+                 if (!image || !image->has_format()) {
+                     return;
+                 }
+                 mActiveDisplayId = image->format().display();
+@@ -2455,11 +2513,100 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                 }
+             },
+             // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
+             0, 0, transport_type, nullptr, 0, bool(fps));
++#ifdef _WIN32
++    if (mFishtankView) {
++        const auto* hw = getConsoleAgents()->settings->hw();
++        const auto capacity = SharedStreamEmulator::rgb888BufferSize(
++                hw->hw_lcd_width, hw->hw_lcd_height);
++        mStreamer->enableRgbSlots(capacity, [this](Image* image, std::shared_ptr<fishtank::RgbSlots> mapping) {
++            const auto& f = image->format();
++            if (f.display() == 0 && f.has_rotation() && f.format() == ImageFormat::RGB888 &&
++                mFishtankView->pending.push(f.width(), f.height(),
++                        static_cast<int>(f.rotation().rotation()), image->timestampus(),
++                        image->mutable_image(), std::move(mapping))) {
++                QMetaObject::invokeMethod(this, [this] { update(); }, Qt::QueuedConnection);
++            }
++        });
++    }
++#endif
+     mStreamer->startStream();
+ }
+
++#ifdef _WIN32
++void EmulatorQtWindow::updateFishtankFrame() {
++    auto& view = *mFishtankView;
++    const uint64_t previous = view.current.stream;
++    if (!view.pending.take(&view.current) || !view.connected()) return;
++    if (view.current.stream != previous) resetFishtankLayout();
++    if (!mFollowGuestRotation && view.display >= 0) return;
++    if (mFollowGuestRotation && !view.accepts(view.current.captured)) return;
++    if (!view.current.install(mGuestScreen)) return;
++    const int target = mFollowGuestRotation ? view.display : view.attached;
++    view.turns = target < 0 ? 0 : fishtank::correction(target, view.current.rotation);
++    if (!mFollowGuestRotation) return;  // boot animation: display only
++    view.fresh = true;
++    view.refresh.stop();
++}
++
++void EmulatorQtWindow::lostGuestRotation() {
++    if (!mFishtankView || mFishtankView->display < 0) return;
++    mFishtankView->display = -1;
++    resetFishtankLayout();
++}
++
++void EmulatorQtWindow::resetFishtankLayout() {
++    auto& view = *mFishtankView;
++    invalidateFishtankInput();
++    view.invalidate();
++    if (view.connected() && view.display >= 0) view.refresh.start(0);
++}
++
++void EmulatorQtWindow::sampleFishtankLayout() {
++    auto& view = *mFishtankView;
++    if (!view.connected() || view.display < 0 || view.fresh || view.sampling) return;
++    auto* adb = getAdbInterface();
++    const auto port = adbServerPort();
++    if (!adb || adb->serialString().empty() || port.empty()) return;
++    view.sampling = true;
++    const bool capture = view.after != 0;
++    sampleLeanDisplay(this, QString::fromStdString(adb->adbPath()),
++                      QString::fromStdString(port), QString::fromStdString(adb->serialString()),
++                      capture, [this, revision = view.revision, capture](int display, const QImage& shot) {
++        auto& view = *mFishtankView;
++        view.sampling = false;
++        if (!view.connected() || view.display < 0 || view.fresh) return;
++        if (revision != view.revision) {
++            view.refresh.start(0);
++        } else if (display < 0 || (capture && shot.isNull())) {
++            if (++view.failures == 4) {
++                showLeanNotice(leanText("Waiting for the Android display", "正在等待安卓画面"));
++            }
++            view.refresh.start(std::min(view.failures, 10) * 200);
++        } else if (display != view.display) {
++            followGuestRotation(static_cast<SkinRotation>((4 - display) % 4));
++        } else if (!capture) {
++            // Coalesce bursts before moving the native window. Contact
++            // invalidation happened immediately on the first notification.
++            applyGuestRotation(static_cast<SkinRotation>((4 - display) % 4));
++            // A cached frame can be redelivered with a different rotation
++            // and the same capture time. Wait for a post-viewport capture.
++            view.after = fishtank::captureTime();
++            view.refresh.start(150);
++        } else {
++            // No new frame (e.g. a still desktop on attach). screencap is
++            // already in display coordinates. Discard earlier stream frames.
++            view.after = fishtank::captureTime();
++            view.turns = 0;
++            mGuestScreen.setFrame(shot);
++            view.fresh = true;
++            update();
++        }
++    });
++}
++#endif
++
+ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+     // This code runs safely on the UI thread.
+     mGuestScreen.setFrame(frame);
+     // Trigger a repaint of the window to display the new pixmap.
+@@ -2610,8 +2757,11 @@ void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
+     for (auto& event : changes) queueSkinEvent(std::move(event));
+ }
+
+ bool EmulatorQtWindow::event(QEvent* ev) {
++#ifdef _WIN32
++    if (mFishtankView && filterFishtankInput(ev)) return true;
++#endif
+     if (mKeymap) {
+         switch (ev->type()) {
+             case QEvent::Hide:
+             case QEvent::WindowDeactivate:
+@@ -3148,8 +3298,14 @@ void EmulatorQtWindow::slot_requestUpdate(QRect rect, QSemaphore* semaphore) {
+ void EmulatorQtWindow::slot_setDeviceGeometry(QRect rect,
+                                               QSemaphore* semaphore) {
+     QSemaphoreReleaser semReleaser(semaphore);
+     if (rect == mDeviceGeometry) return;
++#ifdef _WIN32
++    if (mFishtankView) {
++        invalidateFishtankInput();
++        update();
++    }
++#endif
+     mDeviceGeometry = rect;
+     if (mKeymap) emit keymapStatusChanged();
+ }
+
+@@ -3311,8 +3467,16 @@ void EmulatorQtWindow::slot_showWindow(SkinSurface* surface,
+         mContainer.stopResizeTimer();
+         recenterFocusPoint();
+     } else if (!mNextIsZoom) {
+         resizeContainerForGuest(rect.size(), guestBefore);
++#ifdef _WIN32
++        // On attach the skin can still be wide for one event-loop turn.
++        // Paint into the reserved portrait viewport, not the clipped left
++        // edge of a landscape widget. Input still waits for the skin.
++        if (attachedToRunningGuest() && hasPortraitBootFrame() && !mFishtankView->fresh) {
++            setFixedSize(mContainer.guestAreaSize());
++        }
++#endif
+     }
+     mNextIsZoom = false;
+
+     maskWindowFrame();
+@@ -3356,11 +3520,21 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+     // (#225). Give it the same letterboxing as a snapped window, inside
+     // the final portrait frame from the very first show (#421).
+     // A Fishtank window may instead be attaching to an already running guest.
+     // Only a guest that is still booting should reserve the saved portrait size.
+-    if (guest.width() > guest.height() && startsInPortrait() &&
+-        (!getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui ||
+-         fishtankBootInProgress())) {
++    bool portrait = false;
++#ifdef _WIN32
++    if (attachedToRunningGuest()) {
++        portrait = mFirstShowWindowCall && mContainer.letterboxes() &&
++                   (mFishtankView->attached & 1);
++    } else
++#endif
++    {
++        portrait = startsInPortrait() &&
++                   (!getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui ||
++                    fishtankBootInProgress());
++    }
++    if (guest.width() > guest.height() && portrait) {
+         // The skin restores x/y after showing the window. Fit to that
+         // screen before the first show too, so the frame need not jump.
+         const QPoint origin = savedWindowPosition();
+         setPortraitBootFrame(guest.transposed(), origin,
+@@ -3564,9 +3738,16 @@ void EmulatorQtWindow::hideEvent(QHideEvent*) {
+ // comes when it is restored. So the window's state counts as well, and its
+ // changes lead here, too.
+ void EmulatorQtWindow::updateStreamPaused() {
+     if (mStreamer) {
+-        mStreamer->setPaused(mGuestHidden || window()->isMinimized());
++        const bool pause = mGuestHidden || window()->isMinimized();
++#ifdef _WIN32
++        if (mFishtankView && pause != mFishtankView->paused) {
++            mFishtankView->paused = pause;
++            resetFishtankLayout();
++        }
++#endif
++        mStreamer->setPaused(pause);
+     }
+ }
+
+ void EmulatorQtWindow::slot_horizontalScrollChanged(int value) {
+@@ -4817,9 +4998,10 @@ bool EmulatorQtWindow::routeKeymapScan(int scan, bool down, bool repeat, bool ta
+             }
+         }
+     }
+     return mKeymap->input(scan, code, mods, down, repeat,
+-                          target && isActiveWindow() && !mMouseGrabbed &&
++                          target && (!mFishtankView || mFishtankView->ready()) &&
++                          isActiveWindow() && !mMouseGrabbed &&
+                           !mShouldShowSnapshotModalOverlay, reserved, otherHeld);
+ #else
+     return false;
+ #endif
+@@ -5338,8 +5520,77 @@ public:
+
+     N swiped() const { return mMotion.get(mTick); }
+ };
+
++#ifdef _WIN32
++void EmulatorQtWindow::invalidateFishtankInput() {
++    if (mKeymap) mKeymap->inputLost();
++    if (mSwipeGesture) {
++        mWheelScrollTimer.stop();
++        auto gesture = std::move(mSwipeGesture);
++        handleMouseEvent(kEventMouseButtonUp, kMouseButtonLeft, gesture->point(), {});
++    }
++    if (mMouseTouchState == TouchState::TOUCHING) {
++        mMouseTouchState = TouchState::NOT_TOUCHING;
++        handleMouseEvent(kEventMouseButtonUp, kMouseButtonLeft, mPrevMousePosition,
++                         mapToGlobal(mPrevMousePosition));
++    }
++    mFishtankView->content = {};
++}
++
++bool EmulatorQtWindow::filterFishtankInput(QEvent* event) {
++    const auto& view = *mFishtankView;
++    const auto outside = [&view](QPointF p) {
++        return !view.ready() || !view.content.contains(p.toPoint());
++    };
++    switch (event->type()) {
++        case QEvent::Hide:
++        case QEvent::Resize:
++        case QEvent::ScreenChangeInternal:
++            invalidateFishtankInput();
++            return false;
++        case QEvent::MouseButtonPress:
++        case QEvent::MouseButtonDblClick:
++        case QEvent::MouseButtonRelease:
++        case QEvent::MouseMove: {
++            const auto* e = static_cast<QMouseEvent*>(event);
++            if (!outside(e->position())) return false;
++            // Right click on a touch-only guest is Back, not a coordinate.
++            if (e->button() == Qt::RightButton && !feature_is_enabled(kFeature_VirtioMouse) &&
++                !feature_is_enabled(kFeature_VirtioTablet)) {
++                handleMouseEvent(event->type() == QEvent::MouseButtonRelease ?
++                                 kEventMouseButtonUp : kEventMouseButtonDown,
++                                 kMouseButtonRight, e->position(), e->globalPosition());
++            } else if (mMouseTouchState == TouchState::TOUCHING) {
++                invalidateFishtankInput();
++                update();
++            }
++            return true;
++        }
++        case QEvent::Wheel:
++            return outside(static_cast<QWheelEvent*>(event)->position());
++        case QEvent::TabletPress:
++        case QEvent::TabletMove:
++        case QEvent::TabletRelease:
++            if (!outside(static_cast<QTabletEvent*>(event)->position())) return false;
++            if (mKeymap) mKeymap->inputLost();
++            return true;
++        case QEvent::TouchBegin:
++        case QEvent::TouchUpdate:
++        case QEvent::TouchEnd:
++            for (const auto& point : static_cast<QTouchEvent*>(event)->points()) {
++                if (outside(point.position())) {
++                    if (mKeymap) mKeymap->inputLost();
++                    return true;
++                }
++            }
++            return false;
++        default:
++            return false;
++    }
++}
++#endif
++
+ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
+     if (mKeymap && isActiveWindow() &&
+         (!event->angleDelta().isNull() || !event->pixelDelta().isNull()) &&
+         keymapContentRect().contains(event->position().toPoint())) {
+@@ -5840,9 +6091,41 @@ void EmulatorQtWindow::slot_nestedWarningMessageAccepted() {
+         settings.setValue(Ui::Settings::SHOW_NESTED_WARNING, false);
+     }
+ }
+
++bool EmulatorQtWindow::attachedToRunningGuest() const {
++#ifdef _WIN32
++    return mFishtankView && mFishtankView->attached >= 0;
++#else
++    return false;
++#endif
++}
++
++int EmulatorQtWindow::preferredRotationTarget() const {
++    // A tall physical canvas turns the opposite way to reach landscape.
++    const int preference = mLeanGuestUserRotation < 0
++            ? int(mInitialOrientation) : mLeanGuestUserRotation;
++    if (preference & 1) return SKIN_ROTATION_0;
++    return EmulatorSkin::getInstance()->isPortrait() ? SKIN_ROTATION_270
++                                                    : SKIN_ROTATION_90;
++}
++
+ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
++#ifdef _WIN32
++    if (mFishtankView) {
++        const int display = android::lean_title_bar::guestUserRotation(rot);
++        if (mFishtankView->display != display) {
++            mFishtankView->display = display;
++            resetFishtankLayout();
++            update();
++        }
++        return;
++    }
++#endif
++    applyGuestRotation(rot);
++}
++
++void EmulatorQtWindow::applyGuestRotation(SkinRotation rot) {
+     const bool firstDisplay = !mFollowGuestRotation;
+     mFollowGuestRotation = true;
+     if (rot != mOrientation) {
+         if ((rot & 1) != (mOrientation & 1)) {
+@@ -5861,20 +6144,24 @@ void EmulatorQtWindow::followGuestRotation(SkinRotation rot) {
+
+ void EmulatorQtWindow::rotateSkin(SkinRotation rot) {
+     // The virtual sensors report the physical pose. A fixed-orientation app
+     // can draw in a different orientation in the lean window.
++#ifdef _WIN32
++    // A physical update can arrive before the first watcher snapshot.
++    if (mFishtankView) return;
++#endif
+     if (!mFollowGuestRotation) {
+         applySkinRotation(rot);
+     }
+ }
+
+ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
+-    // Hack. Notify the parent container that we're rotating, so it doesn't
+-    // start a regular scaling timer: we know that the scale is correct as
+-    // it was correct before the rotation.
++    // The Windows lean frame already fits the guest to its actual area.
++    // A half turn or a maximized turn need not resize the container at all.
++    // Suppressing its next resize would swallow the user's next resize.
+     mOrientation = rot;
+     mScreenMaskChanged = true;
+-    if (!hasPortraitBootFrame()) {
++    if (!hasPortraitBootFrame() && !(isDecoupledClient() && mContainer.letterboxes())) {
+         mContainer.prepareForRotation();
+     }
+
+     {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 4920c0ed5ee103014561dda4cf13058ef498cd2d..d3ad4d92a4ea631db6b3404786bf7d69986e99cc 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -74,8 +74,9 @@ class HostImeTransport;
+
+ class CarClusterWindow;
+ class CarClusterConnector;
+ class FishtankGameFps;
++class FishtankView;
+ class MultiDisplayWidget;
+ class SharedMemoryRenderer;
+ namespace android {
+ class DecoupledExitPolicy;
+@@ -282,12 +283,17 @@ public:
+     void prepareLeanRotation();
+     // The rotation the window shows now, and the one it started at (from
+     // hw.initialOrientation), for the rotate button.
+     void followGuestRotation(SkinRotation rot);
++#ifdef _WIN32
++    void lostGuestRotation();
++#endif
+     SkinRotation skinRotation() const { return mOrientation; }
+     SkinRotation initialSkinRotation() const { return mInitialOrientation; }
+-    // The rotate button set the guest's USER_ROTATION to |userRotation|: the
+-    // safe shutdown puts it back to the start's before Android powers off.
++    int preferredRotationTarget() const;
++    bool attachedToRunningGuest() const;
++    // Remember the launch preference or an accepted user choice. The
++    // foreground app's display rotation is independent of it.
+     void noteLeanGuestUserRotation(int userRotation) {
+         mLeanGuestUserRotation = userRotation;
+     }
+     QSize guestAreaSize() const;
+@@ -578,8 +584,16 @@ signals:
+      */
+     void frameReady(const QImage& frame);
+
+ private:
++#ifdef _WIN32
++    std::unique_ptr<FishtankView> mFishtankView;
++    void updateFishtankFrame();
++    void invalidateFishtankInput();
++    void resetFishtankLayout();
++    void sampleFishtankLayout();
++    bool filterFishtankInput(QEvent* event);
++#endif
+     std::unique_ptr<SharedMemoryRenderer> mSharedMemoryRenderer;
+     std::unique_ptr<SharedStreamEmulator> mStreamer;
+     // What Qt last told the guest screen: hideEvent() or showEvent().
+     bool mGuestHidden = false;
+@@ -891,8 +905,9 @@ private:
+     bool mPreviouslyFramed = false;
+     bool mHaveBeenFrameless;
+     unsigned int mHardRefreshCountDown = 0;
+     void applySkinRotation(SkinRotation rot);
++    void applyGuestRotation(SkinRotation rot);
+     bool mFollowGuestRotation = false;
+     // Space reserved for the first portrait surface (#421). Keep it
+     // through repeated scale callbacks until the frame changes or turns.
+     QSize mPortraitBootArea;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..340f40c94fff5815bc9b6ce420cc85e449600626
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-presentation.h
+@@ -0,0 +1,189 @@
++// Copyright 2026 jinghero
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QImage>
++#include <QRect>
++#include <QTimer>
++#include <QTransform>
++
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <utility>
++
++#include "fishtank-rgb.h"
++
++namespace fishtank {
++
++// Queue the mapping and ticket together. For old engines, swap the inline
++// pixel strings back through the queue to reuse their storage. At most one
++// wakeup is needed even when a resize stalls the UI for many frames.
++class LatestFrame {
++public:
++    struct Frame {
++        int width = 0;
++        int height = 0;
++        int rotation = 0;
++        uint64_t captured = 0;
++        uint64_t stream = 0;
++        std::string rgb;
++        std::shared_ptr<RgbSlots> mapping;
++        int64_t ticket = 0;
++
++        // setFrame copies the view before the claim is released. Goldfish
++        // packs RGB888 tightly, including odd widths.
++        template <class Screen>
++        bool install(Screen& screen) const {
++            const auto convert = [&](const char* bytes) {
++                screen.setFrame(QImage(reinterpret_cast<const uchar*>(bytes), width,
++                                       height, 3 * width, QImage::Format_RGB888));
++            };
++            if (mapping) return mapping->read(width, height, ticket, convert);
++            convert(rgb.data());
++            return true;
++        }
++    };
++
++    bool push(int width, int height, int rotation, uint64_t captured,
++              std::string* rgb, std::shared_ptr<RgbSlots> mapping) {
++        if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
++            rotation < 0 || rotation > 3 ||
++            (!mapping && rgb->size() != static_cast<size_t>(width) * height * 3)) {
++            return false;
++        }
++        std::lock_guard<std::mutex> lock(mMutex);
++        mNext.mapping = std::move(mapping);
++        if (mNext.mapping) {
++            mNext.ticket = RgbSlots::ticketOf(*rgb);
++        } else {
++            mNext.rgb.swap(*rgb);
++        }
++        mNext.width = width;
++        mNext.height = height;
++        mNext.rotation = rotation;
++        mNext.captured = captured;
++        mNext.stream = mStream;
++        return !std::exchange(mPending, true);
++    }
++
++    bool take(Frame* out) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if (!mPending) return false;
++        std::swap(mNext, *out);
++        mPending = false;
++        return true;
++    }
++
++    void disconnect() {
++        std::lock_guard<std::mutex> lock(mMutex);
++        ++mStream;
++        mPending = false;
++        mNext.mapping.reset();
++    }
++
++    uint64_t stream() const { return mStream.load(); }
++
++private:
++    std::mutex mMutex;
++    Frame mNext;
++    bool mPending = false;
++    std::atomic<uint64_t> mStream{1};
++};
++
++inline uint64_t captureTime() {
++    // Goldfish reports capture start in Unix microseconds on the same host.
++    using namespace std::chrono;
++    return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
++}
++
++// Angles here are counter-clockwise quarter turns from the physical canvas.
++// The skin uses the opposite convention. The physical model need not follow
++// Android's display rotation, e.g. when an app temporarily forces landscape.
++inline int correction(int display, int pixels) {
++    return (display + 4 - pixels) % 4;
++}
++
++inline QSize turned(QSize size, int turns) {
++    return (turns & 1) ? size.transposed() : size;
++}
++
++// Paint the already scaled pixels directly. This avoids another full-size
++// allocation and a second filter pass for a quarter turn.
++inline QTransform toDisplay(QRect target, int turns) {
++    const int x = target.x(), y = target.y();
++    const int right = x + target.width(), bottom = y + target.height();
++    switch (turns) {
++        case 1: return QTransform(0, -1, 1, 0, x, bottom);
++        case 2: return QTransform(-1, 0, 0, -1, right, bottom);
++        case 3: return QTransform(0, 1, -1, 0, right, y);
++        default: return QTransform::fromTranslate(x, y);
++    }
++}
++
++}  // namespace fishtank
++
++class FishtankView {
++public:
++    // Only the stream thread writes pending. All other state is UI-owned.
++    fishtank::LatestFrame pending;
++    fishtank::LatestFrame::Frame current;
++    QTimer refresh;
++    uint64_t revision = 0;
++    uint64_t after = 0;
++    int attached = -1;
++    int display = -1;
++    int turns = 0;
++    bool sampling = false;
++    bool paused = false;
++    bool fresh = false;
++    int failures = 0;
++    QRect content;
++
++    bool connected() const {
++        return !paused && current.stream == pending.stream();
++    }
++
++    void invalidate() {
++        ++revision;
++        refresh.stop();
++        if (!connected()) current.mapping.reset();
++        after = 0;
++        fresh = false;
++        content = {};
++        failures = 0;
++    }
++
++    bool accepts(uint64_t capture) const {
++        return display >= 0 && connected() && after && capture >= after;
++    }
++
++    QRect hitArea(QRect pixels, QRect target, int skinDisplay) const {
++        // A one-pixel rounding error on each axis is possible at fractional
++        // DPI. During a resize or half turn, keep the old picture read-only.
++        const auto withinPixel = [](QPoint a, QPoint b) {
++            return qAbs(a.x() - b.x()) <= 1 && qAbs(a.y() - b.y()) <= 1;
++        };
++        if (!fresh || !connected() || display != skinDisplay ||
++            !withinPixel(pixels.topLeft(), target.topLeft()) ||
++            !withinPixel(pixels.bottomRight(), target.bottomRight())) return {};
++        return pixels.intersected(target);
++    }
++
++    bool ready() const {
++        return connected() && fresh && content.isValid();
++    }
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b1b5045eb7eb2035d4317f2124eb65d96d840ba6
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-rgb.h
+@@ -0,0 +1,66 @@
++// Copyright 2026 jinghero
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++//     http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <intrin.h>
++
++#include <cstdint>
++#include <cstring>
++#include <string_view>
++
++namespace fishtank {
++
++// x-modavd-rgb-slots-v1 (Windows, one named mapping per stream). Two aligned
++// int64s precede two tightly packed RGB888 slots. Image.image carries the
++// positive ticket for this write; its low bit selects the slot. Unlike
++// Image.seq, the ticket also changes when the same frame is turned again.
++class RgbSlots {
++public:
++    static constexpr size_t kHeader = 2 * sizeof(int64_t);
++    static constexpr size_t kMaxCapacity = 8192ULL * 8192 * 3;
++
++    RgbSlots(void* mapping, size_t capacity)
++        : mTags(static_cast<int64_t*>(mapping)), mCapacity(capacity) {}
++
++    static int64_t ticketOf(std::string_view image) {
++        int64_t ticket = 0;
++        if (image.size() == sizeof(ticket)) std::memcpy(&ticket, image.data(), sizeof(ticket));
++        return ticket;
++    }
++
++    // Claim on the painting thread, not when a notification is queued.
++    // Convert directly from this slot while the producer uses the other.
++    template <class Consume>
++    bool read(int width, int height, int64_t ticket, Consume consume) const {
++        if (ticket <= 0 || width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
++            size_t(width) * height * 3 > mCapacity) return false;
++        const int index = ticket & 1;
++        auto* tag = mTags + index;
++        const char* data = reinterpret_cast<const char*>(mTags + 2) + index * mCapacity;
++        // The producer never writes a slot while its tag is -1.
++        if (_InterlockedCompareExchange64(tag, -1, ticket) != ticket) return false;
++        struct Release {
++            int64_t* tag;
++            ~Release() { _InterlockedExchange64(tag, 0); }
++        } release{tag};
++        consume(data);
++        return true;
++    }
++
++private:
++    int64_t* mTags;
++    size_t mCapacity;
++};
++
++}  // namespace fishtank
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+index f1e6dc9dfaa9aec20a5d273c746c291ed663ebb1..6ebe6a28ff9467f8f7fbeb9eb18019921dcdc761 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.cpp
+@@ -12,8 +12,13 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ #include "android/skin/qt/lean-display-rotation.h"
+
++#ifdef _WIN32
++#include <QBuffer>
++#include <QImageReader>
++#endif
++
+ #include <QProcess>
+ #include <QRegularExpression>
+ #include <QTimer>
+
+@@ -152,55 +157,90 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+ #ifdef _WIN32
+     const auto handles = installHandleFilter(stream);
+ #endif
+     stream->setProgram(adb);
+-    stream->setArguments({"-P", port, "-s", serial, "shell",
+-            "since=$(date +%s.%N) || exit 1; "
+ #ifdef _WIN32
+-            // InputManager can still have the old viewport after the last
+-            // WindowManager notification. Snapshot the same source we watch.
+-            // Keep the viewport fallback for other dumpsys formats.
+-            "snapshot=$(dumpsys window displays | sed -n -E '"
+-            "/^[[:space:]]*Display: mDisplayId=0([[:space:]]|$)/,"
+-            "/^[[:space:]]*Display: /{ "
+-            "/^[[:space:]]*mRotation=[0-3]([[:space:]]|$)/p; }'); "
+-            "if [ -n \"$snapshot\" ]; then echo \"$snapshot\"; else "
+-#endif
++    // A launching activity can be rotated inside the OLD display for the
++    // whole transition. Check display 0 on resume. While a fixed rotation
++    // is pending, retire the old layout and wait for commit or cancellation.
++    // Only the resulting angle crosses adb, never the activity name.
++    const QString command = QStringLiteral(R"sh(
++since=$(date +%s.%N) || exit 1
++snapshot() {
++    while :; do
++        state=$(dumpsys window displays | sed -n -E '
++            /^[[:space:]]*Display: mDisplayId=0([[:space:]]|$)/,/^[[:space:]]*Display: /{
++                /^[[:space:]]*mFixedRotationLaunchingApp=ActivityRecord/s/.*/pending/p
++                /^[[:space:]]*mRotation=[0-3]([[:space:]]|$)/p
++            }')
++        case "$state" in
++            *pending*) echo pending || exit 1; sleep 0.1 ;;
++            '') dumpsys input | sed -n '/^[[:space:]]*Viewport INTERNAL: displayId=0,/p'; break ;;
++            *) echo "$state"; break ;;
++        esac
++    done
++}
++snapshot
++logcat -b system -b events --uid=1000 -v tag -T "$since" \
++    -e '^Override config changes=.* for displayId=0$|^\[[0-9]+,' \
++    WindowManager:I wm_set_resumed_activity:I '*:S' |
++while IFS= read -r line; do
++    case "$line" in
++        I/wm_set_resumed_activity:*) snapshot ;;
++        I/WindowManager:\ Override*) printf '%s\n' "${line#*: }" || exit 1 ;;
++    esac
++done
++)sh");
++#else
++    const QString command = QStringLiteral(
++            "since=$(date +%s.%N) || exit 1; "
+             "dumpsys input | sed -n '/^[[:space:]]*Viewport INTERNAL: displayId=0,/p'; "
+-#ifdef _WIN32
+-            "fi; "
+-#endif
+             "exec logcat -b system --uid=1000 -v raw -T \"$since\" "
+             "-e '^Override config changes=.* for displayId=0$' "
+-            "WindowManager:I '*:S'"});
++            "WindowManager:I '*:S'");
++#endif
++    stream->setArguments({"-P", port, "-s", serial, "shell", command});
+     stream->setStandardErrorFile(QProcess::nullDevice());
+-    QObject::connect(stream, &QProcess::readyReadStandardOutput, stream,
+-                     [stream, onRotation = std::move(onRotation)] {
++    QObject::connect(stream, &QProcess::readyReadStandardOutput, owner,
++                     [stream, onRotation] {
+         static const QRegularExpression snapshot(
+                 R"(^(?:mRotation=|Viewport INTERNAL: displayId=0, .* orientation=)([0-3])(?:[, ]|$))");
+         static const QRegularExpression notification(
+                 R"(^Override config changes=.* mDisplayRotation=ROTATION_(0|90|180|270) .* for displayId=0$)");
+         int rotation = -1;
+         while (stream->canReadLine()) {
+             const QString line = QString::fromUtf8(stream->readLine()).trimmed();
++#ifdef _WIN32
++            if (line == QStringLiteral("pending")) {
++                onRotation(-1);
++                continue;
++            }
++#endif
+             auto match = snapshot.match(line);
+             if (match.hasMatch()) {
+                 rotation = match.captured(1).toInt();
+             } else if ((match = notification.match(line)).hasMatch()) {
+                 rotation = match.captured(1).toInt() / 90;
+             }
++#ifdef _WIN32
++            // Even an A -> B -> A burst invalidates contacts on the first A.
++            if (rotation >= 0) onRotation(std::exchange(rotation, -1));
++#endif
+         }
+         if (rotation >= 0) {
+             onRotation(rotation);
+         }
+     });
+
+-    const auto reconnect = [stream] {
++    const auto reconnect = [stream, onRotation] {
++#ifdef _WIN32
++        onRotation(-1);
++#endif
+         QTimer::singleShot(5000, stream, [stream] { stream->start(); });
+     };
+     QObject::connect(stream, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
+-                     stream, reconnect);
+-    QObject::connect(stream, &QProcess::errorOccurred, stream,
++                     owner, reconnect);
++    QObject::connect(stream, &QProcess::errorOccurred, owner,
+                      [=](QProcess::ProcessError error) {
+         if (error == QProcess::FailedToStart) {
+ #ifdef _WIN32
+             // A persistent local setup error cannot be fixed by restarting
+@@ -215,4 +255,86 @@ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+         }
+     });
+     stream->start();
+ }
++
++#ifdef _WIN32
++static QString displayProbe() {
++    // WindowManager can lead InputManager. Do not infer a half turn from
++    // the dimensions. Older Android versions expose only one of the two.
++    return QStringLiteral(R"sh(
++exec 2>/dev/null
++display() {
++    w=$(dumpsys window displays | sed -n -E '
++      /^[[:space:]]*Display: mDisplayId=0([[:space:]]|$)/,/^[[:space:]]*Display: /{
++      s/^[[:space:]]*mRotation=([0-3])([[:space:]].*)?$/\1/p; }' | head -1)
++    v=$(dumpsys input | sed -n -E 's/^[[:space:]]*Viewport INTERNAL: displayId=0, .* orientation=([0-3]),.*$/\1/p' | head -1)
++    [ -z "$w" ] || [ -z "$v" ] || [ "$w" = "$v" ] || return 1
++    d=${w:-$v}
++    [ -n "$d" ] && printf %s "$d"
++}
++d=$(display) || exit 1
++printf %s "$d"
++)sh");
++}
++
++int attachedLeanDisplay(const QString& adb, const QString& port, const QString& serial) {
++    if (adb.isEmpty() || port.isEmpty() || serial.isEmpty()) return -1;
++    QProcess probe;
++    limitToStandardHandles(&probe);
++    probe.setStandardErrorFile(QProcess::nullDevice());
++    probe.start(adb, {"-P", port, "-s", serial, "exec-out",
++                      QStringLiteral("[ x$(getprop sys.boot_completed) = x1 ] || exit 1\n") +
++                              displayProbe()});
++    if (!probe.waitForFinished(350)) {
++        probe.kill();
++        return -1;
++    }
++    const QByteArray bytes = probe.readAllStandardOutput();
++    return bytes.size() == 1 && bytes[0] >= '0' && bytes[0] <= '3' ? bytes[0] - '0' : -1;
++}
++
++void sampleLeanDisplay(QObject* owner, const QString& adb, const QString& port,
++                       const QString& serial, bool capture,
++                       std::function<void(int, const QImage&)> done) {
++    auto command = displayProbe();
++    if (capture) {
++        command += QStringLiteral("screencap -p && [ \"$d\" = \"$(display)\" ] || exit 1\n");
++    }
++    command += QStringLiteral("printf OK");
++    auto* probe = new QProcess(owner);
++    limitToStandardHandles(probe);
++    probe->setStandardErrorFile(QProcess::nullDevice());
++    auto complete = [probe, capture, done = std::move(done)] {
++        probe->deleteLater();
++        QByteArray bytes = probe->readAllStandardOutput();
++        if (bytes.size() < 3 || bytes[0] < '0' || bytes[0] > '3' || !bytes.endsWith("OK")) {
++            done(-1, {});
++            return;
++        }
++        const int rotation = bytes[0] - '0';
++        QImage image;
++        if (capture) {
++            bytes.chop(2);
++            bytes.remove(0, 1);
++            QBuffer buffer(&bytes);
++            buffer.open(QIODevice::ReadOnly);
++            QImageReader reader(&buffer, "PNG");
++            const QSize size = reader.size();
++            if (!size.isEmpty() && size.width() <= 8192 && size.height() <= 8192) {
++                image = reader.read();
++            }
++        }
++        done(rotation, image);
++    };
++    QObject::connect(probe, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
++                     owner, complete);
++    QObject::connect(probe, &QProcess::errorOccurred, owner, [complete](QProcess::ProcessError e) {
++        if (e == QProcess::FailedToStart) complete();
++    });
++    QObject::connect(probe, &QProcess::readyReadStandardOutput, probe, [probe] {
++        if (probe->bytesAvailable() > 64 * 1024 * 1024) probe->kill();
++    });
++    QTimer::singleShot(3000, probe, [probe] { probe->kill(); });
++    probe->start(adb, {"-P", port, "-s", serial, "exec-out", command});
++}
++#endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
+index e4712d9b580e719dd8f0e04b878ed8378a2d1461..507446708942b370155ecea65973f2b2e90d5450 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-display-rotation.h
+@@ -23,7 +23,23 @@ class QProcess;
+ // Restrict handle inheritance on Windows for each start of this process.
+ void limitToStandardHandles(QProcess* process);
+
+ // Observe display 0 of the specified guest for the lifetime of owner.
++// On Windows -1 means a pending fixed rotation or a disconnected observer.
++// Both invalidate the observation until the next snapshot.
+ void watchLeanDisplayRotation(QObject* owner, const QString& adb,
+                               const QString& port, const QString& serial,
+                               std::function<void(int)> onRotation);
++
++#ifdef _WIN32
++class QImage;
++
++// Called once, before showing a standalone window. Returns -1 on cold boot
++// or when an already running display cannot be established promptly.
++int attachedLeanDisplay(const QString& adb, const QString& port, const QString& serial);
++
++// Check display 0 against the input viewport. A still screen may also
++// need a fresh capture, bracketed by two matching observations.
++void sampleLeanDisplay(QObject* owner, const QString& adb, const QString& port,
++                       const QString& serial, bool capture,
++                       std::function<void(int, const QImage&)> done);
++#endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+index f539829b247fe1c466a2d5fdc5cd093c5c70e524..8b2d8f35d8465d092b775c8fb4bc8182fe14d02d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+@@ -68,9 +68,10 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+                                      std::string adbServerPort,
+                                      TargetGetter target,
+                                      WindowRotator rotateWindow,
+                                      InitialRotation initialRotation,
+-                                     Notice notice)
++                                     Notice notice,
++                                     bool managed)
+     : QObject(titleBar),
+       mTitleBar(titleBar),
+       mAdb(std::move(adb)),
+       mAdbServerPort(tb::resolveAdbServerPort(
+@@ -78,9 +79,10 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+               nullptr)),
+       mTarget(std::move(target)),
+       mRotateWindow(std::move(rotateWindow)),
+       mInitialRotation(std::move(initialRotation)),
+-      mNotice(std::move(notice)) {
++      mNotice(std::move(notice)),
++      mManaged(managed) {
+     connect(mTitleBar->rotateButton(), &QPushButton::clicked, this,
+             &LeanRotateControl::rotate);
+     mTurnLimit.setSingleShot(true);
+     connect(&mTurnLimit, &QTimer::timeout, this, [this] {
+@@ -133,9 +135,9 @@ void LeanRotateControl::waitForSave() {
+         }
+     }
+ }
+
+-void LeanRotateControl::checkAvailable() {
++void LeanRotateControl::checkAvailable(bool attached) {
+     if (!mAdbUsable) {
+         return;
+     }
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+@@ -144,9 +146,13 @@ void LeanRotateControl::checkAvailable() {
+         mTitleBar->setRotateAvailable(
+                 false, leanText("adb was not found", "没找到 adb"));
+         return;
+     }
+-    startBootSync();
++    if (attached) {
++        bootSyncDone(true);
++    } else {
++        startBootSync();
++    }
+ }
+
+ // Android starts at the display rotation the button may have left in its
+ // settings last time; the window starts at hw.initialOrientation. Make
+@@ -157,13 +163,24 @@ void LeanRotateControl::startBootSync() {
+     if (!adb || !mInitialRotation) {
+         return;
+     }
+     QPointer<LeanRotateControl> self(this);
++    const int rotation = tb::guestUserRotation(mInitialRotation());
++    auto args = tb::bootUserRotationArgs(rotation);
++    if (mManaged) {
++        // adbd can come up after boot_completed but before the manager
++        // restores the launch preference. Don't act on the previous boot's
++        // lock then, or overwrite a more recent choice on late attach.
++        // Wait for the user lock, never the foreground app's orientation.
++        // Bound the wait in case the manager's setup failed.
++        args.back() = "if [ x$(getprop sys.boot_completed) != x1 ]; then " +
++                      args.back() + "; fi; "
++                      "i=0; until [ \"$(wm user-rotation)\" = 'lock " +
++                      std::to_string(rotation) +
++                      "' ]; do i=$((i+1)); [ $i -lt 15 ] || break; sleep 0.2; done";
++    }
+     auto command = adb->runAdbCommand(
+-            tb::withAdbServerPort(
+-                    mAdbServerPort,
+-                    tb::bootUserRotationArgs(
+-                            tb::guestUserRotation(mInitialRotation()))),
++            tb::withAdbServerPort(mAdbServerPort, std::move(args)),
+             [self](const OptionalAdbCommandResult& result) {
+                 const bool success = result && result->exit_code == 0;
+                 postToUi(self, [success](LeanRotateControl& control) {
+                     control.bootSyncDone(success);
+@@ -176,11 +193,10 @@ void LeanRotateControl::startBootSync() {
+ }
+
+ void LeanRotateControl::bootSyncDone(bool success) {
+     if (success) {
+-        // The boot animation is over and Android is at the start's display
+-        // rotation: the window, booted in the screen's own shape, turns to
+-        // the start too (nothing to do for a landscape instance).
++        // Start watching display 0. The foreground app may already have
++        // requested another orientation.
+         if (mInitialRotation && mRotateWindow) {
+             mRotateWindow(mInitialRotation());
+         }
+         mReady = true;
+@@ -192,10 +208,14 @@ void LeanRotateControl::bootSyncDone(bool success) {
+     QTimer::singleShot(kBootSyncRetryMs, this,
+                        &LeanRotateControl::startBootSync);
+ }
+
++bool LeanRotateControl::targetPortrait() const {
++    return EmulatorSkin::getInstance()->isPortrait() != bool(mTarget() & 1);
++}
++
+ void LeanRotateControl::rotate() {
+-    if (!mReady || mRotating || !mTarget || !mRotateWindow) {
++    if (!mReady || mRequested || !mTarget || !mRotateWindow) {
+         return;
+     }
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+     if (!adb) {
+@@ -216,9 +236,9 @@ void LeanRotateControl::rotate() {
+                          " && wm fixed-to-user-rotation " +
+                          (portrait ? "disabled" : "enabled")};
+     }
+     args = tb::withAdbServerPort(mAdbServerPort, std::move(args));
+-    mRotating = true;
++    mRequested = to;
+     mTitleBar->setRotating(true);
+     QPointer<LeanRotateControl> self(this);
+     auto command = adb->runAdbCommand(
+             args,
+@@ -234,38 +254,38 @@ void LeanRotateControl::rotate() {
+     }
+ }
+
+ void LeanRotateControl::guestRotated(int to, bool portrait, bool success) {
+-    // The display often turns before the command returns: displayTurned() has
+-    // dealt with the click then.
++    if (mRequested != to) return;
+     if (!success) {
+         dwarning("Rotate button: the guest did not take the display rotation; "
+                  "the window stays as it is");
+-        if (mRotating) {
+-            rotationOver(leanText("The screen did not rotate",
+-                                  "没有转过来，画面保持原样"));
+-        }
++        rotationOver(leanText("Could not set the screen orientation",
++                              "设置屏幕方向失败"));
+         return;
+     }
+-    if (mRotating) {
++    mRotateWindow(to);
++    if (mDisplayed == to) {
++        rotationOver({});
++    } else {
+         mTurnLimit.start(kTurnLimitMs);
+     }
+-    mRotateWindow(to);
+     // Older launchers support rotation for this boot only.
+     if (!qEnvironmentVariableIsEmpty("MODAVD_CLI")) {
+         save({portrait, tb::guestUserRotation(to)});
+     }
+ }
+
+-void LeanRotateControl::displayTurned() {
+-    if (mRotating) {
++void LeanRotateControl::displayTurned(int skinRotation) {
++    mDisplayed = skinRotation;
++    if (mTurnLimit.isActive() && mRequested == mDisplayed) {
+         rotationOver({});
+     }
+ }
+
+ void LeanRotateControl::rotationOver(const QString& problem) {
+     mTurnLimit.stop();
+-    mRotating = false;
++    mRequested.reset();
+     mTitleBar->setRotating(false);
+     if (!problem.isEmpty() && mNotice) {
+         mNotice(problem);
+     }
+@@ -301,9 +321,9 @@ void LeanRotateControl::saveFinished(bool success) {
+     }
+     if (!success) {
+         dwarning("Rotate button: could not save the instance orientation");
+         if (mNotice) {
+-            mNotice(leanText("Rotated, but the orientation was not saved",
+-                             "屏幕已旋转，实例方向保存失败"));
++            mNotice(leanText("Could not save the screen orientation",
++                             "实例方向保存失败"));
+         }
+     }
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+index edc3c935e3dce1741b0438589fdee4ac930e9dd6..742ca738e0427a7810714c85531fb18811bbf97d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+@@ -30,33 +30,23 @@ class AdbCommand;
+ class AdbInterface;
+ }  // namespace emulation
+ }  // namespace android
+
+-// The rotate button's control (ModAVD#225): a click turns the window between
+-// landscape and portrait the way the full toolbar's rotate does, and the
+-// guest's display rotation with it over adb (`settings put system
+-// user_rotation`), since the manager fixes the display to the user rotation
+-// and the guest does not follow the sensors. adb runs on the AdbInterface's own
+-// thread and talks only to the adb server that -adb-server-port or
+-// ANDROID_ADB_SERVER_PORT names, as the volume button's: without one, or
+-// without adb, the button is disabled and says why.
++// A click requests landscape or portrait over the same private adb server
++// as the volume button (#225). With no adb or private port, the button is
++// disabled and says why.
+ //
+-// The button turns between the orientation the window started at
+-// (hw.initialOrientation) and the other one. As the guest boots the control
+-// sets the display rotation to the start's, which a turn left in Android's
+-// settings may have changed (see bootUserRotationArgs()). The window boots in
+-// the screen's own shape, upright for the boot animation, and turns to the
+-// start once that is over; until then the button is disabled and says so. A click turns
+-// the guest first and the window only once the guest has taken it, so the
+-// two never part.
++// In the managed standalone window, Android's display may follow a foreground
++// app. Only an accepted click changes the preference; only an observation
++// changes the displayed rotation. Cold boot still primes Android's setting.
+ class LeanRotateControl : public QObject {
+     Q_OBJECT
+
+ public:
+     using AdbGetter = std::function<android::emulation::AdbInterface*()>;
+     // The SkinRotation a click turns the window to, or -1 when it cannot.
+     using TargetGetter = std::function<int()>;
+-    // Turns the window to the SkinRotation given.
++    // Begins watching the display on boot, updates the preference on click.
+     using WindowRotator = std::function<void(int)>;
+     // The SkinRotation the window started at.
+     using InitialRotation = std::function<int()>;
+     // Tells the user what went wrong.
+@@ -67,20 +57,22 @@ public:
+                       std::string adbServerPort,
+                       TargetGetter target,
+                       WindowRotator rotateWindow,
+                       InitialRotation initialRotation,
+-                      Notice notice);
++                      Notice notice,
++                      bool managed);
+
+     ~LeanRotateControl() override;
+
+     // Disables the button for good when there is no adb or no adb server of
+     // the manager's to talk to; called once the window is up, as the volume
+     // control's. Otherwise starts setting the guest's display rotation to the
+     // start's, which enables the button once Android has booted.
+-    void checkAvailable();
++    void checkAvailable(bool attached);
+
+     // The guest's display has turned, by the button or on its own.
+-    void displayTurned();
++    void displayTurned(int skinRotation);
++    bool targetPortrait() const;
+
+ private:
+     void startBootSync();
+     void bootSyncDone(bool success);
+@@ -109,10 +101,13 @@ private:
+     InitialRotation mInitialRotation;
+     Notice mNotice;
+     // There is an adb server of the manager's to talk to.
+     bool mAdbUsable = true;
+-    // The guest is at the start's display rotation and has booted.
++    // Boot sync finished. The foreground app still owns the displayed angle.
+     bool mReady = false;
+-    // From a click until the picture has turned.
+-    bool mRotating = false;
++    const bool mManaged;
++    int mDisplayed = -1;
++    // A notification can precede the command result or describe a different
++    // app. Do not let either one finish another click.
++    std::optional<int> mRequested;
+     QTimer mTurnLimit;
+-};
+\ No newline at end of file
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index cd5ebbcff6dee782541155a82d0f1b375ffa3cdd..3f97c46b54e3cccb5a3bf7e8d49df693902e6fa9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -1047,27 +1047,30 @@ void ToolWindow::createLeanTitleBar() {
+             volume->checkAvailable(nextSerialPort);
+         });
+     }
+
+-    // Landscape / portrait (ModAVD#225): the window turns as with the full
+-    // toolbar's rotate, and the guest's picture with it, between the
+-    // orientation it started at (hw.initialOrientation) and the other one.
++    // On Next, toggle the preference even when the app temporarily
++    // overrides it. The menu label and the command use the same target.
+     {
+         EmulatorQtWindow* window = mEmulatorWindow;
+         mLeanRotate = new LeanRotateControl(
+                 mLeanTitleBar, [window] { return window->getAdbInterface(); },
+                 window->adbServerPort(),
+-                [window] {
++                [window, nextSerialPort] {
++                    if (nextSerialPort) return window->preferredRotationTarget();
+                     return android::lean_title_bar::rotateButtonTarget(
+                             window->skinRotation(),
+                             window->initialSkinRotation());
+                 },
+                 [this](int to) { rotateLeanWindow(to); },
+                 [window] {
+                     return static_cast<int>(window->initialSkinRotation());
+                 },
+-                [window](const QString& text) { window->showLeanNotice(text); });
+-        QTimer::singleShot(0, mLeanRotate, [this] { mLeanRotate->checkAvailable(); });
++                [window](const QString& text) { window->showLeanNotice(text); },
++                nextSerialPort.has_value() && !qEnvironmentVariableIsEmpty("MODAVD_CLI"));
++        QTimer::singleShot(0, mLeanRotate, [this, window] {
++            mLeanRotate->checkAvailable(window->attachedToRunningGuest());
++        });
+     }
+
+     QPushButton* back = mLeanTitleBar->backButton();
+     QObject::connect(back, &QPushButton::pressed, this,
+@@ -1119,22 +1122,24 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+             [window] { window->screenshot(); });
+     connect(bar, &NextTitleBar::frameRateToggled, window,
+             [window] { window->toggleGameFps(); });
+     bar->setFrameRateShown([window] { return window->gameFpsShown(); });
+-    bar->setRotateNote([window] {
+-        return window->width() > window->height()
+-                       ? leanText("to portrait", "转为竖屏")
+-                       : leanText("to landscape", "转为横屏");
++    bar->setRotateNote([this] {
++        if (!mLeanRotate) return QString();
++        return mLeanRotate->targetPortrait()
++                       ? leanText("Set portrait", "设为竖屏")
++                       : leanText("Set landscape", "设为横屏");
+     });
+ }
+ #endif
+
+ void ToolWindow::rotateLeanWindow(int rotation) {
+-    // The guest has taken the display rotation that goes with |rotation|:
+-    // the safe shutdown puts it back to the start's.
++    // Only a cold start or an explicit user request controls the physical
++    // pose. Attaching to a live display must not tilt the device.
+     mEmulatorWindow->noteLeanGuestUserRotation(
+             android::lean_title_bar::guestUserRotation(rotation));
+-    if (sUiEmuAgent && sUiEmuAgent->sensors) {
++    if ((mWatchingLeanRotation || !mEmulatorWindow->attachedToRunningGuest()) &&
++        sUiEmuAgent && sUiEmuAgent->sensors) {
+         sUiEmuAgent->sensors->setCoarseOrientation(
+                 skin_rotation_to_coarse_orientation(static_cast<SkinRotation>(rotation)));
+     }
+     if (mWatchingLeanRotation) {
+@@ -1150,14 +1155,18 @@ void ToolWindow::rotateLeanWindow(int rotation) {
+     mWatchingLeanRotation = true;
+     watchLeanDisplayRotation(this, QString::fromStdString(adb->adbPath()),
+             QString::fromStdString(port),
+             QString::fromStdString(adb->serialString()), [this](int rotation) {
++#ifdef _WIN32
++        if (rotation < 0) {
++            mLeanRotate->displayTurned(-1);
++            mEmulatorWindow->lostGuestRotation();
++            return;
++        }
++#endif
+         const auto skin = static_cast<SkinRotation>((4 - rotation) % 4);
+-        const bool turned = skin != mEmulatorWindow->skinRotation();
+         mEmulatorWindow->followGuestRotation(skin);
+-        if (turned) {
+-            mLeanRotate->displayTurned();
+-        }
++        mLeanRotate->displayTurned(int(skin));
+     });
+ }
+
+ void ToolWindow::positionLeanTitleBar() {
