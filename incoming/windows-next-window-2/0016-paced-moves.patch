@@ -1,0 +1,913 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:46:34 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E9=AB=98=E5=9B=9E=E6=8A=A5?=
+ =?UTF-8?q?=E7=8E=87=E9=BC=A0=E6=A0=87=E6=8B=96=E5=8A=A8=E6=97=B6=E7=BA=A6?=
+ =?UTF-8?q?=E6=AF=8F=204=20=E6=AF=AB=E7=A7=92=E5=8F=91=E4=B8=80=E6=AC=A1?=
+ =?UTF-8?q?=E6=9C=80=E6=96=B0=E4=BD=8D=E7=BD=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0.58.0 起每个输入事件都会马上叫醒消息线程，按住 1000 Hz 的鼠标拖动时，每次移动都单独
+发一条消息：窗口进程从 42% 升到 62% 个核，引擎从 70% 升到 96%。安卓一秒只画 60 到 120
+帧，用不上这么密的位置。
+
+新的 SkinEventQueue 管排队、合并和放行：停顿后的第一次移动立即发出；移动接连不断时约每
+4 毫秒发一次，总是最新的位置，后来的只并进队尾同一屏幕的普通移动。按下、松开、滚轮、
+按键、触摸、手写笔、按键映射、布局和退出等其他事件一律立即按原顺序发出，等着的移动排在
+它们前面。双指缩放的成对移动不合并；合并的移动把相对位移加起来。鼠标停下后，最后的位置最多晚 4 毫秒发出。
+250 Hz 及以下的鼠标和以前一样，每次移动都立即发出。
+
+消息线程改用自动重置事件加高精度定时器等待，条件变量的 4 毫秒实际要等到下一个系统
+时钟节拍，最多 15.6 毫秒。Windows 10 1803 之前没有这种定时器，那里和 Linux、macOS 一样
+不合并、不等待，行为不变。同进程的窗口也不变。
+
+单元测试 fishtank-event-pump_unittest 用假时钟覆盖按下、移动、松开，中途停下，夹着
+按键，两块屏幕，每秒 8000 次，以及处理得慢的情况。
+---
+ .../android-ui/apps/fishtank/CMakeLists.txt   |  11 +
+ .../agents/user_event_pump_unittest.cpp       | 462 ++++++++++++++++++
+ .../apps/fishtank/agents/user_event_signal.h  |  56 ++-
+ android/android-ui/apps/fishtank/main.cpp     |  15 +-
+ .../include/android/skin/event-queue.h        | 139 ++++++
+ .../android/skin/qt/emulator-qt-window.cpp    |  56 +--
+ .../src/android/skin/qt/emulator-qt-window.h  |   7 +-
+ 7 files changed, 701 insertions(+), 45 deletions(-)
+ create mode 100644 android/android-ui/apps/fishtank/agents/user_event_pump_unittest.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-common/include/android/skin/event-queue.h
+
+diff --git a/android/android-ui/apps/fishtank/CMakeLists.txt b/android/android-ui/apps/fishtank/CMakeLists.txt
+index f40bf720..94fdbef5 100644
+--- a/android/android-ui/apps/fishtank/CMakeLists.txt
++++ b/android/android-ui/apps/fishtank/CMakeLists.txt
+@@ -408,6 +408,17 @@ android_add_test(
+   SRC agents/ime_agent_unittest.cpp
+   DEPS fishtank-ime gmock_main)
+ 
++# The window's event queue and the signal for the message pump are headers only.
++android_add_test(
++  TARGET fishtank-event-pump_unittest
++  SRC agents/user_event_pump_unittest.cpp
++  DEPS aemu-host-common.headers gmock_main)
++target_include_directories(
++  fishtank-event-pump_unittest
++  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
++          ${CMAKE_CURRENT_SOURCE_DIR}/../../modules/aemu-ui-common/include
++          ${ANDROID_QEMU2_TOP_DIR}/android/android-emu-base)
++
+ android_add_test(
+   TARGET fishtank_unittests
+   SRC grpc/FishtankGrpcServer_unittest.cpp
+diff --git a/android/android-ui/apps/fishtank/agents/user_event_pump_unittest.cpp b/android/android-ui/apps/fishtank/agents/user_event_pump_unittest.cpp
+new file mode 100644
+index 00000000..67a7ff2b
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/user_event_pump_unittest.cpp
+@@ -0,0 +1,462 @@
++// Copyright 2026 qiyinxi
++// SPDX-License-Identifier: Apache-2.0
++
++// How the window's events get to the message pump: SkinEventQueue, which paces
++// the moves of a held mouse, and UserEventSignal, which wakes the pump.
++
++#include "agents/user_event_signal.h"
++#include "android/skin/event-queue.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <chrono>
++#include <thread>
++#include <vector>
++
++namespace android::fishtank {
++namespace {
++
++using namespace std::chrono_literals;
++using Time = SkinEventQueue::Clock::time_point;
++using Duration = SkinEventQueue::Clock::duration;
++
++constexpr Duration kInterval = 4ms;
++constexpr Duration kIdle = 1s;
++
++SkinEvent mouse(SkinEventType type, int x, uint32_t display = 0) {
++    SkinEvent event = {};
++    event.type = type;
++    event.u.mouse.button = kMouseButtonLeft;
++    event.u.mouse.x = x;
++    event.u.mouse.y = 2 * x;
++    event.u.mouse.xrel = 1;
++    event.u.mouse.yrel = 2;
++    event.u.mouse.display_id = display;
++    // As EmulatorQtWindow::handleMouseEvent() does by default.
++    event.u.mouse.send_relative_coordinates = true;
++    return event;
++}
++
++SkinEvent move(int x, uint32_t display = 0) {
++    return mouse(kEventMouseMotion, x, display);
++}
++
++SkinEvent press(int x) {
++    return mouse(kEventMouseButtonDown, x);
++}
++
++SkinEvent release(int x) {
++    return mouse(kEventMouseButtonUp, x);
++}
++
++SkinEvent other(SkinEventType type, uint32_t keycode = 0) {
++    SkinEvent event = {};
++    event.type = type;
++    event.u.key.keycode = keycode;
++    return event;
++}
++
++// The queue and messagePump() of main.cpp on a clock of their own.
++class Pump {
++public:
++    struct Sent {
++        Duration at;
++        SkinEvent event;
++    };
++
++    explicit Pump(Duration interval = kInterval, Duration cost = 0ms)
++        : mCost(cost) {
++        mQueue.paceMoves(interval);
++        run(0ms);
++    }
++
++    // |event| comes from the window at |at|, which never goes back.
++    void queue(Duration at, const SkinEvent& event) {
++        run(at);
++        if (!mQueue.push(event)) {
++            return;
++        }
++        ++wakes;
++        mSignaled = true;
++        if (mAsleep) {
++            mNext = at;
++        }
++    }
++
++    // Lets the pump do all that it does up to |until|.
++    void run(Duration until) {
++        while (mNext <= until) {
++            const Duration now = mNext;
++            if (mAsleep) {
++                mAsleep = false;
++                mSignaled = false;
++                ++rounds;
++            }
++            SkinEvent event;
++            if (mQueue.poll(&event, Time(now + kStart))) {
++                sent.push_back({now, event});
++                mNext = now + mCost;
++                continue;
++            }
++            const Duration sleep =
++                    mQueue.planNextPoll(Time(now + kStart), kIdle);
++            mAsleep = true;
++            mNext = mSignaled ? now : now + sleep;
++        }
++    }
++
++    std::vector<int> sentX() const {
++        std::vector<int> x;
++        for (const Sent& s : sent) {
++            x.push_back(s.event.u.mouse.x);
++        }
++        return x;
++    }
++
++    std::vector<SkinEventType> sentTypes() const {
++        std::vector<SkinEventType> types;
++        for (const Sent& s : sent) {
++            types.push_back(s.event.type);
++        }
++        return types;
++    }
++
++    std::vector<Sent> sent;
++    int wakes = 0;
++    int rounds = 0;
++
++private:
++    static constexpr Duration kStart = 1h;
++
++    SkinEventQueue mQueue;
++    const Duration mCost;  // of each event that the pump passes on
++    Duration mNext = 0ms;
++    bool mAsleep = false;
++    bool mSignaled = false;
++};
++
++TEST(SkinEventQueueTest, DragGoesOutOncePerInterval) {
++    Pump pump;
++    pump.queue(10ms, press(0));
++    // 1000 moves a second.
++    for (int i = 1; i <= 100; ++i) {
++        pump.queue(10ms + i * 1ms, move(i));
++    }
++    pump.queue(110ms + 500us, release(100));
++    pump.run(200ms);
++
++    ASSERT_GE(pump.sent.size(), 3u);
++    EXPECT_EQ(kEventMouseButtonDown, pump.sent.front().event.type);
++    EXPECT_EQ(Duration(10ms), pump.sent.front().at);
++    // The first move does not wait.
++    EXPECT_EQ(1, pump.sent[1].event.u.mouse.x);
++    EXPECT_EQ(Duration(11ms), pump.sent[1].at);
++    EXPECT_EQ(kEventMouseButtonUp, pump.sent.back().event.type);
++    EXPECT_EQ(Duration(110ms + 500us), pump.sent.back().at);
++
++    int xrel = 0;
++    int yrel = 0;
++    for (size_t i = 1; i + 1 < pump.sent.size(); ++i) {
++        const auto& [at, event] = pump.sent[i];
++        ASSERT_EQ(kEventMouseMotion, event.type);
++        // Always the newest position. Those of the same instant may be late.
++        EXPECT_GE(event.u.mouse.x, (at - 10ms) / 1ms - 1);
++        EXPECT_EQ(2 * event.u.mouse.x, event.u.mouse.y);
++        if (i > 1 && i + 2 < pump.sent.size()) {
++            EXPECT_EQ(i == 2 ? kInterval * 3 / 4 : kInterval,
++                      at - pump.sent[i - 1].at);
++        }
++        xrel += event.u.mouse.xrel;
++        yrel += event.u.mouse.yrel;
++    }
++    EXPECT_EQ(100, pump.sent[pump.sent.size() - 2].event.u.mouse.x);
++    // The way it went is all there.
++    EXPECT_EQ(100, xrel);
++    EXPECT_EQ(200, yrel);
++    EXPECT_LE(pump.sent.size(), 2u + 27u);
++}
++
++TEST(SkinEventQueueTest, SlowMouseNeverWaits) {
++    Pump pump;
++    pump.queue(10ms, press(0));
++    // 250 moves a second, not quite evenly, then 125.
++    const Duration jitter[] = {0us, 500us, -400us, 100us, -500us, 300us, 500us};
++    for (int i = 1; i <= 50; ++i) {
++        const Duration at = i <= 25 ? 10ms + i * 4ms + jitter[i % 7]
++                                    : 110ms + (i - 25) * 8ms;
++        pump.queue(at, move(i));
++        pump.run(at);
++        ASSERT_EQ(size_t(i + 1), pump.sent.size());
++        EXPECT_EQ(at, pump.sent.back().at);
++        EXPECT_EQ(i, pump.sent.back().event.u.mouse.x);
++    }
++    // Nor does the pump get up for anything else.
++    EXPECT_EQ(51, pump.wakes);
++    EXPECT_EQ(51, pump.rounds);
++}
++
++TEST(SkinEventQueueTest, OneLateMoveDoesNotDelayAllTheNext) {
++    Pump pump;
++    // 250 moves a second, the fifth of them late.
++    for (int i = 1; i <= 20; ++i) {
++        const Duration at = 10ms + i * 4ms;
++        pump.queue(i == 5 ? at + 3ms : at, move(i));
++        pump.run(at + 3ms);
++        ASSERT_EQ(size_t(i), pump.sent.size());
++        if (i > 7) {
++            EXPECT_EQ(at, pump.sent.back().at);
++        }
++    }
++}
++
++TEST(SkinEventQueueTest, LastPositionArrivesWhenTheMouseStops) {
++    // Stops at any point of the interval.
++    for (Duration step : {125us, 300us, 1000us, 1700us, 3900us}) {
++        for (int count = 1; count <= 40; ++count) {
++            Pump pump;
++            pump.queue(10ms, press(0));
++            Duration at = 10ms;
++            for (int i = 1; i <= count; ++i) {
++                at += step;
++                pump.queue(at, move(i));
++            }
++            pump.run(at + kInterval);
++            ASSERT_EQ(count, pump.sent.back().event.u.mouse.x);
++            const int rounds = pump.rounds;
++            // Then the pump sleeps, and the next move goes out at once.
++            pump.run(at + 900ms);
++            EXPECT_LE(pump.rounds, rounds + 1);
++            pump.queue(at + 900ms, move(1000));
++            pump.run(at + 900ms);
++            EXPECT_EQ(1000, pump.sent.back().event.u.mouse.x);
++        }
++    }
++}
++
++TEST(SkinEventQueueTest, OtherEventsGoOutAtOnceAndInOrder) {
++    // None of them may be merged, held back or pass a held back move.
++    for (SkinEventType type :
++         {kEventKeyDown, kEventKeyUp, kEventTextInput, kEventMouseButtonDown,
++          kEventMouseButtonUp, kEventMouseWheel, kEventTouchBegin,
++          kEventTouchUpdate, kEventTouchEnd, kEventPenPress, kEventPenMove,
++          kEventPenRelease, kEventKeymapModifierDown, kEventKeymapGuestKeyUp,
++          kEventLayoutRotate, kEventScreenChanged, kEventSetScale,
++          kEventQuit}) {
++        Pump pump;
++        pump.queue(10ms, press(0));
++        pump.queue(11ms, move(1));
++        pump.queue(12ms, move(2));
++        pump.queue(13ms, move(3));
++        pump.run(13ms);
++        EXPECT_EQ(2u, pump.sent.size());
++        pump.queue(13ms, other(type));
++        pump.run(13ms);
++        EXPECT_EQ((std::vector<SkinEventType>{kEventMouseButtonDown,
++                                              kEventMouseMotion,
++                                              kEventMouseMotion, type}),
++                  pump.sentTypes());
++        EXPECT_EQ(3, pump.sent[2].event.u.mouse.x);
++        // Two in a row both go.
++        pump.queue(13ms, other(type));
++        pump.run(13ms);
++        EXPECT_EQ(5u, pump.sent.size());
++    }
++}
++
++TEST(SkinEventQueueTest, KeysBetweenMovesKeepTheirPlace) {
++    Pump pump;
++    pump.queue(10ms, press(0));
++    for (int i = 1; i <= 200; ++i) {
++        const Duration at = 10ms + i * 500us;
++        pump.queue(at, move(i));
++        if (i % 7 == 0) {
++            pump.queue(at, other(i % 2 ? kEventKeyDown : kEventKeyUp, i));
++            pump.run(at);
++            // Out at once, with the position from before it.
++            const size_t n = pump.sent.size();
++            EXPECT_EQ(at, pump.sent[n - 1].at);
++            EXPECT_EQ(uint32_t(i), pump.sent[n - 1].event.u.key.keycode);
++            EXPECT_EQ(kEventMouseMotion, pump.sent[n - 2].event.type);
++            EXPECT_EQ(i, pump.sent[n - 2].event.u.mouse.x);
++        }
++    }
++    pump.queue(110ms, release(200));
++    pump.run(110ms);
++    EXPECT_EQ(kEventMouseButtonUp, pump.sent.back().event.type);
++    EXPECT_EQ(200, pump.sent[pump.sent.size() - 2].event.u.mouse.x);
++}
++
++TEST(SkinEventQueueTest, DisplaysAreNotMixedUp) {
++    Pump pump;
++    pump.queue(10ms, move(1, /*display=*/0));
++    pump.queue(11ms, move(2, 0));
++    pump.queue(12ms, move(3, 0));
++    // Another display's move does not take the place of this one's last.
++    pump.queue(12ms, move(50, 6));
++    pump.queue(13ms, move(51, 6));
++    pump.run(12ms);
++    EXPECT_EQ((std::vector<int>{1, 3}), pump.sentX());
++    pump.run(30ms);
++    EXPECT_EQ((std::vector<int>{1, 3, 51}), pump.sentX());
++    EXPECT_EQ(0u, pump.sent[1].event.u.mouse.display_id);
++    EXPECT_EQ(6u, pump.sent[2].event.u.mouse.display_id);
++}
++
++TEST(SkinEventQueueTest, PinchMovesAreLeftAlone) {
++    Pump pump;
++    std::vector<int> expected;
++    for (int i = 0; i < 20; ++i) {
++        // The overlay's two fingers, as in generateTouchEvents().
++        SkinEvent first = move(2 * i);
++        first.u.mouse.skip_sync = true;
++        SkinEvent second = move(2 * i + 1);
++        second.u.mouse.button = kMouseButtonSecondaryTouch;
++        pump.queue(10ms + i * 1ms, first);
++        pump.queue(10ms + i * 1ms, second);
++        pump.run(10ms + i * 1ms);
++        expected.push_back(2 * i);
++        expected.push_back(2 * i + 1);
++        EXPECT_EQ(expected, pump.sentX());
++    }
++}
++
++TEST(SkinEventQueueTest, VeryFastMouseCostsNoMoreThanAFastOne) {
++    Pump pump;
++    pump.queue(1s, press(0));
++    // 8000 moves a second, for a second.
++    for (int i = 1; i <= 8000; ++i) {
++        pump.queue(1s + i * 125us, move(i));
++    }
++    pump.queue(2s, release(8000));
++    pump.run(2s);
++    EXPECT_EQ(8000, pump.sent[pump.sent.size() - 2].event.u.mouse.x);
++    EXPECT_GE(pump.sent.size(), 250u);
++    EXPECT_LE(pump.sent.size(), 254u);
++    // One round for each that goes out, and next to none wakes the pump.
++    EXPECT_LE(pump.rounds, 256);
++    EXPECT_LE(pump.wakes, 5);
++}
++
++TEST(SkinEventQueueTest, SlowPumpCatchesUpWithoutLosingAnything) {
++    // Each event keeps the pump busy for longer than an interval.
++    Pump pump(kInterval, /*cost=*/25ms);
++    pump.queue(10ms, press(0));
++    for (int i = 1; i <= 300; ++i) {
++        const Duration at = 10ms + i * 1ms;
++        pump.queue(at, move(i));
++        if (i % 100 == 50) {
++            pump.queue(at, other(kEventKeyDown, i));
++        }
++    }
++    pump.queue(310ms, release(300));
++    pump.run(900ms);
++    const std::vector<SkinEventType> types = pump.sentTypes();
++    EXPECT_EQ(3, std::count(types.begin(), types.end(), kEventKeyDown));
++    int x = 0;
++    for (size_t i = 1; i + 1 < pump.sent.size(); ++i) {
++        const SkinEvent& event = pump.sent[i].event;
++        if (event.type == kEventKeyDown) {
++            EXPECT_EQ(uint32_t(x), event.u.key.keycode);
++        } else {
++            EXPECT_GT(event.u.mouse.x, x);
++            x = event.u.mouse.x;
++        }
++    }
++    EXPECT_EQ(300, x);
++    EXPECT_EQ(kEventMouseButtonUp, types.back());
++    // What waits is merged, so the pump is never far behind.
++    EXPECT_LE(pump.sent.back().at, Duration(310ms + 4 * 25ms));
++}
++
++TEST(SkinEventQueueTest, WithoutPacingEachEventGoesOutByItself) {
++    Pump pump(/*interval=*/0ms);
++    std::vector<int> expected;
++    for (int i = 0; i < 20; ++i) {
++        pump.queue(10ms + i * 100us, move(i));
++        pump.run(10ms + i * 100us);
++        expected.push_back(i);
++        EXPECT_EQ(expected, pump.sentX());
++    }
++    EXPECT_EQ(20, pump.rounds);
++
++    SkinEventQueue queue;
++    EXPECT_TRUE(queue.push(move(1)));
++    EXPECT_FALSE(queue.push(move(2)));
++    SkinEvent event;
++    ASSERT_TRUE(queue.poll(&event, Time()));
++    EXPECT_EQ(1, event.u.mouse.x);
++    ASSERT_TRUE(queue.poll(&event, Time()));
++    EXPECT_EQ(2, event.u.mouse.x);
++    EXPECT_FALSE(queue.poll(&event, Time()));
++}
++
++TEST(SkinEventQueueTest, OnlyTheLastScreenChangeCounts) {
++    SkinEventQueue queue;
++    SkinEvent change = other(kEventScreenChanged);
++    change.u.screen.w = 1;
++    EXPECT_TRUE(queue.push(change));
++    EXPECT_FALSE(queue.push(other(kEventKeyDown, 7)));
++    change.u.screen.w = 2;
++    EXPECT_FALSE(queue.push(change));
++    SkinEvent event;
++    ASSERT_TRUE(queue.poll(&event, Time()));
++    EXPECT_EQ(kEventScreenChanged, event.type);
++    EXPECT_EQ(2, event.u.screen.w);
++    ASSERT_TRUE(queue.poll(&event, Time()));
++    EXPECT_EQ(kEventKeyDown, event.type);
++    EXPECT_FALSE(queue.poll(&event, Time()));
++}
++
++TEST(UserEventSignalTest, KeepsASignalForTheNextWait) {
++    UserEventSignal signal;
++    signal.notify();
++    signal.notify();
++    EXPECT_TRUE(signal.waitFor(10s));
++    EXPECT_FALSE(signal.waitFor(1ms));
++    signal.notify();
++    EXPECT_TRUE(signal.waitFor(1ms));
++    // The rest of a wait that a signal has cut short is over with it.
++    signal.notify();
++    EXPECT_TRUE(signal.waitFor(20ms));
++    const auto start = std::chrono::steady_clock::now();
++    EXPECT_FALSE(signal.waitFor(60ms));
++    EXPECT_GE(std::chrono::steady_clock::now() - start, 40ms);
++}
++
++TEST(UserEventSignalTest, WakesTheWaitingThread) {
++    UserEventSignal signal;
++    // A long wait, and short ones, which work in another way on Windows.
++    for (Duration timeout : {Duration(10s), Duration(40ms)}) {
++        std::thread waker([&signal] {
++            std::this_thread::sleep_for(5ms);
++            signal.notify();
++        });
++        bool woken = false;
++        for (Duration waited = 0ms; !woken && waited < 10s; waited += timeout) {
++            woken = signal.waitFor(timeout);
++        }
++        EXPECT_TRUE(woken);
++        waker.join();
++    }
++}
++
++TEST(UserEventSignalTest, ShortTimeoutsEndOnTime) {
++    UserEventSignal signal;
++    if (!signal.isPrecise()) {
++        GTEST_SKIP() << "no precise timer here, so moves are not paced";
++    }
++    std::vector<Duration> waits;
++    for (int i = 0; i < 25; ++i) {
++        const auto start = std::chrono::steady_clock::now();
++        EXPECT_FALSE(signal.waitFor(kInterval));
++        waits.push_back(std::chrono::steady_clock::now() - start);
++    }
++    // Most of them: this computer may be busy with other things.
++    std::sort(waits.begin(), waits.end());
++    EXPECT_GE(waits.front(), 3ms);
++    EXPECT_LT(waits[waits.size() / 2], 8ms);
++}
++
++}  // namespace
++}  // namespace android::fishtank
+diff --git a/android/android-ui/apps/fishtank/agents/user_event_signal.h b/android/android-ui/apps/fishtank/agents/user_event_signal.h
+index 1f4c989c..d00692e1 100644
+--- a/android/android-ui/apps/fishtank/agents/user_event_signal.h
++++ b/android/android-ui/apps/fishtank/agents/user_event_signal.h
+@@ -2,15 +2,65 @@
+ // SPDX-License-Identifier: Apache-2.0
+ #pragma once
+ 
++#include <algorithm>
+ #include <chrono>
++#ifdef _WIN32
++#include <windows.h>
++#else
+ #include <condition_variable>
+ #include <mutex>
++#endif
+ 
+ namespace android::fishtank {
+ 
+ // Wakes the message pump when the window queues an event. A signal that comes
+ // while the pump is busy is kept and ends its next wait at once, so an event
+ // queued just after the queue was found empty is not left there.
++#ifdef _WIN32
++class UserEventSignal {
++public:
++    // The handles are never closed: the only signal is global, and the pump may
++    // still wait on them when the program ends in the middle.
++    UserEventSignal()
++        : mEvent(CreateEventW(nullptr, /*manual*/ FALSE, FALSE, nullptr)),
++          mTimer(CreateWaitableTimerExW(
++                  nullptr, nullptr,
++                  CREATE_WAITABLE_TIMER_MANUAL_RESET | kHighResolution,
++                  SYNCHRONIZE | TIMER_MODIFY_STATE)) {}
++
++    void notify() { SetEvent(mEvent); }
++
++    // Whether short time-outs end on time. Ordinary ones, that of a condition
++    // variable too, end with a tick of the system clock: up to 15.6 ms late.
++    bool isPrecise() const { return mTimer != nullptr; }
++
++    // Returns whether a signal, rather than |timeout|, ended the wait.
++    bool waitFor(std::chrono::nanoseconds timeout) {
++        using namespace std::chrono;
++        if (mTimer && timeout < milliseconds(50)) {
++            // Negative: from now on, in units of 100 ns.
++            LARGE_INTEGER due;
++            due.QuadPart = -std::max<LONGLONG>(timeout.count() / 100, 1);
++            if (SetWaitableTimer(mTimer, &due, 0, nullptr, nullptr, FALSE)) {
++                const HANDLE handles[] = {mEvent, mTimer};
++                return WaitForMultipleObjects(2, handles, FALSE, INFINITE) ==
++                       WAIT_OBJECT_0;
++            }
++        }
++        const auto ms = ceil<milliseconds>(timeout).count();
++        return WaitForSingleObject(mEvent, static_cast<DWORD>(ms)) ==
++               WAIT_OBJECT_0;
++    }
++
++private:
++    // CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, which the headers leave out for
++    // the Windows version this is built for. Windows 10 before 1803 refuses it.
++    static constexpr DWORD kHighResolution = 0x2;
++
++    const HANDLE mEvent;
++    const HANDLE mTimer;
++};
++#else
+ class UserEventSignal {
+ public:
+     void notify() {
+@@ -21,8 +71,11 @@ public:
+         mCondition.notify_one();
+     }
+ 
++    // Moves are only paced on Windows, see messagePump().
++    bool isPrecise() const { return false; }
++
+     // Returns whether a signal, rather than |timeout|, ended the wait.
+-    bool waitFor(std::chrono::milliseconds timeout) {
++    bool waitFor(std::chrono::nanoseconds timeout) {
+         std::unique_lock<std::mutex> lock(mMutex);
+         const bool signaled = mCondition.wait_for(lock, timeout,
+                                                   [this] { return mSignaled; });
+@@ -35,6 +88,7 @@ private:
+     std::condition_variable mCondition;
+     bool mSignaled = false;
+ };
++#endif
+ 
+ inline UserEventSignal gUserEventSignal;
+ 
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index ad5dda9c..6287db1c 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -93,13 +93,22 @@ using android::control::interceptor::StdOutLoggingInterceptorFactory;
+ AndroidOptions sOpts[1];
+ 
+ void messagePump(int, char**) {
+-    // Every queued event, the quit event too, wakes the pump. Nothing counts
+-    // on the time-out, it is a safety net.
++    // Every queued event, the quit event too, wakes the pump, except mouse
++    // moves that follow the last one too soon: it comes back for those by
++    // itself (see SkinEventQueue). Nothing counts on the idle time-out, it is
++    // a safety net.
+     constexpr auto kIdleRound = std::chrono::seconds(1);
++    constexpr auto kMoveInterval = std::chrono::milliseconds(4);
+     auto window = emulator_window_get();
++    // Not gone before this thread has ended, see slot_clearInstance().
++    auto qtWindow = EmulatorQtWindow::getInstance();
++    auto& signal = android::fishtank::gUserEventSignal;
++    if (signal.isPrecise()) {
++        qtWindow->paceMouseMoves(kMoveInterval);
++    }
+     emulator_window_refresh(window);
+     while (!window->done) {
+-        android::fishtank::gUserEventSignal.waitFor(kIdleRound);
++        signal.waitFor(qtWindow->planNextPoll(kIdleRound));
+         emulator_window_refresh(window);
+     }
+ }
+diff --git a/android/android-ui/modules/aemu-ui-common/include/android/skin/event-queue.h b/android/android-ui/modules/aemu-ui-common/include/android/skin/event-queue.h
+new file mode 100644
+index 00000000..2d9dd78b
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-common/include/android/skin/event-queue.h
+@@ -0,0 +1,139 @@
++// Copyright 2026 qiyinxi
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <deque>
++
++#include "android/skin/event.h"
++
++// The events that a window has for the thread that passes them on to the guest
++// (the consumer). Not thread safe: the window locks around every call.
++//
++// A fast mouse sends 1000 moves a second and more, far beyond what the guest
++// can show, and each one passed on by itself costs several threads a wake-up in
++// the window, the engine and the guest. After paceMoves() the moves of a held
++// mouse go out about once per interval, always with the newest position: one
++// that comes too soon after the last is held back, and later ones are merged
++// into it. The first move after a pause goes out at once. So does every other
++// event, in the order of arrival, with a held back move before it.
++class SkinEventQueue {
++public:
++    using Clock = std::chrono::steady_clock;
++
++    // Only for a consumer that sleeps no longer than planNextPoll() says, to
++    // the millisecond. Without this call nothing is merged or held back.
++    void paceMoves(Clock::duration interval) { mMoveInterval = interval; }
++
++    // Returns whether the consumer has to be woken.
++    bool push(const SkinEvent& event) {
++        // The consumer polls until there is nothing for it. So it can only be
++        // asleep when the queue is empty or has just a held back move.
++        const bool empty = mEvents.empty();
++        const bool onlyMove = mEvents.size() == 1 && isPaced(mEvents.front());
++        if (!empty && replaceQueued(event)) {
++            return false;
++        }
++        mEvents.push_back(event);
++        mMerged = false;
++        if (empty && mPollPlanned && isPaced(event)) {
++            return false;
++        }
++        return empty || onlyMove;
++    }
++
++    // Returns false when there is nothing to pass on for now.
++    bool poll(SkinEvent* event, Clock::time_point now) {
++        mPollPlanned = false;
++        if (mEvents.empty()) {
++            return false;
++        }
++        if (isPaced(mEvents.front())) {
++            const bool last = mEvents.size() == 1;
++            if (last && now < mNextMove) {
++                return false;
++            }
++            mMovesKeepComing = last && mMerged;
++            // A mouse with a rate of about one move per interval is never quite
++            // even: do not hold back each move that comes a little early.
++            mNextMove = now + (mMovesKeepComing ? mMoveInterval
++                                                : mMoveInterval * 3 / 4);
++        }
++        *event = mEvents.front();
++        mEvents.pop_front();
++        return true;
++    }
++
++    // How long the consumer may sleep after poll() has returned false, unless
++    // it is woken: |idle|, or less when a move is due before.
++    Clock::duration planNextPoll(Clock::time_point now, Clock::duration idle) {
++        // While moves come faster than they go out, the consumer looks for the
++        // next one by itself: then none of them has to wake it.
++        mPollPlanned =
++                !mEvents.empty() || (mMovesKeepComing && now < mNextMove);
++        return mPollPlanned ? std::max(mNextMove - now, Clock::duration::zero())
++                            : idle;
++    }
++
++private:
++    // A plain move of one finger, or of the mouse with the left button. Not one
++    // of a pinch: its two fingers come as a pair, the first with skip_sync.
++    // The window marks almost every move with send_relative_coordinates, that
++    // says nothing here; merged moves add up their xrel and yrel.
++    bool isPaced(const SkinEvent& event) const {
++        const SkinEventMouseData& mouse = event.u.mouse;
++        return mMoveInterval > Clock::duration::zero() &&
++               event.type == kEventMouseMotion &&
++               mouse.button == kMouseButtonLeft && !mouse.skip_sync;
++    }
++
++    // Returns whether |event| took the place of a queued one.
++    bool replaceQueued(const SkinEvent& event) {
++        switch (event.type) {
++            // For the following events, only the "last" example of said event
++            // matters, so ensure that there is only one of them in the queue at
++            // a time. Additionaly the screen changed event processing is very
++            // slow, so let's not generate too many of them.
++            case kEventScrollBarChanged:
++            case kEventZoomedWindowResized:
++            case kEventScreenChanged: {
++                const auto i = std::find_if(mEvents.begin(), mEvents.end(),
++                                            [&event](const SkinEvent& ev) {
++                                                return ev.type == event.type;
++                                            });
++                if (i == mEvents.end()) {
++                    return false;
++                }
++                *i = event;
++                return true;
++            }
++
++            // Only with the last one, or the move would pass other events.
++            case kEventMouseMotion: {
++                SkinEvent& last = mEvents.back();
++                if (!isPaced(event) || !isPaced(last) ||
++                    event.u.mouse.display_id != last.u.mouse.display_id) {
++                    return false;
++                }
++                const int xrel = last.u.mouse.xrel + event.u.mouse.xrel;
++                const int yrel = last.u.mouse.yrel + event.u.mouse.yrel;
++                last = event;
++                last.u.mouse.xrel = xrel;
++                last.u.mouse.yrel = yrel;
++                mMerged = true;
++                return true;
++            }
++
++            default:
++                return false;
++        }
++    }
++
++    std::deque<SkinEvent> mEvents;
++    Clock::duration mMoveInterval = Clock::duration::zero();
++    Clock::time_point mNextMove;    // When a held back move goes out.
++    bool mMerged = false;           // The last event stands for several moves.
++    bool mMovesKeepComing = false;  // So did the move that went out last.
++    bool mPollPlanned = false;      // The consumer comes without being woken.
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 486c318c..1fd03ec9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3295,14 +3295,19 @@ void EmulatorQtWindow::slot_isWindowOffScreen(bool* out_value,
+ }
+ 
+ void EmulatorQtWindow::pollEvent(SkinEvent* event, bool* hasEvent) {
+-    std::unique_lock<std::mutex> lock(mSkinEventQueueMtx);
+-    if (mSkinEventQueue.empty()) {
+-        *hasEvent = false;
+-    } else {
+-        *event = mSkinEventQueue.front();
+-        mSkinEventQueue.pop_front();
+-        *hasEvent = true;
+-    }
++    const std::lock_guard<std::mutex> lock(mSkinEventQueueMtx);
++    *hasEvent = mSkinEventQueue.poll(event, SkinEventQueue::Clock::now());
++}
++
++void EmulatorQtWindow::paceMouseMoves(std::chrono::nanoseconds interval) {
++    const std::lock_guard<std::mutex> lock(mSkinEventQueueMtx);
++    mSkinEventQueue.paceMoves(interval);
++}
++
++std::chrono::nanoseconds EmulatorQtWindow::planNextPoll(
++        std::chrono::nanoseconds idle) {
++    const std::lock_guard<std::mutex> lock(mSkinEventQueueMtx);
++    return mSkinEventQueue.planNextPoll(SkinEventQueue::Clock::now(), idle);
+ }
+ 
+ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+@@ -3313,43 +3318,14 @@ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+                     : kNullopt;
+ 
+     const std::lock_guard<std::mutex> lock(mSkinEventQueueMtx);
+-    const bool firstEvent = mSkinEventQueue.empty();
+-
+-    // For the following events, only the "last" example of said event
+-    // matters, so ensure that there is only one of them in the queue at a
+-    // time. Additionaly the screen changed event processing is very slow,
+-    // so let's not generate too many of them.
+-    bool replaced = false;
+-
+-    switch (eventType) {
+-        case kEventScrollBarChanged:
+-        case kEventZoomedWindowResized:
+-        case kEventScreenChanged: {
+-            const auto i =
+-                    std::find_if(mSkinEventQueue.begin(), mSkinEventQueue.end(),
+-                                 [eventType](const SkinEvent& ev) {
+-                                     return ev.type == eventType;
+-                                 });
+-            if (i != mSkinEventQueue.end()) {
+-                *i = std::move(event);
+-                replaced = true;
+-            }
+-        } break;
+-
+-        default:
+-            break;
+-    }
+-
+-    if (!replaced) {
+-        mSkinEventQueue.push_back(std::move(event));
+-    }
++    const bool wakePoller = mSkinEventQueue.push(event);
+ 
+     const auto uiAgent = mToolWindow->getUiEmuAgent();
+-    if (firstEvent && uiAgent && uiAgent->userEvents &&
++    if (wakePoller && uiAgent && uiAgent->userEvents &&
+         uiAgent->userEvents->onNewUserEvent) {
+         // We know that as soon as emulator starts processing user events
+         // it processes them until there are none. So we should only notify it
+-        // if this event is the first one.
++        // if this event is the first one, or the ones before it are held back.
+         uiAgent->userEvents->onNewUserEvent();
+     }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 4cca465b..e8c89b50 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -23,6 +23,7 @@
+ #include "android/wheel-finger.h"
+ #include "android/metrics/PeriodicReporter.h"
+ #include "android/settings-agent.h"
++#include "android/skin/event-queue.h"
+ #include "android/skin/event.h"
+ #include "android/skin/image.h"
+ // #include "android/skin/qt/car-cluster-window.h"
+@@ -55,6 +56,7 @@
+ #include <QWidget>
+ 
+ #include <atomic>
++#include <chrono>
+ #include <deque>
+ #include <functional>
+ #include <memory>
+@@ -248,6 +250,9 @@ public:
+     void handleTouchPoints(const QTouchEvent& touchEvents,
+                            uint32_t displayId = 0);
+     void pollEvent(SkinEvent* event, bool* hasEvent);
++    // For the thread that polls events, see SkinEventQueue.
++    void paceMouseMoves(std::chrono::nanoseconds interval);
++    std::chrono::nanoseconds planNextPoll(std::chrono::nanoseconds idle);
+ 
+     // The skin code asks for a cursor on every move of a held mouse, from its
+     // own thread. Returns whether it is another one than last time, or the
+@@ -722,7 +727,7 @@ private:
+     QPixmap mScaledBackingImage;
+     bool mBackingBitmapChanged = true;
+ 
+-    std::deque<SkinEvent> mSkinEventQueue;
++    SkinEventQueue mSkinEventQueue;
+     std::mutex mSkinEventQueueMtx;
+ 
+     static constexpr int kSkinCursorUnknown = -2;

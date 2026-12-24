@@ -1,0 +1,248 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:56:07 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=AC=AC=E4=B8=80=E6=AC=A1?=
+ =?UTF-8?q?=E6=89=93=E5=BC=80=E6=89=A9=E5=B1=95=E8=AE=BE=E7=BD=AE=E6=97=B6?=
+ =?UTF-8?q?=E6=89=8D=E5=88=9B=E5=BB=BA=E9=82=A3=E4=B8=AA=E7=AA=97=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+扩展设置窗口连同二十来个页面都在开窗时创建好再藏起来，占界面线程约 0.42 秒，
+正好在窗口出现以后、第一帧画面之前。大多数人从来不打开它。现在按 F1 之类打开
+它时才创建，第一次打开要等这段时间。单按 Ctrl、Ctrl+M、缩放、平移、旋转这些
+快捷键用不到它，也不再顺带创建。
+
+逐页看过开窗时除了页面自己还有谁靠它，这些改为不经过窗口：
+
+- 把这个实例保存的电量状态发给引擎，和「强制转发键码」的设置。
+- 剪贴板共享是否可用，创建时补告诉设置页。
+
+窗口的方向已经跟着安卓的主屏走，不用传感器页来转。位置、代理、海报这些设置
+原来就不经过窗口，剪贴板、滚轮、双指缩放、最小化时暂停这几项主窗口自己会读。
+主题、转屏、折叠屏和可变尺寸屏的状态，页面都在创建或显示时现读。
+
+车机、XR 头显和眼镜的页面从开机起就要听安卓发来的消息，这几类实例仍在开窗时
+创建；经典工具栏、Linux 和 macOS 的窗口也不变。
+
+Refs ModAVD/ModAVD#859
+---
+ .../skin/qt/extended-pages/battery-page.cpp   | 12 +++++-
+ .../skin/qt/extended-pages/battery-page.h     |  3 ++
+ .../extended-pages/virtual-sensors-page.cpp   |  6 +++
+ .../src/android/skin/qt/emulator-qt-window.h  |  3 ++
+ .../src/android/skin/qt/extended-window.cpp   |  7 ++++
+ .../src/android/skin/qt/extended-window.h     |  3 ++
+ .../src/android/skin/qt/tool-window.cpp       | 42 ++++++++++++++++++-
+ .../src/android/skin/qt/tool-window.h         |  3 ++
+ 8 files changed, 77 insertions(+), 2 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
+index ad3c7878..58874a19 100644
+--- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
+@@ -163,6 +163,16 @@ BatteryPage::BatteryPage(QWidget* parent)
+ 
+ BatteryPage::~BatteryPage() = default;
+ 
++static bool sSavedStateSent = false;
++
++// static
++void BatteryPage::sendSavedState() {
++    if (getConsoleAgents()->settings->hw()->hw_battery) {
++        GrpcBatteryController().setBattery(loadBatteryState(false));
++        sSavedStateSent = true;
++    }
++}
++
+ void BatteryPage::setControllerForTest(
+         std::unique_ptr<BatteryController> controller) {
+     mController = std::move(controller);
+@@ -188,7 +198,7 @@ void BatteryPage::setBatteryAgent(const QAndroidBatteryAgent* agent) {
+     }
+ 
+     initializeController(agent);
+-    if (mController) {
++    if (mController && !sSavedStateSent) {
+         mController->setBattery(mState);
+     }
+     mInitialized = true;
+diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
+index c49ba9cd..1738d971 100644
+--- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
++++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
+@@ -34,6 +34,9 @@ public:
+ 
+     // The battery agent is now passed in, not set statically.
+     void setBatteryAgent(const QAndroidBatteryAgent* agent);
++    // Gives the emulator, a process of its own, the battery that was saved for
++    // this AVD, as a page does when it is built with the window.
++    static void sendSavedState();
+     void setControllerForTest(std::unique_ptr<BatteryController> controller);
+ 
+ protected:
+diff --git a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
+index 15d6d1d7..6a22f00e 100644
+--- a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
++++ b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
+@@ -985,6 +985,12 @@ glm::vec3 VirtualSensorsPage::getAcceleration() {
+ // All that the window needs of a page that nobody sees: its skin turns with
+ // the device.
+ void VirtualSensorsPage::updateCoarseOrientation() {
++    // Only the skin wants it while nobody sees the page, and only until it goes
++    // by Android's own rotation.
++    auto* window = EmulatorQtWindow::getInstance();
++    if (!isVisible() && window && window->followsGuestRotation()) {
++        return;
++    }
+     if (!EmulatorQtWindow::sClosed && sSensorsAgent != nullptr) {
+         updateCoarseOrientation(getAcceleration());
+     }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 3da59915..e66f47fa 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -283,6 +283,9 @@ public:
+     // when it no longer fits the screen and stays on it. A maximized or
+     // snapped window keeps its place and has the guest screen fitted in.
+     void prepareLeanRotation();
++    // Whether the skin goes by the rotation Android draws in, not by the pose of
++    // the virtual device.
++    bool followsGuestRotation() const { return mFollowGuestRotation; }
+     // The rotation the window shows now, and the one it started at (from
+     // hw.initialOrientation), for the rotate button.
+     void followGuestRotation(SkinRotation rot);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
+index 10c3125b..c129dbad 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
+@@ -500,6 +500,13 @@ void ExtendedWindow::injectAgents(const UiEmuAgent* agent) {
+ }
+ 
+ 
++// static
++void ExtendedWindow::applySavedSettings() {
++    BatteryPage::sendSavedState();
++    getConsoleAgents()->settings->set_enforce_keycode_forwarding(
++            SettingsPage::getEnforceKeycodeForwarding());
++}
++
+ // static
+ void ExtendedWindow::setAgent(const UiEmuAgent* agentPtr) {
+     if (agentPtr) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
+index b5cd0926..cd5184ca 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.h
+@@ -57,6 +57,9 @@ public:
+     ~ExtendedWindow();
+ 
+     static void setAgent(const UiEmuAgent* agentPtr);
++    // What building the window at start does for others than its pages, for a
++    // ToolWindow that builds it only when somebody opens it.
++    static void applySavedSettings();
+     void sendMetricsOnShutDown() override;
+ 
+     void show() override;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index 9c6b9f35..4c43d538 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -239,6 +239,26 @@ bool ToolWindow::inWindowNav() {
+ #endif
+ }
+ 
++// static
++bool ToolWindow::extendedWindowOnDemand() {
++#ifdef _WIN32
++    static const bool onDemand = [] {
++        const auto* settings = getConsoleAgents()->settings;
++        if (!inWindowNav() || !settings->android_cmdLineOptions()->grpc_ui) {
++            return false;
++        }
++        // The pages for a car and for a headset or glasses listen to Android
++        // from the start.
++        const AvdFlavor flavor = avdInfo_getAvdFlavor(settings->avdInfo());
++        return flavor != AVD_ANDROID_AUTO && flavor != AVD_XR &&
++               flavor != AVD_GLASSES;
++    }();
++    return onDemand;
++#else
++    return false;
++#endif
++}
++
+ // The height of the lean window's title bar; the Next window has its own kind.
+ static int leanTitleBarHeight() {
+ #ifdef _WIN32
+@@ -917,6 +937,11 @@ void ToolWindow::onExtendedWindowCreated(ExtendedBaseWindow* extendedWindow) {
+         extendedWindow->connectVirtualSceneWindow(
+                 mVirtualSceneControlWindow.get().get());
+     });
++
++    if (extendedWindowOnDemand()) {
++        // Said when the window started, before anybody could hear it.
++        emit haveClipboardSharingKnown(mClipboardSupported);
++    }
+ }
+ 
+ void ToolWindow::onVirtualSceneWindowCreated(
+@@ -1253,6 +1278,10 @@ void ToolWindow::changeEvent(QEvent* event) {
+ }
+ 
+ bool ToolWindow::needExtendedWindow(QtUICommand cmd) const {
++    if (extendedWindowOnDemand()) {
++        // The commands that show a pane build it on their way.
++        return false;
++    }
+     switch (cmd) {
+         case QtUICommand::HOME:
+         case QtUICommand::BACK:
+@@ -1307,6 +1336,11 @@ void ToolWindow::waitForExtendedWindowVisibility(bool visible) {
+         // so no need to wait
+         return;
+     }
++    if (extendedWindowOnDemand() && !mExtendedWindow.hasInstance()) {
++        // showExtendedWindow() would have built it, but the program is closing.
++        // This is not the thread to do that on.
++        return;
++    }
+     ensureExtendedWindowExists();
+     mExtendedWindow.get()->waitForVisibility(visible);
+ }
+@@ -2936,7 +2970,9 @@ void ToolWindow::notifySwitchOnTop() {
+ }
+ 
+ void ToolWindow::touchExtendedWindow() {
+-    mExtendedWindow.get();
++    if (!extendedWindowOnDemand()) {
++        mExtendedWindow.get();
++    }
+ }
+ 
+ void ToolWindow::enableCloseButton() {
+@@ -3266,6 +3302,10 @@ void ToolWindow::injectAgents(const UiEmuAgent* agentPtr) {
+     const auto win = EmulatorQtWindow::getInstance();
+     win->runOnUiThread(
+             [this, agentPtr] {
++                if (extendedWindowOnDemand()) {
++                    ExtendedWindow::applySavedSettings();
++                    return;
++                }
+                 int elapsedUs = 0;
+                 android::base::measure(elapsedUs, [this, agentPtr] {
+                     mExtendedWindow.get()->injectAgents(agentPtr);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+index 7fe7dcd3..b3cbea10 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+@@ -157,6 +157,9 @@ public:
+     static bool inWindowNav();
+     // The guest display also drives the standalone full-toolbar window.
+     void watchGuestRotation();
++    // Whether the extended controls are built when somebody opens them first.
++    // Otherwise they are built, hidden, with the window.
++    static bool extendedWindowOnDemand();
+     // What the window adds around the guest screen, in logical pixels: the
+     // title bar's height with inWindowNav(), nothing otherwise.
+     static QSize windowChrome();

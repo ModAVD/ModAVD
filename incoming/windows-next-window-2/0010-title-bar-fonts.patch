@@ -1,0 +1,407 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:45:19 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E6=A0=87=E9=A2=98=E6=A0=8F?=
+ =?UTF-8?q?=E6=8C=89=E6=96=87=E5=AD=97=E6=8C=91=E5=AD=97=E4=BD=93=EF=BC=8C?=
+ =?UTF-8?q?=E5=BC=80=E7=AA=97=E6=97=B6=E4=B8=8D=E5=86=8D=E8=AF=BB=E9=81=8D?=
+ =?UTF-8?q?=E6=89=80=E6=9C=89=E5=AD=97=E4=BD=93?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+标题栏的字体原来要「系统字体加微软雅黑、半粗体」。第一个字体没有要的
+粗细或者字，或者后面还跟着第二个字体时，Qt 会把电脑上装的字体全部读一遍，
+每次开窗一回，约 0.35 秒，都占着界面线程。
+
+- 拉丁、希腊、西里尔文字只用 Segoe UI，半粗体直接叫 Segoe UI Semibold，
+  画出来和原来逐像素相同。
+- 有中文或假名的文字，以及中文版 Windows 上的文字，只用微软雅黑。它没有
+  半粗体，原来是 Windows 把常规体错开一个像素画两遍，现在自己这样画，粗细
+  和宽度不变。Segoe UI 的系统上，中文在有些缩放下会高出一个物理像素。
+- 韩文、表情这类两个字体都没有的字，还有系统字体是别的时，照原来的写法，
+  仍能显示，也仍要那 0.35 秒。
+- 帧率角标用同一个办法。
+---
+ .../src/android/skin/qt/fishtank-game-fps.h   | 12 ++++-
+ .../src/android/skin/qt/next-panel.cpp        | 38 +++++++++++----
+ .../src/android/skin/qt/next-panel.h          |  9 ++--
+ .../src/android/skin/qt/next-title-bar.cpp    | 23 +++++----
+ .../include/android/next-title-bar-logic.h    | 19 ++++++++
+ .../src/android/next-title-bar-logic.cpp      | 42 +++++++++++++++++
+ .../android/lean-title-bar-logic_unittest.cpp | 47 +++++++++++++++++++
+ 7 files changed, 168 insertions(+), 22 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+index 629c8a21..a7c20df1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+@@ -4,6 +4,9 @@
+ #pragma once
+ 
+ #include "android/skin/qt/guest-present-fps-wire.h"
++#ifdef _WIN32
++#include "android/skin/qt/next-panel.h"
++#endif
+ 
+ #include <QEvent>
+ #include <QFontMetrics>
+@@ -131,9 +134,16 @@ private:
+     static QString badgeText(int rate) { return QStringLiteral("%1FPS").arg(rate); }
+ 
+     void renderBadge(qreal dpr) {
++#ifdef _WIN32
++        const QFont font = next_ui::sized(mScreen->font(), 13, badgeText(8888), true);
++        const auto draw = next_ui::drawText;
++#else
+         QFont font = mScreen->font();
+         font.setPixelSize(13);
+         font.setWeight(QFont::DemiBold);
++        const auto draw = [](QPainter& p, const QRectF& rect, int flags,
++                             const QString& text) { p.drawText(rect, flags, text); };
++#endif
+         const QFontMetrics metrics(font);
+         const QSize size(metrics.horizontalAdvance(badgeText(8888)) + 18,
+                          metrics.height() + 8);
+@@ -147,7 +157,7 @@ private:
+         p.drawRoundedRect(QRect(QPoint(), size), 5, 5);
+         p.setPen(Qt::white);
+         p.setFont(font);
+-        p.drawText(QRect(QPoint(), size), Qt::AlignCenter, badgeText(mRate));
++        draw(p, QRect(QPoint(), size), Qt::AlignCenter, badgeText(mRate));
+     }
+ 
+     QWidget* mScreen;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+index 89ad1e99..c4ad88fd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -120,13 +120,33 @@ const Look& look(bool dark) {
+     return dark ? kDark : kLight;
+ }
+ 
+-QFont sized(QFont font, int pixels, bool bold) {
+-    font.setFamilies({font.family(), QStringLiteral("Microsoft YaHei UI")});
++QFont sized(QFont font, int pixels, const QString& text, bool bold) {
++    const auto lettering = android::next_title_bar::letteringFor(
++            font.family().toStdString(),
++            {QStringView(text).utf16(), static_cast<size_t>(text.size())}, bold);
++    if (lettering.family) {
++        font.setFamilies({QLatin1String(lettering.family)});
++    } else {
++        font.setFamilies({font.family(), QStringLiteral("Microsoft YaHei UI")});
++    }
+     font.setPixelSize(pixels);
+-    font.setWeight(bold ? QFont::DemiBold : QFont::Normal);
++    font.setWeight(static_cast<QFont::Weight>(lettering.weight));
++    if (lettering.twice) {
++        // As wide as Windows makes such letters, and what tells drawText().
++        font.setLetterSpacing(QFont::AbsoluteSpacing, 0.25);
++    }
+     return font;
+ }
+ 
++void drawText(QPainter& painter, const QRectF& rect, int flags,
++              const QString& text) {
++    painter.drawText(rect, flags, text);
++    if (painter.font().letterSpacing() > 0) {
++        const qreal pixel = 1 / painter.device()->devicePixelRatioF();
++        painter.drawText(rect.translated(pixel, 0), flags, text);
++    }
++}
++
+ QRectF snapped(const QWidget* widget, const QRectF& rect) {
+     const qreal ratio = widget->devicePixelRatioF();
+     const QPointF origin = widget->mapTo(widget->window(), QPoint());
+@@ -271,9 +291,9 @@ void Row::setCross(const QString& name, std::function<void()> clicked) {
+ 
+ QSize Row::sizeHint() const {
+     int width = 2 * kRowPadding + kIconSize + kRowPadding +
+-                QFontMetrics(sized(font(), 13)).horizontalAdvance(mName);
++                QFontMetrics(sized(font(), 13, mName)).horizontalAdvance(mName);
+     if (!mNote.isEmpty()) {
+-        width += 14 + QFontMetrics(sized(font(), 12)).horizontalAdvance(mNote);
++        width += 14 + QFontMetrics(sized(font(), 12, mNote)).horizontalAdvance(mNote);
+     }
+     if (mTicked) {
+         width += kRowPadding + kTickSize;
+@@ -345,14 +365,14 @@ void Row::paintEvent(QPaintEvent*) {
+     }
+     const int left = 2 * kRowPadding + kIconSize;
+     if (!mNote.isEmpty()) {
+-        painter.setFont(sized(font(), 12));
++        painter.setFont(sized(font(), 12, mNote));
+         painter.setPen(colors.note);
+         painter.drawText(QRect(left, 0, right - left, height()),
+                          Qt::AlignRight | Qt::AlignVCenter | Qt::TextSingleLine,
+                          mNote);
+         right -= painter.fontMetrics().horizontalAdvance(mNote) + 8;
+     }
+-    painter.setFont(sized(font(), 13));
++    painter.setFont(sized(font(), 13, mName));
+     painter.setPen(colors.text);
+     painter.drawText(QRect(left, 0, right - left, height()),
+                      Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+@@ -665,7 +685,7 @@ Notice::Notice(QWidget* window, const QString& text, bool dark)
+ 
+ void Notice::place(int top) {
+     const int wanted = 14 + 16 + 8 + 14 +
+-                       QFontMetrics(sized(font(), 13)).horizontalAdvance(mText);
++                       QFontMetrics(sized(font(), 13, mText)).horizontalAdvance(mText);
+     const int width = std::min(wanted, parentWidget()->width() - 16);
+     setGeometry((parentWidget()->width() - width) / 2, top, width, kNoticeHeight);
+     raise();
+@@ -680,7 +700,7 @@ void Notice::paintEvent(QPaintEvent*) {
+     painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
+     drawIcon(painter, QStringLiteral("alert"), QRectF(14, (height() - 16) / 2.0, 16, 16),
+              colors.accentText, 2);
+-    painter.setFont(sized(font(), 13));
++    painter.setFont(sized(font(), 13, mText));
+     painter.setPen(colors.text);
+     const QRect room = rect().adjusted(38, 0, -14, 0);
+     painter.drawText(room, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+index a3a62f64..1cbc7b6a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+@@ -46,9 +46,12 @@ struct Look {
+ 
+ const Look& look(bool dark);
+ 
+-// |font| at |pixels|. Chinese names look the same on a Windows in another
+-// language.
+-QFont sized(QFont font, int pixels, bool bold = false);
++// |font| at |pixels| for |text|. Chinese names look the same on a Windows in
++// another language. See next_title_bar::letteringFor() for why it takes the
++// text. Bold text is drawn with drawText().
++QFont sized(QFont font, int pixels, const QString& text, bool bold = false);
++void drawText(QPainter& painter, const QRectF& rect, int flags,
++              const QString& text);
+ 
+ // |rect| of |widget| moved to whole device pixels, so that edges stay sharp at
+ // 125 % and the like.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index bfd038ec..d1edce8e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -130,10 +130,11 @@ protected:
+                               QRectF(left, (height() - 18) / 2.0, 18, 18),
+                               colors.accentText, 1.6);
+             if (mNamed) {
+-                painter.setFont(sized(font(), 13, true));
++                painter.setFont(nameFont());
+                 painter.setPen(colors.accentText);
+-                painter.drawText(QRectF(left + 22, 0, nameWidth() + 2, height()),
+-                                 Qt::AlignLeft | Qt::AlignVCenter, name());
++                next_ui::drawText(painter,
++                                  QRectF(left + 22, 0, nameWidth() + 2, height()),
++                                  Qt::AlignLeft | Qt::AlignVCenter, name());
+             }
+             return;
+         }
+@@ -157,8 +158,9 @@ protected:
+ 
+ private:
+     static QString name() { return leanText("Stop", "急停"); }
++    QFont nameFont() const { return sized(font(), 13, name(), true); }
+     int nameWidth() const {
+-        return QFontMetrics(sized(font(), 13, true)).horizontalAdvance(name());
++        return QFontMetrics(nameFont()).horizontalAdvance(name());
+     }
+ 
+     NextTitleBar* const mBar;
+@@ -311,9 +313,10 @@ protected:
+         const int left = nameLeft(mPictured);
+         painter.setFont(nameFont());
+         painter.setPen(selected || instance ? colors.text : colors.quiet);
+-        painter.drawText(QRect(left, 0, nameRight(width()) - left + 2, 2 * kTabMiddle),
+-                         Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+-                         mShown);
++        next_ui::drawText(painter,
++                          QRect(left, 0, nameRight(width()) - left + 2, 2 * kTabMiddle),
++                          Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
++                          mShown);
+         const QRectF arrowBox(width() - 4 - 14, kTabMiddle - 7, 14, 14);
+         if (arrow && !mPictured && showsRing()) {
+             drawRing(painter, arrowBox, colors.accent);
+@@ -342,7 +345,9 @@ private:
+         return path;
+     }
+ 
+-    QFont nameFont() const { return sized(font(), instance ? 14 : 13, instance); }
++    QFont nameFont() const {
++        return sized(font(), instance ? 14 : 13, name, instance);
++    }
+     int nameWidth() const {
+         return QFontMetrics(nameFont()).horizontalAdvance(name);
+     }
+@@ -665,7 +670,7 @@ void NextTitleBar::paintEvent(QPaintEvent*) {
+     }
+     if (mShortcut && (mBootCovered || mStarting)) {
+         const QString starting = leanText("Android is starting", "安卓正在启动");
+-        painter.setFont(sized(font(), 13));
++        painter.setFont(sized(font(), 13, starting));
+         const int left = mTabsRight + nb::kTabGap;
+         if (left + painter.fontMetrics().horizontalAdvance(starting) <=
+             mButtonsLeft - nb::kMargin) {
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
+index 740b7ca7..f5238a40 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ #pragma once
+ 
++#include <string_view>
++
+ // The layout and colours of the Next window's title bar (NextTitleBar), without
+ // any windowing system, so that they can be tested on their own. All lengths
+ // are logical pixels.
+@@ -70,6 +72,23 @@ struct Tabs {
+ 
+ Tabs tabsFor(int room, int count, bool portrait);
+ 
++// The font to ask Qt for. Looking for a weight, a character or a second family
++// that the first family does not have, Qt reads every font installed on the
++// computer, once in each start and for a third of a second. A text of the
++// title bar gets a family that has all of it.
++struct Lettering {
++    // Null: any text, in the system's font with Microsoft YaHei UI after it.
++    const char* family;
++    // As QFont::Weight.
++    int weight;
++    // Microsoft YaHei UI has no semibold. Asked for one, Windows draws the
++    // regular letters twice, one pixel apart; so can the caller.
++    bool twice;
++};
++
++Lettering letteringFor(std::string_view systemFamily, std::u16string_view text,
++                       bool semibold);
++
+ // The colours lean_title_bar::palette() does not have, from the same place:
+ // the manager's internal/ui/web/app.css. #AARRGGBB where one is see-through.
+ struct Colors {
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
+index 71c8844e..907d0111 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
+@@ -18,6 +18,34 @@
+ namespace android {
+ namespace next_title_bar {
+ 
++namespace {
++
++constexpr char kSegoe[] = "Segoe UI";
++constexpr char kYaHei[] = "Microsoft YaHei UI";
++
++bool between(char16_t c, char16_t first, char16_t last) {
++    return first <= c && c <= last;
++}
++
++// The dashes, quotes, bullet and dots that both families have.
++bool punctuation(char16_t c) {
++    return c == 0x2010 || between(c, 0x2013, 0x2016) || between(c, 0x2018, 0x201e) ||
++           between(c, 0x2020, 0x2022) || c == 0x2026;
++}
++
++// Latin, Greek and Cyrillic.
++bool inSegoe(char16_t c) { return between(c, 0x20, 0x52f) || punctuation(c); }
++
++// Latin-1, Chinese, kana and full-width characters.
++bool inYaHei(char16_t c) {
++    return between(c, 0x20, 0xff) || punctuation(c) || between(c, 0x3000, 0x303f) ||
++           between(c, 0x3041, 0x3096) || between(c, 0x3099, 0x30ff) ||
++           between(c, 0x3400, 0x4dbf) || between(c, 0x4e00, 0x9fff) ||
++           between(c, 0xff01, 0xff5e);
++}
++
++}  // namespace
++
+ Buttons buttonsFor(int windowWidth) {
+     if (windowWidth >= 440) {
+         const bool wide = windowWidth >= 560;
+@@ -44,6 +72,20 @@ Tabs tabsFor(int room, int count, bool portrait) {
+     return {single, std::clamp(width, 0, kTabMax), shown};
+ }
+ 
++Lettering letteringFor(std::string_view systemFamily, std::u16string_view text,
++                       bool semibold) {
++    const bool segoe = systemFamily == kSegoe;
++    if (segoe && std::all_of(text.begin(), text.end(), inSegoe)) {
++        // The semibold is a family of its own.
++        return {semibold ? "Segoe UI Semibold" : kSegoe, semibold ? 600 : 400, false};
++    }
++    if ((segoe || systemFamily == kYaHei) &&
++        std::all_of(text.begin(), text.end(), inYaHei)) {
++        return {kYaHei, 400, semibold};
++    }
++    return {nullptr, semibold ? 600 : 400, false};
++}
++
+ const Colors& colors(bool dark) {
+     static const Colors kLight = {
+             "#66504A",    // --text-2
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+index 71e7759a..bb2d0d05 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/lean-title-bar-logic_unittest.cpp
+@@ -13,6 +13,7 @@
+ // limitations under the License.
+ #include "android/lean-title-bar-logic.h"
+ #include "android/magic-skin-orientation.h"
++#include "android/next-title-bar-logic.h"
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -144,6 +145,52 @@ TEST(LeanTitleBarLogic, Palette) {
+     }
+ }
+ 
++namespace {
++
++// "<family> <weight>", with "twice" for letters drawn that way.
++std::string lettering(std::string_view system, std::u16string_view text,
++                      bool semibold) {
++    const auto l = android::next_title_bar::letteringFor(system, text, semibold);
++    return (l.family ? l.family : "any") + (" " + std::to_string(l.weight)) +
++           (l.twice ? " twice" : "");
++}
++
++}  // namespace
++
++TEST(NextTitleBarLogic, LatinTextKeepsTheSystemFont) {
++    for (const auto* text : {u"", u"emu-1", u"\u00c9mulateur \u2026 \u2013 \u201cx\u201d",
++                             u"\u042d\u043c\u0443\u043b\u044f\u0442\u043e\u0440 \u03a9"}) {
++        EXPECT_EQ(lettering("Segoe UI", text, false), "Segoe UI 400");
++        EXPECT_EQ(lettering("Segoe UI", text, true), "Segoe UI Semibold 600");
++    }
++    EXPECT_EQ(lettering("Microsoft YaHei UI", u"emu-1", false), "Microsoft YaHei UI 400");
++    EXPECT_EQ(lettering("Microsoft YaHei UI", u"emu-1", true),
++              "Microsoft YaHei UI 400 twice");
++}
++
++TEST(NextTitleBarLogic, ChineseTextGetsYaHeiAlone) {
++    for (const auto* system : {"Segoe UI", "Microsoft YaHei UI"}) {
++        for (const auto* text : {u"\u6025\u505c", u"emu 1\uff1a\u660e\u65e5\u65b9\u821f\u2026",
++                                 u"\u30a2\u30fc\u30af\u30ca\u30a4\u30c4"}) {
++            EXPECT_EQ(lettering(system, text, false), "Microsoft YaHei UI 400");
++            EXPECT_EQ(lettering(system, text, true), "Microsoft YaHei UI 400 twice");
++        }
++    }
++}
++
++TEST(NextTitleBarLogic, TextThatNeitherFontHasIsLeftToQt) {
++    // Korean, an emoji, Thai, and Cyrillic beside Chinese.
++    for (const auto* text : {u"\ud55c\uad6d\uc5b4", u"emu \U0001f600", u"\u0e44\u0e17\u0e22",
++                             u"\u660e\u65e5 \u042d", u"\u660e\ud55c"}) {
++        EXPECT_EQ(lettering("Segoe UI", text, false), "any 400");
++        EXPECT_EQ(lettering("Segoe UI", text, true), "any 600");
++    }
++    EXPECT_EQ(lettering("Microsoft YaHei UI", u"\u042d", false), "any 400");
++    // Windows in Japanese or with another font of the user's.
++    EXPECT_EQ(lettering("Yu Gothic UI", u"emu-1", false), "any 400");
++    EXPECT_EQ(lettering("Yu Gothic UI", u"\u6025", true), "any 600");
++}
++
+ TEST(LeanTitleBarLogic, ShowVolumePanelArgs) {
+     // su first (the shell's own cmd media_session is refused on API 34), the
+     // shell after; --adj same shows the panel without changing the volume.
