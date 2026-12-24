@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:33:19 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E6=B6=88=E6=81=AF=E7=BA=BF?=
+ =?UTF-8?q?=E7=A8=8B=E6=B2=A1=E6=9C=89=E4=BA=8B=E4=BB=B6=E6=97=B6=E4=B8=8D?=
+ =?UTF-8?q?=E5=86=8D=E6=AF=8F=2010=20=E6=AF=AB=E7=A7=92=E9=86=92=E4=B8=80?=
+ =?UTF-8?q?=E6=AC=A1?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+0.58.0 起每个事件都会叫醒消息线程，10 毫秒的定时只剩一个用处：keyReleaseEvent() 每次
+松开按键都关掉鼠标跟踪，要等下一轮 skin_ui_process_events() 从消息线程重新打开。
+
+独立窗口从一开始就打开鼠标跟踪，松开按键时也不再关，悬停移动不会中断，消息线程也不用
+跨线程去改控件。定时改为 1 秒，只当保险，平时有事件才醒。同进程的窗口照旧。
+---
+ android/android-ui/apps/fishtank/main.cpp             |  8 +++-----
+ .../src/android/skin/qt/emulator-qt-window.cpp        | 11 +++++++++++
+ 2 files changed, 14 insertions(+), 5 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 01632e78..ad5dda9c 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -93,11 +93,9 @@ using android::control::interceptor::StdOutLoggingInterceptorFactory;
+ AndroidOptions sOpts[1];
+ 
+ void messagePump(int, char**) {
+-    // Every queued event, the quit event too, wakes the pump. The time-out is
+-    // for what nobody signals: each key release turns mouse tracking off in
+-    // EmulatorQtWindow::keyReleaseEvent(), and only the next round of
+-    // skin_ui_process_events() turns it on again.
+-    constexpr auto kIdleRound = std::chrono::milliseconds(10);
++    // Every queued event, the quit event too, wakes the pump. Nothing counts
++    // on the time-out, it is a safety net.
++    constexpr auto kIdleRound = std::chrono::seconds(1);
+     auto window = emulator_window_get();
+     emulator_window_refresh(window);
+     while (!window->done) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 413cb3e0..486c318c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1059,6 +1059,10 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     setAttribute(Qt::WA_OpaquePaintEvent);
+     setAttribute(Qt::WA_NoSystemBackground);
+     setAttribute(Qt::WA_AcceptTouchEvents);
++    if (isDecoupledClient()) {
++        // Always on in this window, see keyReleaseEvent().
++        setMouseTracking(true);
++    }
+ 
+     bool shortcutBool = false;
+     if (!android::featurecontrol::isEnabled(
+@@ -1769,6 +1773,13 @@ void EmulatorQtWindow::keyReleaseEvent(QKeyEvent* event) {
+ 
+     handleKeyEvent(kEventKeyUp, *event);
+ 
++    // skin_ui_process_events() turns mouse tracking on whenever it runs. In a
++    // decoupled client that is only when an event has come, so do not turn it
++    // off here: hovering would not reach the guest until then.
++    if (isDecoupledClient()) {
++        return;
++    }
++
+     // If we enabled trackball mode, tell Qt to always forward mouse movement
+     // events. Otherwise, Qt will forward them only when a button is pressed.
+     EmulatorWindow* ew = emulator_window_get();
