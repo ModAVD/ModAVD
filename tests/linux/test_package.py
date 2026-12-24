@@ -1,5 +1,6 @@
 """Exercise Linux packaging and updates without running ModAVD or using a real SDK."""
 
+import errno
 import fcntl
 import hashlib
 import io
@@ -173,6 +174,7 @@ class DesktopUpdate(DesktopFixture):
         self.assertEqual(update.verify(self.old), (1, 2, 3))
         self.assertEqual(update.inventory(self.old), self.old_files)
         self.assertFalse(list(self.old.glob(".modavd-update-*")))
+        self.assertFalse(list(self.old.glob("RECOVERY-*.txt")))
 
     def run_handoff(self, decision, **kwargs):
         args = ["--root", str(self.old), "--no-window"]
@@ -197,6 +199,30 @@ class DesktopUpdate(DesktopFixture):
         timeout = ValueError("busy")
         restart = self.run_handoff("commit\n", side_effect=timeout)
         restart.assert_called_once_with(self.old, ["--root", str(self.old), "--no-window"], timeout)
+        self.assertOldIntact()
+
+    def test_disk_full_during_unpack_never_requests_shutdown(self):
+        with (self.output.open("rb") as stream, mock.patch.object(sys, "stdout", io.StringIO()) as out,
+              mock.patch.object(shutil, "copyfileobj", side_effect=OSError(errno.ENOSPC, "disk full")),
+              self.assertRaises(OSError) as failure):
+            update.handoff(self.old, stream, "1.2.10", linux.digest(self.output), ["--root", str(self.old)])
+        self.assertEqual(failure.exception.errno, errno.ENOSPC)
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse(list(self.old.glob(".modavd-download-*")))
+        self.assertOldIntact()
+
+    def test_gui_failure_after_shutdown_rolls_back_before_restart(self):
+        rename = Path.rename
+        failure = OSError("cannot install manager")
+
+        def fail(path, dest):
+            if dest == self.old / "modavd-gui" and path.parent.name == "new":
+                raise failure
+            return rename(path, dest)
+
+        with mock.patch.object(Path, "rename", fail):
+            restart = self.run_handoff("commit\n")
+        restart.assert_called_once_with(self.old, ["--root", str(self.old), "--no-window"], failure)
         self.assertOldIntact()
 
     def test_gui_rejects_wrong_digest_version_or_unsafe_archive(self):
@@ -244,6 +270,7 @@ class DesktopUpdate(DesktopFixture):
         self.assertEqual(update.verify(self.old), (1, 2, 10))
         self.assertEqual(update.inventory(self.old), update.inventory(self.new))
         self.assertFalse(list(self.old.glob(".modavd-update-*")))
+        self.assertFalse(list(self.old.glob("RECOVERY-*.txt")))
 
     def test_reject_downgrade_equal_and_overlapping_roots(self):
         same = shutil.copytree(self.old, self.root / "same", symlinks=True)
@@ -290,10 +317,28 @@ class DesktopUpdate(DesktopFixture):
             update.install(self.new, self.old)
         running = self.old / "avd/mas_1.avd/hardware-qemu.ini.lock"
         running.parent.mkdir(parents=True)
-        running.write_bytes(b"1234\x00")
-        with self.assertRaisesRegex(ValueError, "mas_1.avd"):
-            update.install(self.new, self.old)
+        for data in (f"{os.getpid()}\0".encode(), b"", b"0", b"invalid", b"9" * 40):
+            running.write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "mas_1.avd"):
+                update.install(self.new, self.old)
         self.assertOldIntact()
+
+    def test_allow_exited_instance_without_deleting_lock(self):
+        lock = self.old / "avd/mas_1.avd/hardware-qemu.ini.lock"
+        lock.parent.mkdir(parents=True)
+        with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+            lock.write_bytes(f"{child.pid}\0\n".encode())
+        self.assertEqual(update.install(self.new, self.old), "1.2.10")
+        self.assertTrue(lock.exists())
+
+    def test_untrusted_lock_does_not_block_read_or_follow_links(self):
+        lock = self.old / "avd/mas_1.avd/hardware-qemu.ini.lock"
+        lock.parent.mkdir(parents=True)
+        lock.symlink_to(self.root / "missing")
+        self.assertTrue(update.lock_alive(lock))
+        lock.unlink()
+        os.mkfifo(lock)
+        self.assertTrue(update.lock_alive(lock))
 
     def test_block_active_programs_but_allow_private_adb(self):
         # A private copy of the host's sleep gives /proc a real executable at each tested path.
@@ -312,6 +357,47 @@ class DesktopUpdate(DesktopFixture):
                                 update.check_idle(self.old)
                     finally:
                         child.terminate()
+
+    def test_termination_during_swap_leaves_recovery_instructions(self):
+        child = os.fork()
+        if child == 0:
+            rename = Path.rename
+
+            def terminate(path, dest):
+                if dest == self.old / "modavd-gui":
+                    os._exit(17)
+                return rename(path, dest)
+
+            try:
+                with mock.patch.object(Path, "rename", terminate):
+                    update.install(self.new, self.old)
+            finally:
+                os._exit(1)
+        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]), 17)
+        self.assertFalse((self.old / "modavd-gui").exists())
+        self.assertRecoverable()
+
+    def test_gui_failed_rollback_preserves_backup_and_leaves_instructions(self):
+        rename = Path.rename
+
+        def fail(path, dest):
+            if dest == self.old / "modavd-gui":
+                raise OSError("cannot restore manager")
+            return rename(path, dest)
+
+        with (mock.patch.object(Path, "rename", fail), mock.patch.object(sys, "stdin", io.StringIO("commit\n")),
+              mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(update, "wait_for_exit"),
+              mock.patch.object(update, "restart") as restart,
+              self.output.open("rb") as stream, self.assertRaisesRegex(RuntimeError, "回滚未完成")):
+            update.handoff(self.old, stream, "1.2.10", linux.digest(self.output), ["--root", str(self.old)])
+        restart.assert_not_called()
+        self.assertRecoverable()
+
+    def assertRecoverable(self):
+        work, = self.old.glob(".modavd-update-*")
+        self.assertEqual((work / "old/modavd-gui").read_bytes(), ELF)
+        note, = self.old.glob("RECOVERY-*.txt")
+        self.assertIn(str(work), note.read_text(encoding="utf-8"))
 
     def test_recover_partial_swap_and_interrupted_backup(self):
         rename = Path.rename

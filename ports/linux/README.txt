@@ -20,6 +20,8 @@ Flutter 管理器。桌面快捷方式可用 ./install-desktop.sh 安装，移�
 附件的 SHA-256，另解压到新目录，正常关机并退出管理器，在新目录执行
 ./update.sh "/旧安装目录"。之后仍从原目录启动。保留 sdk、avd 和配置。
 仅支持带同格式清单的安装目录。更新前备份重要数据，更新时不要断电。
+若回滚未完成，请勿重启。保留隐藏目录 .modavd-update-*，查看安装目录
+中的 RECOVERY-*.txt，按说明恢复旧版。
 
 Extract into a new writable directory with an ASCII path. Run ./modavd-gui
 as your desktop user. The Flutter manager and Fishtank window are bundled.
@@ -39,6 +41,8 @@ For manual updates, shut down instances, exit the manager and run
 need a compatible manifest. Keep starting the manager from the old folder.
 SDK, instances and configuration stay in place. Back up important data
 first and keep power connected during installation.
+If rollback fails, do not restart. Keep the hidden .modavd-update-* folder
+and look for RECOVERY-*.txt in the installation folder for recovery steps.
 
 See LICENSE, NOTICE, LICENSES/ and ui/flutter/data/flutter_assets/NOTICES.Z.
 The Qt libraries in ui/fishtank/lib64/qt/ are dynamically linked. See the

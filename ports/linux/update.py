@@ -107,15 +107,44 @@ def manager_lock(root):
     return locked(cache / f"ui-{key}.lock", os.O_CREAT | os.O_RDWR)
 
 
+def lock_alive(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 32:
+            return True
+        raw = os.read(fd, 33)
+        if len(raw) != info.st_size or not os.path.samestat(info, path.lstat()):
+            return True
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+    digits = raw.rstrip(b"\0\r\n \t")
+    if not digits.isdigit():
+        return True
+    pid = int(digits)
+    if not 0 < pid <= 0x7fffffff:
+        return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def check_idle(root):
     avd = root / "avd"
     if os.path.lexists(avd):
         for instance in avd.iterdir():
-            if instance.match("mas_*.avd"):
-                try:
-                    (instance / "hardware-qemu.ini.lock").lstat()
-                except FileNotFoundError:
-                    continue
+            if instance.match("mas_*.avd") and lock_alive(instance / "hardware-qemu.ini.lock"):
                 raise ValueError(f"请先确认实例已经关机：{instance.name}")
     running = {str(root / path) for path in (
         "modavd", "modavd-gui", "ui/flutter/modavd_fluent", "ui/fishtank/fishtank",
@@ -129,6 +158,14 @@ def check_idle(root):
                 continue
             if exe.removesuffix(" (deleted)") in running:
                 raise ValueError(f"请先退出本目录的 {Path(exe).name}（PID {proc.name}）")
+
+
+def recovery_instructions(work):
+    return (f"正在更新 ModAVD，请等待更新程序退出。若更新中断，请保留以下目录：{work}\n"
+            "请勿启动管理器或再次更新。先备份整个安装目录（包括隐藏目录）。\n"
+            "排除磁盘空间或权限问题后，将上述目录中 old 下仍有的文件和目录按相对路径"
+            "放回安装目录。若有同名项，先移走，不要合并目录。\n"
+            "不要用 new 中的文件覆盖旧版。无法确认时，请保留备份并联系维护者。\n")
 
 
 def install(source, target, *, private_stage=False):
@@ -148,6 +185,7 @@ def install(source, target, *, private_stage=False):
             raise ValueError("新版版本号必须高于已安装版本")
         work = Path(tempfile.mkdtemp(prefix=".modavd-update-", dir=target))
         backup, stage = work / "old", work / "new"
+        note = None
         try:
             for name in UNITS:
                 (backup / name).parent.mkdir(parents=True, exist_ok=True)
@@ -161,11 +199,18 @@ def install(source, target, *, private_stage=False):
             if verify(stage) != version:
                 raise ValueError("更新期间源包发生变化")
             check_idle(target)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=target, prefix="RECOVERY-",
+                                             suffix=".txt", delete=False) as out:
+                note = Path(out.name)
+                out.write(recovery_instructions(work))
+                out.flush()
+                os.fsync(out.fileno())
             for name in UNITS:
                 (target / name).rename(backup / name)
                 (stage / name).rename(target / name)
             if verify(target) != version:
                 raise ValueError("更新后版本校验失败")
+            note.unlink()
         except BaseException:
             # Never discard the only remaining copy if the filesystem also fails on recovery.
             try:
@@ -181,6 +226,8 @@ def install(source, target, *, private_stage=False):
                     (backup / name).rename(target / name)
             except BaseException as error:
                 raise RuntimeError(f"回滚未完成，请保留以下目录恢复程序：{work}") from error
+            if note is not None:
+                note.unlink(missing_ok=True)
             shutil.rmtree(work)
             raise
         shutil.rmtree(work)
