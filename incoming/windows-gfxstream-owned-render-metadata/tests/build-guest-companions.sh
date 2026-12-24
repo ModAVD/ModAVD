@@ -28,6 +28,8 @@ cd "$root"
 export ALLOW_MISSING_DEPENDENCIES=true
 export SOONG_ONLY=true
 export SOONG_NINJA=ninja
+# Native and policy targets do not require Java or boot-image dexpreopt.
+export WITH_DEXPREOPT=false
 export BUILD_USERNAME=modavd-companions
 export BUILD_HOSTNAME=github-actions
 set +u
@@ -60,6 +62,7 @@ test "$(get_build_var TARGET_ARCH)" = x86_64
 test "$(get_build_var PLATFORM_SDK_VERSION)" = 37
 test "$(get_build_var BOARD_API_LEVEL)" = 202604
 test "$(get_build_var TARGET_COPY_OUT_VENDOR)" = vendor
+test "$(get_build_var WITH_DEXPREOPT)" = false
 # The selected native modules do not depend on serialservice.
 if [[ -f frameworks/native/services/serialservice/Android.bp ]] &&
    ! grep -Fq 'name: "trendy_team_webapps_cros_android"' build/make/teams/Android.bp; then
