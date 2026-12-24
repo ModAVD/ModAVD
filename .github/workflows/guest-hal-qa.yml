@@ -14,10 +14,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: guest-hal-qa-pr-806
-  cancel-in-progress: false
-
 jobs:
   android-guest-hal:
     # A temporary targeted QA build on this existing, organization-owned PR.

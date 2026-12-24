@@ -73,9 +73,7 @@ for p in lock["projects"]:
     assert (markers / p["path"].replace("/", "__")).read_text().strip() == p["commit"]
 print("All pinned source and toolchain checkouts completed.", flush=True)
 
-# The original graphics/common source cone omits four real AIDL dependencies.
-# Preserve the large base source cache key and fetch only the additional trees
-# at their exact Android17 gitlinks. Never change an AIDL frozen declaration.
+# Fetch additional HAL dependencies at the same Android17 source pins.
 supplements = [
     {
         "path": "hardware/interfaces",
@@ -89,10 +87,27 @@ supplements = [
         "commit": "9de6d032a248523c22d0bd86e224d1762355c41e",
         "cone": ["stats"],
     },
+    {
+        "path": "system/apex",
+        "url": "https://android.googlesource.com/platform/system/apex",
+        "commit": "ce2bb9f710183c864040401d859874b5723e44d8",
+        "cone": ["libs/libapexsupport", "proto"],
+    },
+    {
+        "path": "external/rust/android-crates-io",
+        "url": "https://android.googlesource.com/platform/external/rust/android-crates-io",
+        "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e",
+        "cone": [
+            "crates/protobuf", "crates/protobuf-support",
+            "crates/protobuf-codegen", "crates/protobuf-parse",
+            "crates/bytes", "crates/anyhow", "crates/tempfile",
+            "crates/which", "crates/fastrand", "crates/getrandom",
+        ],
+    },
 ]
-extra = top.parent / "guest-hal-aidl-supplement"
+extra = top.parent / "guest-hal-source-supplement"
 for p in supplements:
-    marker = markers / (p["path"].replace("/", "__") + "__aidl-extra")
+    marker = markers / (p["path"].replace("/", "__") + "__native-extra")
     dest = top / p["path"]
     if marker.exists() and marker.read_text().strip() == p["commit"]:
         assert all((dest / d).is_dir() for d in p["cone"])
@@ -101,12 +116,11 @@ for p in supplements:
     fetch.fetch_project(extra, p, clang, rust)
     source = extra / p["path"]
     if dest.exists():
-        # The base hardware/interfaces project is already at this same pin.
-        assert p["path"] == "hardware/interfaces"
         base_pin = next(v for v in lock["projects"] if v["path"] == p["path"])["commit"]
         assert base_pin == p["commit"]
         for directory in p["cone"]:
             assert not (dest / directory).exists()
+            (dest / directory).parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(source / directory, dest / directory, symlinks=True)
     else:
         shutil.copytree(source, dest, symlinks=True)
@@ -120,7 +134,7 @@ for path in (
     "frameworks/hardware/interfaces/stats/aidl/Android.bp",
 ):
     assert (top / path).is_file()
-print("Pinned AIDL security/drm/input/stats imports materialized.", flush=True)
+print("Pinned HAL supplemental sources materialized.", flush=True)
 
 # The host Python launcher links SQLite and its ICU implementation.
 one({
