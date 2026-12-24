@@ -1,2 +1,2 @@
-e3ac24e7e7ac023af0d708a30f3e9d79e8e44e3cb087aef2afcd8513561c7af8  ModAVD-0.58.0-sources.zip
-ae5d9b1ec7d1f6bf13e1c142e7eee5c5444db3a860db9ad245bab14138ce26dd  ModAVD-0.58.0-win-x64.zip
+8079ece9b36251deb553d91c05eb4e5eecaf7cb71d9148fe7cea3df54edb7261  ModAVD-0.58.0-sources.zip
+9cff649c0d3df0f47d44b8b3f2556a0408f5b09f8ade7e923b86cc3a6b9b1179  ModAVD-0.58.0-win-x64.zip

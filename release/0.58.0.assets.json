@@ -1,11 +1,11 @@
 {
   "ModAVD-0.58.0-win-x64.zip": {
     "bytes": 362439318,
-    "sha256": "ae5d9b1ec7d1f6bf13e1c142e7eee5c5444db3a860db9ad245bab14138ce26dd"
+    "sha256": "9cff649c0d3df0f47d44b8b3f2556a0408f5b09f8ade7e923b86cc3a6b9b1179"
   },
   "ModAVD-0.58.0-sources.zip": {
     "bytes": 895959149,
-    "sha256": "e3ac24e7e7ac023af0d708a30f3e9d79e8e44e3cb087aef2afcd8513561c7af8"
+    "sha256": "8079ece9b36251deb553d91c05eb4e5eecaf7cb71d9148fe7cea3df54edb7261"
   },
   "7zip-24.09.tar.gz": {
     "bytes": 2189204,
@@ -273,7 +273,7 @@
   },
   "SOURCES.txt": {
     "bytes": 25483,
-    "sha256": "a766dc370623a768ab2ede30864f524c8cbfd0e07b4929c8c5a9db2e035c59ec"
+    "sha256": "9ac3751bf74a75bd895916a79f7f0714c274a2e8d8bc7c63005a62edf8689795"
   },
   "tools-netsim-f113660da2a5.tar.xz": {
     "bytes": 34418208,
