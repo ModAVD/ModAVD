@@ -48,7 +48,7 @@ Android 17 on the new engine uses Google's release image with the Play Store bui
 
 | Instance settings | Emulator window |
 | --- | --- |
-| ![Resolution, DPI, and orientation settings in the manager](assets/readme/manager-settings.png) | ![Emulator window showing the app-list home screen](assets/readme/instance-window.png) |
+| <img src="assets/readme/manager-settings.png" alt="Resolution, DPI, and orientation settings in the manager" width="368"> | ![Emulator window showing the app-list home screen](assets/readme/instance-window.png) |
 
 See the [0.53.0 release notes](https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0) for window and data-disk features already available on the new engine. For a particular game, look up your version and engine in the [test results](#tested-games).
 

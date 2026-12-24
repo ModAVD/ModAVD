@@ -50,7 +50,7 @@ Android 17（新引擎）用 Google Play 正式版镜像，自带 Play 商店。
 
 | 实例设置 | 模拟器窗口 |
 | --- | --- |
-| ![管理器里的分辨率、DPI 和横竖屏设置](assets/readme/manager-settings.png) | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
+| <img src="assets/readme/manager-settings.png" alt="管理器里的分辨率、DPI 和横竖屏设置" width="368"> | ![显示应用列表桌面的模拟器窗口](assets/readme/instance-window.png) |
 
 新引擎原有的窗口、数据盘等功能见 [0.53.0 发布说明](https://github.com/ModAVD/ModAVD/releases/tag/v0.53.0)。是否能运行某个游戏，请按所用版本和引擎查下方的[实测结果](#已实测的游戏)。
 
