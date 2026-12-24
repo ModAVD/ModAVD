@@ -52,12 +52,40 @@ fi
 product_out="$(get_build_var PRODUCT_OUT)"
 vendor_path="$(get_build_var TARGET_COPY_OUT_VENDOR)"
 test "$vendor_path" = vendor
-hal="$product_out/$vendor_path/lib64/hw/vulkan.ranchu.so"
-m -j2 --skip-ninja "$hal"
-# Allow missing *unrelated* AOSP modules during analysis, but reject missing leaves in the actual selected HAL graph.
+install_hal="$product_out/$vendor_path/lib64/hw/vulkan.ranchu.so"
+m -j2 --skip-ninja vulkan.ranchu
+ninja="$root/prebuilts/build-tools/linux-x86/bin/ninja"
+graph="$root/out/combined-$product.ninja"
+hal="$(python3 - "$ninja" "$graph" "$install_hal" <<'PYTARGET'
+import re, subprocess, sys
+ninja, graph, install = sys.argv[1:]
+targets = {}
+with subprocess.Popen([ninja, "-f", graph, "-t", "targets", "all"],
+                      stdout=subprocess.PIPE, text=True) as proc:
+    for line in proc.stdout:
+        path, sep, rule = line.rstrip("\n").rpartition(": ")
+        if sep and path.endswith("/vulkan.ranchu.so"):
+            targets[path] = rule
+    if proc.wait():
+        sys.exit("Cannot enumerate Soong targets")
+if install in targets and targets[install] != "phony":
+    print(install)
+else:
+    pattern = r"out/soong/\.intermediates/external/mesa3d/src/gfxstream/guest/vulkan/vulkan\.ranchu/android_vendor(?:\.[^/_]+)?_x86_64(?:_[^/_]+)*_shared/vulkan\.ranchu\.so"
+    matches = [p for p, rule in targets.items()
+               if rule != "phony" and re.fullmatch(pattern, p)]
+    if len(matches) != 1:
+        print("Actual Vulkan HAL outputs:", file=sys.stderr)
+        for path, rule in sorted(targets.items()):
+            print(f"  {path}: {rule}", file=sys.stderr)
+        sys.exit(f"Expected one Android vendor x86_64 shared HAL; found {len(matches)}")
+    print(matches[0])
+PYTARGET
+)"
+echo "Selected Android Vulkan output: $hal"
 python3 "$tools/scripts/check_ninja_inputs.py" \
-    --top "$root" --ninja "$root/prebuilts/build-tools/linux-x86/bin/ninja" \
-    --file "$root/out/combined-$product.ninja" --report "$root/out/guest-hal-missing-inputs.txt" "$hal"
+    --top "$root" --ninja "$ninja" --file "$graph" \
+    --report "$root/out/guest-hal-missing-inputs.txt" "$hal"
 m -j2 "$hal"
 test -s "$hal"
 mkdir -p "$output"
