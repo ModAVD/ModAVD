@@ -32,7 +32,27 @@ export BUILD_USERNAME=modavd-companions
 export BUILD_HOSTNAME=github-actions
 set +u
 source build/envsetup.sh
-lunch "$target"
+configured=false
+for pass in 1 2 3; do
+    lunch_log="$root/out/guest-companion-product-$pass.log"
+    mkdir -p "$(dirname "$lunch_log")"
+    if lunch "$target" >"$lunch_log" 2>&1; then
+        cat "$lunch_log"
+        configured=true
+        break
+    fi
+    cat "$lunch_log" >&2
+    missing_makefiles="$root/out/guest-companion-product-missing.txt"
+    python3 - "$lunch_log" "$missing_makefiles" <<'PYPRODUCT'
+import pathlib,re,sys
+log,out=map(pathlib.Path,sys.argv[1:])
+paths=set(re.findall(r"error:\s+([A-Za-z0-9_./-]+\.mk) does not exist",log.read_text()))
+out.write_text("".join(x+"\n" for x in sorted(paths)))
+PYPRODUCT
+    if [[ ! -s "$missing_makefiles" || "$pass" == 3 ]]; then exit 1; fi
+    python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" product --missing "$missing_makefiles"
+done
+test "$configured" = true
 set -u
 test "$(get_build_var TARGET_PRODUCT)" = sdk_phone64_x86_64
 test "$(get_build_var TARGET_BUILD_VARIANT)" = userdebug

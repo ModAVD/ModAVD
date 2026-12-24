@@ -84,6 +84,7 @@ receipt={
     "android_vendor_api":202604,
     "base_source_lock_sha256":sha(base_lock),
     "companion_source_lock_sha256":sha(companion_lock),
+    "product_makefile_lock_sha256":sha(here/"guest-companion-product-lock.json"),
     "android17_superproject": json.loads(companion_lock.read_text())["android17_superproject"],
     "patches":{p:sha(here/p) for p in patches},
     "files":records,

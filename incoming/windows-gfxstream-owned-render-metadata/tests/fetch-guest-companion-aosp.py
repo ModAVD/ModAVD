@@ -18,7 +18,7 @@ p.add_argument("--top", type=pathlib.Path, required=True)
 p.add_argument("--overlay", type=pathlib.Path, required=True)
 p.add_argument("--build-tools", type=pathlib.Path, required=True)
 p.add_argument("--jobs", type=int, default=4)
-p.add_argument("action", choices=("fetch", "merge", "resolve"))
+p.add_argument("action", choices=("fetch", "merge", "product", "resolve"))
 p.add_argument("--missing", type=pathlib.Path)
 a = p.parse_args()
 top, overlay = a.top.resolve(), a.overlay.resolve()
@@ -100,8 +100,54 @@ def merge_one(project):
         shutil.rmtree(source)
     mark.write_text(marker_value(project)+"\n")
 
+def materialize_product_makefiles():
+    product_lock=json.loads((here/"guest-companion-product-lock.json").read_text())
+    base=json.loads((here/"guest-hal-aosp-lock.json").read_text())
+    if product_lock["android17_superproject"] != lock["android17_superproject"] or base["android17_superproject"]["commit"] != lock["android17_superproject"]:
+        raise RuntimeError("Android17 source pin mismatch")
+    all_projects={x["path"]:x for x in base["projects"]}
+    for project in projects.values():
+        old=all_projects.get(project["path"])
+        if old and old["commit"] != project["commit"]:
+            raise RuntimeError("Source revision conflict: "+project["path"])
+        all_projects[project["path"]]=project
+    files=set(product_lock["required_makefiles"])
+    if a.missing:
+        files.update(x.strip() for x in a.missing.read_text().splitlines() if x.strip())
+    requests={}
+    for name in sorted(files):
+        path=pathlib.PurePosixPath(name)
+        if path.is_absolute() or ".." in path.parts or path.suffix != ".mk":
+            raise RuntimeError("Unexpected product Makefile: "+name)
+        if (top/path).is_file():
+            continue
+        owners=[x for x in all_projects if name.startswith(x+"/")]
+        if not owners:
+            raise RuntimeError("No pinned project owns product Makefile: "+name)
+        owner=max(owners,key=len)
+        requests.setdefault(owner,[]).append(name[len(owner)+1:])
+    source_root=overlay/".product-inheritance"
+    for owner,relpaths in requests.items():
+        guard()
+        project=all_projects[owner]
+        exact={"path":owner,"url":project["url"],"commit":project["commit"],"patterns":["/"+x for x in relpaths]}
+        fetch.fetch_project(source_root,exact,clang,rust)
+        for rel in relpaths:
+            source=source_root/owner/rel
+            dest=top/owner/rel
+            if not source.is_file():
+                raise RuntimeError("Pinned product Makefile unavailable: "+str(dest))
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(source,dest)
+        shutil.rmtree(source_root/owner)
+    if not all((top/x).is_file() for x in files):
+        raise RuntimeError("Product Makefile closure incomplete")
+    print(f"Materialized {len(files)} exact product Makefiles",flush=True)
+
 initial = [x for x in projects.values() if x["initial"]]
-if a.action == "fetch":
+if a.action == "product":
+    materialize_product_makefiles()
+elif a.action == "fetch":
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(max(a.jobs,1),4)) as pool:
         list(pool.map(fetch_one,initial))
     print("Pinned Android companion source overlay fetched.",flush=True)
