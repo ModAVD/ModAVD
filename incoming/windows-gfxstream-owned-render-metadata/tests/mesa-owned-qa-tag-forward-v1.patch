@@ -225,7 +225,15 @@ diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/gu
 diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
 --- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
 +++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
-@@ -554,6 +554,46 @@
+@@ -15,6 +15,7 @@
+ #include "gfxstream_vk_private.h"
+ #include "util/detect_os.h"
+ #include "util/perf/cpu_trace.h"
++#include "vk_common_entrypoints.h"
+ #include "vk_sync_dummy.h"
+ #include "vk_util.h"
+ 
+@@ -554,6 +555,46 @@
      vk_free(&dev->vk.alloc, dev->queue_families);
  }
  
@@ -272,7 +280,7 @@ diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/
  VkResult gfxstream_vk_CreateDevice(VkPhysicalDevice physicalDevice,
                                     const VkDeviceCreateInfo* pCreateInfo,
                                     const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
-@@ -635,6 +675,7 @@
+@@ -635,6 +676,7 @@
          vk_device_dispatch_table_from_entrypoints(&dispatch_table, &wsi_device_entrypoints, false);
  #endif
  

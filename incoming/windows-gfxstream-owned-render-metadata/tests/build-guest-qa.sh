@@ -12,7 +12,7 @@ test "$(git -C "$tools" rev-parse HEAD)" = "631dc9b3fae1a55bff2aa9f67bc546a09c33
 mesa="$root/external/mesa3d"
 test "$(git -C "$mesa" rev-parse HEAD)" = "875160ed32cc5bc32777fa04870a0a57ed38c987"
 patch="$here/mesa-owned-qa-tag-forward-v1.patch"
-test "$(sha256sum "$patch" | cut -d' ' -f1)" = "3e3390c11302752ebe2f8979830b0603ff71d3d89d5a5947c54f806fabe30150"
+test "$(sha256sum "$patch" | cut -d' ' -f1)" = "84c058f2ad2f800dfb5fe51638b80bfbdf3bdfe22dd9d6ba47cd9ec79dbc4ed1"
 # Require the reviewed patch to be applied on the isolated QA checkout.
 git -C "$mesa" apply --reverse --check "$patch"
 git -C "$mesa" diff --check
@@ -33,6 +33,7 @@ set -u
 case "$(get_build_var TARGET_BUILD_VARIANT)" in userdebug|eng) ;; *) exit 2;; esac
 test "$(get_build_var TARGET_ARCH)" = x86_64
 test "$(get_build_var PLATFORM_SDK_VERSION)" = 37
+test "$(get_build_var BOARD_API_LEVEL)" = 202604
 product="$(get_build_var TARGET_PRODUCT)"
 # The reduced Android17 source set includes frameworks/native libraries but
 # not the private owner metadata needed by its unrelated serial service.

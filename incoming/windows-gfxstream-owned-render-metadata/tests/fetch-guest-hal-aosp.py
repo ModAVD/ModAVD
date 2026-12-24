@@ -154,7 +154,7 @@ device = top / "device/modavd/guest_vulkan_qa"
 device.mkdir(parents=True, exist_ok=True)
 (device / "AndroidProducts.mk").write_text(
     "PRODUCT_MAKEFILES := $(LOCAL_DIR)/modavd_guest_vulkan_qa.mk\n"
-    "COMMON_LUNCH_CHOICES := modavd_guest_vulkan_qa-trunk_staging-userdebug\n"
+    "COMMON_LUNCH_CHOICES := modavd_guest_vulkan_qa-cp2a-userdebug\n"
 )
 (device / "BoardConfig.mk").write_text(
     "TARGET_CPU_ABI := x86_64\nTARGET_ARCH := x86_64\n"

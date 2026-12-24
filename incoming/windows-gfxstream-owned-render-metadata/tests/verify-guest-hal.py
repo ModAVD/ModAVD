@@ -58,6 +58,7 @@ receipt = {
     "architecture": "x86_64",
     "android_note_api": api,
     "android_platform_sdk": 37,
+    "android_vendor_api": 202604,
     "dynamic_dependencies": sorted(needed),
     "mesa_commit": lock["mesa_exact"],
     "android17_superproject": lock["android17_superproject"],
