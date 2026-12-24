@@ -18,7 +18,7 @@ p.add_argument("--top", type=pathlib.Path, required=True)
 p.add_argument("--overlay", type=pathlib.Path, required=True)
 p.add_argument("--build-tools", type=pathlib.Path, required=True)
 p.add_argument("--jobs", type=int, default=4)
-p.add_argument("action", choices=("fetch", "merge", "product", "blueprint", "resolve"))
+p.add_argument("action", choices=("fetch", "merge", "product", "blueprint", "resolve", "leaf"))
 p.add_argument("--missing", type=pathlib.Path)
 a = p.parse_args()
 top, overlay = a.top.resolve(), a.overlay.resolve()
@@ -239,6 +239,59 @@ def materialize_sdk_inputs():
     mark.write_text(sdk["commit"]+"\n")
     print("Materialized pinned SDK native-graph inputs: "+", ".join(str(f.relative_to(dest)) for f in required),flush=True)
 
+def materialize_missing_leaf_inputs():
+    if not a.missing:
+        p.error("leaf requires --missing")
+    report=a.missing.read_text()
+    missing=[line.removeprefix("missing input: ") for line in report.splitlines()
+             if line.startswith("missing input: ")]
+    count=re.search(r"^checked \d+ leaf inputs; (\d+) missing$",report,re.M)
+    if not count or not missing or int(count[1])!=len(missing):
+        raise RuntimeError("Invalid or empty selected Ninja leaf-input report")
+    base=json.loads((here/"guest-hal-aosp-lock.json").read_text())
+    if base["android17_superproject"]["commit"]!=lock["android17_superproject"]:
+        raise RuntimeError("Android17 source pin mismatch")
+    all_projects={x["path"]:x for x in base["projects"]}
+    for project in projects.values():
+        old=all_projects.get(project["path"])
+        if old and old["commit"]!=project["commit"]:
+            raise RuntimeError("Source revision conflict: "+project["path"])
+        all_projects[project["path"]]=project
+    requests={}
+    for item in missing:
+        path=pathlib.Path(item)
+        if path.is_absolute():
+            try: path=path.relative_to(top)
+            except ValueError: raise RuntimeError("Not a locked source-tree input: "+item)
+        name=path.as_posix()
+        if ".." in path.parts or not re.fullmatch(r"[A-Za-z0-9_@.+/-]+",name):
+            raise RuntimeError("Unexpected Ninja source input: "+item)
+        if path.suffix.lower() in {".mid",".midi",".wav",".mp3",".ogg",".flac",".aac",".m4a",".opus"}:
+            raise RuntimeError("Unexpected audio asset in native target dependency: "+item)
+        owners=[x for x in all_projects if name.startswith(x+"/")]
+        if not owners:
+            raise RuntimeError("No pinned source owner for Ninja leaf input: "+item)
+        owner=max(owners,key=len)
+        requests.setdefault(owner,[]).append(name[len(owner)+1:])
+    source_root=overlay/".native-leaf-inputs"
+    for owner,paths in requests.items():
+        guard()
+        project=all_projects[owner]
+        exact={"path":owner,"url":project["url"],"commit":project["commit"],
+               "patterns":["/"+x for x in sorted(set(paths))]}
+        fetch.fetch_project(source_root,exact,clang,rust)
+        for rel in sorted(set(paths)):
+            source=source_root/owner/rel
+            dest=top/owner/rel
+            if not source.is_file() or source.is_symlink():
+                raise RuntimeError("Pinned Ninja leaf is not a regular source file: "+str(dest))
+            if dest.exists() or dest.is_symlink() or not dest.parent.resolve().is_relative_to(top):
+                raise RuntimeError("Ninja leaf materialization would replace or escape existing source: "+str(dest))
+            dest.parent.mkdir(parents=True,exist_ok=True)
+            shutil.copy2(source,dest)
+        shutil.rmtree(source_root/owner)
+    print(f"Materialized {len(missing)} exact selected Ninja source leaf inputs",flush=True)
+
 def materialize_blueprint_includes():
     materialize_sdk_inputs()
     # Match the pinned Blueprint parser's local build variable. The Soong
@@ -324,7 +377,9 @@ def materialize_blueprint_includes():
     print(f"Blueprint include closure: {len(seen)} files, {len(fetched)} added include patterns",flush=True)
 
 initial = [x for x in projects.values() if x["initial"]]
-if a.action == "blueprint":
+if a.action == "leaf":
+    materialize_missing_leaf_inputs()
+elif a.action == "blueprint":
     materialize_blueprint_includes()
 elif a.action == "product":
     materialize_product_makefiles()

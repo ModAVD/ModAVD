@@ -26,6 +26,59 @@
         "/Android.bp",
         "/libflags/"
       ]
+    },
+    {
+      "id": "ogg",
+      "path": "external/libogg",
+      "url": "https://android.googlesource.com/platform/external/libogg",
+      "commit": "d47fa80bba2b28d555a429b32a972d9f26d1bd2f",
+      "modules": [
+        "^libogg$"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/COPYING",
+        "/NOTICE",
+        "/src/",
+        "/include/"
+      ]
+    },
+    {
+      "id": "sonivox",
+      "path": "external/sonivox",
+      "url": "https://android.googlesource.com/platform/external/sonivox",
+      "commit": "7d778d6a9a6861284cfce2397a55686ca314fba0",
+      "modules": [
+        "^libsonivox",
+        "^libsonivox-defaults$"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/NOTICE",
+        "/arm-wt-22k/Android.bp",
+        "/arm-wt-22k/NOTICE",
+        "/arm-wt-22k/lib_src/",
+        "/arm-wt-22k/host_src/",
+        "/arm-wt-22k/include/"
+      ]
+    },
+    {
+      "id": "speex",
+      "path": "external/speex",
+      "url": "https://android.googlesource.com/platform/external/speex",
+      "commit": "1a255c4507c278c58b7bae5979d51de6c4bfb8fd",
+      "modules": [
+        "^libspeexresampler$"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/COPYING",
+        "/libspeexdsp/",
+        "/include/"
+      ]
     }
   ],
   "supplements": [
@@ -38,13 +91,22 @@
         "^display_flags$",
         "^libmedia_jni_utils$",
         "^core_jni_flags$",
-        "^libcore_jni_flags_c$"
+        "^libcore_jni_flags_c$",
+        "^lib-platform-compat-native-api$",
+        "^lib-camera-compatibility-info-api$",
+        "^libcameracompatbilityinfo$",
+        "^packagemanager_aidl($|-)",
+        "^media_quality_(headers|aidl_interface)($|-)",
+        "^libmedia_quality_include$"
       ],
       "initial": true,
       "patterns": [
         "/core/jni/",
         "/services/core/java/com/android/server/display/feature/Android.bp",
-        "/services/core/java/com/android/server/display/feature/*.aconfig"
+        "/services/core/java/com/android/server/display/feature/*.aconfig",
+        "/native/android/",
+        "/libs/content/",
+        "/media/java/android/media/quality/"
       ]
     },
     {
@@ -53,11 +115,31 @@
       "url": "https://android.googlesource.com/platform/hardware/interfaces",
       "commit": "0162af698935100a590b7359581ac8b1b80693e5",
       "modules": [
-        "^android\\.hardware\\.media@1\\.0($|_)"
+        "^android\\.hardware\\.media@1\\.0($|_)",
+        "^android\\.hardware\\.media\\.omx@",
+        "^android\\.hardware\\.cas(?:\\.native)?@",
+        "^android\\.hardware\\.media\\.c2(?:@|-|$)",
+        "^android\\.hardware\\.media\\.bufferpool(?:2)?(?:@|-|$)"
       ],
       "initial": true,
       "patterns": [
-        "/media/1.0/"
+        "/media/1.0/",
+        "/media/omx/1.0/Android.bp",
+        "/media/omx/1.0/*.hal",
+        "/cas/1.0/Android.bp",
+        "/cas/1.0/*.hal",
+        "/cas/native/1.0/Android.bp",
+        "/cas/native/1.0/*.hal",
+        "/media/c2/1.0/Android.bp",
+        "/media/c2/1.0/*.hal",
+        "/media/c2/1.1/Android.bp",
+        "/media/c2/1.1/*.hal",
+        "/media/c2/1.2/Android.bp",
+        "/media/c2/1.2/*.hal",
+        "/media/bufferpool/2.0/Android.bp",
+        "/media/bufferpool/2.0/*.hal",
+        "/media/c2/aidl/",
+        "/media/bufferpool/aidl/"
       ]
     }
   ]

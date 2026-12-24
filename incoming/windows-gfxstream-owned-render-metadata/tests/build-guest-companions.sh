@@ -142,7 +142,18 @@ if [[ "$resolved" != true ]]; then
     cat "$missing" >&2
     exit 1
 fi
-python3 "$tools/scripts/check_ninja_inputs.py"     --top "$root" --ninja "$ninja" --file "$graph"     --report "$root/out/guest-companion-missing-inputs.txt" "${targets[@]}"
+leaf_report="$root/out/guest-companion-missing-inputs.txt"
+leaf_complete=false
+for pass in 1 2 3; do
+    rm -f "$leaf_report"
+    if python3 "$tools/scripts/check_ninja_inputs.py" --top "$root" --ninja "$ninja" --file "$graph" --report "$leaf_report" "${targets[@]}"; then
+        leaf_complete=true
+        break
+    fi
+    if [[ "$pass" == 3 || ! -s "$leaf_report" ]]; then break; fi
+    python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" leaf --missing "$leaf_report"
+done
+test "$leaf_complete" = true
 m -j4 "${targets[@]}"
 test -s "$sf" && test -s "$hwc" && test -s "$hal"
 test -s "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
