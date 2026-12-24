@@ -14,22 +14,23 @@ Content-Transfer-Encoding: 8bit
 远程调用，一轮 12 次，都在界面线程上；引擎要靠安卓的传感器服务才会报稳定，
 安卓没有开着的传感器时就一直取下去。
 
-- 页面没有显示时不再取数，只在姿态改过和稳定下来时各读一次加速度：安卓的
-  画面方向还没开始跟踪时，窗口要靠它转过来。
+- 页面没有显示时不再取数，只在姿态改过和稳定下来时各读一次加速度。没有可用的
+  adb、看不到安卓的画面方向时，窗口只能靠这里转过来，仍和以前一样连续取。
 - 显示出来时全部刷新一次，姿态还在变就接着每 33 毫秒取。换到别的页、关掉
   或最小化窗口就停。
 - 模拟器自己开的窗口里，这个定时器还要推动物理模型的时间，照旧。
 - 从加速度看出方向的判断单独成了一个函数，加了测试。没读到数时保持原方向。
 ---
- .../extended-pages/virtual-sensors-page.cpp   | 156 +++++++++++-------
+ .../extended-pages/virtual-sensors-page.cpp   | 158 +++++++++++-------
  .../qt/extended-pages/virtual-sensors-page.h  |  12 ++
+ .../src/android/skin/qt/emulator-qt-window.h  |   8 +
  .../include/android/skin-pose.h               |  38 +++++
  .../android/lean-title-bar-logic_unittest.cpp |  33 ++++
- 4 files changed, 176 insertions(+), 63 deletions(-)
+ 5 files changed, 186 insertions(+), 63 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/skin-pose.h
 
 diff --git a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
-index 6e42c61e..15d6d1d7 100644
+index 6e42c61e..4fb39e1b 100644
 --- a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
 +++ b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
 @@ -30,9 +30,11 @@
@@ -59,15 +60,15 @@ index 6e42c61e..15d6d1d7 100644
      }
  
 -    updateSensorValuesInUI();
-+    if (mRemote) {
-+        updateCoarseOrientation();
-+    } else {
++    if (updatesValues()) {
 +        updateSensorValuesInUI();
++    } else {
++        updateCoarseOrientation();
 +    }
  
      if (avdInfo_getAvdFlavor(getConsoleAgents()->settings->avdInfo()) == AVD_WEAR) {
          if (avdInfo_getApiLevel(getConsoleAgents()->settings->avdInfo()) < 28) {
-@@ -282,6 +289,30 @@ void VirtualSensorsPage::setupRollableUI() {
+@@ -282,6 +289,32 @@ void VirtualSensorsPage::setupRollableUI() {
  void VirtualSensorsPage::showEvent(QShowEvent* event) {
      emit windowVisible();
      mFirstShow = false;
@@ -85,20 +86,22 @@ index 6e42c61e..15d6d1d7 100644
 +void VirtualSensorsPage::hideEvent(QHideEvent* event) {
 +    QWidget::hideEvent(event);
 +    mShown = false;
-+    if (mRemote) {
++    if (!updatesValues()) {
 +        mAccelerationTimer.stop();
 +    }
 +}
 +
 +// In the emulator itself the timer also moves the time of the physical model
 +// on, seen or not. For a window of its own every value is a call to the
-+// emulator that it waits for, a dozen in each round.
++// emulator that it waits for, a dozen in each round. That one only needs them
++// all the time if nothing else tells it how to turn.
 +bool VirtualSensorsPage::updatesValues() const {
-+    return !mRemote || mShown;
++    const auto* window = EmulatorQtWindow::getInstance();
++    return !mRemote || mShown || !window || !window->hasDisplayObserver();
  }
  
  void VirtualSensorsPage::on_btn_postureClosed_clicked() {
-@@ -589,6 +620,10 @@ void VirtualSensorsPage::on_positionZSlider_valueChanged(double) {
+@@ -589,6 +622,10 @@ void VirtualSensorsPage::on_positionZSlider_valueChanged(double) {
  }
  
  void VirtualSensorsPage::updateTargetState() {
@@ -109,7 +112,7 @@ index 6e42c61e..15d6d1d7 100644
      glm::vec3 position =
              getPhysicalParameterTargetVec3(PHYSICAL_PARAMETER_POSITION);
      position *= (1.f / kMetersPerInch);
-@@ -616,16 +651,24 @@ void VirtualSensorsPage::updateTargetState() {
+@@ -616,16 +653,24 @@ void VirtualSensorsPage::updateTargetState() {
  
  void VirtualSensorsPage::startSensorUpdateTimer() {
      mBypassOrientationChecks = mVirtualSceneControlsEngaged;
@@ -136,7 +139,7 @@ index 6e42c61e..15d6d1d7 100644
  }
  
  void VirtualSensorsPage::onVirtualSceneControlsEngaged(bool engaged) {
-@@ -927,69 +970,56 @@ void VirtualSensorsPage::updateSensorValuesInUI() {
+@@ -927,69 +972,56 @@ void VirtualSensorsPage::updateSensorValuesInUI() {
      if (EmulatorQtWindow::sClosed)
          return;
      updateUIFromModelCurrentState();
@@ -296,6 +299,25 @@ index 05ff08f9..6d0711f6 100644
      QDoubleValidator mMagFieldValidator;
      QTimer mAccelerationTimer;
      bool mFirstShow = true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 3da59915..7f18586a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -283,6 +283,14 @@ public:
+     // when it no longer fits the screen and stays on it. A maximized or
+     // snapped window keeps its place and has the guest screen fitted in.
+     void prepareLeanRotation();
++    // Whether it hears from Android how the display is turned, over adb.
++    bool hasDisplayObserver() const {
++#ifdef _WIN32
++        return mFishtankView != nullptr;
++#else
++        return false;
++#endif
++    }
+     // The rotation the window shows now, and the one it started at (from
+     // hw.initialOrientation), for the rotate button.
+     void followGuestRotation(SkinRotation rot);
 diff --git a/android/android-ui/modules/aemu-ui-window/include/android/skin-pose.h b/android/android-ui/modules/aemu-ui-window/include/android/skin-pose.h
 new file mode 100644
 index 00000000..46753f4e

@@ -18,7 +18,10 @@ Content-Transfer-Encoding: 8bit
 - 把这个实例保存的电量状态发给引擎，和「强制转发键码」的设置。
 - 剪贴板共享是否可用，创建时补告诉设置页。
 
-窗口的方向已经跟着安卓的主屏走，不用传感器页来转。位置、代理、海报这些设置
+发送电量的对象和工具栏窗口同寿命：它销毁时会取消和引擎共用的连接上的全部请求。
+
+窗口的方向跟着安卓的主屏走，不用传感器页来转；没有可用的 adb、看不到主屏方向时
+只能靠那一页，仍在开窗时创建。位置、代理、海报这些设置
 原来就不经过窗口，剪贴板、滚轮、双指缩放、最小化时暂停这几项主窗口自己会读。
 主题、转屏、折叠屏和可变尺寸屏的状态，页面都在创建或显示时现读。
 
@@ -27,21 +30,21 @@ Content-Transfer-Encoding: 8bit
 
 Refs ModAVD/ModAVD#859
 ---
- .../skin/qt/extended-pages/battery-page.cpp   | 15 ++++++-
- .../skin/qt/extended-pages/battery-page.h     |  5 +++
+ .../skin/qt/extended-pages/battery-page.cpp   | 14 +++++-
+ .../skin/qt/extended-pages/battery-page.h     |  6 +++
  .../extended-pages/virtual-sensors-page.cpp   |  6 +++
  .../src/android/skin/qt/emulator-qt-window.h  |  3 ++
  .../src/android/skin/qt/extended-window.cpp   |  8 ++++
  .../src/android/skin/qt/extended-window.h     |  4 ++
- .../src/android/skin/qt/tool-window.cpp       | 42 ++++++++++++++++++-
+ .../src/android/skin/qt/tool-window.cpp       | 45 ++++++++++++++++++-
  .../src/android/skin/qt/tool-window.h         |  5 +++
- 8 files changed, 86 insertions(+), 2 deletions(-)
+ 8 files changed, 89 insertions(+), 2 deletions(-)
 
 diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
-index ad3c7878..57c26e8a 100644
+index ad3c7878..fa6ff707 100644
 --- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
 +++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.cpp
-@@ -163,6 +163,19 @@ BatteryPage::BatteryPage(QWidget* parent)
+@@ -163,6 +163,18 @@ BatteryPage::BatteryPage(QWidget* parent)
  
  BatteryPage::~BatteryPage() = default;
  
@@ -49,19 +52,18 @@ index ad3c7878..57c26e8a 100644
 +
 +// static
 +std::unique_ptr<BatteryController> BatteryPage::sendSavedState() {
-+    if (!getConsoleAgents()->settings->hw()->hw_battery) {
-+        return nullptr;
-+    }
 +    auto controller = std::make_unique<GrpcBatteryController>();
-+    controller->setBattery(loadBatteryState(false));
-+    sSavedStateSent = true;
++    if (getConsoleAgents()->settings->hw()->hw_battery) {
++        controller->setBattery(loadBatteryState(false));
++        sSavedStateSent = true;
++    }
 +    return controller;
 +}
 +
  void BatteryPage::setControllerForTest(
          std::unique_ptr<BatteryController> controller) {
      mController = std::move(controller);
-@@ -188,7 +201,7 @@ void BatteryPage::setBatteryAgent(const QAndroidBatteryAgent* agent) {
+@@ -188,7 +200,7 @@ void BatteryPage::setBatteryAgent(const QAndroidBatteryAgent* agent) {
      }
  
      initializeController(agent);
@@ -71,26 +73,27 @@ index ad3c7878..57c26e8a 100644
      }
      mInitialized = true;
 diff --git a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
-index c49ba9cd..f3e6ad85 100644
+index c49ba9cd..f5d37be8 100644
 --- a/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
 +++ b/android/android-ui/modules/aemu-ext-pages/battery/src/android/skin/qt/extended-pages/battery-page.h
-@@ -34,6 +34,11 @@ public:
+@@ -34,6 +34,12 @@ public:
  
      // The battery agent is now passed in, not set statically.
      void setBatteryAgent(const QAndroidBatteryAgent* agent);
 +    // Gives the emulator, a process of its own, the battery that was saved for
 +    // this AVD, as a page does when it is built with the window.
-+    // Keep the controller as long as the window: all share one connection to
-+    // the emulator, and the end of a controller cancels everything on it.
++    // Keep the controller just as long as the window: all share one connection
++    // to the emulator, and the end of a controller cancels everything on it,
++    // also what would still call the window.
 +    static std::unique_ptr<BatteryController> sendSavedState();
      void setControllerForTest(std::unique_ptr<BatteryController> controller);
  
  protected:
 diff --git a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
-index 15d6d1d7..6a22f00e 100644
+index 4fb39e1b..0116b07b 100644
 --- a/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
 +++ b/android/android-ui/modules/aemu-ext-pages/camera/src/android/skin/qt/extended-pages/virtual-sensors-page.cpp
-@@ -985,6 +985,12 @@ glm::vec3 VirtualSensorsPage::getAcceleration() {
+@@ -987,6 +987,12 @@ glm::vec3 VirtualSensorsPage::getAcceleration() {
  // All that the window needs of a page that nobody sees: its skin turns with
  // the device.
  void VirtualSensorsPage::updateCoarseOrientation() {
@@ -104,7 +107,7 @@ index 15d6d1d7..6a22f00e 100644
          updateCoarseOrientation(getAcceleration());
      }
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 3da59915..e66f47fa 100644
+index 7f18586a..4e761e39 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -283,6 +283,9 @@ public:
@@ -114,9 +117,9 @@ index 3da59915..e66f47fa 100644
 +    // Whether the skin goes by the rotation Android draws in, not by the pose of
 +    // the virtual device.
 +    bool followsGuestRotation() const { return mFollowGuestRotation; }
-     // The rotation the window shows now, and the one it started at (from
-     // hw.initialOrientation), for the rotate button.
-     void followGuestRotation(SkinRotation rot);
+     // Whether it hears from Android how the display is turned, over adb.
+     bool hasDisplayObserver() const {
+ #ifdef _WIN32
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
 index 10c3125b..3f83f134 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/extended-window.cpp
@@ -152,7 +155,7 @@ index b5cd0926..0bdc0bde 100644
  
      void show() override;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
-index 9c6b9f35..078524b8 100644
+index 9c6b9f35..a27dea6c 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
 @@ -239,6 +239,26 @@ bool ToolWindow::inWindowNav() {
@@ -228,11 +231,14 @@ index 9c6b9f35..078524b8 100644
  }
  
  void ToolWindow::enableCloseButton() {
-@@ -3266,6 +3302,10 @@ void ToolWindow::injectAgents(const UiEmuAgent* agentPtr) {
+@@ -3266,6 +3302,13 @@ void ToolWindow::injectAgents(const UiEmuAgent* agentPtr) {
      const auto win = EmulatorQtWindow::getInstance();
      win->runOnUiThread(
              [this, agentPtr] {
-+                if (extendedWindowOnDemand()) {
++                // If the window cannot see how Android turns its display, only
++                // the page of the virtual sensors makes it turn.
++                if (extendedWindowOnDemand() &&
++                    mEmulatorWindow->hasDisplayObserver()) {
 +                    mSavedSettings = ExtendedWindow::applySavedSettings();
 +                    return;
 +                }

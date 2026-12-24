@@ -873,7 +873,7 @@ index 486c318c..1fd03ec9 100644
      }
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 4cca465b..e8c89b50 100644
+index 9dc22f63..f7690f55 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -23,6 +23,7 @@
@@ -902,7 +902,7 @@ index 4cca465b..e8c89b50 100644
  
      // The skin code asks for a cursor on every move of a held mouse, from its
      // own thread. Returns whether it is another one than last time, or the
-@@ -722,7 +727,7 @@ private:
+@@ -730,7 +735,7 @@ private:
      QPixmap mScaledBackingImage;
      bool mBackingBitmapChanged = true;
  

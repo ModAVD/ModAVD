@@ -80,7 +80,7 @@ index d58507f2..413cb3e0 100644
  }
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index e66f47fa..4cca465b 100644
+index 4e761e39..9dc22f63 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 @@ -249,6 +249,15 @@ public:
@@ -99,7 +99,7 @@ index e66f47fa..4cca465b 100644
      WId getWindowId();
      // Where the guest screen's area starts in the window of getWindowId(), in
      // logical pixels (see skin_winsys_get_content_offset).
-@@ -700,6 +709,7 @@ private:
+@@ -708,6 +717,7 @@ private:
      void runAdbShellPowerDownAndQuit();
      void setVisibleExtent(QBitmap bitMap);
      Qt::CursorShape getCursorShape(bool mouseGrabbed);
@@ -107,7 +107,7 @@ index e66f47fa..4cca465b 100644
  
      android::base::Looper* mLooper;
      QTimer mStartupTimer;
-@@ -715,6 +725,9 @@ private:
+@@ -723,6 +733,9 @@ private:
      std::deque<SkinEvent> mSkinEventQueue;
      std::mutex mSkinEventQueueMtx;
  
