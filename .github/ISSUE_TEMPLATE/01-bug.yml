@@ -1,0 +1,50 @@
+name: 报问题
+description: 出错、卡死、画面不对，或者和说明对不上。
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提之前先搜一下有没有人报过。某个游戏或应用打不开、玩不了，请用「游戏和应用兼容性」模板。
+        安全问题不要公开发，请发邮件到 qiyinxi@foxmail.com。
+  - type: dropdown
+    id: component
+    attributes:
+      label: 哪个组件
+      description: 按问题出在哪里选，拿不准就选最后一项。
+      options:
+        - 模拟器：开机、画面、声音、卡顿、窗口
+        - 管理器和命令行：新建和设置实例、下载组件、更新、导入游戏、手机访问
+        - 宿主输入法：用电脑的输入法打字
+        - 文档站
+        - 其他或不确定
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 出了什么问题
+      description: 当时在做什么、看到了什么、本来应该怎样，大概几点发生的。有截图就贴上。
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 怎么复现
+      description: 一步一步写，并说明是每次都出还是偶尔出。
+  - type: textarea
+    id: config
+    attributes:
+      label: 配置信息
+      description: |
+        在管理器顶栏点「问题反馈」→「复制配置信息」，粘贴到这里。里面有版本、系统、显卡和实例，不含用户名和游戏账号。
+        管理器打不开的，手写 ModAVD 版本、电脑系统和显卡型号。文档站的问题填「无关」。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: 问题包
+      description: |
+        先别关模拟器。在「问题反馈」里勾选出问题的实例，点「导出日志」，或运行 `tools\modavd.exe collect-info`。
+        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。

@@ -1,8 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: AUTO-MAS 的问题 / Problems with AUTO-MAS
+  - name: 用法问题和交流 / Questions and chat
+    url: https://github.com/ModAVD/ModAVD/discussions
+    about: 不确定是不是 bug，或者想问怎么用。 / Not sure it is a bug, or need help using ModAVD.
+  - name: AUTO-MAS 的问题
     url: https://github.com/AUTO-MAS-Project/AUTO-MAS/issues
-    about: AUTO-MAS 的界面、任务、调度问题，请到 AUTO-MAS 提。 / AUTO-MAS's interface, tasks and scheduling go to AUTO-MAS.
-  - name: 反馈前先看 / Before you report
+    about: AUTO-MAS 的界面、任务、调度问题，请到 AUTO-MAS 提。
+  - name: 反馈前先看
     url: https://modavd.github.io/guide/feedback
-    about: 问题包里哪些能公开贴，崩溃转储怎么私下发。 / What you may post publicly, and how to send crash dumps privately.
+    about: 怎么导出日志，哪些能公开贴，崩溃转储怎么私下发。

@@ -1,6 +1,7 @@
 name: Auto labels
 
-# issue：bug / enhancement 由模板自己的 labels 字段打；这里再按「哪个组件 / Component」的选项打 area:*。
+# issue：中文模板的类型标签由模板自己的 labels 字段打，英文通用模板的按「Type」在这里打；
+# area:* 按「哪个组件」或「Component」的选项打。改模板里这几个标题或选项的开头时，这里要一起改。
 # PR：正文里 `Refs ModAVD/ModAVD#N` 指到的 issue 带的类型、area:*、platform:* 标签抄到 PR 上。
 # P0–P3 由人判断，0-pending-release 由合并时打，这里都不碰。
 #
@@ -22,24 +23,35 @@ jobs:
     permissions:
       issues: write
     steps:
-      - name: Label by component
+      - name: Label by form answers
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           ISSUE: ${{ github.event.issue.number }}
         run: |
           set -euo pipefail
-          # 取「### 哪个组件 / Component」下面第一行非空内容，就是选中的选项。
-          choice=$(jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH" | tr -d '\r' |
-            awk '/^### / { on = ($0 == "### 哪个组件 / Component"); next } on && NF { print; exit }')
-          case "$choice" in
-            模拟器本体*) label=area:emulator ;;
-            管理器和命令行*) label=area:manager ;;
-            宿主输入法*) label=area:hostime ;;
-            文档站*) label=area:docs ;;
-            *) echo "no area label for this component"; exit 0 ;;
+          # 取指定标题下面第一行非空内容，就是选中的选项。
+          pick() {
+            jq -r '.issue.body // ""' "$GITHUB_EVENT_PATH" | tr -d '\r' |
+              awk -v zh="### $1" -v en="### $2" '/^### / { on = ($0 == zh || $0 == en); next } on && NF && !got { print; got = 1 }'
+          }
+          args=()
+          case "$(pick 哪个组件 Component)" in
+            模拟器：*|Emulator:*) args+=(-f "labels[]=area:emulator") ;;
+            管理器和命令行：*|"Manager and CLI:"*) args+=(-f "labels[]=area:manager") ;;
+            宿主输入法：*|"Host IME:"*) args+=(-f "labels[]=area:hostime") ;;
+            文档站|"Docs site") args+=(-f "labels[]=area:docs") ;;
           esac
-          gh api --silent -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" -f "labels[]=$label"
+          case "$(pick Type Type)" in
+            Problem) args+=(-f "labels[]=bug") ;;
+            "Game or app compatibility") args+=(-f "labels[]=kind:compat") ;;
+            "Feature request") args+=(-f "labels[]=enhancement") ;;
+          esac
+          if (( ${#args[@]} == 0 )); then
+            echo "no labels for this issue"
+            exit 0
+          fi
+          gh api --silent -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" "${args[@]}"
 
   pull-request:
     if: ${{ github.repository_owner == 'ModAVD' && github.event_name == 'pull_request_target' }}
