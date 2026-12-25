@@ -1,6 +1,6 @@
-From 1793da5d094d5f2e8da565e9901e588fa98f771d Mon Sep 17 00:00:00 2001
+From a06ea5132de458f16033aea3d637c4732b569c4d Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
-Date: Fri, 25 Dec 2026 09:35:17 +0800
+Date: Fri, 25 Dec 2026 09:45:42 +0800
 Subject: [PATCH] =?UTF-8?q?ext4=5Futils:=20=E6=96=B0=E5=BC=95=E6=93=8E?=
  =?UTF-8?q?=E5=86=99=E5=85=A5=E6=95=B0=E6=8D=AE=E7=9B=98=E5=A4=B1=E8=B4=A5?=
  =?UTF-8?q?=E6=97=B6=E5=81=9C=E6=AD=A2=E5=BB=BA=E7=9B=98?=
@@ -8,15 +8,15 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-逐层返回块写入、跳过空洞、设置最终长度和关闭文件的错误，让启动器在生成 qcow2 之前退出。只清理本次独占创建的文件。Windows 先写同目录临时文件，写完再改名，避免启动器下次把残缺文件当成已有数据盘。
+逐层返回块写入、跳过空洞、设置最终长度和关闭文件的错误，让启动器在生成 qcow2 之前退出。预分配空间是可选的，但恢复文件位置失败时必须停止写入。只清理本次独占创建的文件。Windows 先写同目录临时文件，写完再改名，避免启动器下次把残缺文件当成已有数据盘。
 ---
- third_party/ext4_utils/ext4_utils.c     |  4 +--
- third_party/ext4_utils/make_ext4fs.c    | 48 ++++++++++++++++++++-----
+ third_party/ext4_utils/ext4_utils.c     |  4 +-
+ third_party/ext4_utils/make_ext4fs.c    | 48 ++++++++++++++++++++----
  third_party/ext4_utils/src/ext4_utils.h |  2 +-
- third_party/sparse/src/output_file.c    |  8 +++--
+ third_party/sparse/src/output_file.c    | 49 ++++++++++++++++---------
  third_party/sparse/src/output_file.h    |  2 +-
- third_party/sparse/src/sparse.c         | 36 +++++++++----------
- 6 files changed, 67 insertions(+), 33 deletions(-)
+ third_party/sparse/src/sparse.c         | 38 +++++++++----------
+ 6 files changed, 95 insertions(+), 48 deletions(-)
 
 diff --git a/third_party/ext4_utils/ext4_utils.c b/third_party/ext4_utils/ext4_utils.c
 index 8de546bd..4b308196 100644
@@ -120,10 +120,87 @@ index bae5f117..ff0e1328 100644
  void ext4_free_fs_aux_info(void);
  void ext4_fill_in_sb(void);
 diff --git a/third_party/sparse/src/output_file.c b/third_party/sparse/src/output_file.c
-index 70f8b178..3b34f97f 100755
+index 70f8b178..06999e83 100755
 --- a/third_party/sparse/src/output_file.c
 +++ b/third_party/sparse/src/output_file.c
-@@ -516,7 +516,7 @@ int write_sparse_end_chunk(struct output_file *out)
+@@ -71,7 +71,7 @@ struct output_file_ops {
+ 	int (*skip)(struct output_file *, int64_t);
+ 	int (*pad)(struct output_file *, int64_t);
+ 	int (*write)(struct output_file *, void *, int);
+-	int (*resize)(struct output_file *, int64_t);
++	int (*preallocate)(struct output_file *, int64_t);
+ 	void (*close)(struct output_file *);
+ };
+ 
+@@ -156,7 +156,7 @@ static int file_skip(struct output_file *out, int64_t cnt)
+ 	return 0;
+ }
+ 
+-static int file_pad(struct output_file *out, int64_t len)
++static int file_resize(struct output_file *out, int64_t len, bool required)
+ {
+ 	struct output_file_normal *outn = to_output_file_normal(out);
+ #if defined(USE_MINGW) || defined(_MSC_VER)
+@@ -164,23 +164,25 @@ static int file_pad(struct output_file *out, int64_t len)
+ 	LARGE_INTEGER prevPos;
+ 	LARGE_INTEGER newPos = {};
+ 	if (!SetFilePointerEx(h, newPos, &prevPos, FILE_CURRENT)) {
+-		return -(errno = EIO);
++		return required ? -(errno = EIO) : 0;
+ 	}
+ 	if (prevPos.QuadPart != len) {
+ 		newPos.QuadPart = len;
+ 		if (!SetFilePointerEx(h, newPos, NULL, FILE_BEGIN)) {
+-			return -(errno = EIO);
++			return required ? -(errno = EIO) : 0;
+ 		}
+ 	}
+ 	const BOOL res = SetEndOfFile(h);
+-	if (prevPos.QuadPart != len) {
+-		// Try to restore the old position unconditionally.
+-		SetFilePointerEx(h, prevPos, NULL, FILE_BEGIN);
++	// Preallocation may fail, but writing from the end of the image
++	// instead of the original position would silently corrupt it.
++	if (prevPos.QuadPart != len && !SetFilePointerEx(h, prevPos, NULL, FILE_BEGIN)) {
++		error("cannot restore the image file position");
++		return -(errno = EIO);
+ 	}
+-	return res ? 0 : -(errno = EIO);
++	return res || !required ? 0 : -(errno = EIO);
+ #else
+ 	int ret = ftruncate64(outn->fd, len);
+-	if (ret < 0) {
++	if (required && ret < 0) {
+ 		return -errno;
+ 	}
+ 
+@@ -188,6 +190,16 @@ static int file_pad(struct output_file *out, int64_t len)
+ #endif
+ }
+ 
++static int file_pad(struct output_file *out, int64_t len)
++{
++	return file_resize(out, len, true);
++}
++
++static int file_preallocate(struct output_file *out, int64_t len)
++{
++	return file_resize(out, len, false);
++}
++
+ #if defined(USE_MINGW) || defined(_MSC_VER)
+ 
+ static bool is_zeroed(void* ptr, int len) {
+@@ -239,7 +251,7 @@ static struct output_file_ops file_ops = {
+ 	.skip = file_skip,
+ 	.pad = file_pad,
+ 	.write = file_write,
+-	.resize = file_pad,
++	.preallocate = file_preallocate,
+ 	.close = file_close,
+ };
+ 
+@@ -516,7 +528,7 @@ int write_sparse_end_chunk(struct output_file *out)
  		if (ret < 0) {
  			return ret;
  		}
@@ -132,7 +209,7 @@ index 70f8b178..3b34f97f 100755
  		if (ret < 0) {
  			return ret;
  		}
-@@ -594,9 +594,10 @@ static struct sparse_file_ops normal_file_ops = {
+@@ -594,9 +606,10 @@ static struct sparse_file_ops normal_file_ops = {
  		.write_end_chunk = write_normal_end_chunk,
  };
  
@@ -145,7 +222,7 @@ index 70f8b178..3b34f97f 100755
  	if (out->fill_buf) {
  		free(out->fill_buf);
  	}
-@@ -604,6 +605,7 @@ void output_file_close(struct output_file *out)
+@@ -604,6 +617,7 @@ void output_file_close(struct output_file *out)
  		free(out->zero_buf);
  	}
  	out->ops->close(out);
@@ -153,6 +230,29 @@ index 70f8b178..3b34f97f 100755
  }
  
  static int output_file_init(struct output_file *out, int block_size,
+@@ -658,10 +672,10 @@ static int output_file_init(struct output_file *out, int block_size,
+ 		if (ret < 0) {
+ 			goto err_write;
+ 		}
+-	} else if (out->ops->resize) {
+-		// Preallocate the disk space if file supports resize().
+-		// Don't worry if it fails - that's just an optimization attempt.
+-		(void)out->ops->resize(out, ALIGN(out->len, out->block_size));
++	} else if (out->ops->preallocate) {
++		ret = out->ops->preallocate(out, ALIGN(out->len, out->block_size));
++		if (ret < 0)
++			goto err_write;
+ 	}
+ 
+ 	return 0;
+@@ -745,6 +759,7 @@ struct output_file *output_file_open_fd(int fd, unsigned int block_size, int64_t
+ 	ret = output_file_init(out, block_size, len, sparse, chunks, crc);
+ 	if (ret < 0) {
+ 		free(out);
++		errno = -ret;
+ 		return NULL;
+ 	}
+ 
 diff --git a/third_party/sparse/src/output_file.h b/third_party/sparse/src/output_file.h
 index 474c1fc2..14004218 100644
 --- a/third_party/sparse/src/output_file.h
@@ -167,7 +267,7 @@ index 474c1fc2..14004218 100644
  int read_all(int fd, void *buf, size_t len);
  
 diff --git a/third_party/sparse/src/sparse.c b/third_party/sparse/src/sparse.c
-index baa30cdc..c56a5436 100644
+index baa30cdc..178bc865 100644
 --- a/third_party/sparse/src/sparse.c
 +++ b/third_party/sparse/src/sparse.c
 @@ -101,26 +101,23 @@ unsigned int sparse_count_chunks(struct sparse_file *s)
@@ -234,7 +334,12 @@ index baa30cdc..c56a5436 100644
  	}
  
  	return 0;
-@@ -164,9 +166,7 @@ int sparse_file_write(struct sparse_file *s, int fd, bool gz, bool sparse,
+@@ -160,13 +162,11 @@ int sparse_file_write(struct sparse_file *s, int fd, bool gz, bool sparse,
+ 	out = output_file_open_fd(fd, s->block_size, s->len, gz, sparse, chunks, crc);
+ 
+ 	if (!out)
+-		return -ENOMEM;
++		return errno ? -errno : -ENOMEM;
  
  	ret = write_all_blocks(s, out);
  

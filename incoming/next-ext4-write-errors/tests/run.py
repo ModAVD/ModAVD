@@ -32,6 +32,8 @@ long long probe_seek(int, long long, int);
 #define lseek64 probe_seek
 int probe_write(int, const void*, unsigned);
 BOOL probe_end(HANDLE);
+BOOL probe_position(HANDLE, LARGE_INTEGER, PLARGE_INTEGER, DWORD);
+#define SetFilePointerEx probe_position
 #define write probe_write
 #define SetEndOfFile probe_end
 #include "output_file.c"
