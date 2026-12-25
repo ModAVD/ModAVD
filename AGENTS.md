@@ -4,21 +4,19 @@
 
 <!-- AGENTS.md 和 AGENTS.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。AI 工具自己只会读 AGENTS.md。 -->
 
-在本仓库干活的 AI 工具（Codex、Claude Code 等）先读这一份。给人看的说明在 [CONTRIBUTING.md](CONTRIBUTING.md) 和文档站[参与开发](https://modavd.github.io/develop/)，这里只列最容易做错的几条；两边不一致时以 CONTRIBUTING.md 为准。
+在本仓库干活的 AI 工具（Codex、Claude Code 等）先读这一份。给人看的说明在 [CONTRIBUTING.md](CONTRIBUTING.md) 和文档站[参与开发](https://modavd.github.io/develop/)，这里只列最容易做错的几条；两边不一致时按文档站的来。
 
 ## 改哪里
 
 - 能直接提 PR 的：`README.md`、随包脚本 `package/`、`incoming/<主题>/` 下的补丁。
-  - `package/` 要在 Windows 自带的 PowerShell 5.1 上也能跑：`.ps1` 存成 UTF-8 带 BOM，别改动文件原来的换行和 BOM（见 `package/README.md`）。补全组件、收集问题信息、复制配置信息在 ModAVDManager 里（管理器和 `tools\modavd.exe`），不在这里另写批处理或 PowerShell。
-  - `incoming/` 的补丁就是要收的样子，测试脚本不放进补丁本身（见 CONTRIBUTING.md）。
+  - `package/` 要在 Windows 自带的 PowerShell 5.1 上也能跑：`.ps1` 存成 UTF-8 带 BOM，别改动文件原来的换行和 BOM（见 `package/README.md`）。下载组件、导出日志、复制配置信息在 ModAVDManager 里（管理器和 `tools\modavd.exe`），不在这里另写批处理或 PowerShell。
+  - `incoming/` 只收新引擎和窗口程序的补丁，经典引擎固定在 0.53.0 不再改。补丁就是要收的样子，测试脚本不放进补丁本身（见 [incoming/README.md](incoming/README.md)）。
   - `README.md` 和 `README.en.md`、`CONTRIBUTING.md` 和 `CONTRIBUTING.en.md`、`AGENTS.md` 和 `AGENTS.en.md` 是同一份文档的中文和英文，逐节对应：改一份就在同一个 PR 里改另一份，英文照意思写，不逐字硬译。
-- 新增 macOS 发行流程、设计方案、迁移规划和验收清单时，直接写入 [`docs/macos/`](docs/macos/)，用不带日期的稳定文件名。更新已有主题时编辑原文，从[打包说明](ports/macos/README.md)或相关文档添加相对链接。跨平台架构决策放在 `docs/architecture/`。
-  - [发行指南](docs/macos/RELEASE.md)只在新路径维护。旧路径保留跳转和章节锚点。[Next 规划](docs/macos/ModAVD-macOS-Next-Roadmap.md)、验收清单和目录迁移表保持同目录。
-  - 打包工具、配套 README 和组件契约留在 `ports/macos/`。新增 macOS 测试和配套脚本放在 [`tests/macos/`](tests/macos/)，HVF 来宾源码放在 `tests/macos/testdata/`。从仓库根运行 `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`。改动冒烟入口时同步更新 [macOS 打包工作流](.github/workflows/macos-p0-smoke.yml)。
-- 先开 issue 商量再改的：arm64 执行桥 `bridge/`，发版和编译工具 `tools/`，CI 检查 `scripts/`。
-- 不直接改的：`patches/`、`manifests/`、`release/` 是发版工具导出的，有问题开 issue。
-- 管理器、命令行在 ModAVDManager，宿主输入法在 ModAVDHostIME，发版前回归在 ModAVDE2E，改那些去对应的仓库；issue 不分组件，都开在本仓库。
-- workflow：第三方 action 钉到 40 位提交 SHA，不用 `pull_request_target`，不用自托管 runner；`mirrorchyan_*.yml` 照原样保留。
+- 改 macOS 打包先读 [ports/macos/README.md](ports/macos/README.md)。文档放 `docs/macos/`，测试放 `tests/macos/`，HVF 来宾源码放 `tests/macos/testdata/`。改动冒烟入口时同步更新 [macOS 打包工作流](.github/workflows/macos-p0-smoke.yml)。
+- 先开 issue 商量再改的：发版和编译工具 `tools/`，CI 检查 `scripts/`。
+- 不直接改的：`patches/` 由维护者从 `incoming/` 收录，`manifests/`（手写的 `window.xml` 除外）和 `release/` 由发版工具写，有问题开 issue。各目录怎么改见 [CONTRIBUTING.md](CONTRIBUTING.md) 的表。
+- 改管理器、转译层、输入法等组件去对应的仓库，见 README 的[仓库一览](README.md#仓库一览)；issue 不分组件，都开在本仓库。
+- workflow：第三方 action 钉到 40 位提交 SHA，不用自托管 runner，不用 `pull_request_target`（`auto_labels.yml` 除外，它不检出 PR 的代码）；`mirrorchyan_*.yml` 照原样保留。
 - 本机路径不写进仓库，用参数或本机配置（见 `tools/README.md`）。
 - 用户看得见的改动，同一个 PR 里加一个 `changelog.d/<名字>.<feat|fix|change|remove>.md`，两行给用户看的话：先中文、再英文（见 `changelog.d/README.md`）；只动开发、测试、CI、文档的不加。
 
@@ -32,9 +30,8 @@
 
 ## 交之前自己测
 
-- CI 跑的三项，本地先跑过：`python scripts/checks.py metadata`、`python scripts/privacy.py .`；动了补丁再跑 `python scripts/checks.py patches --work <全新临时目录>`。
+- 本地至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`；动了补丁再跑 `python scripts/checks.py patches --work <全新临时目录>`。CI 的全部检查见 [check.yml](.github/workflows/check.yml)。
 - 改了 `tools/pubrel/` 或 `scripts/`：`python -I tools/pubrel/test_release.py --work <全新临时目录>`。
-- 改了 `bridge/`：编译通过不等于测过，按 `bridge/README.md` 在测试实例上跑原生测试，再在装了桥的实例上实跑游戏。
 - PR 里写明实际运行过的检查、条件和结果，以及已知限制；没测的照实写没测。
 - 在 PR 正文里按任务写明你和其他 AI 实际用的模型名称、版本和推理强度。按[最低推理强度和填写示例](https://modavd.github.io/develop/ai#ai-pr)填写，查不到的值不要猜。
 - 对应的 issue 在 PR 正文里单独写一行 `Refs ModAVD/ModAVD#<编号>`，不写 `Fixes`、`Closes`：issue 在带着这个修复的版本发布时才关。PR 怎么审、怎么合见 CONTRIBUTING.md。
