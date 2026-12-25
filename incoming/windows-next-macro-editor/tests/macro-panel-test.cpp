@@ -6,6 +6,7 @@
 #include "android/skin/qt/modavd-keymap-style.h"
 #include <QApplication>
 #include <QKeyEvent>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QMouseEvent>
@@ -226,5 +227,48 @@ int main(int argc, char** argv) {
     scrub(QEvent::MouseButtonRelease, 1.);
     CHECK(rows->currentRow() == 35);
     checkPosition();
+
+    // The canvas and the timeline never take focus. A number still being
+    // typed must survive a press on either, on the step it was typed for.
+    auto typeDuration = [&](int row, const char* text) {
+        rows->setCurrentRow(row);
+        app.processEvents();
+        for (auto* spin : details->findChildren<QSpinBox*>())
+            if (spin->accessibleName() == "Duration") spin->findChild<QLineEdit*>()->setText(text);
+    };
+    auto press = [&](const char* text) {
+        for (auto* b : longPanel.findChildren<QPushButton*>())
+            if (b->text() == text) return b->click();
+        qFatal("Missing control: %s", text);
+    };
+    auto stepsNow = [&] {
+        press("Apply to draft");
+        return result["onPress"].toArray();
+    };
+    auto durationOf = [](const QJsonArray& steps, int row) {
+        return steps[row].toObject()["durationMs"].toInt();
+    };
+    typeDuration(31, "650");
+    longPanel.pointer({700, 300}, rect, PointEvent::Press);
+    longPanel.pointer({800, 350}, rect, PointEvent::Release);
+    auto typed = stepsNow();
+    CHECK(durationOf(typed, 31) == 650);
+    CHECK(typed[31].toObject()["to"] == QJsonArray({0.8, 0.7}));
+    CHECK(typed[29] == swipe && typed[33] == swipe);
+    typeDuration(31, "660");
+    scrub(QEvent::MouseButtonPress, 0.);
+    scrub(QEvent::MouseButtonRelease, 0.);
+    typed = stepsNow();
+    CHECK(typed[0] == wait && durationOf(typed, 31) == 660);
+    // The chosen tool still places its point after the number is applied.
+    rows->setCurrentRow(31);
+    press("Tap");
+    for (auto* spin : details->findChildren<QSpinBox*>())
+        if (spin->accessibleName() == "Duration") spin->findChild<QLineEdit*>()->setText("670");
+    longPanel.pointer({500, 250}, rect, PointEvent::Press);
+    longPanel.pointer({500, 250}, rect, PointEvent::Release);
+    typed = stepsNow();
+    CHECK(typed.size() == 37 && durationOf(typed, 31) == 670);
+    CHECK(typed[32].toObject()["point"] == QJsonArray({0.5, 0.5}));
     std::puts("Macro panel tests passed.");
 }
