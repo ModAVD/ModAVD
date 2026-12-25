@@ -1,4 +1,4 @@
-From d5dcbdd51945d5bfb48dd76c284ef5cb06008025 Mon Sep 17 00:00:00 2001
+From dce42666033de84fc207c51649da8f6222aad49c Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
 Date: Fri, 25 Dec 2026 19:38:36 +0800
 Subject: [PATCH] =?UTF-8?q?windows-next:=20=E5=9C=A8=E6=A8=A1=E6=8B=9F?=
@@ -16,14 +16,14 @@ Content-Transfer-Encoding: 8bit
 ---
  .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
  .../android/skin/qt/modavd-keymap-editor.cpp  | 234 ++++-
- .../skin/qt/modavd-keymap-macro-panel.cpp     | 873 ++++++++++++++++++
+ .../skin/qt/modavd-keymap-macro-panel.cpp     | 888 ++++++++++++++++++
  .../skin/qt/modavd-keymap-macro-panel.h       |  99 ++
  .../android/skin/qt/modavd-keymap-save.cpp    |  15 +-
  .../src/android/skin/qt/modavd-keymap-save.h  |   3 +-
  .../android/skin/qt/modavd-keymap-style.cpp   |   5 +-
  .../src/android/skin/qt/modavd-keymap.cpp     |   5 +
  .../src/android/skin/qt/modavd-keymap.h       |   1 +
- 9 files changed, 1226 insertions(+), 10 deletions(-)
+ 9 files changed, 1241 insertions(+), 10 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
  create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.h
 
@@ -438,10 +438,10 @@ index d625a29645a..832f5004bc4 100644
  void KeymapEditor::saveCopy(const std::function<void()>& next) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
 new file mode 100644
-index 00000000000..3c9c576f378
+index 00000000000..11c0c7f190b
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,888 @@
 +// Copyright 2026 jinghero
 +// SPDX-License-Identifier: Apache-2.0
 +#include "modavd-keymap-macro-panel.h"
@@ -674,6 +674,7 @@ index 00000000000..3c9c576f378
 +    }
 +    auto* phases = row();
 +    auto switchTo = [this](QString phase) {
++        if (mDrag) pointer({}, {}, PointEvent::Cancel);
 +        mState.phase = phase;
 +        mState.row = 0;
 +        refresh();
@@ -961,6 +962,12 @@ index 00000000000..3c9c576f378
 +}
 +
 +void MacroPanel::replace(QJsonArray steps, int row) {
++    // A shortcut or spin box can still receive keys during a canvas drag.
++    // Keep its provisional step out of the undo stack until release.
++    if (mDrag) {
++        syncFields();
++        return;
++    }
 +    const auto other = mState.phase == "onPress" ? "onRelease" : "onPress";
 +    if (steps.size() + mState.macro.value(other).toArray().size() > 256) {
 +        warn(trText("At most 256 steps in both phases.", "两段合计最多 256 步。"));
@@ -998,6 +1005,13 @@ index 00000000000..3c9c576f378
 +}
 +
 +void MacroPanel::select(int row) {
++    // The canvas does not take focus. Keep both the list and the drag
++    // on the original row even if the list has already handled an arrow.
++    if (mDrag && row != mState.row) {
++        const QSignalBlocker block(mList);
++        mList->setCurrentRow(mState.row);
++        return;
++    }
 +    place();
 +    mState.row = row;
 +    mResume = false;
@@ -1043,6 +1057,7 @@ index 00000000000..3c9c576f378
 +}
 +
 +void MacroPanel::seek(int ms) {
++    if (mDrag) return;
 +    mResume = true;
 +    mTime = std::clamp(ms, 0, duration());
 +    const auto steps = mState.steps();

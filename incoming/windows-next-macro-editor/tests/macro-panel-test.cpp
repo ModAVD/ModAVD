@@ -5,6 +5,7 @@
 #include "android/skin/qt/modavd-keymap-macro-edit.h"
 #include "android/skin/qt/modavd-keymap-style.h"
 #include <QApplication>
+#include <QKeyEvent>
 #include <QListWidget>
 #include <QMenu>
 #include <QMouseEvent>
@@ -84,7 +85,54 @@ int main(int argc, char** argv) {
     CHECK(list->model()->moveRow({}, 2, {}, 0));
     app.processEvents();
     CHECK(apply().first().toObject()["op"] == "tap");
+
+    // The overlay never takes focus. Arrow keys still reach the list while
+    // the mouse is down. The drag must not add a point to the adjacent wait.
+    const auto original = apply();
+    auto key = [list](int code) {
+        QKeyEvent press(QEvent::KeyPress, code, Qt::NoModifier);
+        QApplication::sendEvent(list, &press);
+    };
+    panel.pointer({0, 500}, rect, PointEvent::Press);
+    panel.pointer({80, 460}, rect, PointEvent::Move);
+    key(Qt::Key_Down);
+    panel.pointer({150, 400}, rect, PointEvent::Release);
+    const auto moved = apply();
+    CHECK(moved.size() == 3 && moved[1] == original[1] && moved[2] == original[2]);
+    CHECK(moved[0].toObject()["point"] == QJsonArray({0.15, 0.8}));
+    CHECK(list->currentRow() == 0);
+    click("Undo");
+    CHECK(apply() == original);
+
+    // A second touch action is a valid coordinate target too, so verify its
+    // contents rather than relying only on validation to detect a wrong edit.
+    panel.pointer({0, 500}, rect, PointEvent::Press);
+    list->setCurrentRow(2);
+    panel.pointer({100, 350}, rect, PointEvent::Release);
+    CHECK(apply()[2] == original[2] && list->currentRow() == 0);
+    click("Undo");
+    click("Tap");
+    panel.pointer({300, 150}, rect, PointEvent::Press);
+    key(Qt::Key_Up);
+    panel.pointer({350, 100}, rect, PointEvent::Release);
+    auto inserted = apply();
+    CHECK(inserted.size() == 4 && inserted[0] == original[0]);
+    CHECK(inserted[1].toObject()["point"] == QJsonArray({0.35, 0.2}));
+    click("Undo");
+    CHECK(apply() == original);
+    key(Qt::Key_Down);
+    CHECK(list->currentRow() == 1);
+
+    // Do not snapshot a half-finished drag through another edit. Switching
+    // phases cancels it, and mouse-up must not modify the new phase.
+    panel.pointer({0, 500}, rect, PointEvent::Press);
+    panel.pointer({75, 450}, rect, PointEvent::Move);
+    click("Copy");
+    click("Next");
+    CHECK(list->count() == 3 && list->currentRow() == 0);
     click("On release");
+    panel.pointer({150, 400}, rect, PointEvent::Release);
+    CHECK(list->count() == 0 && apply() == original && !result.contains("onRelease"));
     click("Hold");
     move({200, 250}, {200, 250});
     apply();
