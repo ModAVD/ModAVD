@@ -38,6 +38,27 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要暂缓就写 `tag`。组件发布前就要测好。在线时，ZIP 和 `SHA256SUMS.txt` 无论来自缓存还是刚下载，都必须匹配 GitHub Release API 各自的 `digest`。预检用 `SHA256SUMS.txt` 核对 `modavd-digitalis-<版本>.zip`，再核对内层 `SHA256SUMS`、文件集合和元数据。内层清单不得超过 16 KiB，`system/` 文件解压后合计不得超过 32 MiB，且必须包含 `system/lib64/libberberis_arm64.so` 和 `system/bin/berberis_program_runner_binfmt_misc_arm64`。若选中的管理器提交仍声明 `DigitalisDigest`，内层清单的摘要还必须与它一致。组件原样解到 `sdk/emulator/engine-next/digitalis/`，这是保留目录，引擎 ZIP 不得自带。源码包收组件 tag 的源码，`SOURCES.json` 记录上游提交，不归档整棵 AOSP。macOS 和 Linux 不装这个组件。
 
+## 只用已发布的成品拼包
+
+引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。之后拼 Windows 整包不需要本机源码树：
+
+- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；整包、源码包和记录放在这次运行的 artifact 里，留 7 天，下载后照常回归。
+- **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。
+
+各样输入从哪来：
+
+| 输入 | 来源 |
+|---|---|
+| 组件 | 各组件的 Release。发版提交里有 `release/<版本>.components.json` 就按它取，没有就取最新 |
+| 新引擎、窗口 | ModAVDPrebuilts 的 Release |
+| `qemu-img.exe` 等共享文件 | v0.53.0 的整包和源码包 |
+| 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希 |
+| 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码 |
+
+隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**。
+
+PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
+
 ## 组装和核验
 
 - 发版只组仅新引擎的包：`release.ps1 -Build 0.53 -Version <整包版本> -NextOnly`，再给 `-NextEngine` 与 `-NextEngineManifest`，独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`，以及 `-NextSharedRuntime`、`-NextSharedSources`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。带 `-Sdk` 的双引擎组包不再用于发版。

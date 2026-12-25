@@ -486,7 +486,7 @@ def engine_rebuilt_since(engine_version, previous_tag):
 def prepare_history(args):
     """Stage only the prior records needed by the chain. An API error is not a missing attachment."""
     repo = args.repository
-    tag = previous_release_tag(repo, None)
+    tag = previous_release_tag(repo, getattr(args, "version", None))
     if not tag:
         raise ValueError(f"{repo} has no release tag; fetch the tags first")
     root = Path(args.output) / tag
@@ -5830,9 +5830,12 @@ def notes(args):
 def privacy_release(args):
     import privacy
     # The private rules never enter this repository: --private-rules (release.ps1 -PrivateRules), else MODAVD_PRIVATE_RULES.
+    public_only = getattr(args, "public_rules_only", False)
+    if public_only and (args.private_rules or privacy.PRIVATE_RULES_LOADED):
+        raise ValueError("--public-rules-only with private rules loaded: the report would not say what was scanned")
     if args.private_rules:
         privacy.use_rules(args.private_rules)
-    if not privacy.PRIVATE_RULES_LOADED:
+    if not public_only and not privacy.PRIVATE_RULES_LOADED:
         raise ValueError(f"Private privacy rules not loaded (release.ps1 -PrivateRules, PrivateRules in the local "
                          f"configuration, or {privacy.PRIVATE_RULES_ENV}); refusing to scan with the public rules only")
     out = Path(args.output)
@@ -5856,6 +5859,8 @@ def privacy_release(args):
                                      write_only=bool(getattr(args, "privacy_cache_write_only", False)))
     else:
         report = privacy.scan_files(files, allowlist)
+    if public_only:
+        report["rules"] = "public"
     save(out / "logs/privacy.json", report)
     from_cache = (f" ({report['cache']['hits']} files from the cache {cache}{', ' + report['cache']['note'] if report['cache']['note'] else ''}; "
                   f"{report['cache']['scanned']} scanned)" if cache else " (no cache)")
@@ -6101,6 +6106,8 @@ def main():
     parser.add_argument("--aosp-park", action="append", default=[])
     # privacy-release with --privacy-cache: scan everything and only write the cache (release.ps1 -DraftRelease)
     parser.add_argument("--privacy-cache-write-only", action="store_true")
+    # privacy-release on GitHub Actions, where the private rules must not be; logs/privacy.json records it
+    parser.add_argument("--public-rules-only", action="store_true")
     # Directories the release checkout must not be in (source trees, backups, production); repeatable.
     parser.add_argument("--protect", action="append", default=[])
     parser.add_argument("--min-free-gb", type=int, default=120)

@@ -36,6 +36,27 @@ For offline assembly, use `-ComponentsDir` with its `components.resolved.json`, 
 
 Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unless you set a `tag` to hold it back. Test the component before publishing it. Online, both the ZIP and `SHA256SUMS.txt` must match their respective GitHub Release API `digest` values, whether cached or freshly downloaded. Preflight checks `modavd-digitalis-<version>.zip` against `SHA256SUMS.txt`, then verifies the inner `SHA256SUMS`, file set and metadata. The inner manifest must be at most 16 KiB. Uncompressed `system/` files must total at most 32 MiB and include `system/lib64/libberberis_arm64.so` and `system/bin/berberis_program_runner_binfmt_misc_arm64`. If the selected manager commit still declares `DigitalisDigest`, the digest of the inner manifest must also match it. The component is unpacked unchanged under `sdk/emulator/engine-next/digitalis/`; this directory is reserved and must not come from the engine ZIP. The source bundle includes the component tag’s sources and identifies upstream commits from `SOURCES.json`, not an entire AOSP checkout. macOS and Linux packages do not ship this component.
 
+## Assembling from published builds only
+
+Build the engine and the window locally, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). After that, the Windows package is assembled without a local source tree:
+
+- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The package, the source bundle and the records are an artifact of that run, kept for 7 days; download it for the usual regression.
+- **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same.
+
+Where each input comes from:
+
+| Input | Source |
+|---|---|
+| Components | Their releases: as listed in `release/<version>.components.json` when the release commit has it, otherwise the latest |
+| New engine, window | Releases of ModAVDPrebuilts |
+| Shared files such as `qemu-img.exe` | The package and source bundle of v0.53.0 |
+| Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json` |
+| Proof of the window source | Only the commits in `window-source-lock.json` are fetched, about 1 MB, with nothing checked out |
+
+The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub: **scan the result with them locally before publishing**.
+
+When a pull request changes these scripts or the pins, the workflow assembles the registered version again and compares it with the published package, file by file. `content` is the release commit that version was packaged from. Leave it out for a version that is not published yet, and pull requests assemble nothing.
+
 ## Assemble and verify
 
 - Releases are Next-only packages: `release.ps1 -Build 0.53 -Version <package version> -NextOnly` with `-NextEngine` and `-NextEngineManifest`, the independent window's `-WindowArchive`, `-WindowManifest` and `-WindowSource`, and `-NextSharedRuntime` and `-NextSharedSources`; to ship a window released by an earlier version unchanged, add `-WindowReusePackage <that release's published bundle ZIP>` (see the [build notes](../build/README.en.md#reusing-a-released-window-no-lock-rotation)). Dual-engine packages with `-Sdk` are no longer released.

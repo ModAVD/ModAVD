@@ -47,6 +47,9 @@ param(
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
     # privacy scan refuses to run without it
     [string]$PrivateRules,
+    # scan with the public rules only, where the private ones must not be (GitHub Actions). The report says so, and a
+    # package scanned this way needs the full scan before it is published; not with -DraftRelease.
+    [switch]$PublicRulesOnly,
     # step 8 skips files that the last scan found clean and that have not changed since (same SHA-256 at the same path,
     # same scanner and rules, every exception they need still in the allowlist). The cache is local, outside the
     # repository and the output: PrivacyCache in the local configuration, else <OutputRoot>\privacy-cache.json.
@@ -167,9 +170,12 @@ if (-not $Package) { $Package = Join-Path $Repository 'package' }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
 # 私有规则在第 8 步才用，先确认有，免得跑完前七步才停
-if (-not $PrivateRules) { $PrivateRules = Use-Local PrivateRules $null '-PrivateRules' -Optional }
-if (-not $PrivateRules) { $PrivateRules = $env:MODAVD_PRIVATE_RULES }
-if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType Leaf)) {
+if ($PublicRulesOnly -and ($PrivateRules -or $DraftRelease)) { throw '-PublicRulesOnly 不能和 -PrivateRules、-DraftRelease 一起用' }
+if (-not $PublicRulesOnly) {
+    if (-not $PrivateRules) { $PrivateRules = Use-Local PrivateRules $null '-PrivateRules' -Optional }
+    if (-not $PrivateRules) { $PrivateRules = $env:MODAVD_PRIVATE_RULES }
+}
+if (-not $PublicRulesOnly -and (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType Leaf))) {
     throw "找不到私有隐私规则（-PrivateRules、本机配置 PrivateRules 或环境变量 MODAVD_PRIVATE_RULES）：$PrivateRules"
 }
 
@@ -290,7 +296,8 @@ Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则
     $cacheArgs = if ($PrivacyCache) { @('--privacy-cache', $PrivacyCache) } else { @() }
     # 真要上传的这一轮不信缓存：照格式写的「干净」记录（手改的，或者缓存逻辑以后出了错）不能决定发出去的东西
     if ($DraftRelease -and $PrivacyCache) { $cacheArgs += '--privacy-cache-write-only' }
-    Run-Python (@('privacy-release', '--private-rules', $PrivateRules, '--repository', $Repository) + $cacheArgs + $common)
+    $ruleArgs = if ($PublicRulesOnly) { @('--public-rules-only') } else { @('--private-rules', $PrivateRules) }
+    Run-Python (@('privacy-release') + $ruleArgs + @('--repository', $Repository) + $cacheArgs + $common)
 }
 if ($DraftRelease) {
     Write-Host '[9] 创建 GitHub 草稿（不会发布）'
