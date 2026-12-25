@@ -183,20 +183,51 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
-    def digitalis_zip(self, root, mutate=None):
-        member = "system/lib64/libsample.so"
-        payload = b"synthetic component"
-        digest = hashlib.sha256(payload).hexdigest()
-        sums = f"{digest}  {member}\n".encode()
+    def digitalis_zip(self, root, mutate=None, *, payloads=None):
+        if payloads is None:
+            payloads = {"system/lib64/libberberis_arm64.so": b"synthetic component",
+                        "system/bin/berberis_program_runner_binfmt_misc_arm64": b"runner"}
+        sums = b"".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n".encode() for name, body in payloads.items())
         src = {"url": "https://github.com/DigitalisX64/fixture", "commit": "a" * 40}
         docs = json.dumps({"manifest": src, "superproject": src, "projects": {"translator": src}}).encode()
-        files = [("SHA256SUMS", sums), (member, payload), ("LICENSE", b"fixture license"),
+        files = [("SHA256SUMS", sums), *payloads.items(), ("LICENSE", b"fixture license"),
                  ("NOTICE", b"fixture notice"), ("MANIFEST.txt", b"fixture manifest"), ("SOURCES.json", docs)]
-        with zipfile.ZipFile(root / "modavd-digitalis-1.0.0.zip", "w") as archive, warnings.catch_warnings():
+        with zipfile.ZipFile(root / "modavd-digitalis-1.0.0.zip", "w", zipfile.ZIP_DEFLATED) as archive, warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             for name, body in (mutate(files) if mutate else files):
                 archive.writestr(name, body)
         return root / "modavd-digitalis-1.0.0.zip", hashlib.sha256(sums).hexdigest()
+
+    def test_digitalis_manager_limits(self):
+        root = self.folder()
+        lib = "system/lib64/libberberis_arm64.so"
+        runner = "system/bin/berberis_program_runner_binfmt_misc_arm64"
+
+        def inspect(payloads):
+            path, _ = self.digitalis_zip(root, payloads=payloads)
+            with zipfile.ZipFile(path) as archive:
+                release.digitalis.inspect(archive, None)
+
+        for only in (lib, runner):
+            with self.subTest(only=only), self.assertRaisesRegex(ValueError, "missing required"):
+                inspect({only: b"x"})
+        payloads = {lib: b"x", runner: b"y", "system/lib64/LIBBERBERIS_ARM64.so": b"z"}
+        with self.assertRaisesRegex(ValueError, "duplicate or conflicting"):
+            inspect(payloads)
+        inspect({lib: b"x" * ((32 << 20) - 1), runner: b"y"})
+        with self.assertRaisesRegex(ValueError, "32 MiB"):
+            inspect({lib: b"x" * (32 << 20), runner: b"y"})
+
+        # Each row adds 64 hex digits, two spaces and LF to its path length.
+        payloads = {lib: b"x", runner: b"y"}
+        payloads.update({f"system/{i:03d}": b"x" for i in range(208)})
+        remaining = (16 << 10) - sum(67 + len(n) for n in payloads)
+        last = "system/" + "z" * (remaining - 67 - len("system/"))
+        payloads[last] = b"x"
+        inspect(payloads)
+        payloads[last + "z"] = payloads.pop(last)
+        with self.assertRaisesRegex(ValueError, "16 KiB"):
+            inspect(payloads)
 
     def test_digitalis_manager_declarations(self):
         manager = ("fixture-manager", "c" * 40)
@@ -262,7 +293,8 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_digitalis_refuses_missing_extra_alias_and_wrong_hash(self):
         root = self.folder()
-        link = zipfile.ZipInfo("system/lib64/libsample.so")
+        lib = "system/lib64/libberberis_arm64.so"
+        link = zipfile.ZipInfo(lib)
         link.create_system, link.external_attr = 3, 0o120777 << 16
         replace = lambda key, new: lambda files: [(n, v) if n != key else new for n, v in files]
         for label, fn in [
@@ -272,8 +304,8 @@ class ReleaseChecks(unittest.TestCase):
             ("duplicate", lambda fs: fs + [fs[1]]),
             ("case collision", lambda fs: fs + [("system/LIB64/other", b"data")]),
             ("outside", lambda fs: fs + [("../outside", b"data")]),
-            ("link", replace("system/lib64/libsample.so", (link, b"target"))),
-            ("wrong inner hash", replace("system/lib64/libsample.so", ("system/lib64/libsample.so", b"wrong"))),
+            ("link", replace(lib, (link, b"target"))),
+            ("wrong inner hash", replace(lib, (lib, b"wrong"))),
         ]:
             with self.subTest(case=label):
                 path, _ = self.digitalis_zip(root, fn)

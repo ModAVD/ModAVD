@@ -16,6 +16,10 @@ METADATA = {"SHA256SUMS", "LICENSE", "NOTICE", "MANIFEST.txt", "SOURCES.json"}
 MANAGER_SOURCE = "internal/emu/ksu/digitalis.go"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_METADATA = 1 << 20
+# Keep these limits and required paths in sync with the manager's internal/emu/ksu/digitalis.go.
+MAX_SUMS = 16 << 10
+MAX_SYSTEM = 32 << 20
+REQUIRED_SYSTEM = {"system/lib64/libberberis_arm64.so", "system/bin/berberis_program_runner_binfmt_misc_arm64"}
 
 
 def manager_digest(source):
@@ -93,6 +97,8 @@ def inspect(archive, wanted):
         folded.add(key)
     if not METADATA <= entries.keys() or any(entries[n].file_size > MAX_METADATA for n in METADATA):
         raise ValueError("Digitalis ZIP: missing or oversized metadata")
+    if entries["SHA256SUMS"].file_size > MAX_SUMS:
+        raise ValueError("Digitalis SHA256SUMS exceeds 16 KiB")
     raw = archive.read("SHA256SUMS")
     actual = hashlib.sha256(raw).hexdigest()
     if wanted is not None:
@@ -107,6 +113,10 @@ def inspect(archive, wanted):
         rows[match[2]] = match[1]
     if not rows or rows.keys() | METADATA != entries.keys():
         raise ValueError("Digitalis ZIP file set differs from SHA256SUMS and required metadata")
+    if missing := REQUIRED_SYSTEM - rows.keys():
+        raise ValueError(f"Digitalis SHA256SUMS missing required files: {sorted(missing)}")
+    if sum(entries[name].file_size for name in rows) > MAX_SYSTEM:
+        raise ValueError("Digitalis system files exceed 32 MiB uncompressed")
     files = {}
     for name in sorted(entries):
         with archive.open(entries[name]) as stream:
