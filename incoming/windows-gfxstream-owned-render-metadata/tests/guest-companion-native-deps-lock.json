@@ -13,6 +13,21 @@
       ]
     },
     {
+      "id": "linux-bindgen-clang-runtime",
+      "path": "prebuilts/clang/host/linux-x86",
+      "url": "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86",
+      "commit": "29182889399818f97baa65ea238c80e8117981eb",
+      "modules": [],
+      "initial": true,
+      "patterns": [
+        "/clang-r584948/bin/clang",
+        "/clang-r584948/bin/clang-real",
+        "/clang-r584948/bin/clang-22",
+        "/clang-r584948/lib/libclang.so",
+        "/clang-r584948/lib/clang/22/include/"
+      ]
+    },
+    {
       "id": "native-yasm",
       "path": "prebuilts/misc",
       "url": "https://android.googlesource.com/platform/prebuilts/misc",

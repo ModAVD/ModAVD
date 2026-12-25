@@ -112,9 +112,10 @@ PYGRAPH
         continue
     fi
     python3 - "$ninja" "$graph" "$missing" "${targets[@]}" <<'PY'
-import pathlib,re,subprocess,sys
+import ctypes,os,pathlib,re,subprocess,sys
 ninja, graph, missing, *targets=sys.argv[1:]
 names=set()
+bindgen_toolchains=set()
 # These unconditional production rustlibs are taken from the pinned Android.bp
 # of the selected aconfig tools and native Rust dependencies. Do not invent
 # missing modules from crate names: retain the actual module names, including
@@ -185,8 +186,65 @@ android_externs={
     "system/logging/rust/src/lib.rs": (("android_logger","libandroid_logger"),),
     "external/rust/android-crates-io/crates/android_logger/src/lib.rs": (("android_log_sys","libandroid_log_sys"),),
 }
+def bindgen_paths(command):
+    # The pinned Soong rust/bindgen.go deliberately uses a different Clang
+    # revision than cc/config. Check the generated rule, not a guessed alias.
+    clang=re.search(r"(?:^|\s)CLANG_PATH=([^\s]+)",command)
+    library=re.search(r"(?:^|\s)LIBCLANG_PATH=([^\s]+)",command)
+    if not clang and not library:
+        return None
+    if not clang or not library:
+        raise SystemExit("Incomplete selected bindgen toolchain environment")
+    return clang[1],library[1]
+
+def verify_bindgen_toolchain(clang_rel,lib_rel):
+    expected=pathlib.Path("prebuilts/clang/host/linux-x86/clang-r584948")
+    if pathlib.Path(clang_rel)!=expected/"bin/clang" or pathlib.Path(lib_rel)!=expected/"lib":
+        raise SystemExit(f"Selected bindgen toolchain is not the pinned r584948 runtime: {clang_rel} / {lib_rel}")
+    base=expected.resolve(strict=True)
+    clang=(base/"bin/clang").resolve(strict=True)
+    library=(base/"lib/libclang.so").resolve(strict=True)
+    if not clang.is_file() or not os.access(clang,os.X_OK) or not library.is_file():
+        raise SystemExit("Pinned bindgen Clang executable or libclang.so is missing")
+    version=subprocess.check_output([str(clang),"--version"],text=True,timeout=20)
+    if "based on r584948)" not in version:
+        raise SystemExit("Unexpected bindgen Clang revision: "+version)
+    resource=pathlib.Path(subprocess.check_output([str(clang),"-print-resource-dir"],text=True,timeout=20).strip()).resolve(strict=True)
+    if resource!=base/"lib/clang/22" or not (resource/"include").is_dir():
+        raise SystemExit("Unexpected or missing pinned bindgen Clang resource directory")
+    for name in ("stddef.h","stdint.h","stdarg.h"):
+        if not (resource/"include"/name).is_file():
+            raise SystemExit(f"Missing pinned bindgen Clang resource header: {name}")
+    # The exact r584948 clang-22 and libclang.so ELF DT_NEEDED closure uses
+    # standard host glibc, libgcc and zlib only (no libLLVM shared library).
+    for elf in (base/"bin/clang-22",library):
+        deps=subprocess.check_output(["ldd",str(elf)],text=True,timeout=20)
+        if "not found" in deps:
+            raise SystemExit(f"Unresolved pinned bindgen runtime dependencies: {elf}\n{deps}")
+    class CXString(ctypes.Structure):
+        _fields_=[("data",ctypes.c_void_p),("private_flags",ctypes.c_uint)]
+    lib=ctypes.CDLL(str(library))
+    lib.clang_getClangVersion.restype=CXString
+    lib.clang_getCString.argtypes=[CXString]
+    lib.clang_getCString.restype=ctypes.c_char_p
+    lib.clang_disposeString.argtypes=[CXString]
+    value=lib.clang_getClangVersion()
+    try:
+        lib_version=lib.clang_getCString(value).decode()
+        if "based on r584948)" not in lib_version:
+            raise SystemExit("Unexpected loaded libclang revision: "+lib_version)
+    finally:
+        lib.clang_disposeString(value)
+    subprocess.run([str(clang),"-x","c","-target","x86_64-linux-android","-ffreestanding",
+                    "-fsyntax-only","-"],input="#include <stddef.h>\n#include <stdint.h>\n#include <stdarg.h>\n",
+                   text=True,check=True,timeout=20)
+    print(f"Selected bindgen runtime PASS: {clang_rel}, {lib_rel}, {lib_version}",flush=True)
+
 with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
     for command in proc.stdout:
+        pair=bindgen_paths(command)
+        if pair is not None:
+            bindgen_toolchains.add(pair)
         # ALLOW_MISSING_DEPENDENCIES may omit a Rust --extern entirely instead
         # of emitting a synthetic missing-module command. Diagnose the actual
         # production command and resolve named modules through the pinned lock.
@@ -213,6 +271,13 @@ with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subproc
         print(command.rstrip(),file=sys.stderr)
     if proc.wait():
         raise SystemExit("Cannot enumerate exact native and policy build targets")
+if not names:
+    # Explicitly check the pinned Soong default even if a final implicit goal
+    # adds its bindgen rule later. Every actual selected rule must agree.
+    bindgen_toolchains.add(("prebuilts/clang/host/linux-x86/clang-r584948/bin/clang",
+                           "prebuilts/clang/host/linux-x86/clang-r584948/lib"))
+    for clang,library in sorted(bindgen_toolchains):
+        verify_bindgen_toolchain(clang,library)
 pathlib.Path(missing).write_text("".join(x+"\n" for x in sorted(names)))
 PY
     if [[ ! -s "$missing" ]]; then
