@@ -19,7 +19,7 @@ Fetching missing components, collecting problem information and copying the conf
 | --- | --- | --- |
 | Fetch missing components: first pick a download source, show Google's "Android Software Development Kit License Agreement", and after you agree, download adb and the system image, verify them and install them into `sdk\`; downloads can resume | When a component is missing, "下载组件" (Download) on the "组件" (Components) page, opened from the top bar | `tools\modavd.exe components fetch` |
 | Collect problem information: generates a problem package on the desktop. What may be posted publicly is described in [Reporting issues](https://modavd.github.io/en/guide/feedback) on the docs site | "问题反馈" (Problem reports) in the top bar → "导出日志" (Export logs) | `tools\modavd.exe collect-info` |
-| Copy config information: puts the PC configuration and the game packages installed on each instance into a block of text and copies it to the clipboard, to attach when you open a new issue in [Issues](https://github.com/ModAVD/ModAVD/issues) | "问题反馈" (Problem reports) in the top bar → "复制配置信息" (Copy configuration info) | `tools\modavd.exe report-config` |
+| Copy config information: puts the PC configuration and the game packages installed on each instance into a block of text and copies it to the clipboard, to paste under **Configuration info** when you open a new issue in [Issues](https://github.com/ModAVD/ModAVD/issues) | "问题反馈" (Problem reports) in the top bar → "复制配置信息" (Copy configuration info) | `tools\modavd.exe report-config` |
 
 ## Rules for writing them
 
