@@ -24,7 +24,7 @@ ModAVD is an open-source Android emulator that runs Android 17 apps and games on
 ## How it fits together
 
 ```mermaid
-flowchart TB
+flowchart LR
   tools["Automation tools<br/>MAA, AUTO-MAS, scripts"] -->|start and stop instances| manager["Manager and CLI"]
   tools -->|screenshots, taps| extras["Capture library"]
   manager -->|starts| window["Window program fishtank"]

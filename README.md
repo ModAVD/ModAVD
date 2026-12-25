@@ -26,7 +26,7 @@ ModAVD 是开源的安卓模拟器，在 Windows 上运行 Android 17 应用和�
 ## 怎么组成的
 
 ```mermaid
-flowchart TB
+flowchart LR
   tools["自动化工具<br/>MAA、AUTO-MAS、脚本"] -->|开关实例| manager["管理器和命令行"]
   tools -->|截图、点击| extras["截图库"]
   manager -->|启动| window["窗口程序 fishtank"]
