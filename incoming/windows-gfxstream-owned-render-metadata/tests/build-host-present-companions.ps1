@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string]$BazelProgram,
     [Parameter(Mandatory)][string]$Output,
     [Parameter(Mandatory)][string]$StreamlineSdk,
+    [string]$PreparedNetsim,
     [string]$DismRoot,
     [string]$FsrSdk,
     [string]$XessSdk,
@@ -85,8 +86,24 @@ $old=@{BAZEL_SH=$env:BAZEL_SH;TEMP=$env:TEMP;TMP=$env:TMP;TMPDIR=$env:TMPDIR}
 try {
     $env:BAZEL_SH=Find-GitBash ''
     $env:TEMP=$tempDir; $env:TMP=$tempDir; $env:TMPDIR=$tempDir
-    $netsim=& (Join-Path $repo 'tools/build/next/stage-netsim.ps1') -SourceRoot $next -TempRoot $tempDir
+    if ($PreparedNetsim) {
+        # Reuse only an already staged netsim tree. Verify the redirected proto, its
+        # source and its unchanged prebuilt counterpart before giving Bazel the path.
+        $netsim=(Resolve-Path -LiteralPath $PreparedNetsim).Path
+        $override=Join-Path $netsim 'netsim/proto/netsim/startup.proto'
+        $original=Join-Path $next 'prebuilts/android-emulator-build/common/netsim/proto/netsim/startup.proto'
+        $source=Join-Path $next 'tools/netsim/proto/netsim/startup.proto'
+        Assert-Hash $original '8067c2d3c89892c95173a2dd5de66977dd1b9c6fdff5ed6e834c653fa1a63b5f'
+        Assert-Hash $source '8b7d51d56bc50458abd83eab0d008938fdafc4e0bab85d150766be6a8a8cf1f6'
+        Assert-Hash $override '8b7d51d56bc50458abd83eab0d008938fdafc4e0bab85d150766be6a8a8cf1f6'
+        if ((Get-Item -LiteralPath $override).ResolveLinkTarget($true).FullName -ine (Get-Item -LiteralPath $source).FullName) {
+            throw 'Prepared netsim startup.proto does not point to the selected source checkout.'
+        }
+    } else {
+        $netsim=& (Join-Path $repo 'tools/build/next/stage-netsim.ps1') -SourceRoot $next -TempRoot $tempDir
+    }
     $common=Get-NextCommonArguments $netsim $paths.dism $jobs
+    $common+=@($lock.next_qa_defines | ForEach-Object { "--define=${_}=1" })
     Push-Location $next
     try {
         $actual=Get-NextBazelVersion @(& $bazelExe @startup version 2>&1 | ForEach-Object { "$_" })

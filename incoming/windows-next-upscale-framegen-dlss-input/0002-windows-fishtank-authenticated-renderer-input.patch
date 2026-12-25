@@ -387,11 +387,11 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
 +    static constexpr size_t kRendererQueueLimit=3;
      HostNativeFrameWindow* self;
      QWidget* owner;
-     Telemetry telemetry;
-@@ -223,9 +235,15 @@
+     Fallback fallback;
+@@ -224,9 +236,15 @@
      bool active=false,stopping=false,providerUpdate=false;
-     bool nativeShown=false;
-     bool hudRequested=false; // GUI thread only
+     bool nativeShown=false,fallbackPosted=false;
+     QImage latestReal; // owned, immutable source frame, guarded by mutex
 -    uint64_t epoch=1,received=0,dropped=0,sequence=0;
 +    uint64_t epoch=1,received=0,dropped=0,sequence=0,visibilityGeneration=0;
      uint32_t display=std::numeric_limits<uint32_t>::max();
@@ -403,9 +403,9 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
 +        dropped+=rendererJobs.size();rendererJobs.clear();lastRendererIngress={};
 +    }
      std::thread worker;
-     explicit Impl(HostNativeFrameWindow* q,QWidget* view,Telemetry readTelemetry)
-         :self(q),owner(view),telemetry(std::move(readTelemetry)) {
-@@ -250,7 +268,7 @@
+     explicit Impl(HostNativeFrameWindow* q,QWidget* view,Fallback cb,Telemetry readTelemetry)
+         :self(q),owner(view),fallback(std::move(cb)),telemetry(std::move(readTelemetry)) {
+@@ -251,7 +269,7 @@
      }
      ~Impl(){
          hudTimer.stop();
@@ -414,7 +414,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
          cv.notify_one();if(worker.joinable())worker.join();
          if(hudWindow)DestroyWindow(hudWindow);
          if(hwnd)DestroyWindow(hwnd);
-@@ -372,7 +390,7 @@
+@@ -373,7 +391,7 @@
      void suspend(){
          {std::lock_guard<std::mutex> lock(mutex);
           if(!active&&!nativeShown)return;
@@ -422,8 +422,8 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
 +         active=false;nativeShown=false;++epoch;clearQueuedLocked();}
          ready=false;exposeOriginal();cv.notify_one();
      }
-     bool configure(const QRect& logical,const QSize& physical,bool visible,double dpr,bool hud) {
-@@ -395,7 +413,7 @@
+     void postFallback(){
+@@ -403,7 +421,7 @@
          {std::lock_guard<std::mutex> lock(mutex);
           size=physical;
           if(active!=visible){
@@ -432,32 +432,50 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
               changed=true;
           }}
          if(changed){ready=false;exposeOriginal();cv.notify_one();}
-@@ -409,14 +427,19 @@
-         {std::lock_guard<std::mutex> lock(mutex);
-          if(stopping)return;
+@@ -419,31 +437,67 @@
+          // Do not post a GUI callback for every native frame merely to retain it.
+          latestReal=image;
           const auto inputExtent=image.size();
-+         // The Qt image remains independently available for display fallback.
-+         // Never replace an ordered renderer lease or pair metadata by arrival time.
-+         if(kind==Backend::Dlss&&( !rendererJobs.empty() ||
-+             (lastRendererIngress!=NativeClock::time_point{} &&
-+              arrival-lastRendererIngress<std::chrono::milliseconds(250))))return;
-          if(sourceExtent!=inputExtent){
-              sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
+-         if(sourceExtent!=inputExtent){
+-             sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
 -             if(job){++dropped;job.reset();}
-+             clearQueuedLocked();
-          }
-          const bool orientationMismatch=(size.width()>size.height()&&inputExtent.width()<inputExtent.height()) ||
-              (size.width()<size.height()&&inputExtent.width()>inputExtent.height());
-          if(active&&orientationMismatch){
+-         }
+-         const bool orientationMismatch=(size.width()>size.height()&&inputExtent.width()<inputExtent.height()) ||
+-             (size.width()<size.height()&&inputExtent.width()>inputExtent.height());
+-         if(active&&orientationMismatch){
 -             active=false;nativeShown=false;hideEpoch=++epoch;if(job){++dropped;job.reset();}
-+             active=false;nativeShown=false;hideEpoch=++epoch;clearQueuedLocked();
+-         }
+-         if(active){
+-             ++received;if(job)++dropped;
+-             // SDK uses the guest extent; native DXGI/DWM scales to the viewport.
+-             job=Job{std::move(image),inputExtent,epoch,++sequence,arrival};queued=true;
++         // Keep the newest owned RGB and its coalesced GUI fallback even when
++         // a frame-owned GPU submission has priority on the presentation worker.
++         const bool rendererOwnsQueue=kind==Backend::Dlss&&(!rendererJobs.empty()||
++             (lastRendererIngress!=NativeClock::time_point{}&&
++              arrival-lastRendererIngress<std::chrono::milliseconds(250)));
++         if(!rendererOwnsQueue){
++             if(sourceExtent!=inputExtent){
++                 sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
++                 clearQueuedLocked();
++             }
++             const bool orientationMismatch=(size.width()>size.height()&&inputExtent.width()<inputExtent.height()) ||
++                 (size.width()<size.height()&&inputExtent.width()>inputExtent.height());
++             if(active&&orientationMismatch){
++                 active=false;nativeShown=false;hideEpoch=++epoch;clearQueuedLocked();
++             }
++             if(active){
++                 ++received;if(job)++dropped;
++                 // SDK uses the guest extent; native DXGI/DWM scales to the viewport.
++                 job=Job{std::move(image),inputExtent,epoch,++sequence,arrival};queued=true;
++             }
           }
-          if(active){
-              ++received;if(job)++dropped;
-@@ -427,11 +450,40 @@
+          if(!nativeShown&&!fallbackPosted){fallbackPosted=true;post=true;}
+         }
          if(hideEpoch)postHide(hideEpoch);
+         if(post)postFallback();
          if(queued||hideEpoch)cv.notify_one();
-     }
++    }
 +    void enqueueRenderer(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame,
 +                         NativeClock::time_point arrival){
 +#ifdef MODAVD_HOST_FRAMEGEN_DLSS
@@ -486,7 +504,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
 +#else
 +        (void)frame;(void)arrival;
 +#endif
-+    }
+     }
      void displayChanged(uint32_t id) {
          uint64_t e=0;
          {std::lock_guard<std::mutex> lock(mutex);
@@ -496,7 +514,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
          }
          cv.notify_one();postHide(e);
      }
-@@ -443,9 +495,11 @@
+@@ -455,9 +509,11 @@
          },Qt::QueuedConnection);
      }
      void reportReady(uint64_t e) {
@@ -508,9 +526,9 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
 -            {std::lock_guard<std::mutex> lock(mutex);if(!failed&&active&&epoch==e){ready=true;nativeShown=true;show=true;}}
 +            {std::lock_guard<std::mutex> lock(mutex);if(!failed&&active&&epoch==e&&visibilityGeneration==generation){ready=true;nativeShown=true;show=true;}}
              if(show){
-                 visibility(true);rate.reset();
-                 if(hudRequested){hudTimer.start(100);refreshHud();}
-@@ -456,7 +510,7 @@
+                 visibility(true);rate.reset();hudTimer.start(100);refreshHud();
+             }
+@@ -467,7 +523,7 @@
          QMetaObject::invokeMethod(self,[this,e,reason=std::move(reason)]{
              {std::lock_guard<std::mutex> lock(mutex);
               if(epoch!=e)return;
@@ -519,7 +537,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
              }
              exposeOriginal();cv.notify_one();
              qWarning()<<label(kind)<<"host display fallback:"<<QString::fromStdString(reason);
-@@ -468,6 +522,8 @@
+@@ -479,6 +535,8 @@
          auto last=NativeClock::time_point{},report=NativeClock::now();
          double ageSumMs=0,ageMaxMs=0,prepareSumMs=0,presentSumMs=0;
          bool notifiedReady=false;
@@ -528,7 +546,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
          float expectedPeriod=0.f;
          PresenterStats observed{},interval{};
          modavd::DlssAcceptedCadence dlssCadence;
-@@ -540,16 +596,19 @@
+@@ -551,16 +609,19 @@
          while(true){
              std::optional<Job> next;
              {std::unique_lock<std::mutex> lock(mutex);
@@ -551,7 +569,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
                  if(!ctx||currentEpoch!=next->epoch){
                      ctx.reset();currentEpoch=next->epoch;last={};lastSequence=0;expectedPeriod=0.f;
                      dlssCadence.clear();dlssLastReturned={};clearDlssSamples();
-@@ -567,7 +626,8 @@
+@@ -578,7 +639,8 @@
                        {
                            std::lock_guard<std::mutex> lock(mutex);
                            if(stopping||epoch!=e)cancelled=true;
@@ -561,7 +579,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
                                if(job->size!=next->size)cancelled=true;
                                else{next=std::move(*job);job.reset();}
                            }
-@@ -582,7 +642,7 @@
+@@ -593,7 +655,7 @@
                  // Public screencap SHM remains RGB888; upload directly to GPU staging.
                  const QImage image=(format==QImage::Format_RGB888||format==QImage::Format_RGBA8888)
                      ?next->image:next->image.convertToFormat(QImage::Format_RGBA8888);
@@ -570,7 +588,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
                  bool reset=last==NativeClock::time_point{};
                  float ms=reset?16.667f:std::chrono::duration<float,std::milli>(next->arrival-last).count();
                  const bool coalesced=lastSequence&&next->sequence!=lastSequence+1;
-@@ -607,10 +667,22 @@
+@@ -618,10 +680,22 @@
                  }
                  const auto presentStart=NativeClock::now();
                  const double age=std::chrono::duration<double,std::milli>(presentStart-next->arrival).count();
@@ -595,7 +613,7 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
                          if(last!=NativeClock::time_point{})
                              appendDlssSample(dlssAnchors,std::chrono::duration<double,std::milli>(next->arrival-last).count());
                          if(dlssLastReturned!=NativeClock::time_point{})
-@@ -633,8 +705,19 @@
+@@ -644,8 +718,19 @@
                  sample();
              }catch(const std::exception& e){
                  const auto failedEpoch=currentEpoch;
@@ -616,10 +634,10 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
                  reportFailure(failedEpoch,e.what());
                  ctx.reset();last={};lastSequence=0;expectedPeriod=0.f;
              }
-@@ -677,6 +760,16 @@
- bool HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool visible,double dpr,bool hud){return m->configure(r,size,visible,dpr,hud);}
- void HostNativeFrameWindow::suspend(){m->suspend();}
+@@ -688,6 +773,16 @@
+ void HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool visible,double dpr,int guest,bool hud){m->configure(r,size,visible,dpr,guest,hud);}
  void HostNativeFrameWindow::enqueueOwnedFrame(const QImage& frame){m->enqueue(frame,NativeClock::now());}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage& frame){const auto arrival=NativeClock::now();m->enqueue(frame.copy(),arrival);}
 +void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame){m->enqueueRenderer(std::move(frame),NativeClock::now());}
 +bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept {
 +#ifdef MODAVD_HOST_FRAMEGEN_DLSS
@@ -633,10 +651,10 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
  void HostNativeFrameWindow::notifyDisplay(uint32_t id){m->displayChanged(id);}
  bool HostNativeFrameWindow::presenting() const noexcept {return m&&m->ready&&!m->failed;}
  }
-@@ -690,6 +783,8 @@
- void HostNativeFrameWindow::suspend(){}
+@@ -701,6 +796,8 @@
  bool HostNativeFrameWindow::eventFilter(QObject*,QEvent*){return false;}
  void HostNativeFrameWindow::enqueueOwnedFrame(const QImage&){}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage&){}
 +void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>){}
 +bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept{return false;}
  void HostNativeFrameWindow::notifyDisplay(uint32_t){}
@@ -653,8 +671,8 @@ diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-nati
  namespace android::skin {
  class HostNativeFrameWindow final : public QObject {
  public:
-@@ -22,6 +23,8 @@
-     void enqueueOwnedFrame(const QImage& frame);
+@@ -23,6 +24,8 @@
+     void enqueueBorrowedFrame(const QImage& frame);
      void notifyDisplay(uint32_t display);
      bool presenting() const noexcept;
 +    bool canReceiveExplicitRendererFrame() const noexcept;

@@ -1,8 +1,8 @@
 {
   "bazel": "9.3.3",
   "streamline_sdk": "2.14.16",
-  "next_maintained_series_sha256": "e0b75b14d300800a68c842f9e23dd74cca0eb62af203a7a9c634aca4e9a10b49",
-  "window_source_lock_sha256": "41429e1f3e6841ba1ba5a65bf0db8eb3e738a5b149969c42c2fa7d14e15d9724",
+  "next_maintained_series_sha256": "2a63ca2a79cc56209e365b1b1c48c636a9a2cad76baa1dd1c9f160c60e5326d6",
+  "window_source_lock_sha256": "b9235768fb97e9775dda8fcd5d21701faa5c09070f0d92b4656ca40fcae06f1f",
   "next_sources": [
     {
       "project": "hardware/google/gfxstream",
@@ -31,6 +31,10 @@
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0006-windows-gfxstream-renderer-timeline-provenance.patch",
           "sha256": "3fd1213362a88e3af6e22014e8a10f6f692d767135d3b6cfa91f4f0f8c434bda"
+        },
+        {
+          "file": "incoming/windows-gfxstream-owned-render-metadata/0007-windows-gfxstream-v3-native-capture.patch",
+          "sha256": "bc05c884e4c77c1a2f5f66992ea93b2bf1fd0d5f1b6667de809b98d40f84aad9"
         }
       ]
     },
@@ -45,6 +49,10 @@
         {
           "file": "incoming/windows-next-qemu-present/0002-windows-qemu-explicit-present-transport.patch",
           "sha256": "fcaca87e26f146dd594d9883b712ec00998d5178b0e054c4008795039a625c6c"
+        },
+        {
+          "file": "incoming/windows-gfxstream-owned-render-metadata/tests/stage-a-capture-v2-qemu-startup.patch",
+          "sha256": "2b1e4f0fa1359f4b27b105372bae849a5d6de10d5bc5f178f3b11b3ddbf497be"
         }
       ]
     },
@@ -59,34 +67,56 @@
         {
           "file": "incoming/windows-next-goldfish-present/0002-windows-goldfish-explicit-present-transport.patch",
           "sha256": "7ab40e694cb8467fd9c047ad2cdf37d13705cb65ace5b677b682426c8b518ee3"
+        },
+        {
+          "file": "incoming/windows-gfxstream-owned-render-metadata/tests/stage-a-capture-v2-goldfish-launcher.patch",
+          "sha256": "9e77d9f778f1b9be155e26a9dec1d4b7ed55cde7088188f474810a7986dc431a"
         }
       ]
     }
   ],
   "window": {
     "project": "external/qemu",
-    "base": "4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b",
+    "base": "0aba71b44b8d15a803e894630f6d98ebcaded65f",
     "patches": [
       {
         "file": "incoming/windows-fishtank-fsr-frame-generation/0001-windows-fishtank-fsr-frame-generation.patch",
-        "sha256": "35fa8046b65986a568c9284ca9d986f834af59d4833c748d25b883e21843d518"
+        "sha256": "bbec9012b095829d48e7e2e7e72280e4ef8e7683a33156d28612b41d52ca4c22"
       },
       {
-        "file": "incoming/windows-fishtank-fsr-frame-generation/0002-windows-fishtank-explicit-renderer-dlss-consumer.patch",
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0001-windows-fishtank-explicit-renderer-dlss-consumer.patch",
         "sha256": "dc981743b100535adb12e2ae9330f353a068a0d12adcad852113440a11a57555"
       },
       {
-        "file": "incoming/windows-fishtank-fsr-frame-generation/0003-windows-fishtank-authenticated-renderer-input.patch",
-        "sha256": "0094c0b013836261742eaff3f400c998f6d21b3816eed242450295784d97a9c4"
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0002-windows-fishtank-authenticated-renderer-input.patch",
+        "sha256": "1dda1eb5f06a02f80a9517671816684b890bd77b0452f7d887029a12282a3808"
       },
       {
-        "file": "incoming/windows-fishtank-fsr-frame-generation/0004-windows-fishtank-explicit-present-transport.patch",
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0003-windows-fishtank-explicit-present-transport.patch",
         "sha256": "061991d0e68eca2a1b70c3e1021e3d4665a0ba54ea291cfa6273ccb1456597d9"
       },
       {
-        "file": "incoming/windows-fishtank-fsr-frame-generation/0005-windows-fishtank-explicit-present-build-fixes.patch",
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0004-windows-fishtank-explicit-present-build-fixes.patch",
         "sha256": "8feca26be70469a4ab3b4de2f699ec106d843da7a802ff4cad5ca686c3a0a863"
+      },
+      {
+        "file": "incoming/windows-gfxstream-owned-render-metadata/tests/qa-059-dlss-v3-fresh-pair.patch",
+        "sha256": "e9e0e790878e7d30aa7fbdb4ac9eabf6483e5234774e19c24e716cfd22cc5966"
+      },
+      {
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0005-windows-fishtank-frame-matched-native-capture.patch",
+        "sha256": "1b10e92b9e3319dc54a5be874cc3529139aa361affc9581bf08bf25caba11c55"
       }
-    ]
-  }
+    ],
+    "base_tree": "106f3349d351ae98f081ea155ea6f056774d84ac"
+  },
+  "next_qa_defines": [
+    "modavd_depth_capture_test",
+    "modavd_capture_v3_test",
+    "modavd_post_scene_color_test",
+    "modavd_post_scene_coverage_test",
+    "modavd_projection_candidate_test",
+    "modavd_fullscreen_semantic_test",
+    "modavd_image_provenance_test"
+  ]
 }

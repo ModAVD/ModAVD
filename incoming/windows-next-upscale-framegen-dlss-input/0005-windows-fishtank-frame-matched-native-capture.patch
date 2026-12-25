@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:25:00 +0000
+Subject: [PATCH] fishtank: keep RGB visible and use only frame-owned native inputs
+
+Apply after W3 0001-0004 and the archived 0.59 qa-059-dlss-v3-fresh-pair.patch.
+The V3 pair has no displayed-color/post identity. Only the existing authenticated
+frameRenderer lease supplies matching color, planes, camera and GPU retirement.
+Ordinary host presentation is unchanged outside native/QA mode.
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+@@ -195,9 +195,8 @@
+  PFun_slDLSSGGetState* getState=nullptr;PFun_slDLSSGSetOptions* setOptions=nullptr;PFun_slReflexSetOptions* setReflex=nullptr;PFun_slReflexSleep* sleepReflex=nullptr;PFun_slPCLSetMarker* markPCL=nullptr;
+  bool active=false;HANDLE event{};UINT64 fenceId{};bool tearing=false;
+  const bool qaV3=modavd::v3QaDlssEnabled();
+- bool qaUpscale=false,qaDiscontinuity=true,qaAwaiting=false;
+- Clock::time_point qaLastAccepted{};uint64_t qaMisses=0;
+- unsigned qaW=0,qaH=0;uint64_t qaLastSession=0,qaLastSerial=0;
++ bool qaUpscale=false,qaAwaiting=false;
++ uint64_t qaMisses=0;
+  uint32_t fgGeneratedRequested=0;
+  DlssFgLifecycle fgMode;
+  const uint64_t fgSession=++fgContextSequence;
+@@ -213,7 +212,6 @@
+  struct FrameSlot{
+   ComPtr<ID3D12CommandAllocator> allocator;
+   Tex color,nativeColor;
+-  ComPtr<ID3D12Resource> qaDepth,qaMotion;
+   uint8_t* mapped=nullptr;
+   UINT64 clientValue=0;
+   ComPtr<ID3D12Fence> inputsFence;
+@@ -421,7 +419,6 @@
+ #ifdef MODAVD_HOST_DLSS_SR
+    finishRendererRetirement(slot);
+ #endif
+-   slot.qaDepth.Reset();slot.qaMotion.Reset();
+    slot.clientValue=slot.inputsValue=0;
+    slot.inputsFence.Reset();
+  }
+@@ -537,7 +534,7 @@
+   if(upscale){
+       if(useDlssSr){
+ #ifdef MODAVD_HOST_DLSS_SR
+-          if(qaV3)qaUpscale=true; // allocate only after observing exact pair extents
++          if(qaV3)qaUpscale=true; // open SR lazily, only for the authenticated native render size
+           else {dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H);}
+ #else
+           throw std::runtime_error("official DLSS SR not built");
+@@ -575,4 +572,12 @@
+                     return std::optional<sl::DLSSGState>{};};
+   if(m.renderWidth!=inW||m.renderHeight!=inH||m.outputWidth!=W||m.outputHeight!=H||
+      !packet.producer.valid())return reject();
++  if((W!=inW||H!=inH)&&qaUpscale&&!dlssSr){
++   // This route receives the actual pre-HUD source and exactly matching metadata;
++   // the diagnostic pair stream is neither needed nor a source of dimensions.
++   auto sr=std::make_unique<HostDlssSrPass>();
++   sr->open(dev.Get(),inW,inH,W,H,inW,inH);
++   for(unsigned s=0;s<slots.size();++s)sr->bind(s,slots[s].nativeColor.image.Get());
++   dlssSr=std::move(sr);
++  }
+   if((W!=inW||H!=inH) && (!dlssSr||!dlssSr->prepareRendererInput(inW,inH,W,H,m.preExposure)))return reject();
+@@ -680,6 +685,22 @@
+   if(!pixels||stride<size_t(inW)*(rgb888?3:4)){
+    disableFgAfterDrain();throw std::runtime_error("invalid host frame");
+   }
++  // An RGB callback has no post token. Only frameRenderer() can own the color,
++  // depth, motion, camera and retirement fence of one authenticated submission.
++  // Strict mode must not silently enter the ordinary static-host-plane path.
++  static const bool strictNative=[](){
++   wchar_t f[2]{};
++   return GetEnvironmentVariableW(L"MODAVD_HOST_REQUIRE_RENDERER_INPUT",f,2)==1&&f[0]==L'1';
++  }();
++  qaAwaiting=qaV3||strictNative;
++  if(qaAwaiting){
++   if(fgMode.enabled)disableFgAfterDrain();
++#ifdef MODAVD_HOST_DLSS_SR
++   if(lastExplicit){lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
++#endif
++   if(++qaMisses==1)fprintf(stderr,"HOST_DLSS original_rgb=1 sdk_submit=0 reason=no_same_post_token\n");
++   return {}; // no Streamline token, SDK count, or frameId consumed
++  }
+   uint32_t i=frameId++;
+ #ifdef MODAVD_HOST_DLSS_SR
+   if(lastExplicit){reset=true;lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
+@@ -691,53 +712,6 @@
+   auto ms=[](Clock::time_point a,Clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();};
+   const auto started=Clock::now();
+   waitSlot(slot);
+-  qaAwaiting=false;
+-  auto qa=qaV3?modavd::takeV3QaCopy():nullptr;
+-  if(qaV3){
+-   // Only private textures copied and GPU-retired by the authenticated receiver.
+-   // A packet's serial is never equated to the RGB sequence. Consume it once.
+-   auto original=[&](bool invalid=false){
+-    qaAwaiting=true;
+-    const bool idle=qaLastAccepted!=Clock::time_point{}&&started-qaLastAccepted>std::chrono::milliseconds(100);
+-    // No proxy Present or SDK tagging on a short miss. Qt displays the original;
+-    // don't disable/re-arm the SDK for alternating producer and display rates.
+-    if(invalid||idle){qaDiscontinuity=true;if(fgMode.enabled)disableFgAfterDrain();}
+-    ++qaMisses;
+-    if(qaMisses==1||qaMisses%240==0)
+-     fprintf(stderr,"HOST_V3_DLSS_QA original=1 sdk_submit=0 miss_total=%llu invalid=%u prolonged_gap=%u\n",
+-             (unsigned long long)qaMisses,unsigned(invalid),unsigned(idle));
+-    return sl::DLSSGState{};
+-   };
+-   if(!qa)return original();
+-   LUID luid=dev->GetAdapterLuid();uint64_t bits{};static_assert(sizeof(luid)==sizeof(bits));
+-   std::memcpy(&bits,&luid,sizeof(bits));
+-   auto import=[&](HANDLE h,DXGI_FORMAT fmt,ComPtr<ID3D12Resource>& dst){
+-    if(!h||FAILED(dev->OpenSharedHandle(h,IID_PPV_ARGS(&dst))))return false;
+-    auto d=dst->GetDesc();
+-    return d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d.Format==fmt&&d.Width==qa->width&&d.Height==qa->height&&
+-     d.DepthOrArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1&&!(d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+-   };
+-   if(bits!=qa->adapter||!import(qa->depth,DXGI_FORMAT_R32_FLOAT,slot.qaDepth)||
+-       !import(qa->motion,DXGI_FORMAT_R32G32_FLOAT,slot.qaMotion)){
+-    fprintf(stderr,"HOST_V3_DLSS_QA capture=%llu dropped=import_failed sdk=off\n",(unsigned long long)qa->serial);
+-    return original(true);
+-   }
+-#ifdef MODAVD_HOST_DLSS_SR
+-   if(qaUpscale&&(!dlssSr||qaW!=qa->width||qaH!=qa->height)){
+-    for(auto& s:slots)if(&s!=&slot)waitSlot(s);
+-    if(dlssSr){dlssSr->close();dlssSr.reset();}
+-    dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H,qa->width,qa->height);
+-    for(unsigned s=0;s<slots.size();++s)dlssSr->bind(s,slots[s].nativeColor.image.Get());
+-    qaDiscontinuity=true;
+-   }
+-#endif
+-   if(Clock::now()-qa->received>std::chrono::milliseconds(100)){// slow initial pipeline creation
+-    qaW=qa->width;qaH=qa->height;return original(true);
+-   }
+-   reset=reset||qaDiscontinuity||qaLastSession!=qa->session||qaLastSerial+1!=qa->serial||
+-         qaW!=qa->width||qaH!=qa->height;
+-   qaW=qa->width;qaH=qa->height;qaLastSession=qa->session;qaLastSerial=qa->serial;qaDiscontinuity=false;qaLastAccepted=Clock::now();
+-  }
+   if(enableFgForReadyFrame())reset=true;
+   const auto slotReady=Clock::now();
+   sl::FrameToken* token{};ck(slGetNewFrameToken(token,&i),"frame token");
+@@ -760,18 +734,11 @@
+   D3D12_TEXTURE_COPY_LOCATION uploadDst{};uploadDst.pResource=input.image.Get();uploadDst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   list->CopyTextureRegion(&uploadDst,0,0,0,&uploadSrc,nullptr);
+     barrier(input.image.Get(),D3D12_RESOURCE_STATE_COPY_DEST,readState);
+-  if(qa){
+-   barrier(slot.qaDepth.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
+-   barrier(slot.qaMotion.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
+-   c.mvecScale={1.f/qa->width,1.f/qa->height};
+-  }
+-  ID3D12Resource* frameMotion=qa?slot.qaMotion.Get():motion.image.Get();
++  ID3D12Resource* frameMotion=motion.image.Get();
+   if(fgEnabled){if(!frameMotion)throw std::runtime_error("motion texture unavailable");
+   ck(slSetConstants(c,*token,viewport),"constants");}
+ #ifdef MODAVD_HOST_DLSS_SR
+-  if(qa&&qaUpscale){
+-    dlssSr->recordQa(list.Get(),*token,unsigned(i%slots.size()),color.image.Get(),slot.qaDepth.Get(),slot.qaMotion.Get(),c);
+-  }else if(dlssSr){
++  if(dlssSr){
+     // Raw frame is already resident in the CPU upload path. A bounded grid
+     // observes broad content changes without reading any additional GPU data.
+     const auto scene=srScene.observe(pixels,stride,inW,inH,rgb888);
+@@ -783,12 +750,7 @@
+ #endif
+   barrier(color.image.Get(),readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+   barrier(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(back.Get(),color.image.Get());barrier(back.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);barrier(color.image.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
+-  if(fgEnabled&&qa){
+-   sl::Resource rd(sl::ResourceType::eTex2d,slot.qaDepth.Get(),readState),rm(sl::ResourceType::eTex2d,slot.qaMotion.Get(),readState);
+-   sl::Extent full{0,0,W,H},pair{0,0,qa->width,qa->height};auto life=sl::ResourceLifecycle::eValidUntilPresent;
+-   sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&full},{&rd,sl::kBufferTypeDepth,life,&pair},{&rm,sl::kBufferTypeMotionVectors,life,&pair}};
+-   ck(slSetTagForFrame(*token,viewport,tags,3,list.Get()),"V3 QA measured planes");
+-  }else if(fgEnabled){sl::Resource rd(sl::ResourceType::eTex2d,depth.image.Get(),readState),rm(sl::ResourceType::eTex2d,frameMotion,readState),rc(sl::ResourceType::eTex2d,color.image.Get(),readState),ru(sl::ResourceType::eTex2d,ui.image.Get(),readState);
++  if(fgEnabled){sl::Resource rd(sl::ResourceType::eTex2d,depth.image.Get(),readState),rm(sl::ResourceType::eTex2d,frameMotion,readState),rc(sl::ResourceType::eTex2d,color.image.Get(),readState),ru(sl::ResourceType::eTex2d,ui.image.Get(),readState);
+   sl::Extent full{0,0,W,H};auto life=sl::ResourceLifecycle::eValidUntilPresent;
+   sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&full},{&rd,sl::kBufferTypeDepth,life,&full},{&rm,sl::kBufferTypeMotionVectors,life,&full},{&rc,sl::kBufferTypeHUDLessColor,life,&full},{&ru,sl::kBufferTypeUIAlpha,life,&full}};
+   ck(slSetTagForFrame(*token,viewport,tags,5,list.Get()),"tag host plane");}execute();
+@@ -818,10 +780,6 @@
+       fprintf(stderr,"HOST_SR backend=NVIDIA_DLSS_SR status=gpu_evaluate_complete raw=%ux%u output=%ux%u fg=%s\n",inW,inH,W,H,fgEnabled?"DLSS":"off");
+   }
+ #endif
+-  if(qa&&(qa->serial<=3||qa->serial%60==0||state.status!=sl::DLSSGStatus::eOk))
+-   fprintf(stderr,"HOST_V3_DLSS_QA session=%llu capture=%llu host_frame=%u source=vulkan_depth+motion_candidate association=unverified reuse=0 camera=host_plane_assumed jitter=unknown_assumed_zero depth_convention=assumed_standard mv_units=assumed_pixels hud=unseparated rgb=%ux%u pair=%ux%u qa_color_resampled=%u fg=%u sr=%u sdk_status=%u sdk_presents=%u\n",
+-    (unsigned long long)qa->session,(unsigned long long)qa->serial,i,inW,inH,qa->width,qa->height,
+-    unsigned(qaUpscale&&(inW!=qa->width||inH!=qa->height)),unsigned(fgEnabled),unsigned(qaUpscale),unsigned(state.status),state.numFramesActuallyPresented);
+   const auto finished=Clock::now();
+   timings.add(ms(started,slotReady),ms(slotReady,reflexEnd),ms(copyStart,copyEnd),
+               ms(reflexEnd,copyStart)+ms(copyEnd,presentStart),ms(presentStart,presentEnd),
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -168,7 +168,9 @@
+     bool submit(const QImage& image,float,bool reset) override {
+         const auto r=context.present(image.constBits(),size_t(image.bytesPerLine()),reset,image.format()==QImage::Format_RGB888);
++        // No SDK call was made: a default-constructed SDK status is irrelevant.
++        if(!r.submitted)return false;
+         if(r.status)throw std::runtime_error("DLSS frame generation status: "+std::to_string(r.status));
+-        if(!r.submitted)return false; // no proxy Present; show original Qt image
++        if(!r.presented)return false; // keep the RGB surface until a successful SDK presentation
+         ++counts.accepted;counts.output+=r.presented;return true;
+     }
+     bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>& frame) override {
+@@ -177,4 +179,5 @@
+         if(!r)return false;
+         if(r->status)throw std::runtime_error("DLSS renderer generation status: "+std::to_string(r->status));
++        if(!r->presented)return false; // a zero count cannot make the child visible
+         ++counts.accepted;counts.output+=r->presented;return true;
+     }
+@@ -776,3 +779,7 @@
+ void HostNativeFrameWindow::notifyDisplay(uint32_t id){m->displayChanged(id);}
+-bool HostNativeFrameWindow::presenting() const noexcept {return m&&m->ready&&!m->failed;}
++bool HostNativeFrameWindow::presenting() const noexcept {
++    if(!m)return false;
++    std::lock_guard<std::mutex> lock(m->mutex);
++    return m->ready&&!m->failed&&m->nativeShown;
++}
+ }

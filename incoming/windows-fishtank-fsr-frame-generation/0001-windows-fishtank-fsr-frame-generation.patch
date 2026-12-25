@@ -4,60 +4,9 @@ Date: Fri, 25 Dec 2026 00:22:25 +0900
 Subject: [PATCH] Windows Fishtank: add host frame generation and super
  resolution
 
----
- android/android-ui/apps/fishtank/main.cpp     |   6 +
- .../modules/aemu-ui-qt/CMakeLists.txt         | 119 +++
- .../src/android/skin/qt/dlss-host-cadence.h   |  43 +
- .../android/skin/qt/dlss-host-presenter.cpp   | 558 +++++++++++++
- .../src/android/skin/qt/dlss-host-presenter.h |  24 +
- .../android/skin/qt/emulator-qt-window.cpp    |  99 ++-
- .../src/android/skin/qt/emulator-qt-window.h  |   6 +
- .../src/android/skin/qt/fishtank-game-fps.h   |   2 +
- .../android/skin/qt/fsr-split-presenter.cpp   | 638 +++++++++++++++
- .../src/android/skin/qt/fsr-split-presenter.h |  49 ++
- .../src/android/skin/qt/fsr-swapchain.cpp     | 225 ++++++
- .../src/android/skin/qt/fsr-swapchain.h       |  23 +
- .../src/android/skin/qt/host-d3d12-system.h   |  18 +
- .../src/android/skin/qt/host-dlss-sr.cpp      | 289 +++++++
- .../src/android/skin/qt/host-dlss-sr.h        |  30 +
- .../android/skin/qt/host-fg-capabilities.h    |  25 +
- .../src/android/skin/qt/host-fg-frame-ring.h  | 125 +++
- .../android/skin/qt/host-frame-rate-badge.h   |  68 ++
- .../src/android/skin/qt/host-frame-upload.h   |  29 +
- .../src/android/skin/qt/host-fsr1-spatial.cpp | 156 ++++
- .../src/android/skin/qt/host-fsr1-spatial.h   |  31 +
- .../android/skin/qt/host-fsr1-spatial.hlsl    |  42 +
- .../skin/qt/host-native-frame-window.cpp      | 733 ++++++++++++++++++
- .../skin/qt/host-native-frame-window.h        |  32 +
- .../android/skin/qt/host-sr-scene-change.h    |  39 +
- .../skin/qt/host-sr-source-consistency.h      | 151 ++++
- .../android/skin/qt/latest-frame-mailbox.h    |  57 ++
- .../src/android/skin/qt/xess-host-presenter.h | 230 ++++++
- 28 files changed, 3835 insertions(+), 12 deletions(-)
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-d3d12-system.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-capabilities.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fg-frame-ring.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-rate-badge.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-frame-upload.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-fsr1-spatial.hlsl
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-scene-change.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-sr-source-consistency.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/latest-frame-mailbox.h
- create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 
+Rebased Qt presentation and FPS accessors on the locked 0.59.0 window. Preserve rotated input coordinates and paint the Qt frame until the native window is presenting.
+---
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
 index 1845f4f0..5eb1fba8 100644
 --- a/android/android-ui/apps/fishtank/main.cpp
@@ -847,10 +796,10 @@ index 00000000..e2bc1cbf
 +};
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 29f37717..dccbee57 100644
+index 7dfac3482b..03e8308218 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -1326,6 +1326,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+@@ -1347,6 +1347,9 @@
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -860,7 +809,7 @@ index 29f37717..dccbee57 100644
      if (mHostIme) {
          mHostIme->unsubscribe();
          mHostIme.reset();
-@@ -2250,6 +2253,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+@@ -2347,6 +2350,7 @@
      const QTransform toPixels = painter.deviceTransform();
      const QTransform inPixels = toPixels.inverted();
      const QImage* guestScreen = nullptr;
@@ -868,46 +817,48 @@ index 29f37717..dccbee57 100644
      QRect guestPixels;
      if (!mGuestScreen.isNull()) {
          // Draw the guest screen to fill the frame's contents rect or device geometry if available.
-@@ -2274,8 +2278,29 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
-             }
+@@ -2370,8 +2374,22 @@
+             drawSize = fishtank::turned(drawSize, turns);
          }
  #endif
 -        guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
--        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), guestScreen->size());
-+        if (mScreenMaskChanged) {
-+            updateScreenMask();
-+        }
+-        QSize shownSize = guestScreen->size();
 +#ifdef _WIN32
-+        double dpr = 1.0;
-+        slot_getDevicePixelRatio(&dpr);
-+        if (dpr <= 0.0) dpr = 1.0;
-+        const bool covered = windowsBootCoverActive(mContainer.internalWinId());
++        if (mScreenMaskChanged) updateScreenMask();
 +        if (mHostNative) {
++            double dpr = 1.0;
++            slot_getDevicePixelRatio(&dpr);
++            const bool covered = windowsBootCoverActive(mContainer.internalWinId());
 +            mHostNative->setViewport(r, pixelSize,
-+                isVisible() && !window()->isMinimized() && !covered &&
-+                    !mOverlay.isVisible() && mRotatedScreenMaskPixmap.isNull() &&
-+                    drawSize == pixelSize,
-+                dpr, mGameFps ? mGameFps->guestRate() : -1,
++                isVisible() && !window()->isMinimized() && !covered && !mOverlay.isVisible() &&
++                    mRotatedScreenMaskPixmap.isNull() && turns == 0 && drawSize == pixelSize,
++                dpr > 0.0 ? dpr : 1.0, mGameFps ? mGameFps->guestRate() : -1,
 +                mGameFps && mGameFps->running());
 +            nativePresenting = mHostNative->presenting();
 +        }
 +#endif
-+        if (!nativePresenting) {
-+            guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
-+        }
-+        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())),
-+                            nativePresenting ? drawSize : guestScreen->size());
-     }
- 
-     // Nothing shows through the guest screen, so the rest is only painted around it. That is
-@@ -2313,14 +2338,11 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
-         painter.setWorldTransform(inPixels);
-         painter.drawImage(guestPixels.topLeft(), *guestScreen);
++        if (!nativePresenting) guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
++        QSize shownSize = guestScreen ? guestScreen->size() : drawSize;
+ #ifdef _WIN32
+         shownSize = fishtank::turned(shownSize, turns);
+ #endif
+@@ -2408,6 +2426,15 @@
+         }
          painter.restore();
--        if (mScreenMaskChanged) {
--            updateScreenMask();
--        }
-         if (!mRotatedScreenMaskPixmap.isNull()) {
+     }
++#ifdef _WIN32
++    if (nativePresenting && mFishtankView) {
++        auto& view = *mFishtankView;
++        const QRect area = view.hitArea(inPixels.mapRect(guestPixels), r,
++                android::lean_title_bar::guestUserRotation(mOrientation));
++        if (area != view.content && view.content.isValid()) invalidateFishtankInput();
++        view.content = area;
++    }
++#endif
+     if (guestScreen) {
+         painter.save();
+ #ifdef _WIN32
+@@ -2435,7 +2462,7 @@
              painter.drawPixmap(r, mRotatedScreenMaskPixmap);
          }
      }
@@ -916,7 +867,7 @@ index 29f37717..dccbee57 100644
          double dpr = 1.0;
          slot_getDevicePixelRatio(&dpr);
          mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
-@@ -2340,8 +2362,18 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+@@ -2455,8 +2482,18 @@
      if (mSharedMemoryRenderer) {
          // Connect the signal from the renderer to our slot.
          // Qt will handle the cross-thread invocation automatically.
@@ -937,7 +888,7 @@ index 29f37717..dccbee57 100644
      }
  }
  
-@@ -2363,11 +2395,37 @@ void EmulatorQtWindow::toggleGameFps() {
+@@ -2478,11 +2515,37 @@
  
  void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                            StreamTransport transport_type) {
@@ -977,7 +928,7 @@ index 29f37717..dccbee57 100644
  
      if (transport_type == StreamTransport::MMAP) {
          const auto* hw = getConsoleAgents()->settings->hw();
-@@ -2391,8 +2449,18 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2506,8 +2569,18 @@
              return;
          }
  
@@ -998,7 +949,7 @@ index 29f37717..dccbee57 100644
      }
  
      const auto fps = isDecoupledClient()
-@@ -2414,6 +2482,10 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+@@ -2558,6 +2631,10 @@
                      return;
                  }
                  mActiveDisplayId = image->format().display();
@@ -1009,7 +960,7 @@ index 29f37717..dccbee57 100644
                  if (transport_type == StreamTransport::MMAP) {
                      mSharedMemoryRenderer->update(image->format().width(),
                                                    image->format().height());
-@@ -2785,6 +2857,9 @@ void EmulatorQtWindow::slot_clearInstance() {
+@@ -3090,6 +3167,9 @@
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -1044,18 +995,18 @@ index 4920c0ed..f1200307 100644
      bool mBackingBitmapChanged = true;
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-index 5bbf4044..fa600b52 100644
+index a7c20df102..9526bb6d1c 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-@@ -37,6 +37,8 @@ public:
+@@ -40,6 +40,8 @@
      }
  
      bool enabled() const { return mEnabled; }
 +    bool running() const noexcept { return mRunning; }
 +    int guestRate() const noexcept { return mLastRate->load(std::memory_order_relaxed); }
  
-     void toggle() {
-         mEnabled = !mEnabled;
+     // No rate comes in while the picture stream is paused.
+     void setPaused(bool paused) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
 new file mode 100644
 index 00000000..09b4b6fc
