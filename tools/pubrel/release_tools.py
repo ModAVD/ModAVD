@@ -677,15 +677,20 @@ def fragment_blobs(repo, ref):
 
 
 def incoming_topic(path, keep=()):
-    """The topic a path belongs to, as -KeepIncoming names it: engine/<topic> or window/<topic>; None when it is in none.
-    Commits from before those two folders have incoming/<topic>/..., which is the kept topic of that name (names are not
-    used twice, see checks.check_incoming)."""
+    """The topic a path belongs to, engine/<topic> or window/<topic>, None when it is in none. A kept topic is found by its
+    name alone and returned as `keep` has it: a commit may have it in the other folder, or directly in incoming/ as before
+    those two folders. Names are not used twice (checks.check_incoming)."""
     parts = path.split("/")
-    if parts[0] != "incoming" or len(parts) < 3:
+    size = 3 if parts[1:2] and parts[1] in checks.INCOMING_KINDS else 2
+    if parts[0] != "incoming" or len(parts) <= size:
         return None
-    if parts[1] in checks.INCOMING_KINDS:
-        return "/".join(parts[1:3]) if len(parts) > 3 else None
-    return next((name for name in keep if name.split("/", 1)[-1] == parts[1]), parts[1])
+    topic = "/".join(parts[1:size])
+    return next((name for name in keep if topic_name(name) == topic_name(topic)), topic)
+
+
+def topic_name(topic):
+    """drag for engine/drag, window/drag and drag."""
+    return topic.split("/", 1)[-1]
 
 
 def kept_topics(paths, keep):
@@ -5061,8 +5066,8 @@ def incoming_topics(repo):
 
 
 def is_kept(topic, keep):
-    """Whether --keep-incoming names this topic. A plain name (incoming_topics) is the kept topic of that name."""
-    return topic in keep or "/" not in topic and topic in {name.split("/", 1)[-1] for name in keep}
+    """Whether --keep-incoming names this topic, by the same rule as incoming_topic."""
+    return topic_name(topic) in map(topic_name, keep)
 
 
 def incoming_plan(repo, exported, classic, keep, snapshot=None):
@@ -5115,10 +5120,11 @@ INCOMING_REFS = re.compile(r"(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)ModAVD/ModAV
 
 def classic_hold_context(repo, topic):
     """Find associated fragments and PRs at the commits that introduced this topic's patches."""
-    # The commits that wrote the patches: with the topic's folder from before incoming/engine/ and incoming/window/, the
-    # move there is a rename and not one of them.
+    # The commits that wrote the patches: with every folder the topic may have been in, a move is a rename and not one of
+    # them.
     commits = git(repo, "log", "--find-renames=100%", "--diff-filter=A", "--format=%H", "HEAD", "--",
-                  f":(glob)incoming/{topic}/*.patch", f":(glob)incoming/{topic.split('/', 1)[-1]}/*.patch").splitlines()
+                  *(f":(glob)incoming/{folder}{topic_name(topic)}/*.patch"
+                    for folder in ("", *(kind + "/" for kind in checks.INCOMING_KINDS)))).splitlines()
     fragments, prs, refs = set(), set(), False
     missing_fragments = set()
     for commit in commits:

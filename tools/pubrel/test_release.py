@@ -6033,8 +6033,13 @@ if (-not $stage) { throw 'No release Step 4' }
         keep = ["window/drag", "engine/spin"]
         self.assertEqual(release.kept_topics(["incoming/drag/0001.patch", "changelog.d/drag.fix.md"], keep), ["window/drag"])
         self.assertEqual(release.kept_topics(["incoming/drag/0001.patch", "incoming/engine/spin/0001.patch"], keep), ["engine/spin", "window/drag"])
-        for path in ("incoming/other/0001.patch", "incoming/engine/drag/0001.patch", "incoming/window/drag-more/0001.patch",
-                     "incoming/window/drag", "incoming/drag"):
+        # moved to the other folder since, or kept by its plain name as on a release branch from before
+        self.assertEqual(release.kept_topics(["incoming/engine/drag/0001.patch"], keep), ["window/drag"])
+        self.assertEqual(release.kept_topics(["incoming/window/drag/0001.patch"], ["drag"]), ["drag"])
+        self.assertTrue(release.is_kept("drag", keep) and release.is_kept("window/drag", ["drag"]) and release.is_kept("window/spin", keep))
+        self.assertFalse(release.is_kept("drag-more", keep) or release.is_kept("window/other", keep) or release.is_kept("engine", keep))
+        for path in ("incoming/other/0001.patch", "incoming/engine/other/0001.patch", "incoming/window/drag-more/0001.patch",
+                     "incoming/window/drag", "incoming/drag", "incoming/README.txt"):
             self.assertEqual(release.kept_topics([path], keep), [], path)
         pub = self.folder() / "pub"
         self.commit_files(pub, {"changelog.d/README.md": b"notes"}, "v0.51.1")
@@ -6043,6 +6048,11 @@ if (-not $stage) { throw 'No release Step 4' }
         (pub / "incoming/window").mkdir()
         release.git(pub, "mv", "incoming/drag", "incoming/window/drag")
         self.commit_files(pub, {}, message="分目录 (#550)")
+        (pub / "incoming/engine").mkdir()
+        release.git(pub, "mv", "incoming/window/drag", "incoming/engine/drag")
+        self.commit_files(pub, {}, message="放错了 (#551)")
+        release.git(pub, "mv", "incoming/engine/drag", "incoming/window/drag")
+        self.commit_files(pub, {}, message="放回来 (#552)")
         held = set()
         self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["window/drag"], auto_held=held), ([], "v0.51.1"))
         self.assertEqual(held, {"drag.fix.md"})
