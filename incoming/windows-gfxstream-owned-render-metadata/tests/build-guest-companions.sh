@@ -117,6 +117,14 @@ ninja, graph, missing, *targets=sys.argv[1:]
 names=set()
 with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
     for command in proc.stdout:
+        # ALLOW_MISSING_DEPENDENCIES may omit a Rust --extern entirely instead
+        # of emitting a synthetic missing-module command. The pinned aconfig
+        # converter's Android.bp declares both of these direct dependencies.
+        if "build/make/tools/aconfig/convert_finalized_flags/src/main.rs" in command and "rustc" in command:
+            for crate,module in (("serde_json","libserde_json"),("tinytemplate","libtinytemplate")):
+                if f"--extern {crate}=" not in command:
+                    names.add(module)
+                    print(f"Selected aconfig converter missing declared --extern {crate}",file=sys.stderr)
         if "missing dependencies:" not in command or "&& false" not in command:
             continue
         match=re.search(r"missing dependencies:\s*(.*?)'\s*&& false",command)

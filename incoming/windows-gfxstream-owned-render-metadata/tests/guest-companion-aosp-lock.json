@@ -466,11 +466,16 @@
       "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e",
       "modules": [
         "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
-        "^bindgen$"
+        "^bindgen$",
+        "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$"
       ],
       "initial": true,
       "cone": [
         "crates/bindgen-cli",
+        "crates/serde_json",
+        "crates/tinytemplate",
+        "crates/itoa",
+        "crates/ryu",
         "crates/font-types",
         "crates/read-fonts",
         "crates/skrifa",
