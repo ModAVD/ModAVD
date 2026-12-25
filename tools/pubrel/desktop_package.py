@@ -1,13 +1,18 @@
-"""Check a finished Linux package before a release takes it in. The release tools run this same check.
+"""Check a finished Linux or macOS package before a release takes it in. The release tools run this same check.
 
   python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <folder>
 
-The folder holds exactly ModAVD-X.Y.Z-linux-x64.tar.gz and ModAVD-X.Y.Z-linux-x64-sources.tar.gz. Checked: both files are
-regular and read to their end, every path in them is safe, everything in the package is below ModAVD-X.Y.Z-linux-x64/,
-modavd-manifest.json there names this version and platform, ports/linux/RELEASE-NOTES.md can go into the announcement, and
-the privacy scan finds nothing. Home folders count as private here: any in the package, in the sources (upstream files name
-many) only the one of the user who runs this, so run it where the package was built. What files the package has is up to
-ports/linux/. Standard library only; nothing is unpacked. Prints the SHA-256 of both files.
+The folder holds exactly the package of one platform and its sources:
+  ModAVD-X.Y.Z-linux-x64.tar.gz    ModAVD-X.Y.Z-linux-x64-sources.tar.gz
+  ModAVD-X.Y.Z-macos-arm64.zip     ModAVD-X.Y.Z-macos-arm64-sources.tar.gz
+Checked: both files are regular and read to their end, every path in them is safe, links in the package stay in it, its
+manifest names this version and platform, ports/<linux or macos>/RELEASE-NOTES.md can go into the announcement, and the
+privacy scan finds nothing. Home folders count as private here: any in the package, in the sources (upstream files name
+many) only the one of the user who runs this, so run it where the package was built.
+Linux: everything is below ModAVD-X.Y.Z-linux-x64/, with modavd-manifest.json in it.
+macOS: the update archive of ports/macos/release.py. The files are at the root, with Unix permissions, and
+modavd-update-manifest.json lists every one of them as it is.
+What files a package has is up to ports/. Standard library only; nothing is unpacked. Prints the SHA-256 of both files.
 """
 import argparse
 import contextlib
@@ -18,35 +23,52 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 import tarfile
+import zipfile
+from zlib import error as ZlibError
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(REPO / "scripts")]
 import privacy
-from release_records import platform_package, release_files
+from release_records import EXTENSIONS, platform_package, port, release_files
 
-PLATFORM = "linux-x64"
+# title: the heading in the announcement. home: home folders, except those that name nobody.
+PLATFORMS = {
+    # GitHub's machines, and what the prebuilt FFmpeg and Qt in the window carry.
+    "linux-x64": {"title": "Linux x64", "home": r"(?<!www\.quad9\.net)/home/(?!(?:runner|user|usr)/)[^/\s\"'<>|:]+/"},
+    # GitHub's machines, and the example in one of the manager's own messages. URLs have /users/ in lower case.
+    "macos-arm64": {"title": "macOS arm64", "home": r"/(?-i:Users)/(?!(?:runner|you)/)[^/\s\"'<>|:]+/"},
+}
 MANIFEST = "modavd-manifest.json"
-NOTES = "ports/linux/RELEASE-NOTES.md"
+# What the updater reads (ModAVDManager internal/update/MACOS.md). It is in the archive only, not installed.
+MACOS_MANIFEST = "modavd-update-manifest.json"
+MACOS_FORMAT = "modavd-macos-update-v1"
 MAX_BYTES = 2 * 1024 ** 3   # what a GitHub Release takes
 MAX_MANIFEST = 16 * 1024 ** 2
 MAX_NOTES = 2000
-# Home folders that name nobody: GitHub's machines, and what the prebuilt FFmpeg and Qt in the window carry.
-HOME = r"(?<!www\.quad9\.net)/home/(?!(?:runner|user|usr)/)[^/\s\"'<>|:]+/"
+MAX_LINK = 4096
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
 
-def member_path(member, where):
-    """The path of a tar member without a leading ./, or None for the root folder itself."""
-    name = member.name.removeprefix("./").rstrip("/")
-    if name in ("", ".") and member.isdir():
+def member_path(member, folder, where):
+    """The path of an archive member without a leading ./, or None for the root folder itself."""
+    name = member.removeprefix("./").rstrip("/")
+    if name in ("", ".") and folder:
         return None
     if (any(part in ("", ".", "..") for part in name.split("/")) or "\\" in name or ":" in name
             or any(ord(c) < 32 or ord(c) == 127 for c in name)):
-        raise ValueError(f"{where}: unsafe path {member.name!r}")
+        raise ValueError(f"{where}: unsafe path {member!r}")
     return name
+
+
+def check_below_links(names, links, where):
+    """A path below a link would be written to wherever the link points."""
+    for name in names:
+        if any(name.startswith(link + "/") for link in links):
+            raise ValueError(f"{where}: {name} is below a link")
 
 
 def read_to_end(path):
@@ -66,7 +88,7 @@ def check_archive(path, root=None):
     try:
         with tarfile.open(path, "r|gz") as archive:
             for member in archive:
-                name = member_path(member, path.name)
+                name = member_path(member.name, member.isdir(), path.name)
                 if name is None:
                     continue
                 if not member.isdir():
@@ -92,35 +114,120 @@ def check_archive(path, root=None):
         raise ValueError(f"{path.name} is not a complete tar.gz: {exc}") from exc
     if not names:
         raise ValueError(f"{path.name} has no files")
-    # A path below a link would be written to wherever the link points.
-    for name in names:
-        if any(name.startswith(link + "/") for link in links):
-            raise ValueError(f"{path.name}: {name} is below a link")
+    check_below_links(names, links, path.name)
     return manifest
 
 
-def check_manifest(raw, version, where):
+def check_links(links, where):
+    """Follow every link the way the system does, through the links on its way: what looks like a path in the package can
+    leave it there. `links`: target by path, without a difference between upper and lower case, as on most Macs."""
+    folded = {name.lower(): target for name, target in links.items()}
+    for name, target in links.items():
+        at, todo, passed = name.split("/")[:-1], target.split("/"), 0
+        while todo:
+            part = todo.pop(0)
+            if part in ("", "."):
+                continue
+            if part == "..":
+                if not at:
+                    raise ValueError(f"{where}: {name} links outside the package: {target}")
+                at.pop()
+                continue
+            at.append(part)
+            if (onward := folded.get("/".join(at).lower())) is not None:
+                passed += 1
+                if passed > 64:
+                    raise ValueError(f"{where}: {name} links in a circle: {target}")
+                at.pop()
+                todo = onward.split("/") + todo
+
+
+def check_zip(path):
+    """The macOS package: safe paths, Unix permissions, links that stay in it, and every member read against its checksum.
+    Returns {path: what its manifest has to say about it} and the content of the two manifests."""
+    files, links, manifests, seen = {}, {}, {}, set()
+    try:
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                name = member_path(info.orig_filename, info.is_dir(), path.name)
+                if name != info.orig_filename.removesuffix("/"):
+                    raise ValueError(f"{path.name}: unsafe path {info.orig_filename!r}")
+                mode = info.external_attr >> 16
+                if info.create_system != 3:
+                    raise ValueError(f"{path.name}: {name} has no Unix permissions: make the ZIP on a Mac, with ports/macos/release.py")
+                if info.is_dir():
+                    continue
+                if name.lower() in seen:
+                    raise ValueError(f"{path.name}: {name} is in it twice; upper and lower case are the same on a Mac")
+                seen.add(name.lower())
+                # Python writes the manifest without a file type.
+                if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFLNK):
+                    raise ValueError(f"{path.name}: {name} is not a regular file, a folder or a relative link")
+                if stat.S_ISLNK(mode):
+                    if info.file_size > MAX_LINK:
+                        raise ValueError(f"{path.name}: {name} is a link with too long a target")
+                    raw = archive.read(info)
+                    target = raw.decode("utf-8")
+                    if not target or target.startswith("/") or "\\" in target:
+                        raise ValueError(f"{path.name}: {name} links outside the package: {target}")
+                    links[name] = target
+                    files[name] = {"type": "symlink", "target": target, "sha256": hashlib.sha256(raw).hexdigest()}
+                    continue
+                if stat.S_IMODE(mode) & ~0o777:
+                    raise ValueError(f"{path.name}: {name} has the permissions {stat.S_IMODE(mode):o}; only 0777 and below are installed")
+                with archive.open(info) as stream:
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                files[name] = {"type": "file", "mode": stat.S_IMODE(mode), "size": info.file_size, "sha256": digest}
+                if name in (MANIFEST, MACOS_MANIFEST):
+                    if info.file_size > MAX_MANIFEST:
+                        raise ValueError(f"{path.name}: {name} is too large")
+                    manifests[name] = archive.read(info)
+    # RuntimeError: a member is encrypted, or packed in a way Python does not know
+    except (zipfile.BadZipFile, ZlibError, OSError, EOFError, RuntimeError) as exc:
+        raise ValueError(f"{path.name} is not a complete ZIP: {exc}") from exc
+    check_below_links(files, links, path.name)
+    check_links(links, path.name)
+    files.pop(MACOS_MANIFEST, None)
+    return files, manifests
+
+
+def check_manifest(raw, name, expected, where):
     if raw is None:
-        raise ValueError(f"{where} has no {MANIFEST}")
+        raise ValueError(f"{where} has no {name}")
     try:
         data = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
-        raise ValueError(f"{where}: {MANIFEST} is not JSON: {exc}") from exc
-    found = (data.get("version"), data.get("platform")) if isinstance(data, dict) else None
-    if found != (version, PLATFORM):
-        raise ValueError(f"{where}: {MANIFEST} must say version {version!r} and platform {PLATFORM!r}, it says {found}")
+        raise ValueError(f"{where}: {name} is not JSON: {exc}") from exc
+    found = {key: data.get(key) for key in expected} if isinstance(data, dict) else None
+    if found != expected:
+        raise ValueError(f"{where}: {name} must say {expected}, it says {found}")
+    return data
 
 
-def release_notes(path=None):
-    """The part of the announcement that ports/linux writes: how to install the package and what else is needed."""
-    path = Path(path or REPO / NOTES)
+def check_macos_package(path, version):
+    files, manifests = check_zip(path)
+    identity = {"version": version, "platform": "macos-arm64"}
+    listed = check_manifest(manifests.get(MACOS_MANIFEST), MACOS_MANIFEST, {"format": MACOS_FORMAT, **identity}, path.name).get("files")
+    check_manifest(manifests.get(MANIFEST), MANIFEST, identity, path.name)
+    if not isinstance(listed, dict) or not all(isinstance(entry, dict) for entry in listed.values()):
+        raise ValueError(f"{path.name}: {MACOS_MANIFEST} has no list of files")
+    # The updater refuses a package that is not what its list says. Signatures (xattrs) are only there on a Mac.
+    if wrong := sorted(name for name in files.keys() | listed.keys() if name not in files or name not in listed
+                       or any(listed[name].get(key) != value for key, value in files[name].items())):
+        raise ValueError(f"{path.name}: {MACOS_MANIFEST} and the files differ: {', '.join(wrong[:20])}")
+
+
+def release_notes(platform, path=None):
+    """The part of the announcement that the platform's port writes: how to install the package and what else is needed."""
+    where = f"ports/{port(platform)}/RELEASE-NOTES.md"
+    path = Path(path or REPO / where)
     if not path.is_file():
-        raise ValueError(f"{NOTES} is missing: it is the Linux part of the announcement")
+        raise ValueError(f"{where} is missing: it is the {PLATFORMS[platform]['title']} part of the announcement")
     text = path.read_text(encoding="utf-8").strip()
     if not text or len(text) > MAX_NOTES:
-        raise ValueError(f"{NOTES} has {len(text)} characters; the limit is {MAX_NOTES}, and it cannot be empty")
+        raise ValueError(f"{where} has {len(text)} characters; the limit is {MAX_NOTES}, and it cannot be empty")
     if "<!--" in text or "{{" in text or re.search(r"[0-9a-f]{64}|(?m:^#{1,3} )", text):
-        raise ValueError(f"{NOTES} cannot have HTML comments, {{{{ }}}}, SHA-256 values or headings above level 4")
+        raise ValueError(f"{where} cannot have HTML comments, {{{{ }}}}, SHA-256 values or headings above level 4")
     return text
 
 
@@ -130,7 +237,7 @@ def scan(path, home):
     public = privacy.PUBLIC_RULES
     try:
         if home:
-            privacy.PUBLIC_RULES = {**public, "home-path": (home, ["/home/"])}
+            privacy.PUBLIC_RULES = {**public, "home-path": (home, ["/home/", "/Users/"])}
         privacy.use_rules(privacy.PRIVATE_RULES_FILE)
         with contextlib.redirect_stdout(sys.stderr):   # its progress; stdout has the hashes only
             return privacy.scan_files([(path, path.name)], REPO / "scripts/privacy-allowlist.json")["failures"]
@@ -139,20 +246,29 @@ def scan(path, home):
         privacy.use_rules(privacy.PRIVATE_RULES_FILE)
 
 
-def own_home():
+def own_home(pattern):
     """The home folder of whoever runs this, as a pattern; None when it names nobody."""
     home = os.path.expanduser("~").rstrip("/") + "/"
-    return re.escape(home) if home.isascii() and re.fullmatch(HOME, home) else None
+    return re.escape(home) if home.isascii() and re.fullmatch(pattern, home) else None
+
+
+def platform_of(version, directory):
+    """Whose package the folder holds, going by the names of its two files."""
+    if not re.fullmatch(VERSION, version or ""):
+        raise ValueError(f"The version is not X.Y.Z: {version!r}")
+    wanted = {platform: release_files(version, [platform_package(version, platform)]) for platform in PLATFORMS}
+    found = sorted(p.name for p in Path(directory).iterdir())
+    for platform, names in wanted.items():
+        if found == sorted(names):
+            return platform
+    raise ValueError(f"{directory} must hold exactly {', or '.join(' and '.join(names) for names in wanted.values())}; "
+                     f"it holds {', '.join(found) or 'nothing'}")
 
 
 def check(version, directory, notes=None):
     """{file name: SHA-256} of the two files, or a ValueError that says what is wrong."""
-    if not re.fullmatch(VERSION, version or ""):
-        raise ValueError(f"The version is not X.Y.Z: {version!r}")
-    directory = Path(directory)
-    package, sources = names = release_files(version, [platform_package(version, PLATFORM)])
-    if (found := sorted(p.name for p in directory.iterdir())) != sorted(names):
-        raise ValueError(f"{directory} must hold exactly {package} and {sources}; it holds {', '.join(found) or 'nothing'}")
+    directory, platform = Path(directory), platform_of(version, directory)
+    package, sources = names = release_files(version, [platform_package(version, platform)])
     hashes = {}
     for name in names:
         path = directory / name
@@ -160,11 +276,17 @@ def check(version, directory, notes=None):
             raise ValueError(f"{name} must be a regular file, not empty and below 2 GiB")
         with path.open("rb") as stream:
             hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-        read_to_end(path)
-    check_manifest(check_archive(directory / package, package.removesuffix(".tar.gz")), version, package)
+        if name.endswith(".tar.gz"):
+            read_to_end(path)
+    if platform == "macos-arm64":
+        check_macos_package(directory / package, version)
+    else:
+        manifest = check_archive(directory / package, package.removesuffix(EXTENSIONS[platform]))
+        check_manifest(manifest, MANIFEST, {"version": version, "platform": platform}, package)
     check_archive(directory / sources)
-    release_notes(notes)
-    if failures := scan(directory / package, HOME) + scan(directory / sources, own_home()):
+    release_notes(platform, notes)
+    home = PLATFORMS[platform]["home"]
+    if failures := scan(directory / package, home) + scan(directory / sources, own_home(home)):
         found = sorted({f"{e['file']} ({e['rule']}, string_sha256 {e['string_sha256']})" for e in failures})
         raise ValueError(f"The privacy scan found {len(found)} files with private names or paths: {', '.join(found[:20])}")
     return hashes

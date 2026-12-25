@@ -39,7 +39,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
-    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-LinuxPlan', 'Get-PrRules', 'Get-PlatformIssues',
+    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
     'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -899,13 +899,13 @@ Write-Host '== Repackage after automatic changelog commits'
     $calls.mustNotCollect = $false
     Remove-Item -LiteralPath $StatePath
 
-    $NoNextBridge = $true
+    $NoNextBridge = $true; $PlatformAssets = [ordered]@{}
     # 0.54.0: -Hold a b went to pwsh -File as separate arguments and only the first one bound
     $Hold = @('ModAVD:a.fix.md', 'ModAVDManager:b.fix.md'); $Unhold = @('ModAVDHostIME:c.fix.md', 'ModAVD:d.fix.md')
     Run-To changelog '一'
     Check ($calls.noNextBridge) 'actual changelog dispatch forwards the explicit Next bridge opt-out'
     $sent = $calls.collectArgs
-    Check ($sent.Contains('-WithoutLinux')) 'a release without the Linux package holds its notes'
+    Check ($sent[[Array]::IndexOf($sent, '-Platforms') + 1] -ceq 'win-x64') 'a release for Windows alone holds the notes of the other platforms'
     $at = [Array]::IndexOf($sent, '-Hold'); $un = [Array]::IndexOf($sent, '-Unhold')
     Check ($at -gt 0 -and $sent[$at + 1] -ceq 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -and $un -gt 0 -and
         $sent[$un + 1] -ceq 'ModAVDHostIME:c.fix.md,ModAVD:d.fix.md' -and
@@ -919,13 +919,14 @@ Write-Host '== Repackage after automatic changelog commits'
         $printed = [Collections.Generic.List[string]]::new()
         function Write-Host { $printed.Add("$args"); Microsoft.PowerShell.Utility\Write-Host @args }
         $scan.fails = $true
-        $LinuxAssets = 'assets'
+        $PlatformAssets = [ordered]@{ 'linux-x64' = 'a'; 'macos-arm64' = 'b' }
         $head = Invoke-Git $Wt rev-parse HEAD
         Check-Throws { Run-To changelog '私人名字' } 'private name' 'private names in the notes stop before anything is pushed'
         Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head) 'they are not committed, so they are not in the history either'
         Check (-not @($printed | Where-Object { $_ -match 'push origin|workflow run' }).Count) 'no command to push is printed then'
         Check (($scan.files | Split-Path -Leaf) -join ' ' -ceq "changelog.json $Version.components.json") 'the notes and the component table are scanned'
-        Check (-not $calls.collectArgs.Contains('-WithoutLinux')) 'with the Linux package its notes are announced'
+        $sent = $calls.collectArgs
+        Check ($sent[[Array]::IndexOf($sent, '-Platforms') + 1] -ceq 'win-x64,linux-x64,macos-arm64') 'with their packages the notes of the others are announced'
         $scan.fails = $false
         Run-To changelog '一'
         Check (@($printed | Where-Object { $_ -match 'push origin|workflow run' }).Count -eq 2) 'both commands are printed after the scan'
@@ -1048,13 +1049,13 @@ Write-Host '== Package from GitHub'
     Run-Stage
     Check ($calls.imports -eq 1 -and @($toolCalls | Where-Object { $_ -match 'verify-zip' }).Count -eq 1) 'committing the records and newer tools do not take it in again; it is verified again'
     Check ((Get-Scans) -eq 1) 'what was scanned with the same rules and scanner is not scanned again'
-    # 扫过以后换了扫描器，或者只换了私有规则（包重新接收，校验表和公告不变）：连 Linux 的包一起重扫
+    # 扫过以后换了扫描器，或者只换了私有规则（包重新接收，校验表和公告不变）：连别的平台的包一起重扫
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'b' 'newer scanner' | Out-Null
     Run-Stage
     Check ((Get-Scans) -eq 2 -and $calls.imports -eq 1) 'a newer scanner scans the package again'
-    $LinuxAssets = 'assets'
+    $PlatformAssets = @{ 'linux-x64' = 'assets' }
     Run-Stage; Run-Stage
-    Check ((Get-Scans) -eq 3) 'a Linux package that joins is scanned once'
+    Check ((Get-Scans) -eq 3) 'the package of another platform that joins is scanned once'
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'c' 'newer scanner' | Out-Null
     Run-Stage
     Check ((Get-Scans) -eq 4 -and $calls.imports -eq 1) 'a newer scanner scans it again'
@@ -1064,7 +1065,7 @@ Write-Host '== Package from GitHub'
     Check ((Get-Scans) -eq 5) 'so do other private rules'
     function Test-PackageReuse($pk, $fp) { $pk.data.fingerprint -ceq $fp.hash -and -not $pk.data.repack -and (Test-PackageWorktree $pk) }
     Write-Lf $PrivateRules '{}'
-    $LinuxAssets = $null
+    $PlatformAssets = $null
     $records = Invoke-Git $Wt rev-parse HEAD
     # 换一次运行就重新接收；同一次运行、同一份 artifact 不会
     $CiPackage.run = '78'; $CiPackage.digest = 'sha256:2'
@@ -1168,11 +1169,11 @@ Write-Host '== Registered inputs and platforms'
         $files[$name] = Join-Path $WorkRoot $name
         Write-Lf $files[$name] $name
     }
-    function Save-Table($linux) {
+    function Save-Table([hashtable]$others = @{}) {
         $table = @{ version = '0.59.0'; 'win-x64' = @{ engine = @{ files = @{ a = Sha $files.NextEngine; b = Sha $files.NextEngineManifest } }
                 window = @{ files = @{ a = Sha $files.WindowArchive; b = Sha $files.WindowManifest } }
                 shared = @{ files = @{ a = Sha $files.NextSharedRuntime; b = Sha $files.NextSharedSources } } } }
-        if ($linux) { $table['linux-x64'] = $linux }
+        foreach ($name in $others.Keys) { $table[$name] = $others[$name] }
         Write-Lf $InputTable ($table | ConvertTo-Json -Depth 6)
     }
     Save-Table
@@ -1188,18 +1189,55 @@ Write-Host '== Registered inputs and platforms'
     } finally { foreach ($name in $files.Keys) { Remove-Variable -Scope Script -Name $name } }
 
     $package = @{ repo = 'ModAVD/ModAVDPrebuilts'; tag = 'package-linux-x64-v0.60.0' }
-    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '没有 Linux') 'no Linux section: not in this release'
-    Save-Table @{ version = '0.59.9'; package = $package }
-    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '0\.59\.9') 'a package of another version: not in this release'
-    Save-Table @{ version = '0.60.0'; flutterui = $package }
-    Check (-not (Get-LinuxPlan).Included) 'inputs without a finished package: not in this release'
-    Save-Table @{ version = '0.60.0'; package = $package }
-    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match 'ModAVDPrebuilts package-linux-x64-v0\.60\.0') 'the plan names the release the Linux package is from'
-    $DesktopAssets = 'folder'
-    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '只能试包') 'a folder is for a trial'
-    $DesktopAssets = ''
+    $macPackage = @{ repo = 'ModAVD/ModAVD'; tag = 'package-macos-arm64-v0.60.0' }
+    $ready = @{ version = '0.60.0'; package = $package }; $macReady = @{ version = '0.60.0'; package = $macPackage }
+    $late = @{ version = '0.59.9'; package = $package }; $inputsOnly = @{ version = '0.60.0'; flutterui = $package }
+    function Show-Plan { @(Get-PlatformPlan | ForEach-Object { "$($_.Platform) $($_.Included) $($_.Text)" }) }
+    Check (@(Get-PlatformPlan).Count -eq 0) 'no section: no other platform in this release'
+    foreach ($c in @(@{ 'linux-x64' = $late }, '^linux-x64 False .*0\.59\.9', 'a package of another version stays out'),
+            @(@{ 'linux-x64' = $inputsOnly }, '^linux-x64 False .*还没有登记打好的包', 'inputs without a finished package stay out'),
+            @(@{ 'linux-x64' = $ready }, '^linux-x64 True .*ModAVDPrebuilts package-linux-x64-v0\.60\.0', 'Linux alone; the plan names the release its package is from'),
+            @(@{ 'macos-arm64' = $macReady }, '^macos-arm64 True .*ModAVD/ModAVD package-macos-arm64-v0\.60\.0', 'macOS alone'),
+            @(@{ 'macos-arm64' = $macReady; 'linux-x64' = $ready }, '^linux-x64 True .*\|macos-arm64 True ', 'both, in one order'),
+            @(@{ 'macos-arm64' = $macReady; 'linux-x64' = $late }, '^linux-x64 False .*\|macos-arm64 True ', 'the one that is late does not stop the other'),
+            @(@{ 'macos-arm64' = $late; 'linux-x64' = $late }, '^linux-x64 False .*\|macos-arm64 False ', 'neither')) {
+        Save-Table $c[0]
+        Check ((@(Show-Plan) -join '|') -cmatch $c[1]) $c[2]
+    }
 
-    # 放进输出：没有 Linux 也没放过时一步都不跑；扫过才记下
+    # 按登记取来、逐个核过；试包只看目录
+    & {
+        $ToolRoot = 'tools'; $fetched = [Collections.Generic.List[string]]::new(); $checked = [Collections.Generic.List[string]]::new(); $bad = @{ folder = 'none' }
+        function Get-RegisteredFiles([string[]]$options, [string]$folder) { $fetched.Add("$options $(Split-Path $folder -Leaf)") }
+        $Python = { $checked.Add("$($args[-1])"); $global:LASTEXITCODE = [int]("$($args[-1])" -match $bad.folder) }
+        Save-Table @{ 'macos-arm64' = $macReady; 'linux-x64' = $ready }
+        $got = Get-PlatformAssets @(Get-PlatformPlan)
+        Check (($got.Keys -join ' ') -ceq 'linux-x64 macos-arm64' -and $got['macos-arm64'] -ceq (Join-Path $WorkRoot 'macos-arm64\package') -and
+            ($fetched -join '|') -ceq '--platform linux-x64 --parts package linux-x64|--platform macos-arm64 --parts package macos-arm64' -and
+            ($checked -join '|') -ceq ($got.Values -join '|')) 'both registered packages are fetched and checked'
+        $bad.folder = 'macos-arm64'
+        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 的包没过核对' 'a package that fails the check stops the chain and is named'
+        $bad.folder = 'none'
+        Save-Table @{ 'macos-arm64' = $late }
+        Check ((Get-PlatformAssets @(Get-PlatformPlan)).Count -eq 0) 'nothing registered for this version: nothing is taken in'
+        $fetched.Clear()
+        $trial = foreach ($p in 'macos-arm64', 'linux-x64') {
+            $folder = (New-Item -ItemType Directory -Path (Join-Path $WorkRoot "trial-$p")).FullName
+            Write-Lf (Join-Path $folder "ModAVD-$Version-$p-sources.tar.gz") 'x'
+            $folder
+        }
+        foreach ($c in @(@($trial[0]), 'macos-arm64'), @(@($trial[1]), 'linux-x64'), @($trial, 'macos-arm64 linux-x64')) {
+            $DesktopAssets = $c[0]
+            Check (((Get-PlatformAssets @(Get-PlatformPlan)).Keys -join ' ') -ceq $c[1] -and -not $fetched.Count) "folders alone decide in a trial: $($c[1])"
+        }
+        Check (@(Show-Plan)[0] -match '只能试包') 'and the plan says it is one'
+        $DesktopAssets = $trial[0], $trial[0]
+        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 给了两个目录' 'one folder for each platform'
+        $DesktopAssets = @($WorkRoot)
+        Check-Throws { Get-PlatformPlan } '要正好有一个平台' 'a folder without a package is refused'
+    }
+
+    # 放进输出：没有别的平台也没放过时一步都不跑；扫过才记下
     $Output = Join-Path $WorkRoot 'out'; $Wt = $WorkRoot; $Changelog = 'changelog'; $PrivateRules = Join-Path $WorkRoot 'rules'; $OutputRoot = $WorkRoot
     Write-Lf $PrivateRules '{}'
     New-Item -ItemType Directory -Path $Output | Out-Null
@@ -1209,29 +1247,29 @@ Write-Host '== Registered inputs and platforms'
     $scan = @{ fails = $false }
     function Invoke-Tool { $seen.Add("$args"); if ($args[0] -ceq 'privacy-release' -and $scan.fails) { throw 'private name' } }
     function Use-Local { $null }
-    $LinuxAssets = $null
+    $PlatformAssets = [ordered]@{}
     Sync-PlatformPackages
     Check ($seen.Count -eq 0) 'a release for Windows alone goes on as before'
-    $LinuxAssets = 'assets'
+    $PlatformAssets = [ordered]@{ 'linux-x64' = 'a'; 'macos-arm64' = 'b' }
     $scan.fails = $true
-    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the Linux package stop the chain'
+    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the package of another platform stop the chain'
     $scan.fails = $false; $seen.Clear()
     Sync-PlatformPackages
-    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].Contains('--desktop-assets assets') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
+    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].EndsWith('--desktop-assets a --desktop-assets b') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
     $seen.Clear()
     Sync-PlatformPackages
     Check ($seen.Count -eq 1) 'an unchanged one is not scanned again'
     Write-Lf $PrivateRules '{"rules":{}}'
     Sync-PlatformPackages
     Check ($seen.Count -eq 3 -and $seen[2].StartsWith('privacy-release')) 'other private rules scan it again'
-    $LinuxAssets = $null; $seen.Clear()
+    $PlatformAssets = [ordered]@{}; $seen.Clear()
     $snapshot = Get-Content (Join-Path $Output 'snapshot.json') -Raw | ConvertFrom-Json -AsHashtable
-    $snapshot.packages += @{ file = 'ModAVD-0.60.0-linux-x64.tar.gz'; platform = 'linux-x64'; full = $false }
+    $snapshot.packages += @{ file = 'ModAVD-0.60.0-macos-arm64.zip'; platform = 'macos-arm64'; full = $false }
     Write-Lf (Join-Path $Output 'snapshot.json') ($snapshot | ConvertTo-Json -Depth 4)
     Sync-PlatformPackages
-    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a Linux package that is no longer wanted is taken out'
+    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a package that is no longer wanted is taken out'
 
-    # issue：只改了 Linux 那边的 PR，不带 Linux 时留着
+    # issue：只改了别的平台的 PR，不带那个平台时留着
     $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py') }
     $Repository = New-Repo (Join-Path $WorkRoot 'prs')
     Add-Commit $Repository 'README.md' 'x' 'base' | Out-Null
@@ -1247,20 +1285,26 @@ Write-Host '== Registered inputs and platforms'
             files = @($changed.files | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
     }
     foreach ($KeepIncoming in @(), @('topic')) {
-        foreach ($files in @('ports/linux/package.py', 'changelog.d/a.fix.md'), @('tools/pubrel/config/package-inputs.json')) {
-            $changed.files = $files; $LinuxAssets = $null
-            $got = Find-Issues @()
-            Check ($got[0].Kind -ceq 'hold' -and $got[0].Note -match '不带 Linux') 'a Linux fix stays pending in a release without Linux'
-            # 带 Linux 时，包里有没有它从提交上看不出来
-            $LinuxAssets = 'assets'
-            Check-Throws { Find-Issues @() } '在 Linux 包里：#7 t（ModAVD#8）.*-IssuesFile' 'with the Linux package someone has to say whether it is in there'
-            $IssuesFile = Join-Path $WorkRoot 'linux-issues.psd1'
-            Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 7; Prs = @(); Kind = 'close'; Note = 'in the Linux package' }) }"
-            Check ((Find-Issues @())[0].Note -ceq 'in the Linux package') 'and that is what counts'
+        foreach ($c in @('linux-x64', 'macos-arm64', @('ports/linux/package.py', 'changelog.d/a.fix.md')), @('linux-x64', 'macos-arm64', @('tools/pubrel/config/package-inputs.json')),
+                @('macos-arm64', 'linux-x64', @('ports/macos/package.py', 'tests/macos/a.py', 'changelog.d/a.fix.md'))) {
+            $mine, $other, $changed.files = $c
+            foreach ($PlatformAssets in @{}, @{ $other = 'folder' }) {
+                $got = Find-Issues @()
+                Check ($got[0].Kind -ceq 'hold' -and $got[0].Note -match "不带的平台的包里（${mine}：ModAVD#8）") "a fix for $mine stays pending in a release with $(@('win-x64') + $PlatformAssets.Keys)"
+            }
+            # 带的时候，包里有没有它从提交上看不出来
+            $PlatformAssets = @{ $mine = 'folder' }
+            Check-Throws { Find-Issues @() } "在别的平台的包里：#7 t（${mine}：ModAVD#8）.*-IssuesFile" "with the $mine package someone has to say whether it is in there"
+            $IssuesFile = Join-Path $WorkRoot 'platform-issues.psd1'
+            Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 7; Prs = @(); Kind = 'close'; Note = 'in the package' }) }"
+            Check ((Find-Issues @())[0].Note -ceq 'in the package') 'and that is what counts'
             $IssuesFile = ''
         }
-        $LinuxAssets = $null; $changed.files = 'ports/linux/package.py', 'package/a'
-        Check ((Find-Issues @())[0].Kind -ceq 'close') 'a PR that also changes the Windows package is closed'
+        $PlatformAssets = @{}
+        foreach ($port in 'linux', 'macos') {
+            $changed.files = "ports/$port/package.py", 'package/a'
+            Check ((Find-Issues @())[0].Kind -ceq 'close') "a PR for $port that also changes the Windows package is closed"
+        }
     }
 
     # 不带 Windows 的版本
@@ -1314,27 +1358,27 @@ Write-Host '== Preflight of the main flow'
     function Initialize-History { Set-Variable -Scope 1 -Name prevTag -Value 'v0.59.0'; Set-Variable -Scope 1 -Name PreviousDir -Value $WorkRoot }
     function Invoke-Tool { 'v0.59.0' }
     function Get-ReleaseRoute { @{ Attachments = $false; Head = 'a' * 40 } }
-    function Get-LinuxPlan { @{ Included = $linux.included; Text = 'text' } }
-    function Get-LinuxAssets { 'linux folder' }
+    function Get-PlatformPlan { foreach ($p in $platforms.Keys) { [pscustomobject]@{ Platform = $p; Included = $platforms[$p]; Text = 'text' } } }
+    function Get-PlatformAssets([object[]]$plan) { $assets = [ordered]@{}; foreach ($p in $plan | Where-Object Included) { $assets[$p.Platform] = 'folder' }; $assets }
     function Get-CiPackage { @{ run = $PackageRun; content = 'c' * 40; digest = 'sha256:1' } }
     function Confirm-WindowReleaseWorktree { $seen.Add('window'); 'b' * 40 }
     function Test-NextEngineShipped { $true }
-    $linux = @{ included = $false }
+    $platforms = [ordered]@{ 'linux-x64' = $false; 'macos-arm64' = $false }
     # 参数在调用处设：每次都从干净的一份开始
     function Run-Preflight([string]$Until) {
         $seen.Clear(); $script:PreflightState = @{}
         . $preflight | Out-Null
-        $script:PreflightState = @{ keep = $KeepIncoming; linux = $LinuxAssets }
+        $script:PreflightState = @{ keep = $KeepIncoming; platforms = $PlatformAssets.Keys -join ' ' }
     }
     & {
         $NextOnly = $true; $RegisteredInputs = $true; $State = @{ stages = @{} }
         Run-Preflight
         Check ($seen[0] -ceq 'fetch --parts engine,window,shared' -and -not $seen.Contains('registered hashes') -and $seen.Contains('window')) 'without paths the registered files are fetched'
-        Check ($PreflightState.keep -join ',' -ceq 'registered-topic' -and -not $PreflightState.linux) 'and the registered holds are taken'
-        $KeepIncoming = @('mine'); $linux.included = $true
+        Check ($PreflightState.keep -join ',' -ceq 'registered-topic' -and -not $PreflightState.platforms) 'and the registered holds are taken'
+        $KeepIncoming = @('mine'); $platforms['linux-x64'] = $platforms['macos-arm64'] = $true
         Run-Preflight
-        Check ($PreflightState.keep -join ',' -ceq 'mine' -and $PreflightState.linux -ceq 'linux folder') 'given holds win; the registered Linux package is fetched'
-        $linux.included = $false
+        Check ($PreflightState.keep -join ',' -ceq 'mine' -and $PreflightState.platforms -ceq 'linux-x64 macos-arm64') 'given holds win; the registered packages are fetched'
+        $platforms['linux-x64'] = $platforms['macos-arm64'] = $false
         $PackageRun = '77'
         Run-Preflight
         Check ($seen.Contains('ci tools 77') -and $State.packageRun -ceq '77') 'the tools of a run are checked when it is first taken'
@@ -1354,10 +1398,13 @@ Write-Host '== Preflight of the main flow'
         Check (-not $seen.Contains('registered hashes')) 'a trial may use other files'
     }
     & {
-        $WithoutWindows = $true; $State = @{ stages = @{} }; $linux.included = $true
-        Run-Preflight -Until plan
-        Check ($seen.Contains('without windows')) 'a release without Windows is checked before the plan ends'
-        $linux.included = $false
+        $WithoutWindows = $true; $State = @{ stages = @{} }
+        foreach ($p in @($platforms.Keys)) {
+            $platforms[$p] = $true
+            Run-Preflight -Until plan
+            Check ($seen.Contains('without windows')) "a release with $p alone is checked before the plan ends"
+            $platforms[$p] = $false
+        }
         Check-Throws { Run-Preflight -Until plan } '一个平台都不带' 'and needs another platform'
     }
     Remove-Variable -Scope Script -Name PreflightState

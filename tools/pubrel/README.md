@@ -76,24 +76,31 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 
 - **来源**：GitHub 记录的是主仓的 `package-windows.yml`、在 main 上手动触发、成功跑完；artifact 的 SHA-256 和 GitHub 给的相同；用的工具和现在 main 上的相同。
 - **做包的输入**：版本、内容提交、新引擎、窗口、组件表和扣下的补丁都是这一版选定的。组件在本机从各自的 Release 重新核一遍。
-- **成品**：`verify-zip`、校验表和公告在本机重做，要和工作流里的逐字节相同；最后用私有规则全扫，连同 Linux 的包。以后续跑时，私有规则或扫描器变了会再扫一次。
+- **成品**：`verify-zip`、校验表和公告在本机重做，要和工作流里的逐字节相同；最后用私有规则全扫，连同 Linux、macOS 的包。以后续跑时，私有规则或扫描器变了会再扫一次。
 
 接收以后不再重打。发版分支上再提交补丁登记和发版文件，包也不变，所以回归测的和最后发布的是同一份 ZIP。发版分支上进了别的改动，就要用新的提交再跑一次工作流。下载的 artifact 留在 `<WorkRoot>/ci/`，GitHub 上过期以后也能重新接收。
 
 进包内容没变、发版记录挂附件的版本，和给了 `-MinorReason`、`-MajorReason`、`-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。
 
-## Linux 整包
+## Linux 和 macOS 整包
 
-Linux x64 的包由 `ports/linux/` 打好，发版工具只接收：放进同一份草稿、校验表、公告、隐私扫描和发布后的核对。每版带不带 Linux，看 [`config/package-inputs.json`](config/package-inputs.json) 里 `linux-x64` 一节：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，Windows 照常发。发版链的预检会写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
+Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告、隐私扫描和发布后的核对。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
+
+做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。没赶上这一版不用补，把 `version` 写成下一版，跟着下一版发。
 
 ### 交什么
 
-目录里正好两个文件：
+目录里正好两个文件，一个平台一个目录：
 
-- `ModAVD-X.Y.Z-linux-x64.tar.gz`：整包。所有文件都在 `ModAVD-X.Y.Z-linux-x64/` 下，里面有 `modavd-manifest.json`，`version` 是 `X.Y.Z`（不带 v），`platform` 是 `linux-x64`。
-- `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`：对应的源码。
+| 平台 | 整包 | 源码 | 公告片段 |
+|---|---|---|---|
+| `linux-x64` | `ModAVD-X.Y.Z-linux-x64.tar.gz` | `ModAVD-X.Y.Z-linux-x64-sources.tar.gz` | `ports/linux/RELEASE-NOTES.md` |
+| `macos-arm64` | `ModAVD-X.Y.Z-macos-arm64.zip` | `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz` | `ports/macos/RELEASE-NOTES.md` |
 
-还要有 `ports/linux/RELEASE-NOTES.md`：公告里 Linux 那一段，写怎么安装、要另外准备什么。中文在前，英文在后，不超过 2000 字，标题只用四级和以下，不写 HTML 注释和哈希。发版时原样放进公告。
+- **Linux 整包**：所有文件都在 `ModAVD-X.Y.Z-linux-x64/` 下，里面有 `modavd-manifest.json`，`version` 是 `X.Y.Z`（不带 v），`platform` 是 `linux-x64`。
+- **macOS 整包**：就是 [`ports/macos/release.py`](../../ports/macos/release.py) 生成的更新归档，管理器按这个文件名找更新（见 [macOS 发行指南](../../docs/macos/RELEASE.md)）。文件直接放在 ZIP 根目录，带 Unix 权限。根目录的 `modavd-update-manifest.json` 里 `format` 是 `modavd-macos-update-v1`，`platform` 是 `macos-arm64`，`version` 是 `X.Y.Z`（不带 v），`files` 逐个列出包里的文件；包里的 `modavd-manifest.json` 写同样的版本和平台。
+- **源码包**：对应的源码，两个平台都是 tar.gz。
+- **公告片段**：公告里这个平台那一段，写怎么安装、要另外准备什么。中文在前，英文在后，不超过 2000 字，标题只用四级和以下，不写 HTML 注释和哈希。先合进 main，发版时原样放进公告。
 
 ### 自查
 
@@ -101,20 +108,21 @@ Linux x64 的包由 `ports/linux/` 打好，发版工具只接收：放进同一
 python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
 ```
 
-只要 Python 3.12 和这个仓库，Linux、Windows 都能跑。它和发版时用同一段代码，通过就能收，并打印两个文件的 SHA-256。核对这些：
+只要 Python 3.12 和这个仓库，Linux、macOS、Windows 都能跑，按文件名认是哪个平台。它和发版时用同一段代码，通过就能收，并打印两个文件的 SHA-256。核对这些：
 
-- 文件名、普通文件、不为空、小于 2 GiB，两个 tar.gz 能完整读到底；
+- 文件名、普通文件、不为空、小于 2 GiB，两个文件都能完整读到底；
 - 成员路径安全，没有重复；整包里只有目录、普通文件和指向包内的相对链接；
-- 清单里的版本和平台；清单的其他字段和包里有哪些文件都不看，由 `ports/linux/` 自己核；
+- 清单里的版本和平台，macOS 还有格式。Linux 清单的其他字段和两个平台的包里有哪些文件都不看，由 `ports/` 自己核；
+- 只对 macOS：每个文件都有 Unix 权限、没有 setuid 这类特殊位；权限、大小、内容、链接目标和清单里写的一样，不多不少，否则更新器会拒收。`.app` 里的相对链接照常可以用，会顺着链接一步步核，绕出包外的不收。签名和公证在 Windows、Linux 上看不了，由 `ports/macos/release.py` 在 Mac 上核；
 - 上面那段公告；
 - 公开规则的隐私扫描。源码包里的 `.tar`、`.tar.gz`、`.tar.xz`、`.tar.bz2` 会再展开一层扫；
-- 主目录路径。整包里不能有 `/home/<名字>/`，`runner` 和上游 FFmpeg 带的 `user`、`usr` 除外。源码包里上游文件本来就有很多人名，只查运行这条命令的用户自己的主目录，所以**在自己机器上编的，就在那台机器上自查**。
+- 主目录路径。Linux 整包里不能有 `/home/<名字>/`，`runner` 和上游 FFmpeg 带的 `user`、`usr` 除外；macOS 整包里不能有 `/Users/<名字>/`，`runner` 和管理器提示里举例的 `you` 除外。源码包里上游文件本来就有很多人名，只查运行这条命令的用户自己的主目录，所以**在自己机器上编的，就在那台机器上自查**。
 
-发版时会用私有规则再扫一遍，但私有规则不认识打包的人，认不出他的主目录，要靠这里查。上游自带、确认能留的，在 [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json) 加一条：`path` 是包里的路径（不带最外层目录），`rule` 和 `string_sha256` 照报错里写的填。
+发版时会用私有规则再扫一遍，但私有规则不认识打包的人，认不出他的主目录，要靠这里查。上游自带、确认能留的，在 [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json) 加一条：`path` 是包里的路径（Linux 的不带最外层目录），`rule` 和 `string_sha256` 照报错里写的填。
 
 ### 取输入
 
-打包要用的成品也登记在同一节，名字自己定：
+打包要用的成品也登记在同一节，名字自己定。macOS 的写在 `macos-arm64` 一节，写法相同：
 
 ```json
 "linux-x64": {
@@ -125,38 +133,41 @@ python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
 ```
 
 ```sh
-python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform linux-x64 --output <目录>
+python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 或 macos-arm64> --output <目录>
 ```
 
-每一项下载并核对到 `<目录>/<名字>/`，打包脚本直接从那里读。GitHub 的机器编不了的成品，不管哪个平台，一律放 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)；编得了的，在 ModAVD 的哪个公开仓库出由做的人定。
+每一项下载并核对到 `<目录>/<名字>/`，打包脚本直接从那里读。没有要登记的输入，这一步就跳过。GitHub 的机器编不了的成品，不管哪个平台，一律放 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)；编得了的，在 ModAVD 的哪个公开仓库出由做的人定。
 
 ### 出包和登记
 
-从哪里出包由打包的人定，两条路都从自查开始、到登记结束：
+从哪里出包由打包的人定，两条路都从自查开始、到登记结束。下面的 `<平台>` 是 `linux-x64` 或 `macos-arm64`：
 
-- **GitHub Actions 能打**：工作流放在主仓或 FlutterUI 仓库，在主仓就叫 `.github/workflows/package-linux.yml`：手动触发，输入 `version`，只有读权限，先跑上面两条命令取输入、自查，再传 artifact `ModAVD-X.Y.Z-linux-x64`，里面就是那两个文件。下载下来，发到那个仓库的 Release。
+- **GitHub Actions 能打**：工作流放在主仓或自己那个组件的仓库，在主仓就叫 `.github/workflows/package-linux.yml`、`package-macos.yml`：手动触发，输入 `version`，只有读权限，先跑上面两条命令取输入、自查，再传 artifact `ModAVD-X.Y.Z-<平台>`，里面就是那两个文件。下载下来，发到那个仓库的 Release。
 - **只能在自己的机器上打**：打好、自查，发到 ModAVDPrebuilts 的 Release，说明里写清系统、工具链版本和完整命令。
 
 然后：
 
-1. Release 的 tag 用 `package-linux-x64-vX.Y.Z`。先建草稿，两个文件传齐、核过哈希再发布，不标 Latest。放在主仓时标成 Pre-release，免得应用内更新提前看到它。
-2. 在 `linux-x64` 一节加上 `package`，`version` 写要跟着发的整包版本，开 PR。介绍这个包的 `changelog.d` 说明也放进来：
+1. Release 的 tag 用 `package-<平台>-vX.Y.Z`。先建草稿，两个文件传齐、核过哈希再发布，不标 Latest。放在主仓时标成 Pre-release，免得应用内更新提前看到它。
+2. 在自己那一节加上 `package`，`version` 写要跟着发的整包版本，开 PR。介绍这个包的 `changelog.d` 说明也放进来：
 
    ```json
-   "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-vX.Y.Z", "files": {
-     "ModAVD-X.Y.Z-linux-x64.tar.gz": "<SHA-256>", "ModAVD-X.Y.Z-linux-x64-sources.tar.gz": "<SHA-256>"}}
+   "macos-arm64": {
+     "version": "X.Y.Z",
+     "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-macos-arm64-vX.Y.Z", "files": {
+       "ModAVD-X.Y.Z-macos-arm64.zip": "<SHA-256>", "ModAVD-X.Y.Z-macos-arm64-sources.tar.gz": "<SHA-256>"}}
+   }
    ```
 
-3. PR 合进 main 以后，发这一版时就会带上。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。
+3. PR 合进 main 以后，发这一版时就会带上。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。文件名里有整包版本，改跟下一版发时要按新版本重打。
 
-某一版不带 Linux 时，只和 Linux 有关的改动（`ports/linux/`、`tests/linux/`、登记表里 Linux 那一节）的更新说明会自动扣下，留给下一个带 Linux 的版本。这是按加入说明的那个提交改了哪些文件判断的，所以说明要和它讲的改动放在同一个 PR，也别和其他平台的改动混在一起。
+某一版不带某个平台时，只和它有关的改动（`ports/linux/`、`tests/linux/` 或 `ports/macos/`、`tests/macos/`，以及登记表里它那一节；同一个改动里的文档、`.github/` 和 `tests/contracts/` 不影响判断）的更新说明会自动扣下，留给下一个带它的版本。这是按加入说明的那个提交改了哪些文件判断的，所以说明要和它讲的改动放在同一个 PR，也别和其他平台的改动混在一起：两个平台都改了的，只要带其中一个就会公布。
 
-发版链的 `-DesktopAssets <目录>` 不看登记表，直接用目录里的两个文件，只能和 `-DryRun` 一起用来试。
+发版链的 `-DesktopAssets <目录>` 不看登记表，直接用目录里的两个文件，只能和 `-DryRun` 一起用来试。两个平台一起试就给两个目录，用逗号隔开。
 
 ## 组装和核验
 
 - 发版只组仅新引擎的包：`release.ps1 -Build 0.53 -Version <整包版本> -NextOnly`，再给 `-NextEngine` 与 `-NextEngineManifest`，独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`，以及 `-NextSharedRuntime`、`-NextSharedSources`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。带 `-Sdk` 的双引擎组包不再用于发版。
-- 每版有哪些包列在 `snapshot.json` 的 `packages` 里，校验表、公告和发布核对都按这份列表。规则在 `release_records.py`：带 Windows 就必须是下面两个，别的平台各一个，可以缺，但不能一个平台都没有。包名和扩展名在那里的 `EXTENSIONS`；发版链、`desktop_package.py` 和维护者的发布工具现在只接 Linux x64，加平台时要一起改。Windows 的两个包：
+- 每版有哪些包列在 `snapshot.json` 的 `packages` 里，校验表、公告和发布核对都按这份列表。规则在 `release_records.py`：带 Windows 就必须是下面两个，别的平台各一个，可以缺，但不能一个平台都没有。包名和扩展名在那里的 `EXTENSIONS`；再加平台时，`desktop_package.py` 里的核对和维护者的发布工具要一起改。Windows 的两个包：
   - `ModAVD-<版本>-win-x64.zip`：标准包，只带官方管理器，给 Mirror 酱、更新器和 GitHub。
   - `ModAVD-<版本>-win-x64-full.zip`：标准包原样加上社区界面，只在 GitHub。两个包的 `modavd-manifest.json` 逐字节相同，不登记社区界面。
 - full 包在核对过的标准包副本上追加文件做成。追加的文件在输出目录的 `release/ModAVD-<版本>-win-x64-full/`，只有登记过的那几样和 `LICENSES/ModAVD-community-NOTICE.txt`。`verify-zip` 核对：标准包里没有社区界面的任何痕迹，full 包去掉这些文件后和标准包逐文件相同，这些文件的哈希等于选定的 Release。

@@ -80,13 +80,16 @@ operations, disk compaction and report collection on the actual signed build.
 Keep regression evidence in the tracking issue, not in the source tree. Do not
 label an unrun or resource-blocked check as passing.
 
-The matching ModAVD release tag is `vX.Y.Z`. Upload exactly
+The matching ModAVD release tag is `vX.Y.Z`, with an asset named exactly
 `ModAVD-X.Y.Z-macos-arm64.zip`; the Manager's GitHub selector uses this name and
-requires its asset size and `digest` field (`sha256:…`). Compare GitHub's digest
-and byte size with the local result after upload. Publish the SHA256 through an
-independent trusted channel for local `--package` users. Keep Windows assets and
-their release process unchanged. A missing macOS asset remains
-`update_unavailable` and must never select a Windows package.
+requires its asset size and `digest` field (`sha256:…`). Do not upload to that
+release yourself. Hand over the archive and its source bundle, and the release
+tools add both to the release of that version. See
+[Linux and macOS packages](../../tools/pubrel/README.en.md#linux-and-macos-packages)
+([中文](../../tools/pubrel/README.md#linux-和-macos-整包)) for the two files, the
+check to run, where to publish them and how to register them. Publish the SHA256
+through an independent trusted channel for local `--package` users. A missing
+macOS asset remains `update_unavailable` and must never select a Windows package.
 
 ## Local cross-repository smoke test
 

@@ -1223,16 +1223,32 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除", text)
         self.assertNotIn("full 包", text.split(checks.SEPARATOR)[0])
 
-    def platform_output(self, windows):
-        """An output folder up to its announcement, the two Linux files in a folder of their own, and the arguments."""
+    PORT_NOTES = {"linux": "解压后运行 `./modavd-gui`。\n\nUnpack it and run `./modavd-gui`.\n", "macos": "把 ModAVD 拖进应用程序。\n\nMove ModAVD to Applications.\n"}
+
+    @staticmethod
+    def mac_package(path, version="0.33.0"):
+        """What ports/macos/release.py makes, with one file besides the manifests."""
+        identity = {"version": version, "platform": "macos-arm64"}
+        files = {"modavd-manifest.json": json.dumps(identity).encode(), "tools/modavd": b"x"}
+        listed = {n: {"type": "file", "mode": 0o755, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in files.items()}
+        files["modavd-update-manifest.json"] = json.dumps({"format": "modavd-macos-update-v1", **identity, "files": listed}).encode()
+        with zipfile.ZipFile(path, "w") as archive:
+            for name, data in files.items():
+                info = zipfile.ZipInfo(name)
+                info.create_system, info.external_attr = 3, 0o100755 << 16
+                archive.writestr(info, data)
+
+    def platform_output(self, windows, platforms=("linux-x64",)):
+        """An output folder up to its announcement, a folder with the two files of each platform, and the arguments."""
         path = self.folder() / ("windows" if windows else "linux")
-        out, assets = path / "out", path / "assets"
-        assets.mkdir(parents=True)
+        out, assets = path / "out", [path / platform for platform in platforms]
+        for folder in assets:
+            folder.mkdir(parents=True)
         repo = path / "repo"
         self.commit_files(repo, {"patches/series.json": b"[]\n", "patches/BASE.md": self.next_engine_base(
             path, "| 0.32.0 | 0.32.0 | " + "0" * 64 + " | next/goldfish/1 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |").read_bytes(),
                                  "release/0.32.0.engine-sources.json": b'{"tag": "v0.31.0"}\n'}, "v0.32.0")
-        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), desktop_assets=str(assets), build="0.53.0", version="0.33.0",
+        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), desktop_assets=list(map(str, assets)), build="0.53.0", version="0.33.0",
                                patch=0, repository=str(repo), resolved_components=str(HERE / "fixtures/components.resolved.fixture.json"))
         release.save(args.changelog, [{"version": "v0.33.0", "build": 33 if windows else "0.53.0",
                                        "min_automas": "5.7.0" if windows else "5.9.0-beta.1",
@@ -1247,38 +1263,40 @@ class ReleaseChecks(unittest.TestCase):
             self.write_full_zip(out)
             release.sums(args)
             release.notes(args)
-        root = "ModAVD-0.33.0-linux-x64"
-        for name, files in ((f"{root}.tar.gz", {f"{root}/modavd-manifest.json": b'{"version": "0.33.0", "platform": "linux-x64"}', f"{root}/modavd": b"x"}),
-                            (f"{root}-sources.tar.gz", {"./README": b"x"})):
-            with tarfile.open(assets / name, "w:gz") as tar:
-                for member, data in files.items():
-                    info = tarfile.TarInfo(member)
-                    info.size = len(data)
-                    tar.addfile(info, io.BytesIO(data))
+        for platform, folder in zip(platforms, assets):
+            root = f"ModAVD-0.33.0-{platform}"
+            archives = {f"{root}-sources.tar.gz": {"./README": b"x"}}
+            if platform == "macos-arm64":
+                self.mac_package(folder / f"{root}.zip")
+            else:
+                archives[f"{root}.tar.gz"] = {f"{root}/modavd-manifest.json": b'{"version": "0.33.0", "platform": "linux-x64"}', f"{root}/modavd": b"x"}
+            for name, files in archives.items():
+                with tarfile.open(folder / name, "w:gz") as tar:
+                    for member, data in files.items():
+                        info = tarfile.TarInfo(member)
+                        info.size = len(data)
+                        tar.addfile(info, io.BytesIO(data))
         return out, assets, args
 
     @contextlib.contextmanager
-    def linux_notes(self, text="解压后运行 `./modavd-gui`。\n\nUnpack it and run `./modavd-gui`.\n"):
+    def port_notes(self):
         import desktop_package
-        path = self.folder_file("RELEASE-NOTES.md", text)
-        with mock.patch.object(desktop_package, "REPO", path.parent), mock.patch.object(desktop_package, "NOTES", path.name), \
-                mock.patch.object(privacy, "scan_files", return_value={"failures": []}):
-            yield path
-
-    def folder_file(self, name, text):
-        path = WORK / f"{self._testMethodName}-{name}" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        return path
+        root = WORK / f"{self._testMethodName}-notes"
+        for port, text in self.PORT_NOTES.items():
+            path = root / "ports" / port / "RELEASE-NOTES.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        with mock.patch.object(desktop_package, "REPO", root), mock.patch.object(privacy, "scan_files", return_value={"failures": []}):
+            yield
 
     def test_linux_package_joins_the_windows_ones_and_leaves_again(self):
-        out, assets, args = self.platform_output(True)
+        out, (assets,), args = self.platform_output(True)
         published = ("SHA256SUMS.txt", "release-assets.json", "release-notes.md")
 
         def state():
             return {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
         windows = state()
-        with self.linux_notes():
+        with self.port_notes():
             release.platforms(args)
             both = state()
             release.platforms(args)
@@ -1306,15 +1324,43 @@ class ReleaseChecks(unittest.TestCase):
             args.desktop_assets = None
             release.platforms(args)
             self.assertEqual(state(), windows)   # byte for byte what a release for Windows alone publishes
-            args.desktop_assets = str(assets)
+            args.desktop_assets = [str(assets)]
             package.write_bytes(b"damaged")
             with self.assertRaisesRegex(ValueError, "does not read to its end"):
                 release.platforms(args)
             self.assertEqual(state(), windows)
 
+    def test_every_combination_of_platforms(self):
+        """Windows with neither, either or both of the others: the table, the checksums, the records and the announcement
+        follow, and what is not in this release is gone from its output."""
+        out, (linux, mac), args = self.platform_output(True, ("linux-x64", "macos-arm64"))
+        windows = [*(p["file"] for p in release.release_records.release_packages("0.33.0")), "ModAVD-0.33.0-sources.zip"]
+        files = {str(linux): ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"],
+                 str(mac): ["ModAVD-0.33.0-macos-arm64.zip", "ModAVD-0.33.0-macos-arm64-sources.tar.gz"]}
+        headings = {str(linux): "### Linux x64\n\n" + self.PORT_NOTES["linux"], str(mac): "### macOS arm64\n\n" + self.PORT_NOTES["macos"]}
+        with self.port_notes():
+            for folders in ([str(mac)], [str(mac), str(linux)], [str(linux)], [], [str(linux), str(mac)], None):
+                args.desktop_assets = folders
+                release.platforms(args)
+                chosen = [f for f in files if f in (folders or [])]   # Linux first, whatever the order of the folders
+                names = windows + [n for f in chosen for n in files[f]]
+                text = (out / "release-notes.md").read_text(encoding="utf-8")
+                with self.subTest(folders=folders):
+                    self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), names)
+                    self.assertEqual(set(release.read_sums(out / "SHA256SUMS.txt")), set(names))
+                    self.assertEqual({p.name for p in out.glob("ModAVD-*")}, set(names))
+                    self.assertEqual([p["file"] for p in release.release_records.recorded_packages("0.33.0", release.load(out / "release-assets.json"))],
+                                     windows[:2] + [files[f][0] for f in chosen])
+                    self.assertEqual([h in text for h in headings.values()], [f in chosen for f in headings])
+                    self.assertEqual(text.count("本页其余的包内容和源码说明针对 Windows 的包"), bool(chosen))
+                    self.assertNotRegex(text.split(checks.SEPARATOR)[0], "Linux|macOS")
+            args.desktop_assets = [str(mac), str(mac)]
+            with self.assertRaisesRegex(ValueError, "two folders for macos-arm64"):
+                release.platforms(args)
+
     def test_release_without_windows(self):
-        out, assets, args = self.platform_output(False)
-        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.linux_notes():
+        out, (assets,), args = self.platform_output(False)
+        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.port_notes():
             release.platforms_only(args)
             data = release.load(out / "snapshot.json")
             self.assertEqual((data["packages"], data["upstream"], data["component_resolution_sha256"]),
@@ -1324,7 +1370,7 @@ class ReleaseChecks(unittest.TestCase):
             args.desktop_assets = None
             with self.assertRaisesRegex(ValueError, "needs --desktop-assets"):
                 release.platforms(args)
-            args.desktop_assets = str(assets)
+            args.desktop_assets = [str(assets)]
             release.platforms(args)
         text = (out / "release-notes.md").read_text(encoding="utf-8")
         files = ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
@@ -1335,14 +1381,46 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("没有 Windows 的更新", text)
         self.assertEqual(checks.check_announcement(text, "v0.33.0", "0.53.0")["upstream"], "0.32.0")
 
+    def check_macos_without_windows(self, platforms):
+        out, _, args = self.platform_output(False, platforms)
+        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.port_notes():
+            release.platforms_only(args)
+            release.platforms(args)
+        text = (out / "release-notes.md").read_text(encoding="utf-8")
+        packages = [release.release_records.platform_package("0.33.0", p) for p in platforms]
+        self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), release.release_records.release_files("0.33.0", packages))
+        self.assertEqual(release.release_records.recorded_packages("0.33.0", release.load(out / "release-assets.json")), packages)
+        self.assertIn("### macOS arm64\n\n" + self.PORT_NOTES["macos"], text)
+        self.assertIn("源码 / Sources: `ModAVD-0.33.0-macos-arm64-sources.tar.gz`", text)
+        self.assertEqual("### Linux x64" in text, "linux-x64" in platforms)
+        self.assertNotIn("win-x64", text)
+        self.assertIn("没有 Windows 的更新", text)
+
+    def test_release_for_macos_alone(self):
+        self.check_macos_without_windows(["macos-arm64"])
+
+    def test_release_for_linux_and_macos(self):
+        self.check_macos_without_windows(["linux-x64", "macos-arm64"])
+
     def test_other_platforms_are_scanned_with_the_release(self):
-        out, assets, args = self.platform_output(True)
+        out, _, args = self.platform_output(True, ("linux-x64", "macos-arm64"))
         (out / "patches").mkdir()
-        with self.linux_notes():
+        with self.port_notes():
             release.platforms(args)
         with self.private_rules() as rules:
             args.private_rules = str(rules)
             release.privacy_release(args)
+            mac = out / "ModAVD-0.33.0-macos-arm64.zip"
+            good = mac.read_bytes()
+            with zipfile.ZipFile(mac, "a", zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("ModAVD.app/about.txt", b"Plon" + b"kett")
+            for cache in (None, str(out.parent / "mac-cache.json")):
+                args.privacy_cache = cache
+                with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                    release.privacy_release(args)
+                self.assertEqual([e["file"] for e in release.load(out / "logs/privacy.json")["failures"]], [f"{mac.name}!ModAVD.app/about.txt"])
+            args.privacy_cache = None
+            mac.write_bytes(good)
             with tarfile.open(out / "ModAVD-0.33.0-linux-x64-sources.tar.gz", "w:gz") as tar:
                 info = tarfile.TarInfo("AUTHORS")
                 info.size = 8
@@ -1366,7 +1444,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual((entry["file"], entry["path"]), ("ModAVD-0.33.0-linux-x64-sources.tar.gz!src/up.tar.xz!up/AUTHORS", "up/AUTHORS"))
             allow, cache = out.parent / "nested-allow.json", out.parent / "nested-cache.json"
             release.save(allow, {"exceptions": [{k: entry[k] for k in ("path", "rule", "string_sha256")}]})
-            files = [(p, p.name) for p in out.glob("ModAVD-*-sources.tar.gz")]
+            files = [(p, p.name) for p in out.glob("ModAVD-*-linux-x64-sources.tar.gz")]
             for hits in (0, 1):
                 report = release.cached_privacy_scan(privacy, files, allow, cache)
                 self.assertEqual((report["failures"], len(report["allowed"]), report["files_scanned"], report["cache"]["hits"]), ([], 1, 2, hits))
@@ -5967,42 +6045,52 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0"),
                          ([("修复", "拖动 (#549)", "Drag a tap (#549)")], "v0.51.1"))
 
-    def test_linux_notes_wait_for_a_linux_package(self):
+    def test_notes_wait_for_the_package_of_their_platform(self):
         pub = self.folder() / "pub"
         table = "tools/pubrel/config/package-inputs.json"
         self.commit_files(pub, {"changelog.d/README.md": b"notes", table: b'{"version": "0.59.0", "win-x64": {"a": 1}}'}, "v0.60.0")
-        pin = lambda windows, linux: json.dumps({"version": "0.59.0", "win-x64": {"a": windows}, "linux-x64": {"version": linux}}).encode()
+        pin = lambda windows, linux, mac=None: json.dumps({"version": "0.59.0", "win-x64": {"a": windows}, "linux-x64": {"version": linux},
+                                                           **({"macos-arm64": {"version": mac}} if mac else {})}).encode()
         for name, files, message in (
                 ("update", {"ports/linux/update.py": b"x", "tests/linux/test_update.py": b"x", ".github/workflows/check.yml": b"x"}, "更新 (#8)"),
                 ("package", {table: pin(1, "0.61.0"), "docs/linux.md": b"x"}, "登记 (#9)"),
                 ("both", {"ports/linux/update.py": b"y", "package/a": b"x"}, "两边 (#10)"),
                 ("engine", {table: pin(2, "0.61.0")}, "引擎 (#11)"),
                 ("pins", {table: pin(3, "0.61.1"), "ports/linux/update.py": b"z"}, "都登记 (#12)"),
+                ("app", {"ports/macos/package.py": b"x", "tests/macos/smoke.py": b"x", "tests/contracts/a.json": b"x", "docs/macos/a.md": b"x"}, "应用 (#14)"),
+                ("dmg", {table: pin(3, "0.61.1", "0.61.0")}, "登记 Mac (#15)"),
+                ("ports", {"ports/macos/package.py": b"y", "ports/linux/update.py": b"y"}, "两个平台 (#16)"),
                 ("docs", {"docs/a.md": b"x"}, "只有文档 (#13)")):
             self.commit_files(pub, {**files, f"changelog.d/{name}.fix.md": f"{name} 的说明\n{name}".encode()}, message=message)
-        held = set()
-        items = lambda **more: [zh.split()[0] for _, zh, _ in release.new_fragments(pub, "HEAD", "", "0.61.0", **more)[0]]
-        self.assertEqual(items(without_linux=True, auto_held=held), ["both", "docs", "engine", "pins"])
-        self.assertEqual(held, {"update.fix.md", "package.fix.md"})
-        self.assertEqual(items(), ["both", "docs", "engine", "package", "pins", "update"])
+        items = lambda **more: {zh.split()[0] for _, zh, _ in release.new_fragments(pub, "HEAD", "", "0.61.0", **more)[0]}
+        always, linux, mac = {"both", "docs", "engine", "pins"}, {"package", "update"}, {"app", "dmg"}
+        for platforms, held_now in ((["win-x64"], linux | mac | {"ports"}), (["win-x64", "linux-x64"], mac), (["win-x64", "macos-arm64"], linux),
+                                    (["win-x64", "linux-x64", "macos-arm64"], set()), (None, set())):
+            held = set()
+            with self.subTest(platforms=platforms):
+                self.assertEqual(items(platforms=platforms, auto_held=held), (always | linux | mac | {"ports"}) - held_now)
+                self.assertEqual(held, {f"{name}.fix.md" for name in held_now})
 
-        # Held by the release without the package, announced by the next one with it.
+        # Held by the releases without the package, announced by the first one with it.
         log = pub.parent / "changelog.json"
         release.save(log, [{"version": "v0.60.0", "build": "0.51.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["旧版"]}}])
 
-        def collect(version, without_linux, hold=()):
+        def collect(version, platforms, hold=()):
             collect_fixture(SimpleNamespace(build="0.51", version=version, changelog=str(log), repository=str(pub), note=[],
-                                            min_automas=None, hold=hold, without_linux=without_linux))
+                                            min_automas=None, hold=hold, platforms=platforms))
             return {zh.split()[0] for zh in release.load(log)[0]["changes"]["修复"]}
 
-        self.assertEqual(collect("0.61.0", True), {"both", "docs", "engine", "pins"})
-        self.assertEqual(collect("0.61.0", True, ["none"]), {"both", "docs", "engine", "package", "pins", "update"})
-        collect("0.61.0", True)
+        self.assertEqual(collect("0.61.0", ["win-x64"]), always)
+        self.assertEqual(collect("0.61.0", ["win-x64"], ["none"]), always | linux | mac | {"ports"})
+        collect("0.61.0", ["win-x64"])
         release.git(pub, "tag", "v0.61.0")
         self.commit_files(pub, {"package/b": b"x"})
-        self.assertEqual(collect("0.61.1", False), {"package", "update"})
+        self.assertEqual(collect("0.61.1", ["win-x64", "linux-x64"]), linux | {"ports"})
+        release.git(pub, "tag", "v0.61.1")
+        self.commit_files(pub, {"package/c": b"x"})
+        self.assertEqual(collect("0.61.2", ["win-x64", "macos-arm64"]), mac)
 
-    def test_incoming_pr_says_when_only_linux_is_concerned(self):
+    def test_incoming_pr_names_the_platforms_it_is_only_for(self):
         pub = self.folder() / "pub"
         table = "tools/pubrel/config/package-inputs.json"
         self.commit_files(pub, {"README.md": b"x"})
@@ -6012,12 +6100,14 @@ if (-not $stage) { throw 'No release Step 4' }
         def ask(paths, commit=head):
             with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(paths))), contextlib.redirect_stdout(io.StringIO()) as printed:
                 release.incoming_pr_command(SimpleNamespace(keep_incoming=[], repository=str(pub), commit=commit))
-            return json.loads(printed.getvalue())["linux"]
-        self.assertTrue(ask([table, "changelog.d/a.feat.md"]))
-        self.assertTrue(ask(["ports/linux/a", "docs/a.md", "README.md"]))
-        self.assertFalse(ask([table], "f" * 40))
-        for paths in (["changelog.d/a.fix.md"], ["ports/linux/a", "package/a"], ["ports/macos/a"]):
-            self.assertFalse(ask(paths), paths)
+            return json.loads(printed.getvalue())["platforms"]
+        self.assertEqual(ask([table, "changelog.d/a.feat.md"]), ["linux-x64"])
+        self.assertEqual(ask(["ports/linux/a", "docs/a.md", "README.md"]), ["linux-x64"])
+        self.assertEqual(ask(["ports/macos/a", "tests/macos/b", ".github/workflows/a.yml"]), ["macos-arm64"])
+        self.assertEqual(ask(["ports/macos/a", table]), ["linux-x64", "macos-arm64"])
+        self.assertEqual(ask([table], "f" * 40), [])
+        for paths in (["changelog.d/a.fix.md"], ["tests/contracts/a.json"], ["ports/linux/a", "package/a"], ["ports/macos/a", "package/a"], ["ports/other/a"], ["ports/macos.md"]):
+            self.assertEqual(ask(paths), [], paths)
 
     def test_keep_incoming_changelog(self):
         root = self.folder()
@@ -7078,7 +7168,7 @@ Invoke-Git $Wt add -- tools/example
         shutil.copyfile(engine_notices.REGISTRY, fixture / "tools/pubrel/config" / engine_notices.REGISTRY.name)
         shutil.copytree(engine_notices.TEXTS, fixture / "tools/pubrel/config" / engine_notices.TEXTS.name)
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
-            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History, [switch]$WithoutLinux)\n"
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History, [string]$Platforms)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:

@@ -80,18 +80,25 @@ The package is not made again after that. Committing the patch records and the r
 
 GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
 
-## Linux package
+## Linux and macOS packages
 
-The Linux x64 package is built by `ports/linux/`. The release tools only take it in: into the same draft, checksums, announcement, privacy scan and checks after publishing. Whether a release has it depends on the `linux-x64` section of [`config/package-inputs.json`](config/package-inputs.json): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and Windows is released as usual. The preflight of the release chain says which it is and where the package comes from. Changing that section is enough; the scripts here stay as they are.
+The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement, privacy scan and checks after publishing. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
+
+What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). If it is too late for this version, nothing has to be made up for: put the next version in `version` and it goes out with that one.
 
 ### What to hand over
 
-A folder with exactly two files:
+A folder with exactly two files, one folder for each platform:
 
-- `ModAVD-X.Y.Z-linux-x64.tar.gz`: the package. Everything is below `ModAVD-X.Y.Z-linux-x64/`, with a `modavd-manifest.json` whose `version` is `X.Y.Z` (no v) and whose `platform` is `linux-x64`.
-- `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`: the corresponding source.
+| Platform | Package | Sources | Announcement text |
+|---|---|---|---|
+| `linux-x64` | `ModAVD-X.Y.Z-linux-x64.tar.gz` | `ModAVD-X.Y.Z-linux-x64-sources.tar.gz` | `ports/linux/RELEASE-NOTES.md` |
+| `macos-arm64` | `ModAVD-X.Y.Z-macos-arm64.zip` | `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz` | `ports/macos/RELEASE-NOTES.md` |
 
-There also has to be a `ports/linux/RELEASE-NOTES.md`, the Linux part of the announcement: how to install the package and what else is needed. Chinese first, then English, at most 2000 characters, headings of level 4 or below, no HTML comments and no hashes. It goes into the announcement unchanged.
+- **Linux package**: everything is below `ModAVD-X.Y.Z-linux-x64/`, with a `modavd-manifest.json` whose `version` is `X.Y.Z` (no v) and whose `platform` is `linux-x64`.
+- **macOS package**: the update archive that [`ports/macos/release.py`](../../ports/macos/release.py) makes. The manager looks for updates under this file name (see the [macOS release guide](../../docs/macos/RELEASE.md)). The files are at the root of the ZIP, with Unix permissions. In `modavd-update-manifest.json` at the root, `format` is `modavd-macos-update-v1`, `platform` is `macos-arm64`, `version` is `X.Y.Z` (no v) and `files` lists every file of the package. The `modavd-manifest.json` in the package has the same version and platform.
+- **Sources**: the corresponding source, a tar.gz for both platforms.
+- **Announcement text**: this platform's part of the announcement, with how to install the package and what else is needed. Chinese first, then English, at most 2000 characters, headings of level 4 or below, no HTML comments and no hashes. Get it into main first; it goes into the announcement unchanged.
 
 ### Check it yourself
 
@@ -99,20 +106,21 @@ There also has to be a `ports/linux/RELEASE-NOTES.md`, the Linux part of the ann
 python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <folder>
 ```
 
-It needs only Python 3.12 and this repository, on Linux or Windows. A release runs the same code, so a package that passes will be taken. It prints the SHA-256 of both files and checks:
+It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and tells the platform by the file names. A release runs the same code, so a package that passes will be taken. It prints the SHA-256 of both files and checks:
 
-- the names; that both are regular files, not empty and below 2 GiB; that both tar.gz files read to their end;
+- the names; that both are regular files, not empty and below 2 GiB; that both can be read to their end;
 - that the paths in them are safe and not repeated, and that the package has only folders, regular files and relative links that stay in it;
-- the version and the platform in the manifest. Its other fields and the list of files are up to `ports/linux/`;
+- the version and the platform in the manifest, for macOS the format too. The other fields of the Linux manifest, and which files either package has, are up to `ports/`;
+- for macOS only: that every file has Unix permissions without special bits such as setuid, and that permissions, sizes, contents and link targets are what the manifest says, with nothing missing or left over. The updater would refuse anything else. Relative links in the `.app` are fine; each is followed step by step, and one that leaves the package on its way is refused. Signatures and notarization cannot be seen on Windows or Linux; `ports/macos/release.py` checks them on the Mac;
 - the announcement text above;
 - the privacy scan with the public rules. A `.tar`, `.tar.gz`, `.tar.xz` or `.tar.bz2` in the sources is opened too, one level deep;
-- home folders. The package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.
+- home folders. The Linux package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. The macOS package must not have any `/Users/<name>/`, except `runner` and the `you` of an example in the manager's messages. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.
 
-The release scans again with the private rules, but those do not know who built the package and will not recognise that home folder. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package without the outermost folder, and `rule` and `string_sha256` are as the error says.
+The release scans again with the private rules, but those do not know who built the package and will not recognise that home folder. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package (for Linux without the outermost folder), and `rule` and `string_sha256` are as the error says.
 
 ### Fetch the inputs
 
-The builds the package is made from are registered in the same section, under names of your choice:
+The builds the package is made from are registered in the same section, under names of your choice. Those for macOS go into `macos-arm64` in the same way:
 
 ```json
 "linux-x64": {
@@ -123,38 +131,41 @@ The builds the package is made from are registered in the same section, under na
 ```
 
 ```sh
-python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform linux-x64 --output <folder>
+python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 or macos-arm64> --output <folder>
 ```
 
-Each one is downloaded and checked into `<folder>/<name>/`, where the packaging script reads it. Builds that GitHub's machines cannot make go to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), whatever the platform. For those they can make, whoever makes them picks the public ModAVD repository.
+Each one is downloaded and checked into `<folder>/<name>/`, where the packaging script reads it. Skip this step when there is nothing to register. Builds that GitHub's machines cannot make go to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), whatever the platform. For those they can make, whoever makes them picks the public ModAVD repository.
 
 ### Build and register
 
-Whoever builds the package decides where. Both ways start with the check above and end with the registration:
+Whoever builds the package decides where. Both ways start with the check above and end with the registration. `<platform>` is `linux-x64` or `macos-arm64`:
 
-- **GitHub Actions can build it**: the workflow is in the main repository or the FlutterUI one. In the main repository it is called `.github/workflows/package-linux.yml`: started by hand, input `version`, read access only. It runs the two commands above to fetch the inputs and check the result, then uploads the artifact `ModAVD-X.Y.Z-linux-x64` with just the two files. Download it and publish it in a release of that repository.
+- **GitHub Actions can build it**: the workflow is in the main repository or the one of your component. In the main repository it is called `.github/workflows/package-linux.yml` or `package-macos.yml`: started by hand, input `version`, read access only. It runs the two commands above to fetch the inputs and check the result, then uploads the artifact `ModAVD-X.Y.Z-<platform>` with just the two files. Download it and publish it in a release of that repository.
 - **Only your own machine can build it**: build it, check it, and publish it in a release of ModAVDPrebuilts whose description has the system, the toolchain versions and the complete commands.
 
 Then:
 
-1. Tag the release `package-linux-x64-vX.Y.Z`. Make a draft first, publish it when both files are uploaded and their hashes are right, and do not mark it as latest. In the main repository, mark it as a pre-release so that the in-app update does not see it early.
-2. Add `package` to the `linux-x64` section, set `version` to the ModAVD version it goes with, and open a pull request. The `changelog.d` note that announces the package belongs in it too:
+1. Tag the release `package-<platform>-vX.Y.Z`. Make a draft first, publish it when both files are uploaded and their hashes are right, and do not mark it as latest. In the main repository, mark it as a pre-release so that the in-app update does not see it early.
+2. Add `package` to your section, set `version` to the ModAVD version it goes with, and open a pull request. The `changelog.d` note that announces the package belongs in it too:
 
    ```json
-   "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-vX.Y.Z", "files": {
-     "ModAVD-X.Y.Z-linux-x64.tar.gz": "<SHA-256>", "ModAVD-X.Y.Z-linux-x64-sources.tar.gz": "<SHA-256>"}}
+   "macos-arm64": {
+     "version": "X.Y.Z",
+     "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-macos-arm64-vX.Y.Z", "files": {
+       "ModAVD-X.Y.Z-macos-arm64.zip": "<SHA-256>", "ModAVD-X.Y.Z-macos-arm64-sources.tar.gz": "<SHA-256>"}}
+   }
    ```
 
-3. Once that is on main, that version is released with the Linux package. For another build, use another tag and register it again; the files of a registered release must not change.
+3. Once that is on main, that version is released with the package. For another build, use another tag and register it again; the files of a registered release must not change. The file names have the ModAVD version in them, so a package that moves to the next version is built again for it.
 
-In a version without the Linux package, the notes of changes that concern only Linux (`ports/linux/`, `tests/linux/`, the Linux section of the table) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms.
+In a version without the package of a platform, the notes of changes that concern only that platform (`ports/linux/` and `tests/linux/`, or `ports/macos/` and `tests/macos/`, and its section of the table; documentation, `.github/` and `tests/contracts/` in the same change make no difference) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms: a note for both platforms is announced as soon as one of them is in.
 
-`-DesktopAssets <folder>` makes the release chain take the two files from a folder instead of the table. It only works with `-DryRun`, for trials.
+`-DesktopAssets <folder>` makes the release chain take the two files from a folder instead of the table. It only works with `-DryRun`, for trials. To try both platforms, give both folders, separated by a comma.
 
 ## Assemble and verify
 
 - Releases are Next-only packages: `release.ps1 -Build 0.53 -Version <package version> -NextOnly` with `-NextEngine` and `-NextEngineManifest`, the independent window's `-WindowArchive`, `-WindowManifest` and `-WindowSource`, and `-NextSharedRuntime` and `-NextSharedSources`; to ship a window released by an earlier version unchanged, add `-WindowReusePackage <that release's published bundle ZIP>` (see the [build notes](../build/README.en.md#reusing-a-released-window-no-lock-rotation)). Dual-engine packages with `-Sdk` are no longer released.
-- `packages` in `snapshot.json` lists the packages of a release, and the checksums, the announcement and the release checks follow that list. The rules are in `release_records.py`: Windows always has the two below, every other platform has one; a platform may be missing, but not all of them. File names and extensions are in `EXTENSIONS` there. The release chain, `desktop_package.py` and the maintainer's publish tools only take Linux x64 so far, so another platform needs changes in those too. The two Windows packages:
+- `packages` in `snapshot.json` lists the packages of a release, and the checksums, the announcement and the release checks follow that list. The rules are in `release_records.py`: Windows always has the two below, every other platform has one; a platform may be missing, but not all of them. File names and extensions are in `EXTENSIONS` there. Another platform also needs its check in `desktop_package.py` and changes in the maintainer's publish tools. The two Windows packages:
   - `ModAVD-<version>-win-x64.zip`: the standard package with the official manager only, for MirrorChyan, the updater and GitHub.
   - `ModAVD-<version>-win-x64-full.zip`: the standard package unchanged plus the community UIs, on GitHub only. Both have the same `modavd-manifest.json`, byte for byte, which does not register the community UIs.
 - The full package is a copy of the verified standard one with files added to it. Those are in `release/ModAVD-<version>-win-x64-full/` of the output: only the registered ones and `LICENSES/ModAVD-community-NOTICE.txt`. `verify-zip` checks that the standard package has no trace of a community UI, that the full package without these files equals the standard one, and that their hashes are those of the selected releases.
