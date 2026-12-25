@@ -1,0 +1,505 @@
+From 29835bc3dcc09ebd9c21ae20ba3c893fdf53b6ec Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Fri, 25 Dec 2026 15:40:56 +0100
+Subject: [PATCH 2/2] Adapt native presentation to 0.59 RGB slots, hit testing
+ and rotation
+
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 175 ++++++++++--------
+ .../src/android/skin/qt/emulator-qt-window.h  |   3 +
+ .../src/android/skin/qt/guest-screen-image.h  |   1 +
+ .../skin/qt/host-native-frame-window.cpp      |  57 +++---
+ .../skin/qt/host-native-frame-window.h        |   9 +-
+ 5 files changed, 132 insertions(+), 113 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index a77f4e07..3161955c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2374,27 +2374,43 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             drawSize = fishtank::turned(drawSize, turns);
+         }
+ #endif
+-        if (mScreenMaskChanged) {
+-            updateScreenMask();
+-        }
++        // The native child uses the SAME fitted, rotated guest rect as Qt.
+ #ifdef _WIN32
+-        double dpr = 1.0;
+-        slot_getDevicePixelRatio(&dpr);
+-        if (dpr <= 0.0) dpr = 1.0;
+-        const bool covered = windowsBootCoverActive(mContainer.internalWinId());
+         if (mHostNative) {
+-            mHostNative->setViewport(r, pixelSize,
+-                isVisible() && !window()->isMinimized() && !covered &&
+-                    !mOverlay.isVisible() && mRotatedScreenMaskPixmap.isNull() &&
+-                    drawSize == pixelSize,
+-                dpr, mGameFps ? mGameFps->guestRate() : -1,
+-                mGameFps && mGameFps->running());
++            if (mScreenMaskChanged) updateScreenMask();
++            const QSize shown = fishtank::turned(drawSize, turns);
++            const QRect deviceRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), shown);
++            double dpr = 1.0;
++            slot_getDevicePixelRatio(&dpr);
++            const bool visible = mHostFrame != HostFrame::Empty &&
++                    isVisible() && !mGuestHidden && !window()->isMinimized() &&
++                    (!mSeenWatch || mSeenWatch->seen()) &&
++                    (!mFishtankView || mFishtankView->connected()) &&
++                    !windowsBootCoverActive(mContainer.internalWinId()) &&
++                    !mOverlay.isVisible() && !keymapEditing() && mRotatedScreenMaskPixmap.isNull();
++            if (mHostNative->setViewport(inPixels.mapRect(deviceRect), shown, visible,
++                                          dpr > 0.0 ? dpr : 1.0, mGameFps && mGameFps->running())) {
++                if (mHostFrame == HostFrame::Pending) {
++                    const QImage& source = mGuestScreen.source();
++                    // Use the painter's counter-clockwise quarter turns, including
++                    // the half turn (which cannot be inferred from width/height).
++                    QImage upright = source;  // implicitly shared at zero turns
++                    if (turns) {
++                        const QRect destination(QPoint(), fishtank::turned(source.size(), turns));
++                        upright = source.transformed(fishtank::toDisplay(destination, turns));
++                    }
++                    mHostNative->notifyDisplay(mFishtankView ? 0u : mActiveDisplayId.load());
++                    mHostNative->enqueueOwnedFrame(upright);
++                    mHostFrame = HostFrame::Submitted;
++                }
++            } else if (mHostFrame == HostFrame::Submitted) {
++                // A cover or the editor can be dismissed on a stationary frame.
++                mHostFrame = HostFrame::Pending;
++            }
+             nativePresenting = mHostNative->presenting();
+         }
+ #endif
+-        if (!nativePresenting) {
+-            guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+-        }
++        if (!nativePresenting) guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+         QSize shownSize = guestScreen ? guestScreen->size() : drawSize;
+ #ifdef _WIN32
+         shownSize = fishtank::turned(shownSize, turns);
+@@ -2438,13 +2454,6 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         if (mFishtankView) {
+             painter.setWorldTransform(fishtank::toDisplay(guestPixels, turns) * inPixels);
+             painter.drawImage(QPoint(), *guestScreen);
+-            auto& view = *mFishtankView;
+-            // The skin already maps guest coordinates. Do not apply the
+-            // painter's rotation a second time, or hit bars around old frames.
+-            const QRect area = view.hitArea(inPixels.mapRect(guestPixels), r,
+-                    android::lean_title_bar::guestUserRotation(mOrientation));
+-            if (area != view.content && view.content.isValid()) invalidateFishtankInput();
+-            view.content = area;
+         } else
+ #endif
+         {
+@@ -2452,10 +2461,26 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             painter.drawImage(guestPixels.topLeft(), *guestScreen);
+         }
+         painter.restore();
++        if (mScreenMaskChanged) {
++            updateScreenMask();
++        }
+         if (!mRotatedScreenMaskPixmap.isNull()) {
+             painter.drawPixmap(r, mRotatedScreenMaskPixmap);
+         }
+     }
++#ifdef _WIN32
++    // Hit testing is a property of the displayed pixels, not of which painter
++    // presented them. Leave the existing freshness/connection checks in hitArea.
++    if (mFishtankView && (guestScreen || nativePresenting)) {
++        auto& view = *mFishtankView;
++        // The skin already maps guest coordinates. Do not apply the
++        // painter's rotation a second time, or hit bars around old frames.
++        const QRect area = view.hitArea(inPixels.mapRect(guestPixels), r,
++                android::lean_title_bar::guestUserRotation(mOrientation));
++        if (area != view.content && view.content.isValid()) invalidateFishtankInput();
++        view.content = area;
++    }
++#endif
+     if (mGameFps && !nativePresenting) {
+         double dpr = 1.0;
+         slot_getDevicePixelRatio(&dpr);
+@@ -2471,23 +2496,30 @@ void EmulatorQtWindow::raise() {
+     }
+ }
+ 
++void EmulatorQtWindow::connectSharedFrames() {
++#ifdef _WIN32
++    if (mHostNative) {
++        // MMAP frames borrow producer storage until the signal returns. Only
++        // this opt-in route copies before queueing work on the GUI thread.
++        connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady, this,
++                [this](const QImage& frame) {
++                    QMetaObject::invokeMethod(this, [this, owned = frame.copy()] {
++                        slot_updateGuestScreen(owned);
++                    }, Qt::QueuedConnection);
++                }, Qt::DirectConnection);
++        return;
++    }
++#endif
++    connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
++            this, &EmulatorQtWindow::slot_updateGuestScreen);
++}
++
+ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+     mSharedMemoryRenderer.reset(renderer);
+     if (mSharedMemoryRenderer) {
+         // Connect the signal from the renderer to our slot.
+         // Qt will handle the cross-thread invocation automatically.
+-#ifdef _WIN32
+-        if (mHostNative) {
+-            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                    mHostNative.get(),
+-                    &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
+-                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+-        } else
+-#endif
+-        {
+-            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                    this, &EmulatorQtWindow::slot_updateGuestScreen);
+-        }
++        connectSharedFrames();
+     }
+ }
+ 
+@@ -2510,36 +2542,20 @@ void EmulatorQtWindow::toggleGameFps() {
+ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                           StreamTransport transport_type) {
+ #ifdef _WIN32
+-    if (mStreamer) mStreamer.reset();
+     mHostNative.reset();
+-    disconnect(this, &EmulatorQtWindow::frameReady, this,
+-               &EmulatorQtWindow::slot_updateGuestScreen);
++    mHostFrame = HostFrame::Empty;
+     if (isDecoupledClient() && android::skin::HostNativeFrameWindow::requested()) {
+-        mHostNative = std::make_unique<android::skin::HostNativeFrameWindow>(this,
+-            [this](const QImage& image) {
+-                // The native window posts this only when normal presentation is needed.
+-                mGuestScreen.setFrame(image);
+-                update();
+-            }, [this] {
+-                return std::make_pair(mGameFps ? mGameFps->guestRate() : -1,
+-                                      mGameFps && mGameFps->running());
+-            });
++        mHostNative = std::make_unique<android::skin::HostNativeFrameWindow>(this, [this] {
++            return std::make_pair(mGameFps ? mGameFps->guestRate() : -1,
++                                  mGameFps && mGameFps->running());
++        });
+     }
+ #endif
+     using android::emulation::control::Image;
+     using android::emulation::control::ImageFormat;
+ 
+-#ifdef _WIN32
+-    if (mHostNative) {
+-        connect(this, &EmulatorQtWindow::frameReady, mHostNative.get(),
+-                &android::skin::HostNativeFrameWindow::enqueueOwnedFrame,
+-                Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+-    } else
+-#endif
+-    {
+-        connect(this, &EmulatorQtWindow::frameReady, this,
+-                &EmulatorQtWindow::slot_updateGuestScreen);
+-    }
++    connect(this, &EmulatorQtWindow::frameReady, this,
++            &EmulatorQtWindow::slot_updateGuestScreen);
+ 
+     if (transport_type == StreamTransport::MMAP) {
+         const auto* hw = getConsoleAgents()->settings->hw();
+@@ -2563,18 +2579,7 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+             return;
+         }
+ 
+-#ifdef _WIN32
+-        if (mHostNative) {
+-            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                    mHostNative.get(),
+-                    &android::skin::HostNativeFrameWindow::enqueueBorrowedFrame,
+-                    Qt::ConnectionType(Qt::DirectConnection | Qt::UniqueConnection));
+-        } else
+-#endif
+-        {
+-            connect(mSharedMemoryRenderer.get(), &SharedMemoryRenderer::frameReady,
+-                    this, &EmulatorQtWindow::slot_updateGuestScreen);
+-        }
++        connectSharedFrames();
+     }
+ 
+     const auto fps = isDecoupledClient()
+@@ -2625,10 +2630,6 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                     return;
+                 }
+                 mActiveDisplayId = image->format().display();
+-#ifdef _WIN32
+-                if (mHostNative)
+-                    mHostNative->notifyDisplay(static_cast<uint32_t>(image->format().display()));
+-#endif
+                 if (transport_type == StreamTransport::MMAP) {
+                     mSharedMemoryRenderer->update(image->format().width(),
+                                                   image->format().height());
+@@ -2717,6 +2718,11 @@ void EmulatorQtWindow::updateFishtankFrame() {
+ 
+ void EmulatorQtWindow::presentFishtankFrame(int turns) {
+     auto& view = *mFishtankView;
++    if (mHostNative) {
++        if (view.turns != turns) mHostNative->suspend();
++        // Both validated RGB slots and still-screen samples reach this point.
++        mHostFrame = HostFrame::Pending;
++    }
+     view.turns = turns;
+     if (view.display >= 0 && !view.fresh) {
+         // Change the window only once we own pixels for the new layout.
+@@ -2739,6 +2745,10 @@ void EmulatorQtWindow::resetFishtankLayout() {
+     auto& view = *mFishtankView;
+     invalidateFishtankInput();
+     view.invalidate();
++    if (mHostNative) {
++        mHostFrame = HostFrame::Empty;
++        mHostNative->suspend();
++    }
+     if (view.connected() && view.display >= 0) view.refresh.start(0);
+ }
+ 
+@@ -2784,6 +2794,12 @@ void EmulatorQtWindow::sampleFishtankLayout() {
+ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+     // This code runs safely on the UI thread.
+     mGuestScreen.setFrame(frame);
++#ifdef _WIN32
++    if (mHostNative) {
++        mHostFrame = frame.isNull() ? HostFrame::Empty : HostFrame::Pending;
++        if (frame.isNull()) mHostNative->suspend();
++    }
++#endif
+     // Trigger a repaint of the window to display the new pixmap.
+     update();
+ }
+@@ -3955,6 +3971,10 @@ void EmulatorQtWindow::updateStreamPaused() {
+     bool unseen = mGuestHidden || window()->isMinimized();
+ #ifdef _WIN32
+     unseen = unseen || (mSeenWatch && !mSeenWatch->seen());
++    if (mHostNative && unseen) {
++        mHostFrame = HostFrame::Empty;
++        mHostNative->suspend();
++    }
+ #endif
+     if (mStreamer) {
+ #ifdef _WIN32
+@@ -5191,6 +5211,13 @@ bool EmulatorQtWindow::reloadKeymap(const QJsonObject& saved) {
+ 
+ void EmulatorQtWindow::setKeymapEditing(bool editing) {
+     if (mKeymap) mKeymap->setEditing(editing);
++#ifdef _WIN32
++    if (mHostNative) {
++        if (editing) mHostNative->suspend();
++        if (mHostFrame == HostFrame::Submitted) mHostFrame = HostFrame::Pending;
++        update();
++    }
++#endif
+ }
+ 
+ bool EmulatorQtWindow::keymapEditing() const { return mKeymap && mKeymap->editing(); }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 2660e783..155e7767 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -733,9 +733,12 @@ private:
+ 
+     SkinSurface* mBackingSurface;
+ 
++    void connectSharedFrames();
+     GuestScreenImage mGuestScreen;
+     std::unique_ptr<FishtankGameFps> mGameFps;
+ #ifdef _WIN32
++    enum class HostFrame { Empty, Pending, Submitted };
++    HostFrame mHostFrame = HostFrame::Empty;  // GUI thread only
+     std::unique_ptr<android::skin::HostNativeFrameWindow> mHostNative;
+ #endif
+     QPixmap mScaledBackingImage;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
+index 3105387c..3c3ef496 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
+@@ -31,6 +31,7 @@ public:
+ 
+     bool isNull() const { return mSource.isNull(); }
+     QSize frameSize() const { return mSource.size(); }
++    const QImage& source() const { return mSource; }  // owned pixels, implicitly shared
+ 
+     // The frame for a window that is `pixelSize` device pixels large. The
+     // result is cached until the next frame or the next different size, and
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+index 52e8f7e9..dfc0f6db 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -202,7 +202,6 @@ struct HostNativeFrameWindow::Impl {
+     struct Job {QImage image; QSize size; uint64_t epoch, sequence; NativeClock::time_point arrival;};
+     HostNativeFrameWindow* self;
+     QWidget* owner;
+-    Fallback fallback;
+     Telemetry telemetry;
+     Backend kind=backend();
+     HostFrameRateBadge rate;
+@@ -222,14 +221,14 @@ struct HostNativeFrameWindow::Impl {
+     std::condition_variable cv;
+     QSize size,sourceExtent;
+     bool active=false,stopping=false,providerUpdate=false;
+-    bool nativeShown=false,fallbackPosted=false;
+-    QImage latestReal; // owned, immutable source frame, guarded by mutex
++    bool nativeShown=false;
++    bool hudRequested=false; // GUI thread only
+     uint64_t epoch=1,received=0,dropped=0,sequence=0;
+     uint32_t display=std::numeric_limits<uint32_t>::max();
+     std::optional<Job> job;
+     std::thread worker;
+-    explicit Impl(HostNativeFrameWindow* q,QWidget* view,Fallback cb,Telemetry readTelemetry)
+-        :self(q),owner(view),fallback(std::move(cb)),telemetry(std::move(readTelemetry)) {
++    explicit Impl(HostNativeFrameWindow* q,QWidget* view,Telemetry readTelemetry)
++        :self(q),owner(view),telemetry(std::move(readTelemetry)) {
+         WNDCLASSW wc{};wc.hInstance=GetModuleHandleW(nullptr);wc.lpfnWndProc=surfaceProc;wc.lpszClassName=L"ModAVDHostFrameSurface";
+         RegisterClassW(&wc);
+         // Do not force owner to become native: it would change Qt titlebar z-order.
+@@ -366,9 +365,9 @@ struct HostNativeFrameWindow::Impl {
+     // On fallback, draw the latest real image without waiting for another input.
+     void exposeOriginal(){
+         visibility(false);
+-        QImage image;
+-        {std::lock_guard<std::mutex> lock(mutex);nativeShown=false;image=latestReal;}
+-        if(!image.isNull())fallback(image);else owner->update();
++        {std::lock_guard<std::mutex> lock(mutex);nativeShown=false;}
++        // Qt retains the authoritative unrotated source in GuestScreenImage.
++        owner->update();
+     }
+     void suspend(){
+         {std::lock_guard<std::mutex> lock(mutex);
+@@ -376,17 +375,9 @@ struct HostNativeFrameWindow::Impl {
+          active=false;nativeShown=false;++epoch;if(job){++dropped;job.reset();}}
+         ready=false;exposeOriginal();cv.notify_one();
+     }
+-    void postFallback(){
+-        QMetaObject::invokeMethod(self,[this]{
+-            QImage image;
+-            {std::lock_guard<std::mutex> lock(mutex);
+-             fallbackPosted=false;
+-             if(!nativeShown)image=latestReal;}
+-            if(!image.isNull())fallback(image);
+-        },Qt::QueuedConnection);
+-    }
+-    void configure(const QRect& logical,const QSize& physical,bool visible,double dpr,int,bool hud) {
+-        if(failed||!hwnd)return;
++    bool configure(const QRect& logical,const QSize& physical,bool visible,double dpr,bool hud) {
++        if(failed||!hwnd)return false;
++        hudRequested=hud;
+         visible=visible&&physical.width()>=64&&physical.height()>=64;
+         const QPoint mapped=owner->mapTo(owner->window(),logical.topLeft());
+         QRect rect(qRound(mapped.x()*dpr),qRound(mapped.y()*dpr),physical.width(),physical.height());
+@@ -398,7 +389,8 @@ struct HostNativeFrameWindow::Impl {
+             SetWindowPos(hwnd,HWND_BOTTOM,rect.x(),rect.y(),rect.width(),rect.height(),SWP_NOACTIVATE);
+             if(hudVisible&&!dpiChanged)positionHud();
+         }
+-        if(!hud)hideHud();
++        if(!hud){hudTimer.stop();hideHud();}
++        else if(ready&&!hudTimer.isActive())hudTimer.start(100);
+         bool changed=false;
+         {std::lock_guard<std::mutex> lock(mutex);
+          size=physical;
+@@ -408,16 +400,14 @@ struct HostNativeFrameWindow::Impl {
+          }}
+         if(changed){ready=false;exposeOriginal();cv.notify_one();}
+         else if(ready&&hud&&(dpiChanged||!hudVisible))refreshHud();
++        return visible;
+     }
+     void enqueue(QImage image,NativeClock::time_point arrival){
+         if(image.isNull())return;
+         uint64_t hideEpoch=0;
+-        bool queued=false,post=false;
++        bool queued=false;
+         {std::lock_guard<std::mutex> lock(mutex);
+          if(stopping)return;
+-         // The retained frame and native job share immutable owned storage.
+-         // Do not post a GUI callback for every native frame merely to retain it.
+-         latestReal=image;
+          const auto inputExtent=image.size();
+          if(sourceExtent!=inputExtent){
+              sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
+@@ -433,10 +423,8 @@ struct HostNativeFrameWindow::Impl {
+              // SDK uses the guest extent; native DXGI/DWM scales to the viewport.
+              job=Job{std::move(image),inputExtent,epoch,++sequence,arrival};queued=true;
+          }
+-         if(!nativeShown&&!fallbackPosted){fallbackPosted=true;post=true;}
+         }
+         if(hideEpoch)postHide(hideEpoch);
+-        if(post)postFallback();
+         if(queued||hideEpoch)cv.notify_one();
+     }
+     void displayChanged(uint32_t id) {
+@@ -459,7 +447,8 @@ struct HostNativeFrameWindow::Impl {
+             bool show=false;
+             {std::lock_guard<std::mutex> lock(mutex);if(!failed&&active&&epoch==e){ready=true;nativeShown=true;show=true;}}
+             if(show){
+-                visibility(true);rate.reset();hudTimer.start(100);refreshHud();
++                visibility(true);rate.reset();
++                if(hudRequested){hudTimer.start(100);refreshHud();}
+             }
+         },Qt::QueuedConnection);
+     }
+@@ -653,8 +642,8 @@ struct HostNativeFrameWindow::Impl {
+     }
+ 
+ };
+-HostNativeFrameWindow::HostNativeFrameWindow(QWidget* owner,Fallback cb,Telemetry telemetry)
+-    :m(std::make_unique<Impl>(this,owner,std::move(cb),std::move(telemetry))) {
++HostNativeFrameWindow::HostNativeFrameWindow(QWidget* owner,Telemetry telemetry)
++    :m(std::make_unique<Impl>(this,owner,std::move(telemetry))) {
+     owner->installEventFilter(this);
+     if(owner->window()!=owner)owner->window()->installEventFilter(this);
+ }
+@@ -685,22 +674,22 @@ bool HostNativeFrameWindow::eventFilter(QObject*,QEvent* event){
+     return false;
+ }
+ bool HostNativeFrameWindow::requested(){return backend()!=Backend::None;}
+-void HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool visible,double dpr,int guest,bool hud){m->configure(r,size,visible,dpr,guest,hud);}
++bool HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool visible,double dpr,bool hud){return m->configure(r,size,visible,dpr,hud);}
++void HostNativeFrameWindow::suspend(){m->suspend();}
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage& frame){m->enqueue(frame,NativeClock::now());}
+-void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage& frame){const auto arrival=NativeClock::now();m->enqueue(frame.copy(),arrival);}
+ void HostNativeFrameWindow::notifyDisplay(uint32_t id){m->displayChanged(id);}
+ bool HostNativeFrameWindow::presenting() const noexcept {return m&&m->ready&&!m->failed;}
+ }
+ #else
+ namespace android::skin {
+ struct HostNativeFrameWindow::Impl{};
+-HostNativeFrameWindow::HostNativeFrameWindow(QWidget*,Fallback,Telemetry){}
++HostNativeFrameWindow::HostNativeFrameWindow(QWidget*,Telemetry){}
+ HostNativeFrameWindow::~HostNativeFrameWindow()=default;
+ bool HostNativeFrameWindow::requested(){return false;}
+-void HostNativeFrameWindow::setViewport(const QRect&,const QSize&,bool,double,int,bool){}
++bool HostNativeFrameWindow::setViewport(const QRect&,const QSize&,bool,double,bool){return false;}
++void HostNativeFrameWindow::suspend(){}
+ bool HostNativeFrameWindow::eventFilter(QObject*,QEvent*){return false;}
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage&){}
+-void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage&){}
+ void HostNativeFrameWindow::notifyDisplay(uint32_t){}
+ bool HostNativeFrameWindow::presenting() const noexcept{return false;}
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+index fbc3de60..ddae9f3d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+@@ -12,15 +12,14 @@ class QWidget;
+ namespace android::skin {
+ class HostNativeFrameWindow final : public QObject {
+ public:
+-    using Fallback = std::function<void(const QImage&)>;
+     using Telemetry = std::function<std::pair<int,bool>()>;
+-    explicit HostNativeFrameWindow(QWidget* owner,Fallback fallback,Telemetry telemetry);
++    explicit HostNativeFrameWindow(QWidget* owner,Telemetry telemetry);
+     ~HostNativeFrameWindow() override;
+     static bool requested();
+-    void setViewport(const QRect& logical,const QSize& physical,bool visible,double dpr,int guestRate,bool showRate);
+-    // Source-thread entry points: copy borrowed shared-memory storage once.
++    bool setViewport(const QRect& logical,const QSize& physical,bool visible,double dpr,bool showRate);
++    void suspend();
++    // The GUI supplies a validated, owned frame in display coordinates.
+     void enqueueOwnedFrame(const QImage& frame);
+-    void enqueueBorrowedFrame(const QImage& frame);
+     void notifyDisplay(uint32_t display);
+     bool presenting() const noexcept;
+ protected:
