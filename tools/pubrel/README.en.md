@@ -50,7 +50,7 @@ Where each input comes from:
 | Components | Their releases: as listed in `release/<version>.components.json` when the release commit has it, otherwise the latest |
 | New engine, window | Releases of ModAVDPrebuilts |
 | Shared files such as `qemu-img.exe` | The package and source bundle of v0.53.0 |
-| Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json` |
+| Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json`; files marked `git-archive` there are made from their public commit |
 | Proof of the window source | Only the commits in `window-source-lock.json` are fetched, about 1 MB, with nothing checked out |
 
 The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub: **scan the result with them locally before publishing**.

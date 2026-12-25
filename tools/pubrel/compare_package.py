@@ -1,8 +1,8 @@
 """Compare a package built again with the one that was published, file by file.
 
 The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The license
-and source texts are written by the packaging tools and change with them. Their differences are listed and do not fail
-the comparison; every program file has to be the same.
+and source texts are written by the packaging tools and change with them, and next-source-lock.json may have got more
+source files. These differences are listed and do not fail the comparison; every program file has to be the same.
 """
 import argparse
 import hashlib
@@ -16,6 +16,7 @@ import zipfile
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from package_inputs import MODAVD, fetch
+import next_source_closure as next_sources
 from release_tools import read_sums
 
 
@@ -46,6 +47,12 @@ def differences(built, published):
     return lines
 
 
+def registered_later(line):
+    """A third-party source file that next-source-lock.json has only got since that release."""
+    kind, name = line.split(None, 1)
+    return kind == "extra" and re.fullmatch(r"ModAVD-[0-9.]+-sources/[^/]+", name) and name.rsplit("/", 1)[1] in next_sources.load_lock()["assets"]
+
+
 def manifest_without_texts(path):
     """The package manifest minus the records of the generated texts, or None for the source bundle."""
     with zipfile.ZipFile(path) as z:
@@ -63,6 +70,7 @@ def compare(built, published):
     texts = [x for x in lines if x.startswith("different") and GENERATED.fullmatch(x.split(None, 1)[1])]
     if f"different  {MANIFEST}" in lines and manifest_without_texts(built) == manifest_without_texts(published):
         texts.append(f"different  {MANIFEST}")
+    texts += [x for x in lines if registered_later(x)]
     return [x for x in lines if x not in texts], texts, len(old)
 
 

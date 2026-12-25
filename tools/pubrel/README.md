@@ -52,7 +52,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 | 组件 | 各组件的 Release。发版提交里有 `release/<版本>.components.json` 就按它取，没有就取最新 |
 | 新引擎、窗口 | ModAVDPrebuilts 的 Release |
 | `qemu-img.exe` 等共享文件 | v0.53.0 的整包和源码包 |
-| 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希 |
+| 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希；标着 `git-archive` 的从登记的公开提交生成 |
 | 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码 |
 
 隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**。

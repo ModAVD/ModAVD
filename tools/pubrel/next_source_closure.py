@@ -318,7 +318,8 @@ def describe(lock, info):
         lines.append(f"  {component['description']} ({component['spdx']})" if "spdx" in component
                      else f"  {component['description']}")
     lines.extend(f"  {name} SHA-256 {record['sha256']} — {record['url']}"
-                 + (" (decode Gitiles TEXT/Base64)" if record.get("transport") == "gitiles-base64" else "")
+                 + {"gitiles-base64": " (decode Gitiles TEXT/Base64)",
+                    "git-archive": f" (git archive of commit {record.get('git_commit')})"}.get(record.get("transport"), "")
                  for name, record in sorted(lock["assets"].items()))
     glib, shared = glib_source_records(lock)
     lines.append(f"  GLib: exact source artifacts retained from the v{glib['shared_release']} shared source offer:")

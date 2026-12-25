@@ -2758,6 +2758,17 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "noncanonical field 'linkedlibraries'"):
             release.next_engine_info(archive, manifest, "0.50.0")
 
+    def test_netsim_source_belongs_to_the_shipped_programs(self):
+        lock, registry = next_sources.load_lock(), engine_notices.load_registry()
+        netsim = lock["components"]["netsim"]
+        asset = lock["assets"][netsim["source_archive"]]
+        self.assertEqual(netsim["prebuilt_sha256"], {f: registry["prebuilt"][f] for f in ("bin/netsim.exe", "bin/netsimd.exe")})
+        self.assertEqual((asset["transport"], asset["url"], asset["git_commit"]), ("git-archive", netsim["aosp_repo"], netsim["aosp_commit"]))
+        note = next(e["note"] for e in registry["libraries"] if e["repo"] == "netsim")
+        self.assertIn(f"`{netsim['source_archive']}`", note)
+        info = {"artifact": {"sha256": "1" * 64}, "base_commit": "2" * 40}
+        self.assertIn(f"{asset['url']} (git archive of commit {netsim['aosp_commit']})\n", next_sources.describe(lock, info))
+
     def test_released_engine_is_packaged_again_without_a_license_check(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)

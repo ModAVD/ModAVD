@@ -2,8 +2,10 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -101,6 +103,27 @@ class Files(unittest.TestCase):
             inputs.take_members([first], {"a.tar": sha(b"a")}, self.dir / "other")
         self.assertEqual(list((self.dir / "other").iterdir()), [])
 
+    def test_source_archive_made_from_its_commit(self):
+        source = self.dir / "source"
+        source.mkdir()
+        git(source, "init", "-q")
+        git(source, "config", "uploadpack.allowAnySHA1InWant", "true")
+        (source / "a.txt").write_bytes(b"line\n")
+        git(source, "add", "-A")
+        git(source, "commit", "-qm", "source")
+        commit = git(source, "rev-parse", "HEAD")
+        out = self.dir / "out"
+        out.mkdir()
+        record = {"url": source.as_uri(), "git_commit": commit, "sha256": "0" * 64}
+        with self.assertRaisesRegex(ValueError, "next-source-lock.json has 0000") as wrong:
+            inputs.archive_commit("tools-x.tar", record, out)
+        self.assertEqual(list(out.iterdir()), [])
+        record["sha256"] = re.search(r"gives SHA-256 ([0-9a-f]{64})", str(wrong.exception))[1]
+        inputs.archive_commit("tools-x.tar", record, out)
+        self.assertEqual([p.name for p in out.iterdir()], ["tools-x.tar"])
+        with tarfile.open(out / "tools-x.tar") as tar:
+            self.assertEqual({m.name: tar.extractfile(m).read() for m in tar if m.isfile()}, {"tools-x/a.txt": b"line\n"})
+
     def test_locked_commit_without_a_checkout(self):
         source = self.dir / "source"
         source.mkdir()
@@ -142,6 +165,11 @@ class Files(unittest.TestCase):
         lock = "ModAVD-1.2.3-sources/next-source-lock.json"
         before, after = (bundle(self.dir / n, [(lock, d), ("ModAVD-1.2.3-sources/a.tar", b"a")]) for n, d in (("s1.zip", b"1"), ("s2.zip", b"2")))
         self.assertEqual(compare.compare(after, before), ([], ["different  " + lock], 2))
+        # A source file that was registered after the release is expected, any other new one is not.
+        with mock.patch.object(compare.next_sources, "load_lock", return_value={"assets": {"new.tar": {}}}):
+            built = bundle(self.dir / "s3.zip", [(lock, b"1"), *((f"ModAVD-1.2.3-sources/{n}.tar", b"a") for n in ("a", "new", "other"))])
+            self.assertEqual(compare.compare(built, before)[:2],
+                             (["extra      ModAVD-1.2.3-sources/other.tar"], ["extra      ModAVD-1.2.3-sources/new.tar"]))
         # A generated text that is gone or new is not excused.
         failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
         self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)
