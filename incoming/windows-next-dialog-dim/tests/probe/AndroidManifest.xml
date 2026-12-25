@@ -1,8 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="org.modavd.dimtest">
-    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <application android:label="Dim probe" android:theme="@android:style/Theme.Material.Light.NoActionBar">
-        <activity android:name=".DimProbe" android:exported="true"
-            android:screenOrientation="landscape" android:launchMode="singleTop"/>
-    </application>
-</manifest>
