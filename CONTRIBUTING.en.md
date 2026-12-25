@@ -16,7 +16,7 @@ Issues, PRs, comments and commit messages can be in English or Chinese.
 
 - ModAVD has one maintainer, and replies can take a few days. For anything bigger, open an issue and talk it over first; a large PR that was not discussed may not be merged.
 - Say so in the issue before you start work. If an issue is assigned to someone, that person is working on it.
-- What helps most is testing on your own computer, above all one with an Intel CPU, an AMD or Intel GPU, Windows 10 or 16 GB of memory. Install it, run a normal day of tasks, then open an issue in [Issues](https://github.com/ModAVD/ModAVD/issues) with the output of **Copy configuration info** (under **Problem reports** in the manager, or `tools\modavd.exe report-config`). See [Game testing and compatibility reports](https://modavd.github.io/en/develop/testing).
+- What helps most is testing on your own computer, above all one with an Intel CPU, an AMD or Intel GPU, Windows 10 or 16 GB of memory. Install it, run a normal day of tasks, then open an issue with the [Issue in English](https://github.com/ModAVD/ModAVD/issues/new?template=04-english.yml) template, choose **Game or app compatibility**, and paste the output of **Copy configuration info** (under **Problem reports** in the manager, or `tools\modavd.exe report-config`) under **Configuration info**. See [Game testing and compatibility reports](https://modavd.github.io/en/develop/testing).
 
 ## Reporting problems
 
@@ -77,7 +77,7 @@ The full version is on the docs site: [How pull requests are reviewed and merged
 
 ## Testing on your own
 
-- Shut instances down from AUTO-MAS or the manager when you can. In your own scripts, run `adb -s <device> shell sync` first and then `adb -s <device> emu kill`: without the sync, files a game just wrote can end up as 0 bytes.
+- Shut instances down from AUTO-MAS or the manager when you can. In your own scripts, use `tools\modavd.exe stop <number>`; with adb itself, run `adb -P <port> -s <device> shell sync` first and then `adb -P <port> -s <device> emu kill`: without the sync, files a game just wrote can end up as 0 bytes.
 - Do kill tests on a freshly created instance with a test account, not on an instance where your main account is logged in.
 - Do not use adb on the default port 5037; take the port from `scriptAdbServerPort` in `mas-avd.json` (default 20049).
 

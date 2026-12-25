@@ -66,7 +66,7 @@ flowchart LR
 | | [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDLibslirp](https://github.com/ModAVD/ModAVDLibslirp) | 图形；用户态网络 | 看编号最大的 `next/release/0.<N>` 分支（[图形](https://github.com/ModAVD/ModAVDGfxstream/branches/all?query=next%2Frelease%2F)、[网络](https://github.com/ModAVD/ModAVDLibslirp/branches/all?query=next%2Frelease%2F)） |
 | | [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) | 崩溃处理，编窗口程序时用 | 不再更新 |
 | 第三方镜像和源码 | [ModAVDInstallerX](https://github.com/ModAVD/ModAVDInstallerX)、[ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg)、[ModAVDx264](https://github.com/ModAVD/ModAVDx264)、[ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip)、[ModAVDQt](https://github.com/ModAVD/ModAVDQt) | 随包安装器 InstallerX-Revived 的原样镜像；整包所用第三方库的对应源码 | 只存放，不改动 |
-| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个的测试版在 `-win-x64-full.zip` 包里，Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
+| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个的测试版，0.59.0 及以前就在整包里，之后的版本在 `-win-x64-full.zip` 包里。Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
 | 已停止 | [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge) | 旧的 ARM64 执行桥和启动预读 | 已归档 |
 
 ## 平台
