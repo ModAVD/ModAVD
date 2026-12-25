@@ -1,0 +1,274 @@
+From 1793da5d094d5f2e8da565e9901e588fa98f771d Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:35:17 +0800
+Subject: [PATCH] =?UTF-8?q?ext4=5Futils:=20=E6=96=B0=E5=BC=95=E6=93=8E?=
+ =?UTF-8?q?=E5=86=99=E5=85=A5=E6=95=B0=E6=8D=AE=E7=9B=98=E5=A4=B1=E8=B4=A5?=
+ =?UTF-8?q?=E6=97=B6=E5=81=9C=E6=AD=A2=E5=BB=BA=E7=9B=98?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+逐层返回块写入、跳过空洞、设置最终长度和关闭文件的错误，让启动器在生成 qcow2 之前退出。只清理本次独占创建的文件。Windows 先写同目录临时文件，写完再改名，避免启动器下次把残缺文件当成已有数据盘。
+---
+ third_party/ext4_utils/ext4_utils.c     |  4 +--
+ third_party/ext4_utils/make_ext4fs.c    | 48 ++++++++++++++++++++-----
+ third_party/ext4_utils/src/ext4_utils.h |  2 +-
+ third_party/sparse/src/output_file.c    |  8 +++--
+ third_party/sparse/src/output_file.h    |  2 +-
+ third_party/sparse/src/sparse.c         | 36 +++++++++----------
+ 6 files changed, 67 insertions(+), 33 deletions(-)
+
+diff --git a/third_party/ext4_utils/ext4_utils.c b/third_party/ext4_utils/ext4_utils.c
+index 8de546bd..4b308196 100644
+--- a/third_party/ext4_utils/ext4_utils.c
++++ b/third_party/ext4_utils/ext4_utils.c
+@@ -79,8 +79,8 @@ int ext4_bg_has_super_block(int bg) {
+ }
+ 
+ /* Write the filesystem image to a file */
+-void write_ext4_image(int fd, int gz, int sparse, int crc) {
+-    sparse_file_write(ext4_sparse_file, fd, gz, sparse, crc);
++int write_ext4_image(int fd, int gz, int sparse, int crc) {
++    return sparse_file_write(ext4_sparse_file, fd, gz, sparse, crc);
+ }
+ 
+ /* Compute the rest of the parameters of the filesystem from the basic info */
+diff --git a/third_party/ext4_utils/make_ext4fs.c b/third_party/ext4_utils/make_ext4fs.c
+index 47dd328d..aa7d5c75 100644
+--- a/third_party/ext4_utils/make_ext4fs.c
++++ b/third_party/ext4_utils/make_ext4fs.c
+@@ -413,14 +413,45 @@ int make_ext4fs_from_dir(const char* filename, const char* dirname, long long le
+     if (!dirname && mountpoint && !strcmp(mountpoint, "data") && len > (16LL << 30))
+         info.inodes = 1U << 20;
+ 
+-    fd = open(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
+-    if (fd < 0) {
+-        error_errno("open");
++    // The launcher reuses any existing backing image on the next start.
++    // Only remove a file that we created, never an existing disk.
++    const char* output = filename;
++#ifdef _MSC_VER
++    // Publish only a finished image, even if Windows cannot remove the
++    // incomplete file. The CRT's rename fails if the destination exists.
++    const size_t capacity = strlen(filename) + sizeof(".XXXXXX");
++    char* temporary = malloc(capacity);
++    if (!temporary) return EXIT_FAILURE;
++    snprintf(temporary, capacity, "%s.XXXXXX", filename);
++    if (_mktemp_s(temporary, capacity)) {
++        warn("cannot name temporary image: %s", strerror(errno));
++        free(temporary);
+         return EXIT_FAILURE;
+     }
+-
+-    status = make_ext4fs_internal(fd, dirname, mountpoint, fs_config, 0, 0, 0, 1, verbose);
+-    close(fd);
++    output = temporary;
++#endif
++    fd = open(output, O_WRONLY | O_CREAT | O_EXCL | O_BINARY, 0644);
++    if (fd < 0) {
++        warn("open: %s", strerror(errno));
++        status = EXIT_FAILURE;
++    } else {
++        status = make_ext4fs_internal(fd, dirname, mountpoint, fs_config, 0, 0, 0, 1, verbose);
++        if (close(fd) < 0) {
++            warn("close: %s", strerror(errno));
++            status = EXIT_FAILURE;
++        }
++#ifdef _MSC_VER
++        if (!status && rename(output, filename) < 0) {
++            warn("rename: %s", strerror(errno));
++            status = EXIT_FAILURE;
++        }
++#endif
++        if (status && remove(output) < 0)
++            warn("cannot remove incomplete image '%s': %s", output, strerror(errno));
++    }
++#ifdef _MSC_VER
++    free(temporary);
++#endif
+ 
+     return status;
+ }
+@@ -597,7 +628,8 @@ int make_ext4fs_internal(int fd, const char* _directory, const char* _mountpoint
+         wipe_block_device(fd, info.len);
+     }
+ 
+-    write_ext4_image(fd, gzip, sparse, crc);
++    const int result = write_ext4_image(fd, gzip, sparse, crc);
++    if (result) warn("failed to write ext4 image (%d). Check available disk space", result);
+ 
+     sparse_file_destroy(ext4_sparse_file);
+     ext4_sparse_file = NULL;
+@@ -622,5 +654,5 @@ int make_ext4fs_internal(int fd, const char* _directory, const char* _mountpoint
+     free(mountpoint);
+     free(directory);
+ 
+-    return 0;
++    return result ? EXIT_FAILURE : EXIT_SUCCESS;
+ }
+diff --git a/third_party/ext4_utils/src/ext4_utils.h b/third_party/ext4_utils/src/ext4_utils.h
+index bae5f117..ff0e1328 100644
+--- a/third_party/ext4_utils/src/ext4_utils.h
++++ b/third_party/ext4_utils/src/ext4_utils.h
+@@ -153,7 +153,7 @@ static inline int log_2(int j) {
+ }
+ 
+ int ext4_bg_has_super_block(int bg);
+-void write_ext4_image(int fd, int gz, int sparse, int crc);
++int write_ext4_image(int fd, int gz, int sparse, int crc);
+ void ext4_create_fs_aux_info(void);
+ void ext4_free_fs_aux_info(void);
+ void ext4_fill_in_sb(void);
+diff --git a/third_party/sparse/src/output_file.c b/third_party/sparse/src/output_file.c
+index 70f8b178..3b34f97f 100755
+--- a/third_party/sparse/src/output_file.c
++++ b/third_party/sparse/src/output_file.c
+@@ -516,7 +516,7 @@ int write_sparse_end_chunk(struct output_file *out)
+ 		if (ret < 0) {
+ 			return ret;
+ 		}
+-		out->ops->write(out, &out->crc32, 4);
++		ret = out->ops->write(out, &out->crc32, 4);
+ 		if (ret < 0) {
+ 			return ret;
+ 		}
+@@ -594,9 +594,10 @@ static struct sparse_file_ops normal_file_ops = {
+ 		.write_end_chunk = write_normal_end_chunk,
+ };
+ 
+-void output_file_close(struct output_file *out)
++int output_file_close(struct output_file *out, int status)
+ {
+-	out->sparse_ops->write_end_chunk(out);
++	if (!status)
++		status = out->sparse_ops->write_end_chunk(out);
+ 	if (out->fill_buf) {
+ 		free(out->fill_buf);
+ 	}
+@@ -604,6 +605,7 @@ void output_file_close(struct output_file *out)
+ 		free(out->zero_buf);
+ 	}
+ 	out->ops->close(out);
++	return status;
+ }
+ 
+ static int output_file_init(struct output_file *out, int block_size,
+diff --git a/third_party/sparse/src/output_file.h b/third_party/sparse/src/output_file.h
+index 474c1fc2..14004218 100644
+--- a/third_party/sparse/src/output_file.h
++++ b/third_party/sparse/src/output_file.h
+@@ -34,7 +34,7 @@ int write_file_chunk(struct output_file *out, unsigned int len,
+ int write_fd_chunk(struct output_file *out, unsigned int len,
+ 		int fd, int64_t offset);
+ int write_skip_chunk(struct output_file *out, int64_t len);
+-void output_file_close(struct output_file *out);
++int output_file_close(struct output_file *out, int status);
+ 
+ int read_all(int fd, void *buf, size_t len);
+ 
+diff --git a/third_party/sparse/src/sparse.c b/third_party/sparse/src/sparse.c
+index baa30cdc..c56a5436 100644
+--- a/third_party/sparse/src/sparse.c
++++ b/third_party/sparse/src/sparse.c
+@@ -101,26 +101,23 @@ unsigned int sparse_count_chunks(struct sparse_file *s)
+ 	return chunks;
+ }
+ 
+-static void sparse_file_write_block(struct output_file *out,
++static int sparse_file_write_block(struct output_file *out,
+ 		struct backed_block *bb)
+ {
+ 	switch (backed_block_type(bb)) {
+ 	case BACKED_BLOCK_DATA:
+-		write_data_chunk(out, backed_block_len(bb), backed_block_data(bb));
+-		break;
++		return write_data_chunk(out, backed_block_len(bb), backed_block_data(bb));
+ 	case BACKED_BLOCK_FILE:
+-		write_file_chunk(out, backed_block_len(bb),
++		return write_file_chunk(out, backed_block_len(bb),
+ 				backed_block_filename(bb), backed_block_file_offset(bb));
+-		break;
+ 	case BACKED_BLOCK_FD:
+-		write_fd_chunk(out, backed_block_len(bb),
++		return write_fd_chunk(out, backed_block_len(bb),
+ 				backed_block_fd(bb), backed_block_file_offset(bb));
+-		break;
+ 	case BACKED_BLOCK_FILL:
+-		write_fill_chunk(out, backed_block_len(bb),
++		return write_fill_chunk(out, backed_block_len(bb),
+ 				backed_block_fill_val(bb));
+-		break;
+ 	}
++	return -EINVAL;
+ }
+ 
+ static int write_all_blocks(struct sparse_file *s, struct output_file *out)
+@@ -128,14 +125,19 @@ static int write_all_blocks(struct sparse_file *s, struct output_file *out)
+ 	struct backed_block *bb;
+ 	unsigned int last_block = 0;
+ 	int64_t pad;
++	int ret;
+ 
+ 	for (bb = backed_block_iter_new(s->backed_block_list); bb;
+ 			bb = backed_block_iter_next(bb)) {
+ 		if (backed_block_block(bb) > last_block) {
+ 			unsigned int blocks = backed_block_block(bb) - last_block;
+-			write_skip_chunk(out, (int64_t)blocks * s->block_size);
++			ret = write_skip_chunk(out, (int64_t)blocks * s->block_size);
++			if (ret < 0)
++				return ret;
+ 		}
+-		sparse_file_write_block(out, bb);
++		ret = sparse_file_write_block(out, bb);
++		if (ret < 0)
++			return ret;
+ 		last_block = backed_block_block(bb) +
+ 				DIV_ROUND_UP(backed_block_len(bb), s->block_size);
+ 	}
+@@ -143,7 +145,7 @@ static int write_all_blocks(struct sparse_file *s, struct output_file *out)
+ 	pad = s->len - (int64_t)last_block * s->block_size;
+ 	assert(pad >= 0);
+ 	if (pad > 0) {
+-		write_skip_chunk(out, pad);
++		return write_skip_chunk(out, pad);
+ 	}
+ 
+ 	return 0;
+@@ -164,9 +166,7 @@ int sparse_file_write(struct sparse_file *s, int fd, bool gz, bool sparse,
+ 
+ 	ret = write_all_blocks(s, out);
+ 
+-	output_file_close(out);
+-
+-	return ret;
++	return output_file_close(out, ret);
+ }
+ 
+ int sparse_file_callback(struct sparse_file *s, bool sparse, bool crc,
+@@ -185,7 +185,7 @@ int sparse_file_callback(struct sparse_file *s, bool sparse, bool crc,
+ 
+ 	ret = write_all_blocks(s, out);
+ 
+-	output_file_close(out);
++	output_file_close(out, ret);
+ 
+ 	return ret;
+ }
+@@ -212,7 +212,7 @@ int64_t sparse_file_len(struct sparse_file *s, bool sparse, bool crc)
+ 
+ 	ret = write_all_blocks(s, out);
+ 
+-	output_file_close(out);
++	output_file_close(out, ret);
+ 
+ 	if (ret < 0) {
+ 		return -1;
+@@ -270,7 +270,7 @@ out:
+ 	backed_block_list_move(from->backed_block_list,
+ 		to->backed_block_list, start, last_bb);
+ 
+-	output_file_close(out_counter);
++	output_file_close(out_counter, 0);
+ 
+ 	return bb;
+ }
