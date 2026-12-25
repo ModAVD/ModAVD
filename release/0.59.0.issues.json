@@ -1,0 +1,127 @@
+{
+  "version": "0.59.0",
+  "manager": "1.5.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.2",
+    "extras": "v1.0.1",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.5.0"
+  },
+  "issues": [
+    {
+      "issue": 836,
+      "prs": [
+        "ModAVD#864"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 846,
+      "prs": [
+        "ModAVD#880",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 847,
+      "prs": [
+        "ModAVD#858",
+        "ModAVD#884",
+        "ModAVDManager#650"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 853,
+      "prs": [
+        "ModAVD#855",
+        "ModAVD#856",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 854,
+      "prs": [
+        "ModAVD#856",
+        "ModAVD#857"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 859,
+      "prs": [
+        "ModAVD#865",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 862,
+      "prs": [
+        "ModAVD#863",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 867,
+      "prs": [
+        "ModAVD#879",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 873,
+      "prs": [
+        "ModAVDDigitalis#10",
+        "ModAVDDigitalis#11",
+        "ModAVDDigitalis#8",
+        "ModAVDManager#659"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 876,
+      "prs": [
+        "ModAVD#879",
+        "ModAVD#884"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 877,
+      "prs": [
+        "ModAVDManager#659"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 878,
+      "prs": [
+        "ModAVDManager#659"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
