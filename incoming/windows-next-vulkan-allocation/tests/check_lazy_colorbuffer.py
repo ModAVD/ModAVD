@@ -28,9 +28,10 @@ def extract(source: str) -> str:
     bind = (bind[:bind.index("#ifdef __ANDROID__")] +
             "    int imageViewCi = 0;\n" + bind[bind.index("    VkImageView view ="):])
     for name in ("getColorBufferShareInfo", "exportColorBufferMemory", "getColorBufferInfo",
-                 "readColorBufferToBytesLocked", "readColorBufferPixelsScaledCpu",
+                 "readColorBufferToBytes", "readColorBufferToBytesLocked", "readColorBufferPixelsScaledCpu",
                  "readColorBufferPixelsScaledGpu", "clearColorBuffer",
-                 "updateColorBufferFromBytesLocked", "dupColorBufferExtMemoryHandle",
+                 "updateColorBufferFromBytes", "updateColorBufferFromBytesLocked",
+                 "dupColorBufferExtMemoryHandle", "mapGpaToBufferHandle",
                  "releaseColorBufferForGuestUse", "prepareColorBufferForComposition",
                  "prepareColorBufferForDisplay"):
         if "findBackedColorBufferLocked(" not in function(name):

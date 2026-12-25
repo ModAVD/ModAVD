@@ -8,6 +8,10 @@
 #include <unordered_map>
 #include <vector>
 
+#ifdef NDEBUG
+#error "This test needs assertions enabled"
+#endif
+
 #define GFXSTREAM_ERROR(...) ((void)0)
 #define REQUIRES(...)
 #define VK_CHECK(call) assert((call) == 0)
@@ -118,7 +122,8 @@ struct Fixture {
 };
 
 int main() {
-    for (int choice = 0; choice < 12; ++choice) {
+    constexpr uint64_t MiB = 1024 * 1024;
+    for (int choice = 0; choice < 14; ++choice) {
         Fixture f;
         auto& d = f.mDeviceInfo;
         switch (choice) {
@@ -132,11 +137,19 @@ int main() {
             case 7: f.tiling = 1; break;
             case 8: f.mipLevels = 2; break;
             case 9: d.memProps.memoryTypes[0].propertyFlags = 3; break;
-            case 10: f.mColorBuffers[1].memory.size = 1024; break;
-            case 11: f.mColorBuffers[1].memory.size = 17 * 1024 * 1024; break;
+            case 10: f.mColorBuffers[1].memory.size = MiB - 1; break;
+            case 11: f.mColorBuffers[1].memory.size = 16 * MiB + 1; break;
+            case 12: d.memProps.memoryTypes[0].propertyFlags = 0; break;
+            case 13: f.mColorBuffers[1].imageMemReqs.memoryTypeBits = 0; break;
         }
         assert(f.create() && f.attempts == 1);
         assert(f.teardownVkColorBuffer(1) && f.frees == 1);
+    }
+    for (auto size : {MiB, 16 * MiB}) {
+        Fixture f;
+        f.mColorBuffers[1].memory.size = size;
+        assert(f.create() && !f.attempts);
+        assert(f.teardownVkColorBuffer(1) && !f.frees);
     }
     {
         Fixture f;
