@@ -8,9 +8,10 @@
 
 在 main 检出运行发版链。PowerShell、Python、扫描器、组件配置、模板来自调用方。预检要求调用方的 `tools/` 和 `scripts/` 干净，正式发版还要求 HEAD 等于 `upstream/main`。发版工作树提供 `package/`（含 LICENSE 和 LICENSES）、`patches/`（含 BASE.md 和 series.json）、`incoming/`、`changelog.d/`、`manifests/`、窗口源码锁和运行时文件清单。同一发版线用 `git diff --quiet <上一版 tag> <发版分支头> -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt` 决定是否需要 PR。用 `-DryRun -Until plan` 可在创建工作树前查看结果。
 
-有变化或 SDK 的窗口按本版重编时，走 PR 并把记录提交到发版工作树的 `release/`。附件路径若在组包时产生新登记、清单改动或 incoming 删除，发版链会停止。换新工作目录加 `-RequireReleasePr` 重跑。没有变化时，发布工具从工作目录的 `release/` 上传以下附件，文件名前缀均为 `<版本>.`，另保留两个 ZIP 和原来的 `SHA256SUMS.txt`。
+有变化或 SDK 的窗口按本版重编时，走 PR 并把记录提交到发版工作树的 `release/`。附件路径若在组包时产生新登记、清单改动或 incoming 删除，发版链会停止。换新工作目录加 `-RequireReleasePr` 重跑。没有变化时，发布工具从工作目录的 `release/` 上传以下附件，文件名前缀均为 `<版本>.`，另有标准包、full 包、源码包三个 ZIP 和原来的 `SHA256SUMS.txt`。
 
 - `md`、`SHA256SUMS.txt`、`sources.SHA256SUMS.txt`、`assets.json`、`components.json`、`issues.json`，以及沿用登记存在时的 `engine-sources.json`。
+- `assets.json` 同时是这一版的包列表：每个包有平台和是否 full，发布后按它核附件。0.59.0 及以前只有一个包，没有这两项。
 - `changelog.json` 和 `changelog-held.json` 保存版本历史与暂缓说明。回归头相同但记录变了也要重测。
 
 下一版按版本号选前一个 tag，即使多个 tag 指向同一提交。发版链将上一版需要的附件放在 `history/v<版本>/`，上一版有组件附件时，更新历史和暂缓说明也必须取自附件。读取时优先用 `ModAVD-<版本>-release-record.zip`，其次用带版本前缀的散件（当前仍按散件上传）；记录包损坏会报错，不回退。没有记录附件时，只有 tag 上存在本版的 `release/<版本>.md` 才读该提交的配置。查询或下载失败会停下。离线用 `-NoFetch` 时先把上一版带版本前缀的记录放到该目录。单独运行汇总和组包脚本时传同一份 `-Repository`、`-History` 和 `-Changelog`。
@@ -57,16 +58,23 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 
 隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**。
 
-PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比：程序文件必须全部相同，许可和源码说明由工具生成，有差异只列出来。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
+PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比：程序文件必须全部相同，`modavd-src.tar.xz` 里的源码也逐个文件比；许可和源码说明由工具生成，有差异只列出来。0.59.0 及以前只有一个带社区界面的包，拿它和重拼的 full 包比：清单不再登记社区界面、多一份 `LICENSES/ModAVD-community-NOTICE.txt` 是预期的，社区界面的文件照样逐个比。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
+
+只有走发版 PR 的版本能这样拼。发版记录挂在 Release 附件上的版本没有一个提交带着汇总好的更新内容和组件表，`content` 没有可填的：不登记它，登记表留着上一个能重拼的版本。
 
 ## 组装和核验
 
 - 发版只组仅新引擎的包：`release.ps1 -Build 0.53 -Version <整包版本> -NextOnly`，再给 `-NextEngine` 与 `-NextEngineManifest`，独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`，以及 `-NextSharedRuntime`、`-NextSharedSources`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。带 `-Sdk` 的双引擎组包不再用于发版。
+- 每版 Windows 出两个包，列在 `snapshot.json` 的 `packages` 里（`release_records.py` 的 `release_packages`），校验表、公告和发布核对都按这份列表：
+  - `ModAVD-<版本>-win-x64.zip`：标准包，只带官方管理器，给 Mirror 酱、更新器和 GitHub。
+  - `ModAVD-<版本>-win-x64-full.zip`：标准包原样加上社区界面，只在 GitHub。两个包的 `modavd-manifest.json` 逐字节相同，不登记社区界面。
+- full 包在核对过的标准包副本上追加文件做成。追加的文件在输出目录的 `release/ModAVD-<版本>-win-x64-full/`，只有登记过的那几样和 `LICENSES/ModAVD-community-NOTICE.txt`。`verify-zip` 核对：标准包里没有社区界面的任何痕迹，full 包去掉这些文件后和标准包逐文件相同，这些文件的哈希等于选定的 Release。
+- 加一款社区界面：在 [`component_pins.py`](component_pins.py) 的 `COMMUNITY` 加一项，在 [`config/components.json`](config/components.json) 加上仓库，写一份 `config/notice-community-<名字>.txt`（许可证和源码位置）。它的 Release 要有 `<仓库名>-<版本>-win-x64.zip`，里面带 NOTICE 和 AGPL-3.0 全文的 LICENSE。
 - `collect-changelog.ps1` 比较前后两版整包的组件版本。公告将变化的组件及其 changelog 条目统一放在末尾的「组件更新」，机读注释仍包含全部条目。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
 - 只有 InstallerX 或社区仓库引用的 issue 不会自动关闭。补上能证明修复随包发出的自有 PR 或提交引用；修复只在外部仓库时，人工核实后关闭。
 - `release-chain.ps1 -Until package` 先解析、汇总再组装，可按 `replay`、`issues`、`release-commit`、`pr` 继续生成发版文件与 PR。改了本轮组件解析结果或其他组包输入须重新组装。
 - `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，仅 Next 对正式过渡版的现有只读验证仍然执行。
-- 源码包从所选组件 tag 的确切提交归档，InstallerX 用同 Release 的对应源码。主包 `modavd-manifest.json.components` 记录仓库、版本、APK 版本码（仅 APK）和实际文件 `size`/`sha256`。发布计划与 issue 清单保留实际 tag。
+- 源码包从所选组件 tag 的确切提交归档，InstallerX 用同 Release 的对应源码。`modavd-manifest.json.components` 记录标准包里各组件的仓库、版本、APK 版本码（仅 APK）和实际文件 `size`/`sha256`。发布计划与 issue 清单保留实际 tag。
 
 ### 沿用已发的新引擎成品
 

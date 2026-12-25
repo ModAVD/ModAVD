@@ -554,7 +554,7 @@ def check_next_only(data, files):
 
 
 def check_component_manifest(components, files):
-    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx"}
     prefix = "sdk/emulator/engine-next/digitalis/"
     payload = {rel for rel in files if rel.startswith(prefix)}
     if payload:
@@ -566,7 +566,9 @@ def check_component_manifest(components, files):
         sums = entry["files"].get(prefix + "SHA256SUMS")
         if not isinstance(sums, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(sums.get("sha256"))):
             raise ValueError("Manifest Digitalis component requires the SHA256SUMS hash")
-    if set(components) != expected:
+    # Up to 0.59.0 the only package had the two community interfaces and lists both; the standard package has none, and
+    # the full one keeps its manifest. Fixed names: one registered later never belongs in a manifest.
+    if set(components) not in (expected, expected | {"community_nuxtui", "community_flutter"}):
         raise ValueError("Manifest component names differ from the Windows component schema")
     seen = set()
     for name, component in components.items():
@@ -697,7 +699,7 @@ def metadata(root):
             if path.stem != data["version"][1:]:
                 raise ValueError(f"{path.name}: file name differs from version {data['version']}")
         assets = json.loads(path.with_suffix(".assets.json").read_text(encoding="utf-8"))
-        # Since 0.32.1 the notes list only the two ZIPs; source members stay in <version>.sources.SHA256SUMS.txt.
+        # Since 0.32.1 the notes list only the packages and the source ZIP; source members stay in <version>.sources.SHA256SUMS.txt.
         source_rows = None if text.startswith(MACHINE_PREFIX) else path.with_suffix(".sources.SHA256SUMS.txt")
         check_notes(path, path.with_suffix(".SHA256SUMS.txt"), {name: a["bytes"] for name, a in assets.items()}, source_rows)
         # The size manifest and both checksum files must also agree, independently of notes.

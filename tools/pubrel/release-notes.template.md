@@ -13,12 +13,14 @@ Installation, updates and feedback: see the [documentation](https://modavd.githu
 
 | 文件 | 大小 | SHA-256 |
 | --- | --- | --- |
-{{MAIN_ROW}}
+{{PACKAGE_ROWS}}
 {{BUNDLE_ROW}}
 
-主包包含新引擎和窗口程序（`sdk/emulator/`）、管理器和命令行、Digitalis 转译层、KernelSU、宿主输入法、应用列表桌面、应用安装器、截图库和第三方许可证。
-主包里没有外层文件夹：请用右键「全部解压缩」或 7-Zip「解压到 <包名>\」，会自动建一个同名文件夹。
-包的根目录有 `modavd-manifest.json`，列出包里每个文件的大小和 SHA-256。
+不用社区界面就下标准包 `ModAVD-{{VERSION}}-win-x64.zip`。`ModAVD-{{VERSION}}-win-x64-full.zip` 是标准包加上社区维护的管理器界面，只在 GitHub 提供。管理器里的更新和 Mirror 酱用的都是标准包：从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除。要更新或找回它们，关掉管理器，从同一版本的 full 包里把两个 `ModAVD-…UI(beta).exe` 和 `ui` 文件夹复制到安装目录，不要用整个包覆盖。
+
+标准包包含新引擎和窗口程序（`sdk/emulator/`）、管理器和命令行、Digitalis 转译层、KernelSU、宿主输入法、应用列表桌面、应用安装器、截图库和第三方许可证。
+两个包里都没有外层文件夹：请用右键「全部解压缩」或 7-Zip「解压到 <包名>\」，会自动建一个同名文件夹。
+包的根目录有 `modavd-manifest.json`，列出标准包里每个文件的大小和 SHA-256。full 包里的清单和标准包相同，多出的文件见 `LICENSES/ModAVD-community-NOTICE.txt`。
 adb 与 Android 系统镜像由管理器的「下载组件」或 `tools\modavd.exe components fetch` 在用户同意许可后下载。
 
 ## 源码

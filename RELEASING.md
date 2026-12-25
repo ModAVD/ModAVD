@@ -35,6 +35,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 先用 `-DryRun -Until plan` 查看选择。新发版线、进包内容变化或独立窗口按本版重编时，照常走发版提交、PR 和发布后并回。同一发版线从上一版 tag 到分支头进包内容未变时，使用分离 HEAD，跳过建分支、提交、发版 PR 和并回。发版记录作为 GitHub Release 附件上传，tag 指向核过的发版分支头。
 
+工具取自 main，更新说明只取自发版分支。改了包本身的工具改动会随下一个版本生效，哪怕它走的是已有的发版线，而那条分支上没有它的说明文件。这时用 `-Note` 和 `-NoteEn` 写上那两行；以后从 main 切新发版线时，用 `-Hold ModAVD:<文件名>` 扣下那份说明，免得再公布一次。拆成标准包和 full 包就是这样：第一个双包版本如果是 0.59.x，要带上 `781-windows-two-packages.change.md` 里的两行。
+
 | 阶段 | 做什么 |
 | --- | --- |
 | `changelog` | 写入或复用工作目录的 `components.resolved.json`，按两次实际选版汇总组件更新。核 `-Hold`、`-Unhold`、`-KeepIncoming`。 |
@@ -48,8 +50,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 ## 合并、回归和发布
 
-- 回归用实际候选 ZIP。至少核 Android 17 新建、独立窗口、按键映射、登录后的游戏主流程，以及版本要求的升级路径。输入法版本码应升级，桌面应是包里的版本，预读应正常运行。
-- 确认主包和源码包、摘要和发版说明完全对应。回归后用 `-ReviewedHead` 指定 PR 头或附件路径的发版分支头重跑。换头或重打包后重新回归。只由维护者合并并发布。
+- 每版有两个 Windows 包：标准包 `ModAVD-<版本>-win-x64.zip` 给 Mirror 酱、更新器和 GitHub，`-win-x64-full.zip` 是标准包原样加上社区界面，只在 GitHub。回归用实际候选的标准包，full 包另外解压一次，确认两款社区界面都能打开。至少核 Android 17 新建、独立窗口、按键映射、登录后的游戏主流程，以及版本要求的升级路径。输入法版本码应升级，桌面应是包里的版本，预读应正常运行。
+- 确认标准包、full 包和源码包、摘要和发版说明完全对应。回归后用 `-ReviewedHead` 指定 PR 头或附件路径的发版分支头重跑。换头或重打包后重新回归。只由维护者合并并发布。
 - 查询预检、明确上机结果和隐私扫描通过后，再走维护者发布工具。只有本版重编的源码才推进新分支/tag。检查目标 issue 后按计划发布，组件不在这一步重发。没有 PR 时，发布工具会复核上一版、进包差异、回归头和每份附件的摘要。
 - 发布后在[文档站仓库](https://github.com/ModAVD/modavd.github.io)开一个 PR，中英文一起更新 `docs/develop/` 下的测试结果（`test-results.md`）、已实测的游戏（`testing.md`）、包内容（`architecture.md`）和各平台状态（`platforms.md`）。补丁条数和组件版本不写数字，链接到 [`patches/series.json`](patches/series.json) 和 `release/<版本>.components.json`。
 

@@ -261,20 +261,23 @@ Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随
     Run-Python (@('assemble') + $common + $texts + $public + $sdkArgs + @('--build', $Build,
         '--package', $Package, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
-# 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
-$name = "ModAVD-$version-win-x64"
+# 这一版有哪些包：assemble 写进 snapshot.json，后面都按它。标准包给 Mirror 酱、更新器和 GitHub，full 只在 GitHub
+$packages = @((Get-Content -LiteralPath (Join-Path $out 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
+$name = [IO.Path]::GetFileNameWithoutExtension(@($packages | Where-Object { -not $_.full })[0].file)
 $zip = Join-Path $out "$name.zip"
-$sourcesZip = Join-Path $out "ModAVD-$version-sources.zip"
-Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
+Step 2 '打标准包 ZIP（没有顶层目录，UTF-8 文件名）' {
     # 包根就是 ModAVD 根目录：Mirror 酱按路径比文件，带版本号的顶层目录会让增量等于全量。
     # 「全部解压缩」/ 7-Zip「解压到 <包名>\」照样会建同名文件夹。
     Push-Location (Join-Path $out "release\$name")
     try {
         & $SevenZip a -tzip -mcu=on -mx=6 -mmt=8 $zip '*'
-        if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（主包）" }
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（标准包）" }
     } finally { Pop-Location }
 }
-Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip', '--repository', $Repository) + $common) }
+Step 3 '核对标准包，在它的副本上加社区界面打成 full 包，两份一起 verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' {
+    Run-Python (@('full-package', '--sevenzip', $SevenZip, '--repository', $Repository) + $common)
+    Run-Python (@('verify-zip', '--repository', $Repository) + $common)
+}
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
     $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
     $recordArgs = @(if ($AttachmentRelease) { '--attachment-release' })
@@ -301,7 +304,7 @@ Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则
 }
 if ($DraftRelease) {
     Write-Host '[9] 创建 GitHub 草稿（不会发布）'
-    $upload = @($zip, $sourcesZip, (Join-Path $out 'SHA256SUMS.txt'))
+    $upload = @(@($packages.file) + "ModAVD-$version-sources.zip" + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $out $_ })
     & gh release create "v$version" --draft --repo ModAVD/ModAVD --target $releaseBranch --title "ModAVD $version" --notes-file (Join-Path $out 'release-notes.md') @upload
     if ($LASTEXITCODE -ne 0) { throw "步骤 9（创建草稿）失败：gh 返回 $LASTEXITCODE；未自动重试，请检查草稿状态" }
 }

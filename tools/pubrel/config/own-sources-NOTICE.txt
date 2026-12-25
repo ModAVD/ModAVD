@@ -44,8 +44,8 @@ Public License, version 3 or (at your option) any later version
                    the Apache License 2.0; see ModAVDDigitalis/LICENSE and
                    ModAVDDigitalis/NOTICE.
                    Public repository: https://github.com/ModAVD/ModAVDDigitalis
-  ModAVD-NuxtUI/, ModAVD-FlutterUI/   the community manager interfaces in the
-                   package, maintained by the community and derived from
+  ModAVD-NuxtUI/, ModAVD-FlutterUI/   the community manager interfaces, only in
+                   the -full package, maintained by the community and derived from
                    ModAVDManager. Each has its own LICENSE and NOTICE.
                    Public repositories: https://github.com/ModAVD/ModAVD-NuxtUI
                    and https://github.com/ModAVD/ModAVD-FlutterUI
@@ -107,7 +107,7 @@ Copyright 2026 qiyinxi
   ModAVDDigitalis/ ARM64 转译层（在 sdk\emulator\engine-next\digitalis）的构建文件和补丁。它不是 AGPL，按
                    Apache License 2.0 授权，见 ModAVDDigitalis/LICENSE 和 ModAVDDigitalis/NOTICE。
                    公开仓库：https://github.com/ModAVD/ModAVDDigitalis
-  ModAVD-NuxtUI/、ModAVD-FlutterUI/   随包的社区版管理器界面，由社区维护，从 ModAVDManager 改来，
+  ModAVD-NuxtUI/、ModAVD-FlutterUI/   社区版管理器界面，只在 full 包里，由社区维护，从 ModAVDManager 改来，
                    各有自己的 LICENSE 和 NOTICE。
                    公开仓库：https://github.com/ModAVD/ModAVD-NuxtUI、https://github.com/ModAVD/ModAVD-FlutterUI
 

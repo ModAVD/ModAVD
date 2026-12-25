@@ -35,6 +35,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 Preview the decision with `-DryRun -Until plan`. A new release line, changed package inputs or an independent window rebuilt for this version follow the usual release commit, PR and merge back after publishing. When the same line has identical inputs at the preceding tag and branch head, the chain uses a detached HEAD and skips branch creation, commits, the release PR and the merge back. The records ship as GitHub Release assets and the tag targets the verified branch head.
 
+The tools come from main, but the release notes come only from the release branch. A tool change that alters the package itself therefore takes effect in the next version, even one on an existing release line whose branch does not have its note file. Pass its two lines with `-Note` and `-NoteEn` then. When a new line is cut from main later, hold the file with `-Hold ModAVD:<file name>` so that it is not announced twice. The split into a standard and a full package is such a change: if the first version with two packages is a 0.59.x, it has to carry the two lines of `781-windows-two-packages.change.md`.
+
 | Stage | What it does |
 | --- | --- |
 | `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. |
@@ -48,8 +50,8 @@ Preview the decision with `-DryRun -Until plan`. A new release line, changed pac
 
 ## Regress, merge and publish
 
-- Regress the actual candidate ZIP. At minimum check Android 17 creation, independent windows, key mapping, the signed-in game flow and the upgrade path required for this release. Verify that the host IME version code advances, that the launcher is the packaged version and that launch prefetch works.
-- Ensure both ZIPs, checksums and notes match. Rerun with `-ReviewedHead` set to the tested PR head or, for attachments, the release branch head. A new head or rebuilt package requires another regression. Only a maintainer merges and publishes.
+- Every release has two Windows packages: the standard `ModAVD-<version>-win-x64.zip` for MirrorChyan, the updater and GitHub, and `-win-x64-full.zip`, the standard package unchanged plus the community UIs, on GitHub only. Regress the actual candidate of the standard package; unpack the full one separately and make sure both community UIs open. At minimum check Android 17 creation, independent windows, key mapping, the signed-in game flow and the upgrade path required for this release. Verify that the host IME version code advances, that the launcher is the packaged version and that launch prefetch works.
+- Ensure the standard package, the full package, the source bundle, the checksums and the notes match. Rerun with `-ReviewedHead` set to the tested PR head or, for attachments, the release branch head. A new head or rebuilt package requires another regression. Only a maintainer merges and publishes.
 - Verify preflight, live results and the privacy scan before the maintainer publishes. Advance source branches/tags only for sources rebuilt in this release. Check the issue plan; component Releases are not republished here. Without a PR, the publisher checks the previous release, package diff, tested head and every attachment digest.
 - After publishing, open a PR in the [docs site repository](https://github.com/ModAVD/modavd.github.io) that updates, in both languages, the test results (`test-results.md`), tested games (`testing.md`), package contents (`architecture.md`) and platform status (`platforms.md`) under `docs/develop/`. Do not write patch counts or component versions as numbers; link to [`patches/series.json`](patches/series.json) and `release/<version>.components.json`.
 
