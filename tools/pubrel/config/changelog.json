@@ -1,5 +1,260 @@
 [
   {
+    "version": "v0.59.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新引擎窗口支持按 F11 或三点菜单切换无边框全屏 (#856)",
+        "新引擎窗口三点菜单新增快捷设置，一键展开安卓快捷设置面板 (#857)",
+        "放大预览支持拖动画面进行滑动操作 (ModAVD/ModAVD#881)"
+      ],
+      "变更": [
+        "用高回报率鼠标在新引擎窗口里拖动时，CPU 占用更低 (#865)",
+        "新引擎窗口放大时，画面缩放占用的 CPU 减少一半以上 (#865)",
+        "新引擎窗口打开更快，关机时少等一会儿 (#865)",
+        "管理器默认只使用与整包清单一致的 Digitalis，手动指定后可用自定义版本 (ModAVD/ModAVDManager#661)",
+        "问题包摘要会列出随包 Digitalis 组件清单中的版本号和补丁数 (ModAVD/ModAVDManager#659)",
+        "ARM64 应用和游戏启动更快，多个核心同时翻译时也一样 (ModAVD/ModAVD#784)",
+        "ARM64 游戏解压代码时更快，其他线程也不再被拖住 (ModAVD/ModAVD#784)",
+        "降低 ARM64 应用和游戏运行时的 CPU 占用 (ModAVD/ModAVD#784)",
+        "更多 ARM64 向量指令不再逐条解释执行，用到它们的代码更快 (ModAVD/ModAVD#784)",
+        "在组件包的 MANIFEST.txt 中显示 Digitalis 版本号和补丁数 (ModAVD/ModAVD#873)"
+      ],
+      "修复": [
+        "新引擎窗口核对输入法身份时，不再受带换行的文件名干扰 (#864)",
+        "修复 Windows 新引擎中部分安卓对话框背后的画面过暗的问题 (#880)",
+        "Windows 新引擎竖屏打开横屏应用时，画面不再侧躺，转屏后点击位置也跟着更新 (#858)",
+        "在部分 NVIDIA 显卡上，Windows 任务管理器中新引擎进程的专用 GPU 内存读数异常增长有所减缓 (#882)",
+        "新引擎窗口支持拖入大写 .APK 安装，并统一拖放与恢复唤醒的私有 adb 端口 (#855)",
+        "新引擎窗口从最小化还原后，画面马上更新，点击马上有反应 (#865)",
+        "新引擎窗口被老板键或静默运行藏起来、锁屏、关显示器或在别的虚拟桌面时，不再继续收画面 (#865)",
+        "新引擎窗口里滚轮每格滚动的距离固定，不再忽快忽慢；按住左键拖动时滚一下，拖动不再中断 (#863)",
+        "新引擎首次创建数据盘时若空间不足，会停止启动，腾出空间后可重试 (#879)",
+        "Windows 新引擎在 adb 连不上时关闭窗口，不再留下会让下次开机自动关机的命令 (#879)",
+        "Windows 新引擎更新 Digitalis 后，第一次开机继续用已核对的旧版，下次冷启动换新版 (ModAVD/ModAVDManager#659)",
+        "修复放大预览滑动后快速点按可能失效的问题 (ModAVD/ModAVD#881)",
+        "取消组件补全时不再等待明文系统镜像缓存锁释放 (ModAVD/ModAVDManager#658)",
+        "修复 ARM64 应用把新代码映射到旧代码的位置后，仍可能运行旧代码的问题 (ModAVD/ModAVD#784)",
+        "修复 ARM64 应用派生子进程后可能卡住，以及处理信号时标志和舍入方式不对的问题 (ModAVD/ModAVD#784)",
+        "修复信号到达或派生子进程时 ARM64 应用可能卡死的问题 (ModAVD/ModAVD#784)"
+      ],
+      "移除": [
+        "Windows 新引擎使用 Google 转译时保留原版转译库，经典引擎的补丁不变 (ModAVD/ModAVDManager#659)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Support borderless full screen in the new-engine window via F11 or the More menu (#856)",
+        "Add Quick settings to the new-engine window's More menu to expand Android's quick settings panel (#857)",
+        "Drag within the enlarged preview to swipe the emulator screen (ModAVD/ModAVD#881)"
+      ],
+      "Changed": [
+        "Dragging with a high-polling-rate mouse takes less CPU time in the new-engine window (#865)",
+        "Scaling the picture up takes less than half the CPU time in the new-engine window (#865)",
+        "The new-engine window opens faster and waits less when shutting down (#865)",
+        "By default, Digitalis must match the package manifest. Select Digitalis explicitly to use a custom build (ModAVD/ModAVDManager#661)",
+        "Problem reports show the version and patch count from the bundled Digitalis manifest (ModAVD/ModAVDManager#659)",
+        "Start ARM64 apps and games faster, also when several cores translate at once (ModAVD/ModAVD#784)",
+        "Let ARM64 games unpack their code faster, without holding up their other threads (ModAVD/ModAVD#784)",
+        "Use less CPU while ARM64 apps and games run (ModAVD/ModAVD#784)",
+        "Stop interpreting more of the ARM64 vector instructions one by one, so code that uses them runs faster (ModAVD/ModAVD#784)",
+        "Show the Digitalis version and patch count in the component's MANIFEST.txt (ModAVD/ModAVD#873)"
+      ],
+      "Fixed": [
+        "The new engine now verifies the guest IME correctly even when file names contain line breaks (#864)",
+        "Fixed overly dark backgrounds behind some Android dialogs on the new Windows engine (#880)",
+        "On Windows, the new engine now shows landscape apps upright in portrait instances and aligns taps after rotation (#858)",
+        "Reduced growth in overstated dedicated GPU memory readings for the new Windows engine on some NVIDIA GPUs (#882)",
+        "Install uppercase .APK files by drag-and-drop in the new-engine window and use the private adb port (#855)",
+        "The new-engine window shows the current picture and takes clicks right after it is restored (#865)",
+        "The new-engine window stops receiving frames while hidden, locked, on another desktop or with the display off (#865)",
+        "The mouse wheel scrolls evenly and by a fixed distance in the new-engine window, and turning it no longer ends a drag (#863)",
+        "The new engine stops if space runs out while creating a data disk. Free up space and try again (#879)",
+        "On Windows, closing the new engine window while adb is offline no longer leaves a shutdown command for the next boot (#879)",
+        "After an update the new Windows engine keeps the verified Digitalis version until the next cold boot (ModAVD/ModAVDManager#659)",
+        "A quick tap after a swipe in the enlarged preview is no longer lost (ModAVD/ModAVD#881)",
+        "Canceling component repair no longer waits for the plaintext system image cache lock to be released (ModAVD/ModAVDManager#658)",
+        "Fix ARM64 apps possibly running old code after they map new code in its place (ModAVD/ModAVD#784)",
+        "Fix ARM64 apps possibly hanging after a fork, and wrong flags and rounding mode around signal handlers (ModAVD/ModAVD#784)",
+        "Fix ARM64 apps possibly hanging when signals arrive or processes fork (ModAVD/ModAVD#784)"
+      ],
+      "Removed": [
+        "The new Windows engine uses Google's original translator library. The classic engine keeps its patch (ModAVD/ModAVDManager#659)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.4.0",
+        "to": "v1.5.0",
+        "items": {
+          "变更": [
+            3,
+            4
+          ],
+          "修复": [
+            10,
+            11,
+            12
+          ],
+          "移除": [
+            0
+          ],
+          "新增": [
+            2
+          ]
+        }
+      },
+      "extras": {
+        "from": "v1.0.0",
+        "to": "v1.0.1",
+        "items": {}
+      },
+      "digitalis": {
+        "from": "v1.1.0",
+        "to": "v1.2.2",
+        "items": {
+          "修复": [
+            13,
+            14,
+            15
+          ],
+          "变更": [
+            5,
+            6,
+            7,
+            8,
+            9
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
+    "version": "v0.58.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 管理器可以通过本机 ADB 端口从已开机的安卓设备导入游戏，无需指定模拟器安装文件夹 (ModAVD/ModAVDManager#649)",
+        "Windows 新引擎可以把已关机的实例导出为备份，再导入为一台新实例，无需重装游戏 (ModAVD/ModAVDManager#557)",
+        "导入游戏时可手动选择 MuMu 或雷电安装目录，用短标识区分同名同号的实例 (ModAVD/ModAVDManager#648)",
+        "新引擎可按实例设置 SoC 和 OpenGL ES 名称，支持填入机型建议值或逐项自定义，冷启动后生效 (ModAVD/ModAVDManager#610)",
+        "Android 17 实例的问题包能看出当时电脑内存够不够、哪些程序占 CPU 最多 (ModAVD/ModAVDManager#655)",
+        "问题包带上以前运行时的帧率，关掉模拟器后再收集也能看到 (ModAVD/ModAVDManager#653)"
+      ],
+      "变更": [
+        "管理器崩溃时会留下记录，导出日志时一并带上 (ModAVD/ModAVDManager#643)",
+        "Windows 管理器放大画面时，复用原始取帧缓冲区，减少持续刷新的内存分配和垃圾回收开销 (ModAVD/ModAVDManager#645)",
+        "提高 ARM64 应用转译后的运行速度，应用进程启动更快 (ModAVD/ModAVD#784)"
+      ],
+      "修复": [
+        "管理器重连后不再一直显示已结束的开机中或关机中；批量重启时若无法确认关机结果，会提示手动开机而不是继续等待 (ModAVD/ModAVDManager#642)",
+        "Windows 新引擎启用 KernelSU 后会关闭系统默认流量提醒和上限，保留手动设置 (ModAVD/ModAVDManager#654)",
+        "新引擎实例撤销应用 root 授权后，即使随后不带 KernelSU 开机，也会正确更新授权清理状态 (ModAVD/ModAVDManager#640)",
+        "转屏后，放大预览和手机访问不再把旧画面的点击发到新位置。手机页面请刷新后再操作 (ModAVD/ModAVDManager#650)",
+        "放大预览和手机访问在转屏时继续跟随方向，暂时不能点击时会提示重试 (ModAVD/ModAVDManager#652)",
+        "导入实例时标明磁盘重建步骤，可直接取消，重名时自动加上数字。导出时不再误显示强制关机 (ModAVD/ModAVDManager#654)",
+        "新引擎实例满 7 天后不再开不了机，已过期的会自动重开一次 (ModAVD/ModAVD#866)",
+        "问题报告不再把明日方舟热更新页初始化失败误判为重载失败 (ModAVD/ModAVDManager#641)",
+        "批量新建会保留排队编号，正在复制的实例不会再被误认为应删除的残留 (ModAVD/ModAVDManager#644)",
+        "从其他模拟器导入游戏时取消，管理器会提示哪个应用没有搬完 (ModAVD/ModAVDManager#639)",
+        "取消复制实例或导入游戏后，如果有文件没删掉或没搬完，管理器会直接提示 (ModAVD/ModAVDManager#637)",
+        "命令行批量新建会保留排队编号，避免被其他新建或复制任务占用 (ModAVD/ModAVDManager#647)",
+        "取消组件归档校验时保留已下载文件和原有镜像缓存，避免误报清理失败 (ModAVD/ModAVDManager#646)",
+        "普通目录里没下完的游戏资源，重新打开游戏就能在下载盘上接着下 (ModAVD/ModAVDManager#479)",
+        "安卓 17 实例选高于 60 Hz 的刷新率后，系统按所选刷新率显示 (ModAVD/ModAVDManager#582)",
+        "修复转译器编译某些 ARM64 循环时崩溃的问题 (ModAVD/ModAVD#784)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The Windows manager can import games from a running Android device through its local ADB port (ModAVD/ModAVDManager#649)",
+        "On Windows, export a stopped Next-engine instance and import it as a new instance without reinstalling games (ModAVD/ModAVDManager#557)",
+        "Choose a MuMu or LDPlayer folder to import games. Short IDs distinguish instances with the same name and number (ModAVD/ModAVDManager#648)",
+        "Next instances can report preset or custom SoC and OpenGL ES names after a cold boot (ModAVD/ModAVDManager#610)",
+        "Problem reports for Android 17 instances now show host memory pressure and the top CPU users (ModAVD/ModAVDManager#655)",
+        "Problem reports now include past frame rates, even if collected after the instance is closed (ModAVD/ModAVDManager#653)"
+      ],
+      "Changed": [
+        "A crash of the manager now leaves a record, which the exported logs include (ModAVD/ModAVDManager#643)",
+        "On Windows, enlarged previews reuse raw capture buffers to reduce allocations and garbage collection (ModAVD/ModAVDManager#645)",
+        "Run translated ARM64 apps faster and start their processes sooner (ModAVD/ModAVD#784)"
+      ],
+      "Fixed": [
+        "Reconnecting clears stale Starting/Stopping states; batch restart asks for a manual start if shutdown is unconfirmed (ModAVD/ModAVDManager#642)",
+        "Windows Next with KernelSU turns off the default data warning and limit and keeps your own settings (ModAVD/ModAVDManager#654)",
+        "Next instances now report completed app root revocation after restarting without KernelSU (ModAVD/ModAVDManager#640)",
+        "Rotating the screen no longer misdirects taps from the enlarged preview or Phone access. Reload the phone page (ModAVD/ModAVDManager#650)",
+        "The enlarged preview and Phone access keep following rotation and prompt you to retry if taps are paused (ModAVD/ModAVDManager#652)",
+        "Imports show the disk rebuild step, offer Cancel and number duplicate names. Exports no longer show Force stop (ModAVD/ModAVDManager#654)",
+        "New-engine instances no longer fail to boot when adb authorization expires after 7 days (ModAVD/ModAVD#866)",
+        "Problem reports no longer count Arknights hot-update initialization failures as resource reload failures (ModAVD/ModAVDManager#641)",
+        "Batch creation reserves queued numbers; active copies are no longer mistaken for leftovers to delete (ModAVD/ModAVDManager#644)",
+        "Canceling a game import from another emulator now says which app was only partly copied (ModAVD/ModAVDManager#639)",
+        "The manager now says so when a canceled copy or game import leaves files behind or unfinished (ModAVD/ModAVDManager#637)",
+        "CLI batch creation now reserves queued numbers so another create or copy cannot claim them (ModAVD/ModAVDManager#647)",
+        "Canceling component archive verification retains downloaded files and the existing image cache without a false error (ModAVD/ModAVDManager#646)",
+        "Games can resume downloads started in the plain folder on the download disk at the next launch (ModAVD/ModAVDManager#479)",
+        "Android 17 instances set above 60 Hz now run Android at the chosen refresh rate (ModAVD/ModAVDManager#582)",
+        "Fix a translator crash while compiling certain ARM64 loops (ModAVD/ModAVD#784)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.3.0",
+        "to": "v1.4.0",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "新增": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5
+          ],
+          "变更": [
+            0,
+            1
+          ]
+        }
+      },
+      "digitalis": {
+        "from": "v1.0.2",
+        "to": "v1.1.0",
+        "items": {
+          "变更": [
+            2
+          ],
+          "修复": [
+            15
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.58.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
