@@ -1,0 +1,1197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 20:39:00 +0000
+Subject: [PATCH] fishtank: consume authenticated V4 renderer-owned triples
+
+Requires the authoritative V4 shared header from Gfxstream 0008 via
+MODAVD_CAPTURE_V4_INCLUDE_DIR. No V2/V3 runtime dependency. V4 is data
+transport and SDK consumer only; source producer still must prove real same-post
+execution and complete conventions before SDK can run.
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -321,6 +321,14 @@
+       src/android/skin/qt/dlss-host-presenter.h)
+     if(EXISTS "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include/sl_dlss.h")
+       target_sources(aemu-ui-qt PRIVATE src/android/skin/qt/host-dlss-sr.cpp src/android/skin/qt/host-dlss-sr.h)
++      set(MODAVD_CAPTURE_V4_INCLUDE_DIR "" CACHE PATH "Pinned gfxstream directory containing the shared capture-v4-wire.h")
++      if(MODAVD_CAPTURE_V4_INCLUDE_DIR)
++        if(NOT EXISTS "${MODAVD_CAPTURE_V4_INCLUDE_DIR}/capture-v4-wire.h"  )
++          message(FATAL_ERROR "MODAVD_CAPTURE_V4_INCLUDE_DIR must name the verified shared wire headers")
++        endif()
++        target_include_directories(aemu-ui-qt PRIVATE "${MODAVD_CAPTURE_V4_INCLUDE_DIR}")
++        target_compile_definitions(aemu-ui-qt PRIVATE MODAVD_CAPTURE_V4_PROTOCOL=1)
++      endif()
+       # Production renderer input consumer shares the normal official SDK build.
+       # No independent experimental build or runtime switch.
+       target_sources(aemu-ui-qt PRIVATE
+diff --git a/android/android-ui/apps/fishtank/CMakeLists.txt b/android/android-ui/apps/fishtank/CMakeLists.txt
+--- a/android/android-ui/apps/fishtank/CMakeLists.txt
++++ b/android/android-ui/apps/fishtank/CMakeLists.txt
+@@ -43,6 +43,13 @@
+ if(WIN32 AND EXISTS "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include/sl_dlss_g.h"
+          AND EXISTS "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include/sl_dlss.h")
+   target_compile_definitions(fishtank PRIVATE MODAVD_EXPLICIT_RENDERER_INPUT=1)
++  if(MODAVD_CAPTURE_V4_INCLUDE_DIR)
++    if(NOT EXISTS "${MODAVD_CAPTURE_V4_INCLUDE_DIR}/capture-v4-wire.h"  )
++      message(FATAL_ERROR "Missing pinned V4 shared wire header")
++    endif()
++    target_include_directories(fishtank BEFORE PRIVATE "${MODAVD_CAPTURE_V4_INCLUDE_DIR}")
++    target_compile_definitions(fishtank PRIVATE MODAVD_CAPTURE_V4_PROTOCOL=1)
++  endif()
+   if(MSVC)
+     set_source_files_properties(main.cpp PROPERTIES COMPILE_OPTIONS "/EHsc;/U_HAS_EXCEPTIONS;/U_NO_EXCEPTIONS")
+   endif()
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/capture-v4-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/capture-v4-frame.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/capture-v4-frame.h
+@@ -0,0 +1,47 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++#include <capture-v4-wire.h>
++#include <windows.h>
++#include <array>
++#include <atomic>
++#include <chrono>
++#include <memory>
++#include <mutex>
++#include <new>
++namespace modavd {
++inline bool captureV4NativeEnabled() noexcept {
++    wchar_t f[2]{};
++    return GetEnvironmentVariableW(L"MODAVD_CAPTURE_V4_NATIVE",f,2)==1&&f[0]==L'1';
++}
++// Private receiver copies; no guest pointer or source handle is used by the display owner.
++// Three permits include the mailbox, worker and both SDK slots; no unbounded Qt event queue.
++struct CaptureV4Frame {
++    inline static std::atomic<unsigned> permits{0};
++    capture_v4::Bundle packet{};
++    std::array<HANDLE,3> copies{};
++    std::chrono::steady_clock::time_point admitted{};
++    static std::shared_ptr<CaptureV4Frame> create(){
++        unsigned n=permits.load(std::memory_order_relaxed);
++        while(n<3){
++            if(permits.compare_exchange_weak(n,n+1,std::memory_order_acq_rel)){
++                try{auto* p=new(std::nothrow) CaptureV4Frame; if(!p){permits.fetch_sub(1,std::memory_order_acq_rel);return {};}
++                    return std::shared_ptr<CaptureV4Frame>(p);}
++                catch(...){return {};} // shared_ptr destroys object on control-block failure
++            }
++        }
++        return {};
++    }
++    ~CaptureV4Frame(){for(auto h:copies)if(h)CloseHandle(h);permits.fetch_sub(1,std::memory_order_acq_rel);}
++    CaptureV4Frame(const CaptureV4Frame&)=delete;
++    CaptureV4Frame& operator=(const CaptureV4Frame&)=delete;
++private:
++    CaptureV4Frame()=default;
++};
++void beginCaptureV4Session(uint64_t session) noexcept;
++void endCaptureV4Session(uint64_t session) noexcept;
++void offerCaptureV4Frame(std::shared_ptr<CaptureV4Frame>) noexcept;
++bool captureV4Pending() noexcept;
++std::shared_ptr<CaptureV4Frame> takeCaptureV4Frame() noexcept;
++}
++#endif
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v4-consumer.h b/android/android-ui/apps/fishtank/agents/capture-v4-consumer.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v4-consumer.h
+@@ -0,0 +1,270 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#if defined(_WIN32)&&defined(MODAVD_CAPTURE_V4_PROTOCOL)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d12.h>
++#include <wrl/client.h>
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <cstdio>
++#include <memory>
++#include <new>
++#include <optional>
++#include <capture-v4-wire.h>
++#include "android/skin/qt/capture-v4-frame.h"
++
++namespace android::fishtank {
++namespace capture_v4 = ::modavd::capture_v4;
++
++// Single owning authenticated QA receiver thread; off the display path.
++// The transport validates session/capture sequence with its V4 Ledger. A
++// MotionCandidatePixelsXY copy proves movement of bytes, not MV semantics.
++class CaptureV4Consumer {
++    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
++    using Bundle = capture_v4::Bundle;
++    using Ack = capture_v4::Ack;
++    using Disposition = capture_v4::Disposition;
++    static constexpr size_t kSlots = 3;
++
++    // Reserve an actual slot BEFORE allocating source/destination resources.
++    // A slot (and its permit) cannot be reassigned while quarantined.
++    enum class Owner : unsigned char { Free, Live, Quarantined };
++    struct Work {
++        Bundle packet{};
++        const std::chrono::steady_clock::time_point admitted=std::chrono::steady_clock::now();
++        bool issued = false, signalledLocal = false, signalledRetired = false;
++        Ptr<ID3D12Device> device;
++        Ptr<ID3D12Fence> ready, retired, local;
++        std::array<Ptr<ID3D12Resource>, 3> src, dst;
++        Ptr<ID3D12CommandQueue> queue;
++        Ptr<ID3D12CommandAllocator> allocator;
++        Ptr<ID3D12GraphicsCommandList> cmd;
++        bool complete() const noexcept {
++            if (!issued || !signalledLocal || !signalledRetired || !device ||
++                !ready || !retired || !local) return false;
++            const auto a = ready->GetCompletedValue(), b = local->GetCompletedValue(),
++                       c = retired->GetCompletedValue();
++            return a != UINT64_MAX && b != UINT64_MAX && c != UINT64_MAX &&
++                   a >= packet.ready.value && b >= 1 && c >= packet.retired.value &&
++                   device->GetDeviceRemovedReason() == S_OK;
++        }
++    };
++    struct Slot {
++        std::atomic<Owner> owner{Owner::Free};
++        // Raw on purpose: never statically Release in-flight GPU resources
++        // during shutdown. Only the Live owner touches ptr. Process teardown
++        // ultimately cleans an indeterminate submission, never a timeout.
++        Work* ptr = nullptr;
++    };
++    static Slot* slotPool() noexcept { static Slot pool[kSlots]; return pool; }
++    static void clear(Slot* slot) noexcept {
++        delete slot->ptr; slot->ptr = nullptr;
++        slot->owner.store(Owner::Free, std::memory_order_release);
++    }
++    static Slot* acquire() noexcept {
++        for (size_t i = 0; i < kSlots; ++i) {
++            Slot& s = slotPool()[i]; Owner expected = Owner::Quarantined;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) {
++                if (s.ptr->complete()) { delete s.ptr; s.ptr = nullptr; return &s; }
++                s.owner.store(Owner::Quarantined, std::memory_order_release);
++                continue;
++            }
++            expected = Owner::Free;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) return &s;
++        }
++        return nullptr;
++    }
++    struct Handles {
++        std::array<HANDLE, 5> h;
++        explicit Handles(const Bundle& p) noexcept : h{
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[0].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[1].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[2].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.ready.receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.retired.receiverHandle))} {}
++        Handles(const Handles&) = delete;
++        Handles& operator=(const Handles&) = delete;
++        bool close() noexcept {
++            bool ok = true;
++            for (auto& v : h) if (v) {
++                if (CloseHandle(v)) v = nullptr;
++                else ok = false;
++            }
++            return ok;
++        }
++        ~Handles() { close(); }
++        bool distinct() const noexcept {
++            using Compare = BOOL (WINAPI*)(HANDLE,HANDLE);
++            const auto lib = GetModuleHandleW(L"kernelbase.dll");
++            const auto cmp = lib ? reinterpret_cast<Compare>(GetProcAddress(lib, "CompareObjectHandles")) : nullptr;
++            if (!cmp) return false;
++            for (size_t i = 0; i < h.size(); ++i) {
++                DWORD flags = 0;
++                if (!GetHandleInformation(h[i], &flags) || (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE)) return false;
++                for (size_t j = 0; j < i; ++j) if (h[i] == h[j] || cmp(h[i], h[j])) return false;
++            }
++            return true;
++        }
++    };
++    static uint64_t luid(LUID value) noexcept {
++        uint64_t bits; static_assert(sizeof(bits) == sizeof(value));
++        std::memcpy(&bits, &value, sizeof(bits)); return bits;
++    }
++    static bool identities(IUnknown* a, IUnknown* b, bool equal) noexcept {
++        Ptr<IUnknown> ia, ib;
++        return a && b && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ia))) &&
++               SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ib))) && ((ia.Get() == ib.Get()) == equal);
++    }
++    static bool onDevice(ID3D12DeviceChild* child, ID3D12Device* device) noexcept {
++        Ptr<ID3D12Device> owner;
++        return child && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner))) && identities(owner.Get(), device, true);
++    }
++    static bool texture(Work& w, size_t i) noexcept {
++        auto* device = w.device.Get();
++        auto desc = w.src[i]->GetDesc();
++        const DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32G32_FLOAT};
++        const auto fmt=formats[i];
++        // Only the two known interchangeable copy-compatible source flag
++        // profiles. Do not accept arbitrary cross-adapter, typed-depth, UAV
++        // or multisampled surfaces in this diagnostic contract.
++        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != fmt ||
++            desc.Width != w.packet.width || desc.Height != w.packet.height ||
++            desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
++            desc.SampleDesc.Quality || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
++            (desc.Flags != D3D12_RESOURCE_FLAG_NONE && desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return false;
++        D3D12_FEATURE_DATA_FORMAT_SUPPORT cap{}; cap.Format = fmt;
++        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &cap, sizeof(cap))) ||
++            !(cap.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) return false;
++        D3D12_HEAP_PROPERTIES heap{}; D3D12_HEAP_FLAGS flags{};
++        if (FAILED(w.src[i]->GetHeapProperties(&heap, &flags)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT ||
++            heap.CreationNodeMask != 1 || heap.VisibleNodeMask != 1 || !(flags & D3D12_HEAP_FLAG_SHARED) ||
++            (flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) return false;
++        const auto allocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!allocation.Alignment || !allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX ||
++            allocation.SizeInBytes != w.packet.resources[i].allocationBytes) return false;
++        // Distinct committed allocations are part of the trusted exporter
++        // contract; GetResourceAllocationInfo verifies required bytes, not a
++        // physical allocation ID for arbitrary third-party placed resources.
++        D3D12_HEAP_PROPERTIES priv{}; priv.Type = D3D12_HEAP_TYPE_DEFAULT;
++        priv.CreationNodeMask = priv.VisibleNodeMask = 1;
++        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++        // Avoid assuming flag removal preserves size or accepts old explicit
++        // placement alignment. Bound private memory separately from imports.
++        desc.Alignment = 0;
++        const auto localAllocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!localAllocation.SizeInBytes || localAllocation.SizeInBytes > allocation.SizeInBytes) return false;
++        return SUCCEEDED(device->CreateCommittedResource(&priv, D3D12_HEAP_FLAG_SHARED, &desc,
++                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&w.dst[i])));
++    }
++    static bool prepare(Work& w, Handles& h, ID3D12Device* device) noexcept {
++        if (!device || device->GetDeviceRemovedReason() != S_OK || device->GetNodeCount() != 1 ||
++            luid(device->GetAdapterLuid()) != w.packet.adapter || !h.distinct()) return false;
++        w.device = device;
++        if (FAILED(device->OpenSharedHandle(h.h[0], IID_PPV_ARGS(&w.src[0]))) ||
++            FAILED(device->OpenSharedHandle(h.h[1], IID_PPV_ARGS(&w.src[1]))) ||
++            FAILED(device->OpenSharedHandle(h.h[2], IID_PPV_ARGS(&w.src[2]))) ||
++            FAILED(device->OpenSharedHandle(h.h[3], IID_PPV_ARGS(&w.ready))) ||
++            FAILED(device->OpenSharedHandle(h.h[4], IID_PPV_ARGS(&w.retired))) || !h.close()) return false;
++        if (!identities(w.ready.Get(), w.retired.Get(), false) ||
++            !onDevice(w.ready.Get(), device) || !onDevice(w.retired.Get(), device)) return false;
++        for (size_t i = 0; i < 3; ++i){
++            if (!onDevice(w.src[i].Get(), device) || !texture(w, i)) return false;
++            for(size_t j=0;j<i;++j)if(!identities(w.src[i].Get(),w.src[j].Get(),false))return false;
++        }
++        const auto ready = w.ready->GetCompletedValue(), retired = w.retired->GetCompletedValue();
++        if (ready == UINT64_MAX || retired == UINT64_MAX ||
++            retired >= w.packet.retired.value) return false;
++        D3D12_COMMAND_QUEUE_DESC q{}; q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++        if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&w.queue))) ||
++            FAILED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&w.allocator))) ||
++            FAILED(device->CreateCommandList(0, q.Type, w.allocator.Get(), nullptr, IID_PPV_ARGS(&w.cmd))) ||
++            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&w.local)))) return false;
++        D3D12_RESOURCE_BARRIER bars[3]{};
++        for (size_t i = 0; i < 3; ++i) {
++            bars[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            bars[i].Transition = {w.src[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
++        }
++        w.cmd->ResourceBarrier(3, bars);
++        w.cmd->CopyResource(w.dst[0].Get(), w.src[0].Get());
++        w.cmd->CopyResource(w.dst[1].Get(), w.src[1].Get());
++        w.cmd->CopyResource(w.dst[2].Get(), w.src[2].Get());
++        for (auto& b : bars) {
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
++        }
++        w.cmd->ResourceBarrier(3, bars);
++        {
++            // GPU copies remain byte-identical; return private shared resources
++            // to COMMON before exporting their completed handles to presenter.
++            for(size_t i=0;i<3;++i)
++                bars[i].Transition={w.dst[i].Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                    D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON};
++            w.cmd->ResourceBarrier(2,bars);
++        }
++        return SUCCEEDED(w.cmd->Close());
++    }
++    static Ack ack(const Bundle& p, Disposition d) noexcept { return {p.token, p.retired.object, p.retired.value, d}; }
++    Slot* live_ = nullptr;
++    std::optional<Ack> result_;
++public:
++    CaptureV4Consumer() = default;
++    CaptureV4Consumer(const CaptureV4Consumer&) = delete;
++    CaptureV4Consumer& operator=(const CaptureV4Consumer&) = delete;
++    ~CaptureV4Consumer() {
++        if (!live_) return;
++        if (!live_->ptr->issued || live_->ptr->complete()) clear(live_);
++        else live_->owner.store(Owner::Quarantined, std::memory_order_release);
++    }
++    // false: NO transfer of handles. true: ALL five transferred here. Call
++    // only after complete same-session offer on an authenticated private pipe.
++    // Every failure before possible GPU submission releases imported COM refs
++    // and attempts to close all five handles before issuing NoneConsumed.
++    bool start(bool explicitlyEnabled, bool authenticatedCaptureV4, const Bundle& p, ID3D12Device* device) noexcept {
++        if (!explicitlyEnabled || !authenticatedCaptureV4 || live_ || result_ || !capture_v4::valid(p)) return false;
++        Handles h(p);
++        live_ = acquire();
++        if (live_) live_->ptr = new(std::nothrow) Work{};
++        if (live_ && live_->ptr) live_->ptr->packet = p;
++        if (!live_ || !live_->ptr || !prepare(*live_->ptr, h, device)) {
++            if (live_) { clear(live_); live_ = nullptr; }
++            if (h.close()) result_ = ack(p, Disposition::NoneConsumed);
++            return true;
++        }
++        Work& w = *live_->ptr;
++        w.issued = true;  // ANY queue API can leave an indeterminate submission
++        if (FAILED(w.queue->Wait(w.ready.Get(), p.ready.value))) return true;
++        ID3D12CommandList* lists[] = {w.cmd.Get()};
++        w.queue->ExecuteCommandLists(1, lists);
++        w.signalledLocal = SUCCEEDED(w.queue->Signal(w.local.Get(), 1));
++        if (w.signalledLocal) w.signalledRetired = SUCCEEDED(w.queue->Signal(w.retired.Get(), p.retired.value));
++        return true;
++    }
++    std::optional<Ack> takeAck() noexcept {
++        if (result_) { const auto a = result_; result_.reset(); return a; }
++        if (!live_ || !live_->ptr->complete()) return {};
++        const auto a = ack(live_->ptr->packet, Disposition::AllGpuCopied);
++        const auto& w=*live_->ptr;
++        if(capture_v4::sdkInputVerified(w.packet)&&modavd::captureV4NativeEnabled()){
++            auto p=modavd::CaptureV4Frame::create();
++            if(p){
++                bool ok=true;
++                for(size_t j=0;j<3;++j)
++                    if(FAILED(w.device->CreateSharedHandle(w.dst[j].Get(),nullptr,GENERIC_ALL,nullptr,&p->copies[j]))||!p->copies[j]){ok=false;break;}
++                if(ok){
++                    p->packet=w.packet;
++                    p->admitted=w.admitted;
++                    modavd::offerCaptureV4Frame(std::move(p));
++                }
++            }
++        }
++        clear(live_); live_ = nullptr;
++        return a;
++    }
++};
++} // namespace android::fishtank
++#endif // _WIN32
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v4-receiver.h b/android/android-ui/apps/fishtank/agents/capture-v4-receiver.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v4-receiver.h
+@@ -0,0 +1,226 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#if defined(_WIN32)&&defined(MODAVD_CAPTURE_V4_PROTOCOL)
++#include "capture-v4-consumer.h"
++#include "engine_watcher.h"
++#include <dxgi1_6.h>
++#include <charconv>
++#include <algorithm>
++#include <thread>
++
++namespace android::fishtank {
++// Authenticated independent V4 receiver. Only exact wire V4 frames are admitted.
++class CaptureV4Receiver : public std::enable_shared_from_this<CaptureV4Receiver> {
++public:
++    static std::shared_ptr<CaptureV4Receiver> open(){
++        const bool enabled=modavd::captureV4NativeEnabled();
++        const bool candidateMode=enabled;
++        HANDLE h[2]{};
++        const char* names[]={"MODAVD_CAPTURE_V4_PIPE_READ","MODAVD_CAPTURE_V4_PIPE_WRITE"};
++        for(unsigned i=0;i<2;++i){
++            char text[32]{};DWORD len=GetEnvironmentVariableA(names[i],text,sizeof(text));
++            SetEnvironmentVariableA(names[i],nullptr);
++            uintptr_t word=0;
++            if(!enabled||!len||len>=sizeof(text)){
++                if(enabled)diagnostic(i?"open_write":"open_read",!len?"missing_environment":"invalid_length");
++                continue;
++            }
++            const auto parsed=std::from_chars(text,text+len,word);
++            if(parsed.ec!=std::errc()||parsed.ptr!=text+len||!capture_v4::validHandle(word)){
++                diagnostic(i?"open_write":"open_read","invalid_handle_number");continue;
++            }
++            auto candidate=reinterpret_cast<HANDLE>(word);DWORD flags=0;
++            if(GetFileType(candidate)!=FILE_TYPE_PIPE)diagnostic(i?"open_write":"open_read","not_pipe",GetLastError());
++            else if(!GetHandleInformation(candidate,&flags))diagnostic(i?"open_write":"open_read","get_info_failed",GetLastError());
++            else if(!(flags&HANDLE_FLAG_INHERIT))diagnostic(i?"open_write":"open_read","not_inherited");
++            else h[i]=candidate;
++        }
++        if(!h[0]||!h[1]||h[0]==h[1]||
++           !SetHandleInformation(h[0],HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(h[1],HANDLE_FLAG_INHERIT,0)){
++            if(candidateMode)diagnostic("open","rejected_pair",GetLastError());
++            if(h[0])CloseHandle(h[0]);if(h[1]&&h[1]!=h[0])CloseHandle(h[1]);return {};
++        }
++        diagnostic("open","pipe_pair_valid");
++        return std::shared_ptr<CaptureV4Receiver>(new CaptureV4Receiver(h[0],h[1]));
++    }
++    bool start(std::shared_ptr<EngineExitWatcher> engine){
++        if(!engine||worker_.joinable()||stopping_.load(std::memory_order_acquire))return false;
++        auto self=shared_from_this();
++        try{worker_=std::thread([self,engine=std::move(engine)]{self->run(*engine);});return true;}
++        catch(...){return false;}
++    }
++    void stop() noexcept {
++        std::lock_guard<std::mutex> lock(stopMutex_);
++        stopping_.store(true,std::memory_order_release);
++        if(!worker_.joinable())return;
++        if(worker_.get_id()==std::this_thread::get_id()){worker_.detach();return;}
++        const auto deadline=GetTickCount64()+3000;
++        while(!exited_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            CancelSynchronousIo(worker_.native_handle());Sleep(1);
++        }
++        if(exited_.load(std::memory_order_acquire))worker_.join();
++        else worker_.detach(); // thread owns self and exact EngineExitWatcher until exit
++    }
++    ~CaptureV4Receiver(){stop();if(read_)CloseHandle(read_);if(write_)CloseHandle(write_);}
++private:
++    CaptureV4Receiver(HANDLE r,HANDLE w):read_(r),write_(w){}
++    static void diagnostic(const char* phase,const char* result,DWORD error=0) noexcept {
++        // Deliberately omit raw handles, session nonce, and credential bytes.
++        std::fprintf(stderr,"HOST_CAPTURE_V4 receiver_phase=%s result=%s win32_error=%lu\n",phase,result,(unsigned long)error);
++        std::fflush(stderr);
++    }
++    bool read(uint8_t* p,size_t size,ULONGLONG deadline,const char* phase=nullptr) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            DWORD available=0;
++            if(!PeekNamedPipe(read_,nullptr,0,nullptr,&available,nullptr)){
++                if(phase)diagnostic(phase,"peek_failed",GetLastError());return false;
++            }
++            if(!available){Sleep(1);continue;}
++            DWORD n=0;
++            if(!ReadFile(read_,p+at,(std::min)(available,DWORD(size-at)),&n,nullptr)){
++                if(phase)diagnostic(phase,"read_failed",GetLastError());return false;
++            }
++            if(!n){if(phase)diagnostic(phase,"empty_read");return false;}
++            at+=n;
++        }
++        if(at!=size&&phase)diagnostic(phase,stopping_.load(std::memory_order_acquire)?"stopped":"deadline");
++        return at==size;
++    }
++    bool write(const uint8_t* p,size_t size,const char* phase=nullptr) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)){
++            DWORD n=0;
++            if(!WriteFile(write_,p+at,DWORD(size-at),&n,nullptr)){
++                if(phase)diagnostic(phase,"write_failed",GetLastError());return false;
++            }
++            if(!n){if(phase)diagnostic(phase,"empty_write");return false;}
++            at+=n;
++        }
++        return at==size;
++    }
++    static Microsoft::WRL::ComPtr<ID3D12Device> openDevice(uint64_t adapterWord) noexcept {
++        using Microsoft::WRL::ComPtr;
++        static auto dxgi=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        static auto d3d=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        const auto factoryFn=dxgi?reinterpret_cast<decltype(&CreateDXGIFactory2)>(GetProcAddress(dxgi,"CreateDXGIFactory2")):nullptr;
++        const auto deviceFn=d3d?reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d,"D3D12CreateDevice")):nullptr;
++        if(!factoryFn||!deviceFn)return {};
++        LUID id{};static_assert(sizeof(id)==sizeof(adapterWord));std::memcpy(&id,&adapterWord,sizeof(id));
++        ComPtr<IDXGIFactory4> f;ComPtr<IDXGIAdapter1> a;ComPtr<ID3D12Device> d;
++        if(FAILED(factoryFn(0,IID_PPV_ARGS(&f)))||FAILED(f->EnumAdapterByLuid(id,IID_PPV_ARGS(&a))))return {};
++        DXGI_ADAPTER_DESC1 desc{};
++        if(FAILED(a->GetDesc1(&desc))||(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)||
++           FAILED(deviceFn(a.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d))))return {};
++        return d;
++    }
++    void runV4(EngineExitWatcher& engine,const capture_v4::Hello& hello){
++        const auto pinned=engine.pinnedEnginePid();
++        capture_v4::ReceiverHandshake machine(hello,pinned,GetCurrentProcessId(),true);
++        capture_v4::Request request;
++        if(!machine.request(request)){diagnostic("hello","identity_rejected");return;}
++        diagnostic("hello","validated");
++        const auto initial=capture_v4::encode(request);
++        if(!write(initial.data(),initial.size(),"request"))return;
++        diagnostic("request","sent");
++        std::array<uint8_t,capture_v4::kControlBytes> bytes{};
++        capture_v4::Control challenge,proof,ready,ack;
++        if(!read(bytes.data(),bytes.size(),GetTickCount64()+10000,"challenge"))return;
++        if(!capture_v4::decode(bytes.data(),bytes.size(),challenge)||!machine.acceptChallenge(challenge)){
++            diagnostic("challenge","rejected");return;
++        }
++        diagnostic("challenge","validated");
++        const auto peer=engine.duplicateReceiverProcess(hello.enginePid);
++        if(!machine.proof(peer,proof)){diagnostic("proof","rejected",GetLastError());return;}
++        const auto proofWire=capture_v4::encode(proof);
++        if(!write(proofWire.data(),proofWire.size(),"proof"))return;
++        diagnostic("proof","sent");
++        if(!read(bytes.data(),bytes.size(),GetTickCount64()+10000,"ready"))return;
++        if(!capture_v4::decode(bytes.data(),bytes.size(),ready)||!machine.acceptReady(ready,ack)){
++            diagnostic("ready","rejected");return;
++        }
++        const auto ackWire=capture_v4::encode(ack);
++        if(!machine.ackWritten(write(ackWire.data(),ackWire.size(),"ready_ack"))){
++            diagnostic("ready_ack","rejected");return;
++        }
++        modavd::beginCaptureV4Session(hello.session);
++        struct SessionEnd {uint64_t s; ~SessionEnd(){modavd::endCaptureV4Session(s);}} sessionEnd{hello.session};
++        capture_v4::Ledger ledger(machine);
++        std::fprintf(stderr,"HOST_CAPTURE_V4 receiver_ready=1 diagnostic_stream=1 sdk=off\n");
++        std::fflush(stderr);
++        bool first=true;
++        uint64_t adapter=0;
++        Microsoft::WRL::ComPtr<ID3D12Device> device;
++        while(!stopping_.load(std::memory_order_acquire)){
++            std::array<uint8_t,capture_v4::kBundleBytes> wire{};
++            capture_v4::Bundle p;
++            const auto idleDeadline=GetTickCount64()+(first?300000:60000);
++            if(!read(wire.data(),wire.size(),idleDeadline)){
++                if(!stopping_.load(std::memory_order_acquire))
++                    std::fprintf(stderr,"HOST_CAPTURE_V4 receiver_read_ended=%s sdk=off\n",GetTickCount64()>=idleDeadline?"idle_timeout":"pipe_failure");
++                return;
++            }
++            if(!capture_v4::decode(wire.data(),wire.size(),p)||!ledger.offer(p))return;
++            first=false;
++            if (!device || adapter != p.adapter || FAILED(device->GetDeviceRemovedReason())) {
++                device=openDevice(p.adapter); adapter=p.adapter;
++            }
++            CaptureV4Consumer consumer;
++            std::optional<capture_v4::Ack> result;
++            if(!consumer.start(true,true,p,device.Get())){
++                // The consumer's false return guarantees it adopted none of
++                // these authenticated packet handles and submitted no work.
++                const uint64_t handles[]={p.resources[0].receiverHandle,p.resources[1].receiverHandle,p.resources[2].receiverHandle,
++                                         p.ready.receiverHandle,p.retired.receiverHandle};
++                bool allClosed=true;
++                for(auto h:handles)allClosed=(CloseHandle(reinterpret_cast<HANDLE>(uintptr_t(h)))!=FALSE)&&allClosed;
++                if(!allClosed)return;
++                result=capture_v4::Ack{p.token,p.retired.object,p.retired.value,capture_v4::Disposition::NoneConsumed};
++            }else{
++                const auto deadline=GetTickCount64()+10000;
++                while(!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++                    result=consumer.takeAck();if(result)break;
++                    Sleep(1);
++                }
++                if(!result)return; // uncertain pair completion, no ACK
++            }
++            if(!ledger.confirm(*result))return;
++            const auto encoded=capture_v4::encode(*result);
++            if(!write(encoded.data(),encoded.size()))return;
++            const bool copied=result->disposition==capture_v4::Disposition::AllGpuCopied;
++            std::fprintf(stderr,"HOST_CAPTURE_V4 capture=%llu post=%llu disposition=%u planes=%u sdk_inputs=%s\n",
++                static_cast<unsigned long long>(result->token.capture),
++                static_cast<unsigned long long>(p.provenance.postSerial),
++                unsigned(result->disposition),copied?3u:0u,
++                copied&&capture_v4::sdkInputVerified(p)?"verified_metadata":"not_verified");
++        }
++    }
++    void run(EngineExitWatcher& engine) noexcept {
++        struct Exit {CaptureV4Receiver* self;~Exit(){
++            if(self->read_){CloseHandle(self->read_);self->read_=nullptr;}
++            if(self->write_){CloseHandle(self->write_);self->write_=nullptr;}
++            self->exited_.store(true,std::memory_order_release);
++        }} done{this};
++        try{
++            if(!engine.pinnedEnginePid()){diagnostic("worker","engine_not_pinned");return;}
++            diagnostic("worker","started");
++            std::array<uint8_t,capture_v4::kHelloBytes> helloBytes{};
++            capture_v4::Hello hello;
++            // QEMU may not have initialized/loaded the renderer yet. Match the
++            // peer's pre-challenge startup budget without extending challenge bounds.
++            diagnostic("hello","waiting_120s");
++            if(!read(helloBytes.data(),helloBytes.size(),GetTickCount64()+120000,"hello"))return;
++            if(!capture_v4::decode(helloBytes.data(),helloBytes.size(),hello)||
++               hello.kind!=capture_v4::Kind::Engine){
++                diagnostic("hello","invalid_wire");return;
++            }
++            runV4(engine,hello);
++        }catch(...){diagnostic("worker","exception");/* ordinary display remains independent */}
++    }
++    HANDLE read_{},write_{};
++    std::atomic<bool> stopping_{false},exited_{false};
++    std::mutex stopMutex_;
++    std::thread worker_;
++};
++}
++#endif
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -59,6 +59,9 @@
+ #include "agents/engine_watcher.h"
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+ #include "agents/explicit-present-receiver.h"
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++#include "agents/capture-v4-receiver.h"
++#endif
+ #include "agents/capture-v3-test-receiver.h"
+ #pragma section(".mdpr", read)
+ extern "C" __declspec(allocate(".mdpr")) const char modavd_fishtank_present_protocol[8] = "MAVDPR1";
+@@ -570,6 +573,9 @@
+     // Consume inherited ends before Qt/other child processes can inherit them.
+     // Probe standalone QA pipes before the ordinary receiver consumes its names.
+     auto candidateReceiver = android::fishtank::CaptureV3TestReceiver::open();
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    auto nativeCaptureReceiver=android::fishtank::CaptureV4Receiver::open();
++#endif
+     std::shared_ptr<android::fishtank::ExplicitPresentReceiver> presentReceiver =
+             android::fishtank::ExplicitPresentReceiver::open();
+ #endif
+@@ -799,12 +805,22 @@
+         std::fflush(stderr);
+     }
+ #endif
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    if(nativeCaptureReceiver&&!nativeCaptureReceiver->start(engineWatcher))
++        std::fprintf(stderr,"HOST_CAPTURE_V4 receiver_start_failed\n");
++#endif
+     if (window && engineWatcher) {
+         window->setEngineExitCleanup([watcher = engineWatcher.get()
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+                 , receiver = presentReceiver, candidate = candidateReceiver
+ #endif
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++                , v4=nativeCaptureReceiver
++#endif
+         ] {
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++            if(v4)v4->stop();
++#endif
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+             if (receiver) receiver->stop();
+             if (candidate) candidate->stop();
+@@ -817,6 +833,10 @@
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+     if (candidateReceiver) candidateReceiver->stop();
+     candidateReceiver.reset();
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    if(nativeCaptureReceiver)nativeCaptureReceiver->stop();
++    nativeCaptureReceiver.reset();
++#endif
+     if (presentReceiver) presentReceiver->stop();
+     presentReceiver.reset();
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+@@ -8,6 +8,10 @@
+ #include "sl_security.h"
+ #include "dlss-host-presenter.h"
+ #include "dlss-v3-qa-mailbox.h"
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++#include "capture-v4-frame.h"
++#include <cmath>
++#endif
+ #include "host-frame-upload.h"
+ #ifdef MODAVD_HOST_DLSS_SR
+ #include "host-dlss-sr.h"
+@@ -70,6 +74,40 @@
+  return p; // no entry left to replay; this age bound is NOT a same-post claim
+ }
+ 
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++namespace {
++struct V4Inbox {
++    std::mutex mutex;
++    uint64_t session=0,last=0;
++    std::shared_ptr<modavd::CaptureV4Frame> pending;
++};
++V4Inbox& v4Inbox(){static V4Inbox value;return value;}
++}
++void modavd::beginCaptureV4Session(uint64_t s) noexcept{
++    auto& b=v4Inbox();std::lock_guard<std::mutex> lock(b.mutex);
++    b.pending.reset();b.session=s;b.last=0;
++}
++void modavd::endCaptureV4Session(uint64_t s) noexcept{
++    auto& b=v4Inbox();std::lock_guard<std::mutex> lock(b.mutex);
++    if(b.session==s){b.pending.reset();b.last=0;b.session=0;}
++}
++void modavd::offerCaptureV4Frame(std::shared_ptr<CaptureV4Frame> p) noexcept{
++    auto& b=v4Inbox();std::lock_guard<std::mutex> lock(b.mutex);
++    if(!p||!b.session||p->packet.token.session!=b.session||
++       p->packet.provenance.postSerial<=b.last||!capture_v4::sdkInputVerified(p->packet))return;
++    b.last=p->packet.provenance.postSerial;
++    b.pending=std::move(p);
++}
++bool modavd::captureV4Pending() noexcept{
++    auto& b=v4Inbox();std::lock_guard<std::mutex> lock(b.mutex);return bool(b.pending);
++}
++std::shared_ptr<modavd::CaptureV4Frame> modavd::takeCaptureV4Frame() noexcept{
++    auto& b=v4Inbox();std::lock_guard<std::mutex> lock(b.mutex);
++    auto p=std::move(b.pending);
++    if(!p||Clock::now()-p->admitted>std::chrono::milliseconds(150))return {};
++    return p;
++}
++#endif
+ static std::atomic<bool> contextInUse{false};
+ static std::atomic<uint64_t> fgContextSequence{0};
+ // Separate configured/requested FG from the applied SDK mode. A failed mode
+@@ -195,6 +233,13 @@
+  PFun_slDLSSGGetState* getState=nullptr;PFun_slDLSSGSetOptions* setOptions=nullptr;PFun_slReflexSetOptions* setReflex=nullptr;PFun_slReflexSleep* sleepReflex=nullptr;PFun_slPCLSetMarker* markPCL=nullptr;
+  bool active=false;HANDLE event{};UINT64 fenceId{};bool tearing=false;
+  const bool qaV3=modavd::v3QaDlssEnabled();
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++ const bool nativeV4=modavd::captureV4NativeEnabled();
++ uint64_t v4Session=0,v4Post=0;
++ bool v4History=false;
++#else
++ static constexpr bool nativeV4=false;
++#endif
+  bool qaUpscale=false,qaAwaiting=false;
+  uint64_t qaMisses=0;
+  uint32_t fgGeneratedRequested=0;
+@@ -217,6 +262,10 @@
+   ComPtr<ID3D12Fence> inputsFence;
+   UINT64 inputsValue=0;
+   bool inputsUnknown=false,presentSucceeded=false;
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++  std::shared_ptr<modavd::CaptureV4Frame> v4Frame;
++  std::array<ComPtr<ID3D12Resource>,3> v4Inputs;
++#endif
+ #ifdef MODAVD_HOST_DLSS_SR
+   std::shared_ptr<frame_inputs::PendingRendererFrame> rendererFrame;
+   std::shared_ptr<frame_inputs::FrameSession> rendererSession;
+@@ -418,6 +467,10 @@
+    waitFence(slot.inputsFence.Get(),slot.inputsValue);
+ #ifdef MODAVD_HOST_DLSS_SR
+    finishRendererRetirement(slot);
++#endif
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++   for(auto& r:slot.v4Inputs)r.Reset();
++   slot.v4Frame.reset();
+ #endif
+    slot.clientValue=slot.inputsValue=0;
+    slot.inputsFence.Reset();
+@@ -446,7 +499,7 @@
+   if(targetShortEdge&&backendLength>=std::size(backendName))throw std::runtime_error("invalid super resolution backend");
+   const std::wstring_view srBackend=backendLength<std::size(backendName)?std::wstring_view(backendName,backendLength):std::wstring_view{};
+   const bool useDlssSr=srBackend==L"dlss";
+-  if(qaV3&&targetShortEdge&&!useDlssSr)throw std::runtime_error("V3 QA requires DLSS or original size, not a spatial substitute");
++  if((qaV3||nativeV4)&&targetShortEdge&&!useDlssSr)throw std::runtime_error("V3 QA requires DLSS or original size, not a spatial substitute");
+   if(!fgEnabled&&(!useDlssSr||!targetShortEdge))throw std::runtime_error("DLSS host without FG requires DLSS SR");
+   if(targetShortEdge&&!srBackend.empty()&&!useDlssSr&&srBackend!=L"fsr1")throw std::runtime_error("invalid super resolution backend");
+   if(useDlssSr){
+@@ -515,7 +568,7 @@
+   // once, on this owner, only after the first valid input is ready.
+   fprintf(stderr,"HOST_DLSS_MODE session=%llu deferred=1 gen=%u owner=%lu\n",
+           (unsigned long long)fgSession,gen,(unsigned long)presentOwner);
+-  if(!qaV3){
++  if(!qaV3&&!nativeV4){
+   depth=texture(DXGI_FORMAT_R32_FLOAT);ui=texture(DXGI_FORMAT_R8_UNORM);
+   fprintf(stderr,"HOST_DLSS motion=static_host_plane (no game depth/motion supplied)\n");
+   // Static vectors exist only when the optional hardware path was not opened.
+@@ -534,7 +587,7 @@
+   if(upscale){
+       if(useDlssSr){
+ #ifdef MODAVD_HOST_DLSS_SR
+-          if(qaV3)qaUpscale=true; // open SR lazily, only for the authenticated native render size
++          if(qaV3||nativeV4)qaUpscale=true; // open SR lazily, only for the authenticated native render size
+           else {dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H);}
+ #else
+           throw std::runtime_error("official DLSS SR not built");
+@@ -681,6 +734,121 @@
+   scheduleRendererRetirement(slot);lastExplicit=slot.rendererPresented;return state;
+  }
+ #endif
++#if defined(MODAVD_CAPTURE_V4_PROTOCOL)&&defined(MODAVD_HOST_DLSS_SR)
++ std::optional<sl::DLSSGState> frameV4(const std::shared_ptr<modavd::CaptureV4Frame>& frame){
++  auto reject=[&](){v4History=false;disableFgAfterDrain();return std::optional<sl::DLSSGState>{};};
++  if(!nativeV4||!frame||!modavd::capture_v4::sdkInputVerified(frame->packet))return reject();
++  const auto& p=frame->packet;
++  if(p.width!=inW||p.height!=inH||Clock::now()-frame->admitted>std::chrono::milliseconds(150))return reject();
++  if(p.token.session==v4Session&&p.provenance.postSerial<=v4Post)return reject();
++  LUID lid=dev->GetAdapterLuid();uint64_t adapter=0;static_assert(sizeof(lid)==sizeof(adapter));
++  std::memcpy(&adapter,&lid,sizeof(adapter));if(adapter!=p.adapter)return reject();
++  sl::Constants constants{};
++  // Map the wire's real float bit patterns; never accept NaN or imply absent camera data is identity.
++  float vals[84];static_assert(sizeof(vals)==sizeof(p.cameraBits));
++  std::memcpy(vals,p.cameraBits.data(),sizeof(vals));
++  for(float v:vals)if(!std::isfinite(v))return reject();
++  frame_inputs::Mat4 a,b,c,d;
++  std::copy_n(vals,16,a.begin());std::copy_n(vals+16,16,b.begin());
++  std::copy_n(vals+32,16,c.begin());std::copy_n(vals+48,16,d.begin());
++  if(!frame_inputs::detail::inverse(a,b)||!frame_inputs::detail::inverse(c,d))return reject();
++  frame_inputs::Vec3 up{vals[67],vals[68],vals[69]},right{vals[70],vals[71],vals[72]},forward{vals[73],vals[74],vals[75]};
++  if(!frame_inputs::detail::unitFrame(up,right,forward)||std::abs(vals[76])>1.f||std::abs(vals[77])>1.f||
++     !frame_inputs::detail::closeFloat(vals[78],1.f/inW)||!frame_inputs::detail::closeFloat(vals[79],1.f/inH)||
++     vals[80]<=0||vals[81]<=vals[80]||vals[82]<=0||vals[82]>=3.14159265359f||
++     !frame_inputs::detail::closeFloat(vals[83],float(inW)/inH))return reject();
++  auto matrix=[](const float* v){sl::float4x4 m{};for(unsigned n=0;n<4;++n)m[n]=sl::float4(v[4*n],v[4*n+1],v[4*n+2],v[4*n+3]);return m;};
++  constants.cameraViewToClip=matrix(vals);constants.clipToCameraView=matrix(vals+16);
++  constants.clipToPrevClip=matrix(vals+32);constants.prevClipToClip=matrix(vals+48);
++  // This identity follows the verified NoLensDistortion bit, not a guessed transform.
++  sl::float4x4 lens{};for(unsigned n=0;n<4;++n)lens[n]=sl::float4(n==0,n==1,n==2,n==3);
++  constants.clipToLensClip=lens;
++  constants.cameraPos={vals[64],vals[65],vals[66]};constants.cameraUp={up[0],up[1],up[2]};
++  constants.cameraRight={right[0],right[1],right[2]};constants.cameraFwd={forward[0],forward[1],forward[2]};
++  constants.jitterOffset={vals[76],vals[77]};constants.mvecScale={vals[78],vals[79]};
++  constants.cameraNear=vals[80];constants.cameraFar=vals[81];constants.cameraFOV=vals[82];constants.cameraAspectRatio=vals[83];
++  constants.depthInverted=(p.conventions.depth==modavd::capture_v4::DepthConvention::Reversed)?sl::eTrue:sl::eFalse;
++  constants.orthographicProjection=(p.conventions.projection==modavd::capture_v4::Projection::Orthographic)?sl::eTrue:sl::eFalse;
++  constants.cameraMotionIncluded=sl::eTrue;constants.motionVectors3D=sl::eFalse;
++  constants.motionVectorsDilated=(p.conventions.mvecFlags&1)?sl::eTrue:sl::eFalse;
++  constants.motionVectorsJittered=(p.conventions.mvecFlags&2)?sl::eTrue:sl::eFalse;
++  constants.motionVectorsInvalidValue=sl::INVALID_FLOAT;
++  if(!fgEnabled&&W==inW&&H==inH)return reject();
++  if((W!=inW||H!=inH)&&!dlssSr){
++      auto sr=std::make_unique<HostDlssSrPass>();sr->open(dev.Get(),inW,inH,W,H,inW,inH);
++      // No source texture bound from Qt; the input is the packet's own color on every call.
++      dlssSr=std::move(sr);
++  }
++  if(!presentOwner)presentOwner=GetCurrentThreadId();
++  if(presentOwner!=GetCurrentThreadId())throw std::runtime_error("V4 present owner changed");
++  auto i=frameId++;auto& slot=slots[i%slots.size()];waitSlot(slot);
++  std::array<ComPtr<ID3D12Resource>,3> images;
++  const DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32G32_FLOAT};
++  for(unsigned j=0;j<3;++j){
++      if(!frame->copies[j]||FAILED(dev->OpenSharedHandle(frame->copies[j],IID_PPV_ARGS(&images[j]))))return reject();
++      const auto t=images[j]->GetDesc();
++      if(t.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||t.Width!=inW||t.Height!=inH||
++         t.Format!=formats[j]||t.DepthOrArraySize!=1||t.MipLevels!=1||t.SampleDesc.Count!=1||
++         (t.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))return reject();
++  }
++  bool reset=!v4History||p.token.session!=v4Session||v4Post+1!=p.provenance.postSerial;
++  if(enableFgForReadyFrame())reset=true;
++  constants.reset=reset?sl::eTrue:sl::eFalse;
++  // Retain both the owning frame and imported COM textures before any SDK use.
++  slot.v4Frame=frame;slot.v4Inputs=std::move(images);
++  slot.inputsUnknown=fgEnabled;slot.presentSucceeded=false;
++  sl::FrameToken* token{};ck(slGetNewFrameToken(token,&i),"V4 frame token");
++  if(fgEnabled){
++      ck(sleepReflex(*token),"V4 reflex sleep");
++      ck(markPCL(sl::PCLMarker::eSimulationStart,*token),"V4 simulation start");
++      ck(markPCL(sl::PCLMarker::eSimulationEnd,*token),"V4 simulation end");
++      ck(markPCL(sl::PCLMarker::eRenderSubmitStart,*token),"V4 render start");
++      ck(slSetConstants(constants,*token,viewport),"V4 FG constants");
++  }
++  ComPtr<ID3D12Resource> back;hr(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back)),"V4 backbuffer");
++  begin(slot.allocator.Get());
++  for(const auto& r:slot.v4Inputs)barrier(r.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
++  auto* color=slot.v4Inputs[0].Get();auto* depth=slot.v4Inputs[1].Get();auto* motion=slot.v4Inputs[2].Get();
++  auto* out=slot.color.image.Get();
++  if(dlssSr)dlssSr->recordMatched(list.Get(),*token,out,color,depth,motion,constants);
++  else{
++      barrier(color,readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
++      barrier(out,readState,D3D12_RESOURCE_STATE_COPY_DEST);
++      list->CopyResource(out,color);
++      barrier(out,D3D12_RESOURCE_STATE_COPY_DEST,readState);
++      barrier(color,D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
++  }
++  barrier(out,readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
++  barrier(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(back.Get(),out);
++  barrier(back.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
++  barrier(out,D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
++  if(fgEnabled){
++      // No UI plane was exported: verified HUD-none is required by shared V4 contract.
++      sl::Extent full{0,0,W,H},render{0,0,inW,inH};
++      sl::Resource dz(sl::ResourceType::eTex2d,depth,readState),mv(sl::ResourceType::eTex2d,motion,readState),
++                   hudless(sl::ResourceType::eTex2d,out,readState);
++      auto life=sl::ResourceLifecycle::eValidUntilPresent;
++      sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&full},{&dz,sl::kBufferTypeDepth,life,&render},
++                              {&mv,sl::kBufferTypeMotionVectors,life,&render},
++                              {&hudless,sl::kBufferTypeHUDLessColor,life,&full}};
++      slot.inputsUnknown=true;slot.presentSucceeded=false;
++      ck(slSetTagForFrame(*token,viewport,tags,4,list.Get()),"V4 FG tags");
++  }
++  execute();slot.clientValue=++fenceId;hr(queue->Signal(fence.Get(),slot.clientValue),"V4 real GPU fence");
++  if(fgEnabled){ck(markPCL(sl::PCLMarker::eRenderSubmitEnd,*token),"V4 render end");ck(markPCL(sl::PCLMarker::ePresentStart,*token),"V4 present start");}
++  hr(swap->Present(tearing?0:1,tearing?DXGI_PRESENT_ALLOW_TEARING:0),"V4 proxy present");slot.presentSucceeded=true;
++  if(fgEnabled)ck(markPCL(sl::PCLMarker::ePresentEnd,*token),"V4 present end");
++  sl::DLSSGState state{};
++  if(fgEnabled){ck(getState(viewport,state,nullptr),"V4 FG state");rememberInputs(slot,state);observeFg(state,i);}
++  else{state.numFramesActuallyPresented=1;state.status=sl::DLSSGStatus::eOk;}
++  v4Session=p.token.session;v4Post=p.provenance.postSerial;
++  v4History=state.status==sl::DLSSGStatus::eOk&&state.numFramesActuallyPresented>0;
++  if(!v4History)disableFgAfterDrain();
++  if(p.token.capture<=3||p.token.capture%120==0||!v4History)fprintf(stderr,"HOST_CAPTURE_V4_SDK post=%llu capture=%llu sdk_status=%u sdk_presents=%u\n",
++      (unsigned long long)v4Post,(unsigned long long)p.token.capture,unsigned(state.status),state.numFramesActuallyPresented);
++  return state;
++ }
++#endif
+  sl::DLSSGState frame(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+   if(!pixels||stride<size_t(inW)*(rgb888?3:4)){
+    disableFgAfterDrain();throw std::runtime_error("invalid host frame");
+@@ -692,7 +860,10 @@
+    wchar_t f[2]{};
+    return GetEnvironmentVariableW(L"MODAVD_HOST_REQUIRE_RENDERER_INPUT",f,2)==1&&f[0]==L'1';
+   }();
+-  qaAwaiting=qaV3||strictNative;
++  qaAwaiting=qaV3||nativeV4||strictNative;
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++  if(nativeV4)v4History=false;
++#endif
+   if(qaAwaiting){
+    if(fgMode.enabled)disableFgAfterDrain();
+ #ifdef MODAVD_HOST_DLSS_SR
+@@ -822,6 +993,13 @@
+     (void)frame;return {};
+ #endif
+ }
++#if defined(MODAVD_CAPTURE_V4_PROTOCOL)&&defined(MODAVD_HOST_DLSS_SR)
++std::optional<DlssHostPresenter::Result> DlssHostPresenter::presentV4(const std::shared_ptr<CaptureV4Frame>& frame){
++    if(!impl)return {};
++    auto state=impl->frameV4(frame);if(!state)return {};
++    return Result{state->numFramesActuallyPresented,uint32_t(state->status),true};
++}
++#endif
+ DlssHostPresenter::Result DlssHostPresenter::present(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+     if(!impl)throw std::runtime_error("DLSS not open");
+     auto state=impl->frame(pixels,stride,reset,rgb888);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+@@ -9,6 +9,7 @@
+ #include "host-fg-capabilities.h"
+ namespace modavd {
+ namespace frame_inputs {class PendingRendererFrame;}
++struct CaptureV4Frame;
+ struct RendererFrameExtent {unsigned width=0,height=0;};
+ RendererFrameExtent rendererFrameExtent(const std::shared_ptr<frame_inputs::PendingRendererFrame>&) noexcept;
+ bool rendererMetadataConsumerBuilt() noexcept;
+@@ -23,6 +24,9 @@
+     void open(HWND hwnd,unsigned w,unsigned h,const std::wstring& dir,unsigned multiplier,unsigned targetShortEdge=0);
+     Result present(const uint8_t* pixels,size_t stride,bool reset,bool rgb888);
+     std::optional<Result> presentRenderer(const std::shared_ptr<frame_inputs::PendingRendererFrame>&);
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    std::optional<Result> presentV4(const std::shared_ptr<CaptureV4Frame>&);
++#endif
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+@@ -24,6 +24,10 @@
+  // If a list is discarded, leave unmarked; the next record initializes again.
+  void recordQa(ID3D12GraphicsCommandList*,const sl::FrameToken&,unsigned slot,ID3D12Resource* output,
+                ID3D12Resource* depth,ID3D12Resource* candidate,const sl::Constants&);
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++ void recordMatched(ID3D12GraphicsCommandList*,const sl::FrameToken&,ID3D12Resource* output,
++                    ID3D12Resource* color,ID3D12Resource* depth,ID3D12Resource* motion,const sl::Constants&);
++#endif
+  void markSubmitted();
+  void close(); // owner drains client queue before releasing Streamline resources
+ private:
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+@@ -300,6 +300,24 @@
+   ck(slEvaluateFeature(sl::kFeatureDLSS,token,inputs,1,list),"V3 QA SR evaluate");
+   uavBarrier(list,output);barrier(list,output,U,R);
+  }
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++ void recordMatched(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,ID3D12Resource* output,
++               ID3D12Resource* ci,ID3D12Resource* z,ID3D12Resource* mv,const sl::Constants& c){
++  if(!qaOnly||rw!=iw||rh!=ih||!ci||!output||!z||!mv)throw std::runtime_error("V4 SR source validation");
++  // The immutable source resources contain the actual frame, not the host plane.
++  if(rendererOptions){ck(setOptions(viewport,ordinaryOptions),"V4 SR auto exposure options");rendererOptions=false;}
++  ck(slSetConstants(c,token,viewport),"V4 SR constants");barrier(list,output,R,U);
++  sl::Resource src(sl::ResourceType::eTex2d,ci,R),dst(sl::ResourceType::eTex2d,output,U),
++               dep(sl::ResourceType::eTex2d,z,R),vec(sl::ResourceType::eTex2d,mv,R);
++  sl::Extent in{0,0,rw,rh},out{0,0,ow,oh};auto life=sl::ResourceLifecycle::eValidUntilEvaluate;
++  sl::ResourceTag tags[]={{&src,sl::kBufferTypeScalingInputColor,life,&in},{&dst,sl::kBufferTypeScalingOutputColor,life,&out},
++                          {&dep,sl::kBufferTypeDepth,life,&in},{&vec,sl::kBufferTypeMotionVectors,life,&in}};
++  ck(slSetTagForFrame(token,viewport,tags,4,list),"V4 SR tags");
++  const sl::BaseStructure* inputs[]={&viewport};evaluationAttempted=true;
++  ck(slEvaluateFeature(sl::kFeatureDLSS,token,inputs,1,list),"V4 real SR evaluate");
++  uavBarrier(list,output);barrier(list,output,U,R);
++ }
++#endif
+  void markSubmitted(){
+   if(planeRecorded)planeSubmitted=true;
+   planeRecorded=false;
+@@ -329,6 +347,9 @@
+ bool HostDlssSrPass::prepareRendererInput(unsigned rw,unsigned rh,unsigned ow,unsigned oh,float pre){return impl&&impl->prepareRendererInput(rw,rh,ow,oh,pre);}
+ void HostDlssSrPass::record(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,unsigned i,ID3D12Resource* o,unsigned f,bool reset,bool retain){impl->record(l,t,i,o,f,reset,retain);}
+ void HostDlssSrPass::recordQa(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,unsigned i,ID3D12Resource* o,ID3D12Resource* d,ID3D12Resource* m,const sl::Constants& c){impl->recordQa(l,t,i,o,d,m,c);}
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++void HostDlssSrPass::recordMatched(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,ID3D12Resource* o,ID3D12Resource* c,ID3D12Resource* d,ID3D12Resource* m,const sl::Constants& s){impl->recordMatched(l,t,o,c,d,m,s);}
++#endif
+ void HostDlssSrPass::markSubmitted(){if(impl)impl->markSubmitted();}
+ void HostDlssSrPass::close(){if(impl){impl->close();impl.reset();}}
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -28,6 +28,9 @@
+ #endif
+ #ifdef MODAVD_HOST_FRAMEGEN_DLSS
+ #include "dlss-host-presenter.h"
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++#include "capture-v4-frame.h"
++#endif
+ #endif
+ #include <condition_variable>
+ #include <deque>
+@@ -95,6 +98,9 @@
+     virtual ~Presenter()=default;
+     virtual bool submit(const QImage&,float,bool)=0; // false is measured overload, not failure
+     virtual bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>&){return false;}
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    virtual bool submitV4(const std::shared_ptr<modavd::CaptureV4Frame>&){return false;}
++#endif
+     virtual PresenterStats snapshot()=0;
+     virtual bool asynchronous() const noexcept {return false;}
+ };
+@@ -181,6 +187,14 @@
+         ++counts.accepted;counts.output+=r->presented;return true;
+     }
+ 
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    bool submitV4(const std::shared_ptr<modavd::CaptureV4Frame>& frame) override{
++        const auto r=context.presentV4(frame);
++        if(!r||!r->presented)return false;
++        if(r->status)throw std::runtime_error("V4 DLSS status "+std::to_string(r->status));
++        ++counts.accepted;counts.output+=r->presented;return true;
++    }
++#endif
+     PresenterStats snapshot() override {return counts;}
+ };
+ #endif
+@@ -213,7 +227,18 @@
+ }
+ struct HostNativeFrameWindow::Impl {
+     struct Job {QImage image; QSize size; uint64_t epoch, sequence; NativeClock::time_point arrival;
+-        std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> rendererFrame{};};
++        std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> rendererFrame{};
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++        std::shared_ptr<modavd::CaptureV4Frame> v4Frame{};
++#endif
++        bool nativeFrame()const noexcept{
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++            return bool(rendererFrame)||bool(v4Frame);
++#else
++            return bool(rendererFrame);
++#endif
++        }
++    };
+     // Only three explicit leases may be outstanding on the authenticated pipe.
+     static constexpr size_t kRendererQueueLimit=3;
+     HostNativeFrameWindow* self;
+@@ -245,9 +270,16 @@
+     std::optional<Job> job;
+     std::deque<Job> rendererJobs;
+     NativeClock::time_point lastRendererIngress{};
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++    const bool v4Native=modavd::captureV4NativeEnabled();
++    NativeClock::time_point lastV4Ingress{};
++#endif
+     void clearQueuedLocked(){
+         if(job){++dropped;job.reset();}
+         dropped+=rendererJobs.size();rendererJobs.clear();lastRendererIngress={};
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++        lastV4Ingress={};
++#endif
+     }
+     std::thread worker;
+     explicit Impl(HostNativeFrameWindow* q,QWidget* view,Fallback cb,Telemetry readTelemetry)
+@@ -446,7 +478,12 @@
+          const bool rendererOwnsQueue=kind==Backend::Dlss&&(!rendererJobs.empty()||
+              (lastRendererIngress!=NativeClock::time_point{}&&
+               arrival-lastRendererIngress<std::chrono::milliseconds(250)));
+-         if(!rendererOwnsQueue){
++         bool v4OwnsQueue=false;
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++         v4OwnsQueue=v4Native&&lastV4Ingress!=NativeClock::time_point{}&&
++             arrival-lastV4Ingress<std::chrono::milliseconds(150);
++#endif
++         if(!rendererOwnsQueue&&!v4OwnsQueue){
+              if(sourceExtent!=inputExtent){
+                  sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
+                  clearQueuedLocked();
+@@ -574,10 +611,11 @@
+              if(epoch!=currentEpoch||stopping)return;
+              rate.countPresented(actual.output-observed.output);
+              if(elapsed>=5.0){input=received;overwritten=dropped;received=dropped=0;}}
++            const bool freshOutput=actual.output>observed.output;
+             observed=actual;
+             // Async output may arrive after the last source frame. Wake-up from
+             // the first real presentation makes even a static initial scene visible.
+-            if(!notifiedReady&&(ctx->asynchronous()?actual.real>0:actual.output>0)){
++            if(!notifiedReady&&freshOutput&&(ctx->asynchronous()?actual.real>0:actual.output>0)){
+                 notifiedReady=true;reportReady(currentEpoch);
+             }
+             if(elapsed<5.0)return;
+@@ -613,18 +651,53 @@
+         while(true){
+             std::optional<Job> next;
+             {std::unique_lock<std::mutex> lock(mutex);
+-             const auto wake=[this,currentEpoch]{return stopping||job.has_value()||!rendererJobs.empty()||epoch!=currentEpoch||providerUpdate;};
++             const auto wake=[this,currentEpoch]{
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++                 if(v4Native&&active&&modavd::captureV4Pending())return true;
++#endif
++                 return stopping||job.has_value()||!rendererJobs.empty()||epoch!=currentEpoch||providerUpdate;};
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++             if(v4Native&&active)cv.wait_for(lock,std::chrono::milliseconds(8),wake);
++             else
++#endif
+              if(ctx&&ctx->asynchronous())cv.wait_for(lock,std::chrono::milliseconds(100),wake);
+              else cv.wait(lock,wake);
+              if(stopping)break;
+              providerUpdate=false;
+-             if(!job&&rendererJobs.empty()&&epoch!=currentEpoch){currentEpoch=epoch;lock.unlock();ctx.reset();last={};continue;}
+-             if(!rendererJobs.empty()){next=std::move(rendererJobs.front());rendererJobs.pop_front();}
+-             else if(job){next=std::move(*job);job.reset();}
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++             if(v4Native&&active){
++                 auto v4=modavd::takeCaptureV4Frame();
++                 if(v4&&kind==Backend::Dlss){
++                     QSize extent(int(v4->packet.width),int(v4->packet.height));
++                     if((size.width()>=size.height())==(extent.width()>=extent.height())){
++                         if(sourceExtent!=extent){sourceExtent=extent;nativeShown=false;++epoch;clearQueuedLocked();postHide(epoch);}
++                         lastV4Ingress=NativeClock::now();
++                         ++received;if(job){++dropped;job.reset();}
++                         next=Job{QImage{},extent,epoch,++sequence,lastV4Ingress,{},std::move(v4)};
++                     }
++                 }
++             }
++#endif
++             if(!next&&!job&&rendererJobs.empty()&&epoch!=currentEpoch){currentEpoch=epoch;lock.unlock();ctx.reset();last={};continue;}
++             if(!next){
++                 if(!rendererJobs.empty()){next=std::move(rendererJobs.front());rendererJobs.pop_front();}
++                 else if(job){next=std::move(*job);job.reset();}
++             }
+              if(next&&next->epoch!=epoch)continue;
+             }
+             try {
+-                if(!next){sample();continue;}
++                if(!next){
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++                    bool stale=false;
++                    {std::lock_guard<std::mutex> lock(mutex);
++                     if(v4Native&&lastV4Ingress!=NativeClock::time_point{}&&
++                        NativeClock::now()-lastV4Ingress>=std::chrono::milliseconds(150)){
++                         lastV4Ingress={};nativeShown=false;++visibilityGeneration;stale=true;
++                     }}
++                    if(stale){notifiedReady=false;postHide(currentEpoch);ctx.reset();last={};lastSequence=0;continue;}
++#endif
++                    sample();continue;
++                }
+                 if(kind==Backend::Dlss&&NativeClock::now()<retryAt)continue;
+                 if(!ctx||currentEpoch!=next->epoch){
+                     ctx.reset();currentEpoch=next->epoch;last={};lastSequence=0;expectedPeriod=0.f;
+@@ -643,8 +716,8 @@
+                       {
+                           std::lock_guard<std::mutex> lock(mutex);
+                           if(stopping||epoch!=e)cancelled=true;
+-                          else if(!next->rendererFrame&&!rendererJobs.empty())cancelled=true;
+-                          else if(!next->rendererFrame&&job&&job->epoch==e){
++                          else if(!next->nativeFrame()&&!rendererJobs.empty())cancelled=true;
++                          else if(!next->nativeFrame()&&job&&job->epoch==e){
+                               if(job->size!=next->size)cancelled=true;
+                               else{next=std::move(*job);job.reset();}
+                           }
+@@ -659,7 +732,7 @@
+                 // Public screencap SHM remains RGB888; upload directly to GPU staging.
+                 const QImage image=(format==QImage::Format_RGB888||format==QImage::Format_RGBA8888)
+                     ?next->image:next->image.convertToFormat(QImage::Format_RGBA8888);
+-                if(image.isNull()&&!next->rendererFrame)continue;
++                if(image.isNull()&&!next->nativeFrame())continue;
+                 bool reset=last==NativeClock::time_point{};
+                 float ms=reset?16.667f:std::chrono::duration<float,std::milli>(next->arrival-last).count();
+                 const bool coalesced=lastSequence&&next->sequence!=lastSequence+1;
+@@ -685,6 +758,16 @@
+                 const auto presentStart=NativeClock::now();
+                 const double age=std::chrono::duration<double,std::milli>(presentStart-next->arrival).count();
+                 bool accepted=false;
++#ifdef MODAVD_CAPTURE_V4_PROTOCOL
++                if(next->v4Frame){
++                    accepted=ctx->submitV4(next->v4Frame);
++                    if(!accepted){
++                        {std::lock_guard<std::mutex> lock(mutex);
++                         if(epoch==next->epoch){nativeShown=false;lastV4Ingress={};++visibilityGeneration;}}
++                        notifiedReady=false;postHide(next->epoch);last={};lastSequence=0;continue;
++                    }
++                }else
++#endif
+                 if(next->rendererFrame){
+                     accepted=ctx->submitRenderer(next->rendererFrame);
+                     if(!accepted){
