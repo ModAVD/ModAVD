@@ -8,7 +8,7 @@
 [![最新版本](https://img.shields.io/github/v/release/ModAVD/ModAVD?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/ModAVD/ModAVD/releases/latest) [![下载量](https://img.shields.io/github/downloads/ModAVD/ModAVD/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/ModAVD/ModAVD/releases) [![Stars](https://img.shields.io/github/stars/ModAVD/ModAVD?style=flat)](https://github.com/ModAVD/ModAVD/stargazers)
 [![QQ 群](https://img.shields.io/badge/QQ%E7%BE%A4-1121101737-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/LhFTP5ii4w) [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2) [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
 
-ModAVD 是开源的安卓模拟器，在 Windows 上运行 Android 17 应用和游戏，基于 Google 开源的 Android Emulator。
+ModAVD 是开源的安卓模拟器，在 Windows 上运行 Android 17 应用和游戏，基于 Google 开源的 Android Emulator。macOS 和 Linux [正在支持中，欢迎参与开发](https://github.com/ModAVD/ModAVD/issues/27)。
 
 ~~bug滞销，帮帮我们~~
 
@@ -74,8 +74,8 @@ flowchart LR
 | 平台 | 状态 |
 |---|---|
 | Windows 10 / 11 x64 | [正式发布](https://github.com/ModAVD/ModAVD/releases/latest) |
-| macOS（Apple Silicon） | 开发中，还没有整包。见[打包说明](ports/macos/README.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
-| Linux x64 | 实验性，还没有整包。见[管理器的 Linux 指南](https://github.com/ModAVD/ModAVDManager/blob/main/docs/zh/linux.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| macOS（Apple Silicon） | 正在支持中，欢迎参与开发。还没有整包，见[打包说明](ports/macos/README.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| Linux x64 | 正在支持中，欢迎参与开发。还没有整包，见[管理器的 Linux 指南](https://github.com/ModAVD/ModAVDManager/blob/main/docs/zh/linux.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
 
 ## 许可证与源码
 

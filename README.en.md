@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/ModAVD/ModAVD)](https://github.com/ModAVD/ModAVD/releases/latest) [![Downloads](https://img.shields.io/github/downloads/ModAVD/ModAVD/total)](https://github.com/ModAVD/ModAVD/releases) [![Stars](https://img.shields.io/github/stars/ModAVD/ModAVD?style=flat)](https://github.com/ModAVD/ModAVD/stargazers)
 [![QQ group](https://img.shields.io/badge/QQ_group-1121101737-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/LhFTP5ii4w) [![Discord](https://img.shields.io/badge/Discord-join-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2) [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
 
-ModAVD is an open-source Android emulator that runs Android 17 apps and games on Windows. It is based on Google's open-source Android Emulator.
+ModAVD is an open-source Android emulator that runs Android 17 apps and games on Windows. It is based on Google's open-source Android Emulator. macOS and Linux support is [in progress, and contributions are welcome](https://github.com/ModAVD/ModAVD/issues/27).
 
 [Download](https://github.com/ModAVD/ModAVD/releases/latest) | [Documentation](https://modavd.github.io/en/) | [Contributing](CONTRIBUTING.en.md) | [Community](#feedback-privacy-and-community)
 
@@ -72,8 +72,8 @@ Each component is developed and released in its own repository. This repository 
 | Platform | Status |
 |---|---|
 | Windows 10 / 11 x64 | [Released](https://github.com/ModAVD/ModAVD/releases/latest) |
-| macOS (Apple Silicon) | In development, no package yet. See the [packaging guide](ports/macos/README.md) (in Chinese) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
-| Linux x64 | Experimental, no package yet. See the [manager's Linux guide](https://github.com/ModAVD/ModAVDManager/blob/main/docs/en/linux.md) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| macOS (Apple Silicon) | In progress, contributions welcome. No package yet; see the [packaging guide](ports/macos/README.md) (in Chinese) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| Linux x64 | In progress, contributions welcome. No package yet; see the [manager's Linux guide](https://github.com/ModAVD/ModAVDManager/blob/main/docs/en/linux.md) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
 
 ## Licenses and source code
 
