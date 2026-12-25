@@ -2,8 +2,8 @@
 
 The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The archive of
 ModAVD's own sources is compared by its members too. The license and source texts are written by the packaging tools and
-change with them. Their differences are listed and do not fail the comparison; every program and source file has to be
-the same.
+change with them, and so does next-source-lock.json, a copy of their configuration. Their differences are listed and do
+not fail the comparison; every program and source file has to be the same, those named in the lock included.
 
 Up to 0.59.0 a release had one package, with the community interfaces in it and in its manifest. It is compared with the
 full package built now: there the manifest does not list them and their notices are a file of their own. That difference
@@ -28,7 +28,7 @@ from release_tools import COMMUNITY_NOTICE, OWN_SOURCES_NAME, read_sums
 
 MANIFEST = "modavd-manifest.json"
 GENERATED = re.compile(r"(LICENSES|sdk/emulator)/NOTICE\.(txt|csv)|LICENSES/ModAVD-community-NOTICE\.txt|sdk/emulator/engine-next/notice\.md"
-                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|modavd-src\.tar\.xz/modavd-src/NOTICE)")
+                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|next-source-lock\.json|modavd-src\.tar\.xz/modavd-src/NOTICE)")
 
 
 def archive_members(name, stream):

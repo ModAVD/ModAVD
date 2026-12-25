@@ -246,6 +246,16 @@ class Files(unittest.TestCase):
         # One package that differs fails the workflow, also when the ones after it are the same.
         published("0.60.0", "win-x64-full", "win-x64", "sources", broken="ModAVD-0.60.0-win-x64.zip")
 
+    def test_source_lock_text_is_excused_but_not_the_sources_it_names(self):
+        top = "ModAVD-1.2.3-sources/"
+        def sources(name, lock, archive):
+            return bundle(self.dir / name, [(top + "next-source-lock.json", lock), (top + "ffmpeg-8.0.tar.xz", archive)])
+        published = sources("published.zip", b"old description", b"source")
+        self.assertEqual(compare.compare(sources("lock.zip", b"new description", b"source"), published),
+                         ([], [f"different  {top}next-source-lock.json"], 2))
+        failures, _, _ = compare.compare(sources("changed.zip", b"new description", b"other source"), published)
+        self.assertEqual(failures, [f"different  {top}ffmpeg-8.0.tar.xz"])
+
     def test_public_rules_scan_says_so(self):
         out = self.dir / "package"
         for name in ("release/a.txt", "patches/a.patch", "source/a.txt", "SHA256SUMS.txt", "release-assets.json",
