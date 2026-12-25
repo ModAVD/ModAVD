@@ -980,15 +980,29 @@ class ReleaseChecks(unittest.TestCase):
             self.assertTrue(privacy.scan_files([(file, "different-path")], allow)["failures"])
 
     def package(self, path):
-        """A tiny release tree with its manifest, as assemble leaves it."""
-        data = {"build": "mas33", "version": "0.33.0", "upstream": "37.2.10", "min_automas": "5.7.0"}
+        """A tiny release tree with its manifest and the community files next to it, as assemble leaves them."""
+        assets, own = self.community_inputs(path / "inputs")
+        data = {"build": "mas33", "version": "0.33.0", "upstream": "37.2.10", "min_automas": "5.7.0", "own": own,
+                "packages": release.release_records.release_packages("0.33.0")}
         release.save(path / "snapshot.json", data)
         tree = path / "release/ModAVD-0.33.0-win-x64"
         (tree / "sdk/emulator").mkdir(parents=True)
         (tree / "sdk/emulator/data").write_bytes(b"correct")
         release.write_manifest(tree, data)
         (path / "removed-files.txt").write_text("excluded\n", encoding="utf-8")
+        release.stage_community(own, assets, release.full_package_folder(path, data))
         return tree
+
+    def write_full_zip(self, out):
+        """`release_tools.py full-package`, with Python in the place of 7-Zip (not on every CI machine)."""
+        def add(program, *args, cwd):
+            self.assertEqual((program, args[0], args[-1]), ("7z", "a", "*"))
+            with zipfile.ZipFile(args[-2], "a") as z:
+                for p in sorted(Path(cwd).rglob("*")):
+                    if p.is_file():
+                        z.write(p, p.relative_to(cwd).as_posix())
+        with mock.patch.object(release, "run", side_effect=add):
+            release.full_package(SimpleNamespace(output=str(out), sevenzip="7z"))
 
     def write_zip(self, archive, tree, prefix, override=None, raw_names=None):
         with zipfile.ZipFile(archive, "w") as z:
@@ -1005,6 +1019,7 @@ class ReleaseChecks(unittest.TestCase):
         tree = self.package(path)
         main = path / "ModAVD-0.33.0-win-x64.zip"
         self.write_zip(main, tree, "")
+        self.write_full_zip(path)
         release.verify_zip(SimpleNamespace(output=str(path)))
         # A versioned top-level folder would make every MirrorChyan diff a full package.
         for bad in [lambda: self.write_zip(main, tree, "", raw_names={"sdk/emulator/data": "sdk\\emulator/data"}),
@@ -1013,6 +1028,138 @@ class ReleaseChecks(unittest.TestCase):
             bad()
             with self.assertRaises(ValueError):
                 release.verify_zip(SimpleNamespace(output=str(path)))
+
+    def test_full_package_is_the_standard_one_plus_the_registered_files(self):
+        """ModAVD#781: nothing but the files of the selected community releases and their notice on top, the same manifest."""
+        path = self.folder()
+        tree = self.package(path)
+        data = release.load(path / "snapshot.json")
+        standard, full = (path / p["file"] for p in data["packages"])
+        self.assertEqual([p.name for p in (standard, full)], ["ModAVD-0.33.0-win-x64.zip", "ModAVD-0.33.0-win-x64-full.zip"])
+        self.write_zip(standard, tree, "")
+        args = SimpleNamespace(output=str(path))
+        with self.assertRaises(FileNotFoundError):   # one of the two is missing
+            release.verify_zip(args)
+        self.write_full_zip(path)
+        release.verify_zip(args)
+        with zipfile.ZipFile(standard) as a, zipfile.ZipFile(full) as b:
+            self.assertEqual(a.read(release.MANIFEST), b.read(release.MANIFEST))
+            extra = {n: b.read(n) for n in set(b.namelist()) - set(a.namelist())}
+            self.assertEqual({n: b.read(n) for n in a.namelist()}, {n: a.read(n) for n in a.namelist()})
+        self.assertEqual(sorted(extra), ["LICENSES/ModAVD-FlutterUI-NOTICE.txt", "LICENSES/ModAVD-NuxtUI-NOTICE.txt",
+                                         "LICENSES/ModAVD-community-NOTICE.txt", "ModAVD-FlutterUI(beta).exe",
+                                         "ModAVD-NuxtUI(beta).exe", "ui/flutter/data/app.so", "ui/flutter/flutter_windows.dll"])
+        self.assertEqual(extra["ModAVD-FlutterUI(beta).exe"], b"community_flutter ModAVD.exe")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.write_full_zip(path)
+
+        folder = release.full_package_folder(path, data)
+        good = full.read_bytes()
+        def rewrite(change):
+            with zipfile.ZipFile(io.BytesIO(good)) as z:
+                files = {n: z.read(n) for n in z.namelist()}
+            change(files)
+            with zipfile.ZipFile(full, "w") as z:
+                for name, body in files.items():
+                    z.writestr(name, body)
+        for name, change in {
+                "ModAVD-NuxtUI(beta).exe": lambda f: f.pop("ModAVD-NuxtUI(beta).exe"),
+                "ui/flutter/data/app.so": lambda f: f.update({"ui/flutter/data/app.so": b"other build"}),
+                "tools/modavd-extra.exe": lambda f: f.update({"tools/modavd-extra.exe": b"x"}),
+                "UI/flutter/data/app.so": lambda f: f.update({"UI/flutter/data/app.so": b"x"}),
+                "sdk/emulator/data": lambda f: f.update({"sdk/emulator/data": b"wrong"}),
+                release.MANIFEST: lambda f: f.update({release.MANIFEST: f[release.MANIFEST] + b"\n"}),
+                release.COMMUNITY_NOTICE: lambda f: f.update({release.COMMUNITY_NOTICE: b"other"})}.items():
+            with self.subTest(changed=name):
+                rewrite(change)
+                with self.assertRaisesRegex(ValueError, "is not the standard package plus.*" + re.escape(name)):
+                    release.verify_zip(args)
+        full.write_bytes(good)
+        release.verify_zip(args)
+        # The folder the ZIP is made from (and the privacy scan reads) is held to the same releases.
+        (folder / "ui/flutter/new.dll").write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "differ from the selected community releases.*ui/flutter/new.dll"):
+            release.verify_zip(args)
+        (folder / "ui/flutter/new.dll").unlink()
+        for files, error in (({"sdk/emulator/Data": "0" * 64}, "not registered"), ({"ui/flutter/x": "0" * 64}, "differ from")):
+            with self.subTest(files=files):
+                own = {**data["own"], "community": {**data["own"]["community"], "files": {**data["own"]["community"]["files"], **files}}}
+                release.save(path / "snapshot.json", {**data, "own": own})
+                with self.assertRaisesRegex(ValueError, error):
+                    release.verify_zip(args)
+
+    def test_standard_package_has_no_trace_of_a_community_interface(self):
+        path = self.folder()
+        tree = self.package(path)
+        main = path / "ModAVD-0.33.0-win-x64.zip"
+        data = release.load(path / "snapshot.json")
+        self.write_zip(main, tree, "")
+        self.assertIn("sdk/emulator/data", release.verify_standard_zip(path, data))
+        for rel, body, error in (("ModAVD-NuxtUI(beta).exe", b"x", "only the full package may have"),
+                                 ("modavd-flutterui(BETA).exe", b"x", "only the full package may have"),
+                                 ("ui/Flutter/x.dll", b"x", "only the full package may have"),
+                                 ("LICENSES/ModAVD-NuxtUI-NOTICE.txt", b"x", "only the full package may have"),
+                                 (release.COMMUNITY_NOTICE, b"x", "only the full package may have"),
+                                 ("LICENSES/NOTICE.txt", b"ModAVD-NuxtUI community manager", "NOTICE.txt names ModAVD-NuxtUI"),
+                                 ("LICENSES/NOTICE.csv", b"ModAVD-FlutterUI", "NOTICE.csv names ModAVD-FlutterUI"),
+                                 ("sdk/emulator/NOTICE.txt", b"ModAVD-FlutterUI", "emulator/NOTICE.txt names")):
+            with self.subTest(rel=rel):
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_bytes(body)
+                release.write_manifest(tree, data)
+                self.write_zip(main, tree, "")
+                with self.assertRaisesRegex(ValueError, error):
+                    release.verify_standard_zip(path, data)
+                with self.assertRaisesRegex(ValueError, error):   # so no full package is made from it either
+                    self.write_full_zip(path)
+                self.assertFalse((path / "ModAVD-0.33.0-win-x64-full.zip").exists())
+                (tree / rel).unlink()
+
+    def test_records_list_every_package(self):
+        path = self.folder()
+        tree = self.package(path)
+        args = SimpleNamespace(output=str(path), changelog=str(path / "changelog.json"))
+        (path / "source").mkdir()
+        (path / "source/a.tar").write_bytes(b"source")
+        (path / "source/SHA256SUMS.txt").write_text(self.sums_line("a.tar", b"source"), encoding="utf-8")
+        (path / "ModAVD-0.33.0-sources.zip").write_bytes(b"sources")
+        self.write_zip(path / "ModAVD-0.33.0-win-x64.zip", tree, "")
+        with self.assertRaisesRegex(ValueError, "exactly these ZIPs: .*-win-x64-full.zip"):
+            release.sums(args)
+        self.write_full_zip(path)
+        (path / "ModAVD-0.33.0-linux-x64.zip").write_bytes(b"not in the list")
+        with self.assertRaisesRegex(ValueError, "exactly these ZIPs"):
+            release.sums(args)
+        (path / "ModAVD-0.33.0-linux-x64.zip").unlink()
+        release.sums(args)
+        assets = release.load(path / "release-assets.json")
+        self.assertEqual({n: (r["platform"], r["full"]) for n, r in assets.items() if "platform" in r},
+                         {"ModAVD-0.33.0-win-x64.zip": ("win-x64", False), "ModAVD-0.33.0-win-x64-full.zip": ("win-x64", True)})
+        packages = release.load(path / "snapshot.json")["packages"]
+        self.assertEqual(release.release_records.recorded_packages("0.33.0", assets), packages)
+        self.assertEqual(set(release.read_sums(path / "SHA256SUMS.txt")), {p["file"] for p in packages} | {"ModAVD-0.33.0-sources.zip"})
+        release.save(path / "changelog.json", [{"version": "v0.33.0", "build": 33, "min_automas": "5.7.0", "changes": {"修复": ["一处"]},
+                                                "changes_en": {"Fixed": ["one"]}}])
+        release.notes(args)
+        text = (path / "release-notes.md").read_text(encoding="utf-8")
+        rows = re.findall(r"(?m)^\| `([^`]+)` \|", text)
+        self.assertEqual(rows, [*(p["file"] for p in packages), "ModAVD-0.33.0-sources.zip"])
+        self.assertIn("不用社区界面就下标准包", text)
+        self.assertNotIn("full 包", text.split(checks.SEPARATOR)[0])
+
+    def test_privacy_scan_reads_the_community_files(self):
+        path = self.folder()
+        self.package(path)
+        for name in ("patches/a", "source/a", "SHA256SUMS.txt", "release-assets.json", "release-notes.md"):
+            (path / name).parent.mkdir(exist_ok=True)
+            (path / name).write_text("x\n", encoding="utf-8")
+        with self.private_rules() as rules:
+            args = SimpleNamespace(output=str(path), private_rules=str(rules))
+            release.privacy_release(args)
+            (path / "release/ModAVD-0.33.0-win-x64-full/ui/flutter/data/app.so").write_bytes(b"Third Party Plon" + b"kett")
+            with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                release.privacy_release(args)
+        self.assertIn("-full/ui/flutter/data/app.so", release.load(path / "logs/privacy.json")["failures"][0]["file"])
 
     def test_manifest_covers_every_file_exactly(self):
         path = self.folder()
@@ -1926,11 +2073,10 @@ class ReleaseChecks(unittest.TestCase):
         (out / "removed-files.txt").write_text("fishtank.exe\n", encoding="utf8")
         self.write_zip(out / (name + ".zip"), packaged, "")
         with mock.patch.object(release, "check_bundled_ksu"):
-            release.verify_zip(SimpleNamespace(output=out))
-            release.save(out / "snapshot.json", {**data, "own": {}, "window_runtime": {
-                **data["window_runtime"], "manifest_sha256": "1" * 64}})
+            release.verify_standard_zip(out, release.load(out / "snapshot.json"))
             with self.assertRaisesRegex(ValueError, "identity differs"):
-                release.verify_zip(SimpleNamespace(output=out))
+                release.verify_standard_zip(out, {**data, "own": {}, "window_runtime": {
+                    **data["window_runtime"], "manifest_sha256": "1" * 64}})
         (tree / "sdk/emulator/source.properties").unlink()
         with self.assertRaisesRegex(ValueError, "incomplete classic runtime"):
             release.write_manifest(tree, data)
@@ -2052,6 +2198,10 @@ class ReleaseChecks(unittest.TestCase):
     def test_next_only_assemble_and_zip_without_classic_snapshot_or_tree(self):
         root = self.folder()
         with self.next_only_fixture(root) as (args, current, registration):
+            community, own = self.community_inputs(root / "community")
+            for path in (HERE / "config").glob("notice-community-*.txt"):
+                shutil.copyfile(path, release.HERE / "config" / path.name)
+
             def licenses(*_):
                 return {"NOTICE.txt": b"(package root) LICENSES/NOTICE.txt\n"
                                       b"(package root) LICENSES/NOTICE.csv\n"
@@ -2063,14 +2213,13 @@ class ReleaseChecks(unittest.TestCase):
             with (mock.patch.object(release, "read_changelog", return_value=[current]),
                   mock.patch.object(release, "checked_sources", return_value={
                       "manager": {"go": "go-fixture", "tag": "v0.50.0"}, "ime": None,
-                      "modavd": {"commit": "f" * 40}, "bridge": BRIDGE_SOURCE}),
+                      "modavd": {"commit": "f" * 40}, "bridge": BRIDGE_SOURCE, **own}),
                   mock.patch.object(release, "require_window_manager"),
                   mock.patch.object(release, "copy_public_files"),
                   mock.patch.object(release, "stage_component_files"),
                   mock.patch.object(release, "component_manifest", return_value=None),
                   mock.patch.object(release, "component_inputs", return_value=({}, {
-                      "manager": {"fake.zip": "unused"}, "community_nuxtui": {"fake.zip": "unused"},
-                      "community_flutter": {"fake.zip": "unused"}, "bridge": {"modavd-prefetch": args.prefetch},
+                      "manager": {"fake.zip": "unused"}, **community, "bridge": {"modavd-prefetch": args.prefetch},
                   }, {})),
                   mock.patch.object(release, "package_licenses", side_effect=licenses),
                   mock.patch.object(release, "extend_texts")):
@@ -2094,8 +2243,11 @@ class ReleaseChecks(unittest.TestCase):
                              {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv"})
             self.assertTrue((sdk / checks.NEXT_SHARED_PREFETCH).is_file())
             self.assertNotIn("./emulator.exe", (tree / "LICENSES/NOTICE.txt").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["packages"], release.release_records.release_packages("1.0.0"))
+            self.assertFalse([n for n in release.map_files(tree) if release.in_full_package_only(n)])
             self.write_zip(args.output / (name + ".zip"), tree, "")
             with mock.patch.object(release, "check_bundled_ksu"):
+                self.write_full_zip(args.output)
                 release.verify_zip(args)
                 release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.54.1"})
                 with self.assertRaisesRegex(ValueError, "policy differs"):
@@ -2628,17 +2780,18 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no earlier released tag"):
             release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
 
-    def test_community_notice_preflight_checks_dynamic_supplements_and_bad_files(self):
-        own = {"launcher": {"filename": "test.apk"}, "community": {"tag": "public"},
-               "community_flutter": {"files": {"unlisted.exe": "test"}}}
-        files = [p for p in release.component_package_files(own)
-                 if not p.startswith(("sdk/", "LICENSES/")) and p not in (release.COMMUNITY_EXE, "unlisted.exe")]
+    def test_component_notice_preflight_keeps_the_two_notices_apart(self):
+        _, community = self.community_inputs(self.folder())
+        own = {"launcher": {"filename": "test.apk"}, **community}
+        files = [p for p in release.component_package_files(own) if not p.startswith(("sdk/", "LICENSES/"))]
+        self.assertFalse(list(filter(release.in_full_package_only, files)))
         base = "\n".join("(package root) " + f for f in files)
-        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe\n", "")):
-            release.check_component_notice_preflight(base, own)
-        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe.bak\n", "")):
-            with self.assertRaisesRegex(ValueError, "unlisted.exe"):
-                release.check_component_notice_preflight(base, own)
+        release.check_component_notice_preflight(base, own)
+        with self.assertRaisesRegex(ValueError, "no entry for components/test.apk"):
+            release.check_component_notice_preflight(base.replace("components/test.apk", "components/test.apk.bak"), own)
+        with mock.patch.object(Path, "read_text", return_value="(package root) other.exe\n"):
+            with self.assertRaisesRegex(ValueError, "does not name every file of ModAVD/ModAVD-NuxtUI"):
+                release.community_notice(own)
 
     def test_new_engine_zip_is_checked_and_extracted(self):
         root = self.folder()
@@ -3513,203 +3666,167 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not have: tools/old.ps1$"):
             release.check_notice_coverage(tree)
 
-    def test_texts_name_the_community_manager_only_when_shipped(self):
-        """extend_texts appends config/notice-community-manager.* (with the release's tag) only for a package that carries
-        the community manager; without it the texts are what they were."""
+    def test_community_texts_are_a_file_of_their_own(self):
+        """The two notices that used to be in NOTICE.txt / NOTICE.csv: neither of them has a trace of it any more, and
+        LICENSES/ModAVD-community-NOTICE.txt names each release, its files and where its source is."""
         root = self.folder()
-        without, shipped = root / "without", root / "with"
-        for tree in (without, shipped):
-            tree.mkdir()
-            self.notice_tree(tree)
-        extend_fixture_notices(without, "go1.26.5")
-        release.check_notice_coverage(without)
-        text = (without / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
-        table = (without / "LICENSES/NOTICE.csv").read_text(encoding="utf-8")
-        self.assertNotIn("NuxtUI", text)
-        self.assertNotIn("NuxtUI", table)
-        # the program at the root without its entry: refused
-        (without / release.COMMUNITY_EXE).write_bytes(b"x")
-        with self.assertRaisesRegex(ValueError, r"no entry for: ModAVD-NuxtUI\(beta\)\.exe$"):
-            release.check_notice_coverage(without)
+        self.notice_tree(root)
+        extend_fixture_notices(root, "go1.26.5")
+        release.check_notice_coverage(root)
+        _, own = self.community_inputs(root / "inputs")
+        text = release.community_notice(own)
+        self.assertNotIn("{{", text)
+        self.assertNotIn("entry above", text)   # there is nothing above it any more
+        for key, ui in release.pins.COMMUNITY.items():
+            part = own[ui["own"]]
+            for ext in ("txt", "csv"):
+                self.assertNotIn(ui["repository"], (root / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8"))
+            for expected in [f"{ui['repository']} community manager {part['tag']} (", f"https://github.com/ModAVD/{ui['repository']}",
+                             "GNU Affero General Public License" if key == "community_nuxtui" else "AGPL-3.0-or-later",
+                             f"LICENSES\\{ui['repository']}-NOTICE.txt",
+                             *(f"(package root) {n}\n" for n in part["files"] if not n.startswith("LICENSES/"))]:
+                self.assertIn(expected, text)
 
-        tag = "v0.45.0-nuxtui.1"
-        (shipped / release.COMMUNITY_EXE).write_bytes(b"x")
-        (shipped / release.COMMUNITY_NOTICE).write_bytes(b"notice")
-        extend_fixture_notices(shipped, "go1.26.5", community={"tag": tag})
-        release.check_notice_coverage(shipped)
-        text2 = (shipped / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
-        block = release.NOTICE_COMMUNITY.read_text(encoding="utf-8").replace("{{COMMUNITY_TAG}}", tag).rstrip("\n") + "\n\n"
-        # the same texts plus its entry, after config/notice-additions.txt and before Part 3
-        self.assertEqual(text2.replace(block, ""), text)
-        self.assertEqual(text2.count(f"(package root) {release.COMMUNITY_EXE}\n"), 1)
-        self.assertLess(text2.index("ModAVD arm64 execution bridge"), text2.index(block))
-        self.assertLess(text2.index(block), text2.index("# PART 3."))
-        for part in [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)", "not by the ModAVD project",
-                     "LICENSES\\ModAVD-NuxtUI-NOTICE.txt", "GNU Affero General Public License", f"at tag {tag}"]:
-            self.assertIn(part, block)
-        self.assertNotIn("{{", text2)
-        rows = list(release.csv.reader(io.StringIO(table)))
-        rows2 = list(release.csv.reader(io.StringIO((shipped / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
-        self.assertEqual(rows2[:-1], rows)
-        self.assertEqual(rows2[-1][:4], [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)",
-                                         "https://www.gnu.org/licenses/agpl-3.0.html", "AGPL-3.0-or-later",
-                                         f"(package root) {release.COMMUNITY_EXE}"])
-        self.assertEqual(len(rows2[-1]), len(rows2[0]))
-        self.assertNotIn("{{", rows2[-1][5])
-
-    def community_zip(self, root, version="0.45.0-nuxtui.1", files=None):
-        """A community manager release asset ModAVD-NuxtUI-<version>-win-x64.zip in `root` (as its release builds it:
-        the program, its own copy of the command line, LICENSE, NOTICE) and that release's SHA256SUMS.txt next to it."""
+    def community_zip(self, root, key, tag, extra=None):
+        """A small release asset of a registered community interface, as its release builds it: every file its entry names,
+        its own copy of the command line, LICENSE, NOTICE. `extra`: more members, or None as content to leave one out."""
+        ui = release.pins.COMMUNITY[key]
         root.mkdir(parents=True, exist_ok=True)
-        if files is None:
-            files = {release.COMMUNITY_EXE: b"nuxt", "tools/modavd.exe": b"cli-community", "modavd-manager.json": b"{}",
-                     "LICENSE": (release.REPO / "package/LICENSE").read_bytes(), "NOTICE": "Copyright 社区\n".encode(),
-                     "LICENSES/Go-LICENSE.txt": b"bsd"}
-        path = root / f"ModAVD-NuxtUI-{version}-win-x64.zip"
+        files = {**{n: f"{key} {n}".encode() for n in ui["files"].values()}, "tools/modavd.exe": b"cli-community",
+                 "modavd-manager.json": b"{}", "LICENSE": (HERE.parents[1] / "package/LICENSE").read_bytes(), "ui/other.exe": b"no"}
+        if ui["tree"]:
+            files.update({ui["tree"] + "flutter_windows.dll": b"engine", ui["tree"] + "data/app.so": b"app"})
+        path = root / f"{ui['repository']}-{tag[1:]}-win-x64.zip"
         with zipfile.ZipFile(path, "w") as z:
-            for name, data in files.items():
-                z.writestr(name, data)
-        (root / "SHA256SUMS.txt").write_text(self.sums_line(release.COMMUNITY_EXE, files.get(release.COMMUNITY_EXE, b"")) +
-                                             self.sums_line("modavd.exe", files.get("tools/modavd.exe", b"")) +
-                                             self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
-        return path
-
-    def flutter_zip(self, root, extra=None):
-        """Tiny stand-ins. Nothing in it is reviewed any more: any font, manifest or runtime file is taken as it is."""
-        root.mkdir(parents=True, exist_ok=True)
-        path = root / "ModAVD-FlutterUI-0.52.0-flutterui.1-win-x64.zip"
-        a = release.FLUTTER_ROOT + "data/flutter_assets/"
-        files = {"ModAVD.exe": b"flutter", "NOTICE": b"notice\r\n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
-                 "tools/modavd.exe": b"not official", "modavd-manager.json": b"{}", "ui/other.exe": b"no",
-                 "ui/flutter/flutter_windows.dll": b"engine", "ui/flutter/modavd_fluent.exe": b"runner",
-                 "ui/flutter/data/app.so": b"app", "ui/flutter/data/icudtl.dat": b"icu",
-                 "ui/flutter/file_selector_windows_plugin.dll": b"plugin", a + "AssetManifest.bin": b"assets",
-                 a + "NOTICES.Z": b"not even gzip",
-                 a + "FontManifest.json": b'[{"fonts":[{"asset":"assets/fonts/GoogleSans.ttf"}]}]',
-                 a + "assets/fonts/GoogleSans.ttf": b"font", a + "assets/fonts/googlesans-OFL.txt": b"ofl",
-                 **(extra or {})}
-        with zipfile.ZipFile(path, "w") as z:
-            for name, data in files.items():
+            for name, data in {**files, **(extra or {})}.items():
                 if data is not None:
                     z.writestr(name, data)
         return path
 
+    def community_inputs(self, root):
+        """(assets, own): what component_inputs and public_sources give for every registered community interface."""
+        assets, own = {}, {}
+        for key, ui in release.pins.COMMUNITY.items():
+            tag = f"v0.52.0-{ui['prerelease']}.1"
+            path = self.community_zip(root / key, key, tag)
+            assets[key], own[ui["own"]] = {path.name: path}, release.community_release(key, path, tag)
+        return assets, own
 
-    def test_flutter_any_font_and_owner_name_are_taken(self):
-        """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
-        gzip and a build that only runs under its original ModAVD.exe name are all packaged as they are."""
-        root = self.folder()
-        a = release.FLUTTER_ROOT + "data/flutter_assets/"
-        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed",
-                 a + "packages/fluent_ui/fonts/FluentIcons.ttf": b"unreviewed",
-                 a + "FontManifest.json": b'[{"fonts":[{"asset":"missing.ttf"}]}]',
-                 a + "NOTICES.Z": b"not gzip"}
-        info = release.flutter_release(self.flutter_zip(root / "any", extra))
-        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
-        for name in extra:
-            self.assertIn(name, info["files"])
-        self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
-
-    def test_flutter_rejects_unsafe_zip(self):
-        root = self.folder()
-        for i, (name, value, error) in enumerate([
-                ("ModAVD.exe", None, "lacks"), ("NOTICE", None, "lacks"),
-                ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
-                ("ui/flutter/con.txt", b"x", "unsafe"), ("ui/flutter/Data/APP.SO", b"x", "duplicate"),
-                ("ui/flutter/data", b"x", "collision"), ("ui/flutter/data:a", b"x", "unsafe")]):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
-                release.flutter_release(self.flutter_zip(root / str(i), {name: value}))
-        path = root / "ModAVD-FlutterUI-0.1-win-x64.zip"
-        with zipfile.ZipFile(path, "w") as z:
-            z.writestr("ModAVD.exe", b"x")
-            z.writestr("NOTICE", b"n")
-        with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
-            release.flutter_release(path)
-
-
-
-
-    def test_community_release_checked_against_its_checksums(self):
-        root = self.folder()
-        good = self.community_zip(root / "good")
-        info = release.community_release(str(good))
-        self.assertEqual({k: info[k] for k in ("repo", "version", "tag", "zip", "file", "sha256")},
-                         {"repo": "ModAVD/ModAVD-NuxtUI", "version": "0.45.0-nuxtui.1", "tag": "v0.45.0-nuxtui.1",
-                          "zip": good.name, "file": release.COMMUNITY_EXE, "sha256": hashlib.sha256(b"nuxt").hexdigest()})
-        self.assertEqual(info["zip_sha256"], release.sha(good))
-        self.assertEqual(info["notice_sha256"], hashlib.sha256("Copyright 社区\n".encode()).hexdigest())
+    def test_community_release_takes_any_runtime_file(self):
+        """Whether it works is not checked: unknown fonts and a NOTICES.Z that is not gzip are packaged as they are."""
+        a = "ui/flutter/data/flutter_assets/"
+        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed", a + "NOTICES.Z": b"not gzip"}
+        tag = "v0.52.0-flutterui.1"
+        path = self.community_zip(self.folder(), "community_flutter", tag, extra)
+        info = release.community_release("community_flutter", path, tag)
+        self.assertEqual({k: info[k] for k in ("repo", "tag", "zip", "zip_sha256")},
+                         {"repo": "ModAVD/ModAVD-FlutterUI", "tag": tag, "zip": path.name, "zip_sha256": release.sha(path)})
+        self.assertEqual(set(info["files"]), {*extra, "ModAVD-FlutterUI(beta).exe", "LICENSES/ModAVD-FlutterUI-NOTICE.txt",
+                                              "ui/flutter/flutter_windows.dll", "ui/flutter/data/app.so"})
+        self.assertEqual(info["files"]["ModAVD-FlutterUI(beta).exe"], hashlib.sha256(b"community_flutter ModAVD.exe").hexdigest())
         # a plain release version too
-        self.assertEqual(release.community_release(str(self.community_zip(root / "plain", "0.46.0")))["tag"], "v0.46.0")
-        # no ZIP given, or not one named like its release asset
-        for name in [None, "", str(root / "x.zip")]:
-            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
-                release.community_release(name)
-        for name in ["ModAVD-NuxtUI-latest-win-x64.zip", "ModAVD-NuxtUI-0.45-win-x64.zip", "ModAVDManager-0.45.0-win-x64.zip",
-                     "ModAVD-NuxtUI-0.45.0-win-arm64.zip", "ModAVD-NuxtUI-0.45.0-nuxtui.1-win-x64.zip.part"]:
-            other = root / "names" / name
-            other.parent.mkdir(exist_ok=True)
-            other.write_bytes(good.read_bytes())
-            (other.parent / "SHA256SUMS.txt").write_bytes((good.parent / "SHA256SUMS.txt").read_bytes())
-            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
-                release.community_release(str(other))
-        # the ZIP missing, or its SHA256SUMS.txt not next to it
-        with self.assertRaises(FileNotFoundError):
-            release.community_release(str(root / "gone" / good.name))
-        nosums = self.community_zip(root / "nosums")
-        (nosums.parent / "SHA256SUMS.txt").unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "SHA256SUMS.txt"):
-            release.community_release(str(nosums))
-        # SHA256SUMS.txt lists another program, another ZIP, or not the ZIP at all
-        sums = good.parent / "SHA256SUMS.txt"
-        listed = sums.read_text(encoding="utf-8")
-        for broken, what in [(listed.replace(hashlib.sha256(b"nuxt").hexdigest(), "0" * 64), r"ModAVD-NuxtUI\(beta\)\.exe"),
-                             (listed.replace(release.sha(good), "1" * 64), re.escape(good.name)),
-                             ("".join(l + "\n" for l in listed.splitlines() if not l.endswith(good.name)), re.escape(good.name))]:
-            sums.write_text(broken, encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, what + " in .* does not match its SHA256SUMS.txt"):
-                release.community_release(str(good))
-        sums.write_text(listed, encoding="utf-8")
-        release.community_release(str(good))
-        # a ZIP without the program or its NOTICE; a LICENSE that is not the AGPL-3.0 full text (CRLF is fine)
-        agpl = (release.REPO / "package/LICENSE").read_bytes().replace(b"\r\n", b"\n")
-        base = {release.COMMUNITY_EXE: b"nuxt", "LICENSE": agpl, "NOTICE": b"n"}
-        for drop in [release.COMMUNITY_EXE, "NOTICE", "LICENSE"]:
-            path = self.community_zip(root / ("no-" + drop.replace("(", "").replace(")", "")), files={k: v for k, v in base.items() if k != drop})
-            with self.assertRaisesRegex(ValueError, f"has no {re.escape(drop)}"):
-                release.community_release(str(path))
-        path = self.community_zip(root / "mit", files={**base, "LICENSE": b"MIT License\n"})
-        with self.assertRaisesRegex(ValueError, "LICENSE is not the AGPL-3.0 full text"):
-            release.community_release(str(path))
-        release.community_release(str(self.community_zip(root / "crlf", files={**base, "LICENSE": agpl.replace(b"\n", b"\r\n")})))
+        release.community_release("community_nuxtui", self.community_zip(path.parent, "community_nuxtui", "v0.46.0"), "v0.46.0")
 
-    def test_community_manager_only_program_and_notice_copied(self):
-        """With --community-manager the package gets its program at the root and its NOTICE under LICENSES/, nothing else
-        of its ZIP: tools/modavd.exe stays ModAVD's own, modavd-manager.json and its LICENSE stay out."""
+    def test_community_release_rejects_unsafe_or_incomplete_zip(self):
+        root = self.folder()
+        agpl = (release.REPO / "package/LICENSE").read_bytes()
+        cases = [("community_flutter", {name: value}, error) for name, value, error in [
+            ("ModAVD.exe", None, "lacks ModAVD.exe"), ("NOTICE", None, "lacks NOTICE"), ("LICENSE", None, "lacks LICENSE"),
+            ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"), ("ui/flutter/con.txt", b"x", "unsafe"),
+            ("ui/flutter/Data/APP.SO", b"x", "duplicate"), ("ui/flutter/data", b"x", "collision"),
+            ("ui/flutter/data:a", b"x", "unsafe")]]
+        cases += [("community_flutter", {"ui/flutter/flutter_windows.dll": None, "ui/flutter/data/app.so": None}, "lacks ui/flutter/"),
+                  ("community_nuxtui", {"ModAVD-NuxtUI(beta).exe": None}, r"lacks ModAVD-NuxtUI\(beta\)\.exe"),
+                  ("community_nuxtui", {"LICENSE": b"MIT License\n"}, "LICENSE is not the AGPL-3.0 full text"),
+                  ("community_nuxtui", {"NOTICE": b"\xff\xfe"}, "NOTICE is not UTF-8")]
+        for i, (key, extra, error) in enumerate(cases):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                release.community_release(key, self.community_zip(root / str(i), key, "v0.52.0", extra), "v0.52.0")
+        path = self.community_zip(root / "crlf", "community_nuxtui", "v0.52.0", {"LICENSE": agpl.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")})
+        release.community_release("community_nuxtui", path, "v0.52.0")
+        with self.assertRaisesRegex(ValueError, "expected ModAVD-NuxtUI-0.53.0-win-x64.zip"):
+            release.community_release("community_nuxtui", path, "v0.53.0")
+
+    def test_only_registered_community_files_are_staged(self):
+        """tools/modavd.exe stays ModAVD's own, modavd-manager.json and LICENSE stay out, and nothing is written into the
+        standard package's folder."""
         root = self.folder()
         manager = root / "manager.zip"
         with zipfile.ZipFile(manager, "w") as archive:
             archive.writestr("ModAVD.exe", b"manager")
             archive.writestr("tools/modavd.exe", b"cli")
-        zip_path = self.community_zip(root / "community")
-        own = {"community": release.community_release(str(zip_path)), "modavd": {"repo": str(release.REPO),
-               "commit": release.git(release.REPO, "rev-parse", "HEAD")}}
-        self.assertEqual((own["community"]["tag"], own["community"]["sha256"]), ("v0.45.0-nuxtui.1", hashlib.sha256(b"nuxt").hexdigest()))
-        dest = root / "tree"
-        release.copy_public_files(own, manager, dest, zip_path)
-        self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
-                         ["LICENSES/ModAVD-NuxtUI-NOTICE.txt", release.COMMUNITY_EXE, "ModAVD.exe",
-                          "tools/modavd-bridge.ps1", "tools/modavd.exe"])
-        self.assertEqual((dest / release.COMMUNITY_EXE).read_bytes(), b"nuxt")
-        self.assertEqual((dest / release.COMMUNITY_NOTICE).read_bytes(), "Copyright 社区\n".encode())
-        self.assertEqual((dest / "tools/modavd.exe").read_bytes(), b"cli")
-        # not checked by public_sources, or the ZIP replaced after it was checked: refused
-        with self.assertRaisesRegex(ValueError, "was not checked"):
-            release.copy_public_files({**own, "community": None}, manager, root / "tree2", zip_path)
-        with zipfile.ZipFile(zip_path, "w") as z:
-            z.writestr(release.COMMUNITY_EXE, b"other")
-            z.writestr("NOTICE", "Copyright 社区\n".encode())
-        with self.assertRaisesRegex(ValueError, r"ModAVD-NuxtUI\(beta\)\.exe in .* changed since it was checked"):
-            release.copy_public_files(own, manager, root / "tree3", zip_path)
+        assets, own = self.community_inputs(root / "inputs")
+        own["modavd"] = {"repo": str(release.REPO), "commit": release.git(release.REPO, "rev-parse", "HEAD")}
+        release.copy_public_files(own, manager, root / "standard")
+        self.assertEqual(sorted(release.map_files(root / "standard")), ["ModAVD.exe", "tools/modavd-bridge.ps1", "tools/modavd.exe"])
+        release.stage_community(own, assets, root / "full")
+        self.assertEqual({n: h for n, h in release.map_files(root / "full").items() if n != release.COMMUNITY_NOTICE},
+                         {**own["community"]["files"], **own["community_flutter"]["files"]})
+        # the ZIP replaced after it was checked: refused
+        path = self.community_zip(root / "inputs/community_nuxtui", "community_nuxtui", own["community"]["tag"],
+                                  {"ModAVD-NuxtUI(beta).exe": b"other"})
+        with self.assertRaisesRegex(ValueError, re.escape(path.name) + " changed since it was checked"):
+            release.stage_community(own, assets, root / "changed")
+
+    def test_another_community_interface_needs_only_its_entry_and_texts(self):
+        """Register a third one in a copy of the tools: every step after that is the unchanged code."""
+        root = self.folder()
+        tools = root / "repo/tools/pubrel"
+        shutil.copytree(HERE.parents[1] / "scripts", root / "repo/scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(HERE, tools, ignore=shutil.ignore_patterns("__pycache__", "test*"))
+        source = (tools / "component_pins.py").read_text(encoding="utf-8")
+        mark = "}\n# Every frozen component table"
+        self.assertEqual(source.count(mark), 1)
+        (tools / "component_pins.py").write_text(source.replace(mark, """    "community_third": {
+        "repository": "ModAVD-ThirdUI", "prerelease": "thirdui", "own": "community_third", "tree": "ui/third/",
+        "files": {"ModAVD-ThirdUI(beta).exe": "ModAVD.exe", "LICENSES/ModAVD-ThirdUI-NOTICE.txt": "NOTICE"}},
+""" + mark), encoding="utf-8")
+        policy = release.load(tools / "config/components.json")
+        policy["components"]["community_third"] = {"repo": "ModAVD/ModAVD-ThirdUI"}
+        release.save(tools / "config/components.json", policy)
+        (tools / "config/notice-community-third.txt").write_text("Notices for file(s):\n{{FILES}}\nThirdUI {{TAG}}\n", encoding="utf-8")
+        package = self.package(root / "out")
+        self.write_zip(root / "out/ModAVD-0.33.0-win-x64.zip", package, "")
+        tag = "v0.60.0-thirdui.2"
+        with zipfile.ZipFile(root / f"ModAVD-ThirdUI-{tag[1:]}-win-x64.zip", "w") as z:
+            for name, body in {"ModAVD.exe": b"third", "NOTICE": b"n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
+                               "ui/third/a.dll": b"a"}.items():
+                z.writestr(name, body)
+        shutil.rmtree(root / "out/release/ModAVD-0.33.0-win-x64-full")
+        script = root / "use.py"
+        script.write_text("""
+import json, shutil, sys, zipfile
+from pathlib import Path
+root, tag = Path(sys.argv[1]), sys.argv[2]
+sys.path[:0] = [str(root / "repo/tools/pubrel"), str(root / "repo/scripts")]
+import component_pins as pins, release_tools as release
+pins.load_pins()
+frozen = pins.read_table(root / "repo/tools/pubrel/fixtures/components.resolved.fixture.json")
+pins.parse_resolved(frozen)   # a table frozen before it was registered still reads
+out = root / "out"
+data = release.load(out / "snapshot.json")
+assets = {key: {p.name: p for p in (out / "inputs" / key).iterdir()} for key in pins.COMMUNITY if key != "community_third"}
+path = root / pins.required_names("community_third", tag)[0]
+assets["community_third"] = {path.name: path}
+data["own"]["community_third"] = release.community_release("community_third", path, tag)
+release.save(out / "snapshot.json", data)
+folder = release.full_package_folder(out, data)
+release.stage_community(data["own"], assets, folder)
+full = out / (folder.name + ".zip")
+shutil.copyfile(out / "ModAVD-0.33.0-win-x64.zip", full)
+with zipfile.ZipFile(full, "a") as z:
+    for p in folder.rglob("*"):
+        if p.is_file():
+            z.write(p, p.relative_to(folder).as_posix())
+release.verify_zip(release.argparse.Namespace(output=str(out)))
+assert "ModAVD-ThirdUI(beta).exe, ui/third/" in release.community_sources_text(data["own"])
+print(json.dumps([sorted(release.map_files(folder)), release.COMPONENT_LABELS["community_third"]]))
+""", encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", "-I", "-X", "utf8", str(script), str(root), tag], capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files, label = json.loads(result.stdout.splitlines()[-1])
+        self.assertLess({"ModAVD-ThirdUI(beta).exe", "ui/third/a.dll", "LICENSES/ModAVD-ThirdUI-NOTICE.txt", "ModAVD-NuxtUI(beta).exe"}, set(files))
+        self.assertEqual(label, ["社区 ThirdUI", "Community ThirdUI"])
 
     def test_license_package_needs_agpl_full_text(self):
         package = self.folder()
@@ -3916,7 +4033,7 @@ class ReleaseChecks(unittest.TestCase):
         release.save(out / "snapshot.json", {"build": "mas36", "version": "0.36.0", "upstream": "37.2.10", "series": [s],
                                              "manifest_xml": ET.tostring(expected, encoding="unicode"),
                                              "own": {"modavd": {"repo": str(repo)},
-                                                     "community_flutter": {"repo": release.FLUTTER_REPO, "tag": "v1-beta",
+                                                     "community_flutter": {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "v1-beta",
                                                                            "zip": "flutter.zip", "zip_sha256": "9" * 64}}})
         (tools / "config").mkdir()
         (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
@@ -3934,7 +4051,8 @@ class ReleaseChecks(unittest.TestCase):
               mock.patch.object(release, "own_sources_text", return_value="")):
             release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
         sources = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
-        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", release.FLUTTER_EXE, "ui/flutter/", "flutter.zip", "9" * 64):
+        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", "ModAVD-FlutterUI(beta).exe, ui/flutter/", "only in the -full package",
+                     "flutter.zip", "9" * 64):
             self.assertIn(part, sources)
         for name, revision in [("manifest-mas36.xml", s["head"]), ("manifest-aosp-base.xml", s["base"])]:
             text = (out / "source" / name).read_text(encoding="utf-8")
@@ -6004,6 +6122,14 @@ class ChainRelease(unittest.TestCase):
                 f"foreach ($f in $ast.FindAll({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in {','.join(repr(n) for n in names)} }}, $true)) "
                 "{ . ([scriptblock]::Create($f.Extent.Text)) }\n")
 
+    @staticmethod
+    def package_files(out, version="0.50.0"):
+        """The packages of an earlier run and the snapshot that lists them."""
+        packages = release.release_records.release_packages(version)
+        release.save(out / "snapshot.json", {"packages": packages})
+        for p in packages:
+            (out / p["file"]).write_bytes(b"old package")
+
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_tree_hash_follows_every_file(self):
         root = self.folder()
@@ -6226,7 +6352,7 @@ Find-Issues @() | ConvertTo-Json -Compress
         out = root / "out"
         out.mkdir()
         (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
-        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        self.package_files(out)
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
         ReleaseChecks().next_engine_base(wt / "patches")
@@ -6296,7 +6422,7 @@ $fp = @{{ hash = 'fp' }}
         out, wt = root / "out", root / "wt"
         out.mkdir()
         (out / ".modavd-release.json").write_bytes(b"{}")
-        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        self.package_files(out)
         self.commit_files(wt, {"patches/BASE.md": b"old", "tools/example": b"old",
                                "manifests/a.xml": b"old", "incoming/a/1.patch": b"old"})
         (wt / "release").mkdir()
@@ -6318,6 +6444,9 @@ Test-Privacy @('body')
 Invoke-Package @{{}} | Out-Null
 "rules $($calls.outer -ceq $PrivateRules -and $calls.inner -ceq $PrivateRules)"
 "clean $(Test-PackageReuse $pk $fp)"
+Rename-Item -LiteralPath '{out / "ModAVD-0.50.0-win-x64-full.zip"}' full
+"without-full $(Test-PackageReuse $pk $fp)"
+Rename-Item -LiteralPath '{out / "full"}' ModAVD-0.50.0-win-x64-full.zip
 [IO.File]::WriteAllText('{wt / "manifests/a.xml"}', 'generated')
 Invoke-Git $Wt rm -q -- incoming/a/1.patch
 "unrecorded $(Test-PackageReuse $pk $fp)"
@@ -6345,7 +6474,7 @@ Invoke-Git $Wt add -- tools/example
         self.assertEqual(code, 0, result)
         for name in ("rules", "clean", "generated", "preserved", "resume"):
             self.assertIn(name + " True", result.splitlines(), result)
-        for name in ("unrecorded", "edited", "extra", "dirty", "staged"):
+        for name in ("unrecorded", "edited", "extra", "dirty", "staged", "without-full"):
             self.assertIn(name + " False", result.splitlines(), result)
 
     def chain_env(self, root, extra=""):

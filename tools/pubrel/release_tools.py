@@ -35,6 +35,7 @@ import window_source
 sys.path.insert(0, str(HERE))
 import component_pins as pins
 import digitalis_component as digitalis
+import release_records
 
 IDENTITY = checks.MAINTAINER
 
@@ -163,26 +164,10 @@ ICON_CSV_NOTE = ("Added by ModAVD: missing from the AOSP-generated notices. The 
 # The Go programs come from the ModAVDManager release ZIP (--manager), checked against release/<version>.SHA256SUMS.txt
 # at tag v<version> of a ModAVDManager checkout (--manager-repo): path in the ZIP -> package path.
 MODAVD_FILES = {"tools/modavd.exe": "tools/modavd.exe", "ModAVD.exe": "ModAVD.exe"}
-# The community manager (ModAVD/ModAVD-NuxtUI, maintained by the community, not by ModAVD), optional
-# (--community-manager, release.ps1 -CommunityManager): the newest release there, whatever its version, taken as it is.
-# Only its program goes into the package, at the root next to ModAVD.exe, with its NOTICE as COMMUNITY_NOTICE; its own
-# tools/modavd.exe, modavd-manager.json and LICENSE stay out (they would replace ModAVD's). The ZIP and the program are
-# checked against the SHA256SUMS.txt of that release, downloaded next to the ZIP (gh release download puts it there).
-COMMUNITY_ZIP = re.compile(r"ModAVD-NuxtUI-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.]+)?)-win-x64\.zip")
-COMMUNITY_EXE = "ModAVD-NuxtUI(beta).exe"
-COMMUNITY_NOTICE = "LICENSES/ModAVD-NuxtUI-NOTICE.txt"
-COMMUNITY_REPO = "ModAVD/ModAVD-NuxtUI"
-# its NOTICE entry, appended after config/notice-additions.* only when the package carries it
-NOTICE_COMMUNITY = HERE / "config/notice-community-manager.txt"
-NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
-# Independently optional. Only the GUI (renamed), its runtime tree and original NOTICE may leave this ZIP.
-FLUTTER_REPO = "ModAVD/ModAVD-FlutterUI"
-FLUTTER_ZIP = re.compile(r"ModAVD-FlutterUI-([0-9][0-9A-Za-z.+-]*)-win-x64\.zip")
-FLUTTER_TAG = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
-FLUTTER_EXE = "ModAVD-FlutterUI(beta).exe"
-FLUTTER_NOTICE = "LICENSES/ModAVD-FlutterUI-NOTICE.txt"
-FLUTTER_ROOT = "ui/flutter/"
-FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
+# The community interfaces (pins.COMMUNITY, maintained by the community, not by ModAVD), taken as released. Only what the
+# table names goes into the full package, next to the standard package's files; their own tools/modavd.exe,
+# modavd-manager.json and LICENSE stay out (they would replace ModAVD's). Their license texts are this one file there.
+COMMUNITY_NOTICE = "LICENSES/ModAVD-community-NOTICE.txt"
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -564,7 +549,7 @@ def next_version_command(args):
 
 
 def package_name(version):
-    """Main ZIP stem and its top-level folder: ModAVD-0.33.0-win-x64."""
+    """Stem of the standard package's ZIP and its folder below release/: ModAVD-0.33.0-win-x64."""
     return f"ModAVD-{version}-{PLATFORM}"
 
 
@@ -1545,96 +1530,104 @@ def go_toolchain(gomod):
     return m[1]
 
 
-def community_release(zip_path, *, verify_sums=True):
-    """The community manager's release ZIP (ModAVD-NuxtUI-<version>-win-x64.zip, COMMUNITY_ZIP) and the SHA256SUMS.txt
-    of the same release next to it: the ZIP and COMMUNITY_EXE in it are the ones that list names, the ZIP has its NOTICE,
-    and its LICENSE is the AGPL-3.0 full text (it is a copy of the manager). Nothing pins which release: the one given."""
-    path = Path(zip_path or "")
-    m = COMMUNITY_ZIP.fullmatch(path.name)
-    if not m:
-        raise ValueError(f"--community-manager must be ModAVD-NuxtUI-<version>-win-x64.zip (its GitHub Release asset), got {zip_path!r}")
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    sums_path = path.with_name("SHA256SUMS.txt")
-    if verify_sums and not sums_path.is_file():
-        raise FileNotFoundError(f"{sums_path}: the SHA256SUMS.txt of the same {COMMUNITY_REPO} release goes next to the ZIP")
-    listed = read_sums(sums_path) if verify_sums else None
-    got = {path.name: sha(path)}
-    with zipfile.ZipFile(path) as z:
-        missing = [n for n in (COMMUNITY_EXE, "NOTICE", "LICENSE") if n not in z.namelist()]
-        if missing:
-            raise ValueError(f"{path.name} has no {', '.join(missing)}")
-        got[COMMUNITY_EXE] = hashlib.sha256(z.read(COMMUNITY_EXE)).hexdigest()
-        notice = z.read("NOTICE")
-        license_text = z.read("LICENSE")
-    for name, digest in got.items():
-        if listed is not None and listed.get(name) != digest:
-            raise ValueError(f"{name} in {path} does not match its SHA256SUMS.txt: SHA-256 {digest}, listed {listed.get(name)}")
-    if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
-        raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
-    try:
-        notice.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
-    return {"repo": COMMUNITY_REPO, "version": m[1], "tag": "v" + m[1], "zip": path.name, "zip_sha256": got[path.name],
-            "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
-
-
-def flutter_release(path, tag=None, *, verify_sums=True):
-    """Check a standalone FlutterUI release. Record destination hashes, never private input paths.
-    Whether it works is not checked: the ZIP only has to be safe to unpack and carry the two inputs and ui/flutter/."""
-    path = Path(path)
-    match = FLUTTER_ZIP.fullmatch(path.name)
-    if not match:
-        raise ValueError("expected ModAVD-FlutterUI-<version>-win-x64.zip")
-    tag = tag or "v" + match[1]
-    if not FLUTTER_TAG.fullmatch(tag):
-        raise ValueError("unsafe FlutterUI release tag")
-    sums = path.with_name("SHA256SUMS.txt")
-    listed = read_sums(sums) if verify_sums and sums.exists() else {}
-    digest = sha(path)
-    if listed and listed.get(path.name) != digest:
-        raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
+def community_release(key, zip_path, tag):
+    """The release ZIP of a community interface (`key` in pins.COMMUNITY): safe to unpack, with every file its entry names
+    and the AGPL-3.0 full text as LICENSE. Whether it works is not checked. Records where each file goes in the full
+    package and its SHA-256, never private input paths."""
+    ui, path = pins.COMMUNITY[key], Path(zip_path)
+    if path.name != pins.required_names(key, tag)[0]:
+        raise ValueError(f"{pins.REPOSITORIES[key]} {tag}: expected {pins.required_names(key, tag)[0]}, got {path.name}")
     with zipfile.ZipFile(path) as z:
         if sum(i.file_size for i in z.infolist()) > 512 << 20:
-            raise ValueError("oversize FlutterUI release")
+            raise ValueError(f"oversize {path.name}")
         seen, members = set(), {}
         for i in z.infolist():
             name = safe_rel(i.orig_filename).removesuffix("/")
             # Windows aliases, device names, alternate streams and file/directory collisions are not safe to copy.
             if (name.lower() in seen or (i.external_attr >> 16) & 0o170000 == 0o120000 or any(
-                    not re.fullmatch(r"[a-zA-Z0-9_.+@-]+", p) or p.endswith(".") or
+                    not re.fullmatch(r"[a-zA-Z0-9_.+@()-]+", p) or p.endswith(".") or
                     re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)", p.split(".")[0]) for p in name.split("/"))):
-                raise ValueError(f"unsafe or duplicate FlutterUI member: {name}")
+                raise ValueError(f"{path.name}: unsafe or duplicate member {name}")
             seen.add(name.lower())
             if not i.is_dir():
                 with z.open(i) as f:
                     members[name] = hashlib.file_digest(f, "sha256").hexdigest()
-                if name in listed and listed[name] != members[name]:
-                    raise ValueError(f"{name} differs from SHA256SUMS.txt")
-        required = {"ModAVD.exe", "NOTICE"}
-        required.update(n for n in listed if n.startswith(FLUTTER_ROOT))
-        if missing := required - members.keys():
-            raise ValueError(f"FlutterUI release lacks {sorted(missing)}")
-        if not any(n.startswith(FLUTTER_ROOT) for n in members):
-            raise ValueError(f"FlutterUI release lacks {FLUTTER_ROOT}")
-        files = {dest: members[src] for dest, src in FLUTTER_INPUTS.items()}
-        files.update((n, h) for n, h in members.items() if n.startswith(FLUTTER_ROOT))
-        folded = {n.lower() for n in files}
-        if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
-            raise ValueError("FlutterUI file/directory collision")
-    return {"repo": FLUTTER_REPO, "tag": tag, "zip": path.name, "zip_sha256": digest,
-            "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
+        if missing := {*ui["files"].values(), "LICENSE"} - members.keys():
+            raise ValueError(f"{path.name} lacks {', '.join(sorted(missing))}")
+        license_text = z.read("LICENSE")
+        try:
+            z.read("NOTICE").decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
+    if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
+        raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
+    files = {rel: members[built] for rel, built in ui["files"].items()}
+    if ui["tree"]:
+        tree = {n: h for n, h in members.items() if n.startswith(ui["tree"])}
+        if not tree:
+            raise ValueError(f"{path.name} lacks {ui['tree']}")
+        files.update(tree)
+    folded = {n.lower() for n in files}
+    if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
+        raise ValueError(f"{path.name}: file/directory collision")
+    return {"repo": f"ModAVD/{pins.REPOSITORIES[key]}", "tag": tag, "zip": path.name, "zip_sha256": sha(path),
+            "files": dict(sorted(files.items()))}
 
 
-def flutter_notices(record):
-    names = ["(package root) " + n for n in record["files"] if n != FLUTTER_NOTICE]
+def community_parts(own):
+    """(key in pins.COMMUNITY, what community_release recorded) of each community interface of this release."""
+    return [(key, own[ui["own"]]) for key, ui in pins.COMMUNITY.items() if own.get(ui["own"])]
 
-    def render(ext, sep):
-        template = (HERE / f"config/notice-community-flutter.{ext}").read_text(encoding="utf-8")
-        return template.replace("{{FLUTTER_TAG}}", record["tag"]).replace("{{FLUTTER_FILES}}", sep.join(names))
 
-    return render("txt", "\n"), render("csv", " ")
+def community_notice(own):
+    """COMMUNITY_NOTICE of the full package: config/notice-community-*.txt of each interface, naming its tag and files."""
+    text = ""
+    for key, part in community_parts(own):
+        names = ["(package root) " + n for n in part["files"] if not n.startswith("LICENSES/")]
+        block = (HERE / f"config/notice-{key.replace('_', '-')}.txt").read_text(encoding="utf-8")
+        block = block.replace("{{TAG}}", part["tag"]).replace("{{FILES}}", "\n".join(names))
+        if "{{" in block or not set(names) <= set(block.splitlines()):
+            raise ValueError(f"{COMMUNITY_NOTICE} does not name every file of {part['repo']}")
+        text += block.rstrip("\n") + "\n\n"
+    return text
+
+
+def in_full_package_only(rel):
+    """Whether `rel` is one of the few paths the full package may have on top of the standard one."""
+    rel = rel.lower()
+    return rel == COMMUNITY_NOTICE.lower() or any(
+        rel in {n.lower() for n in ui["files"]} or ui["tree"] and rel.startswith(ui["tree"].lower()) for ui in pins.COMMUNITY.values())
+
+
+def stage_community(own, assets, dest):
+    """What the full package has on top of the standard one, and nothing else, into `dest`. Checked again against the
+    release that public_sources recorded."""
+    for key, part in community_parts(own):
+        archive = next(iter(assets[key].values()))
+        if sha(archive) != part["zip_sha256"]:
+            raise ValueError(f"{Path(archive).name} changed since it was checked")
+        with zipfile.ZipFile(archive) as z:
+            for rel, digest in part["files"].items():
+                data = z.read(pins.COMMUNITY[key]["files"].get(rel, rel))
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"{rel} in {Path(archive).name} changed since it was checked")
+                target = dest / safe_rel(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(data)
+    (dest / COMMUNITY_NOTICE).write_bytes(community_notice(own).encode("utf-8"))
+
+
+def community_sources_text(own):
+    """SOURCES.txt: where each community interface comes from."""
+    text = ""
+    for key, part in community_parts(own):
+        ui = pins.COMMUNITY[key]
+        files = [n for n in ui["files"] if not n.startswith("LICENSES/")] + ([ui["tree"]] if ui["tree"] else [])
+        text += (f"\n社区版管理器，只在 full 包里 / Community manager (unofficial), only in the -full package: {', '.join(files)}\n"
+                 f"  {part['repo']} {part['tag']} (AGPL-3.0-or-later); source: https://github.com/{part['repo']}/tree/{part['tag']}\n"
+                 f"  {part['zip']} SHA-256 {part['zip_sha256']}; its command line is not packaged.\n")
+    return text
 
 
 def ksu_attachment(url, name, version, kmi, target, *, profile, legacy_custom_tag=None):
@@ -1948,14 +1941,11 @@ def public_sources(args):
                             tag=installer_pin["tag"], version=version, asset=apk.name,
                             version_code=pins.apk_manifest_version_code(apk),
                             archive=source.name, archive_path=str(source))
-    community = own["community"] = community_release(next(iter(assets["community_nuxtui"].values())), verify_sums=False)
-    if (community["repo"], community["tag"]) != (records["community_nuxtui"]["repo"], records["community_nuxtui"]["tag"]):
-        raise ValueError("Community NuxtUI release layout does not match the pinned tag")
-    own["community_flutter"] = flutter_release(next(iter(assets["community_flutter"].values())),
-                                                records["community_flutter"]["tag"], verify_sums=False)
-    for key, part in (("community_nuxtui", own["community"]), ("community_flutter", own["community_flutter"])):
-        source, commit = sources[key]
-        part.update(source_checkout=str(source), source_commit=commit)
+    for key, ui in pins.COMMUNITY.items():
+        if key in records:
+            source, commit = sources[key]
+            own[ui["own"]] = {**community_release(key, next(iter(assets[key].values())), records[key]["tag"]),
+                              "source_checkout": str(source), "source_commit": commit}
     if getattr(args, "next_engine", None):
         profile = next_ksu_profile(manager["repo"], manager["commit"])
         own["kernelsu_next"] = profile
@@ -3604,7 +3594,8 @@ def assemble(args):
             optional = place_next_only_sdk(args, stage, version, registration, data)
             stage.rename(dest)
         data.update(version=version, patch=checks.version_key("v" + version)[2],
-                    upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own, **optional)
+                    upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own,
+                    packages=release_records.release_packages(version), **optional)
         if reason:
             data["minor_reason"] = reason
         if major_reason:
@@ -3623,7 +3614,7 @@ def assemble(args):
             data["window_sources"] = registration
         # Later steps take the public version and the public sources from the output copy of the snapshot.
         data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
-                    own=own)
+                    own=own, packages=release_records.release_packages(version))
         if reason:
             data["minor_reason"] = reason
         if major_reason:
@@ -3644,9 +3635,7 @@ def assemble(args):
             save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
     records, assets, _ = component_inputs(args)
-    copy_public_files(own, next(iter(assets["manager"].values())), dest,
-                      next(iter(assets["community_nuxtui"].values())),
-                      next(iter(assets["community_flutter"].values())))
+    copy_public_files(own, next(iter(assets["manager"].values())), dest)
     stage_component_files(args, own, dest, assets)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
@@ -3662,8 +3651,7 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"],
+    extend_texts(dest, own["manager"]["go"], kernelsu=profile, bridge=own.get("bridge_next"), bridge_source=own["bridge"],
                  digitalis_part=own.get("digitalis"))
     if profile:
         check_bundled_ksu(dest, own)
@@ -3684,28 +3672,24 @@ def assemble(args):
         data["component_resolution_sha256"] = sha(resolution)
     save(out / "snapshot.json", data)
     write_manifest(dest, data)
+    # The full package is this finished tree plus the files staged here, so its manifest is the same file.
+    stage_community(own, assets, full_package_folder(out, data))
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
 
 
 def check_component_notice_preflight(notice, own):
-    # Preflight sees reviewed base NOTICEs before assembly adds the separately rendered community entries.
-    supplements = [NOTICE_ADDITIONS.read_text(encoding="utf-8")]
-    if own.get("community"):
-        supplements.append(NOTICE_COMMUNITY.read_text(encoding="utf-8"))
-    if own.get("community_flutter"):
-        supplements.append(flutter_notices(own["community_flutter"])[0])
-    names = {line.removeprefix("(package root) ") for text in [notice, *supplements]
+    names = {line.removeprefix("(package root) ") for text in [notice, NOTICE_ADDITIONS.read_text(encoding="utf-8")]
              for line in text.splitlines() if line.startswith("(package root) ")}
     for rel in component_package_files(own):
         if not rel.startswith(("sdk/", "LICENSES/")) and rel not in names:
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
+    community_notice(own)
 
 
 def component_package_files(own):
     return [*MODAVD_FILES.values(), *pins.DIRECT["extras"].values(), *pins.DIRECT["ime"].values(),
-            "components/" + own["launcher"]["filename"], pins.INSTALLER_TARGET, COMMUNITY_EXE,
-            COMMUNITY_NOTICE, *own["community_flutter"]["files"]]
+            "components/" + own["launcher"]["filename"], pins.INSTALLER_TARGET]
 
 
 def bridge_payload_paths(own, *, next_only):
@@ -3746,8 +3730,7 @@ def component_manifest(dest, own, records, *, next_only=False):
         "manager": tuple(MODAVD_FILES.values()), "extras": tuple(pins.DIRECT["extras"].values()),
         "ime": tuple(pins.DIRECT["ime"].values()), "launcher": ("components/" + own["launcher"]["filename"],),
         "bridge": tuple(rel for _, rel in bridge_payload_paths(own, next_only=next_only)),
-        "installerx": (pins.INSTALLER_TARGET,), "community_nuxtui": (COMMUNITY_EXE, COMMUNITY_NOTICE),
-        "community_flutter": tuple(own["community_flutter"]["files"]),
+        "installerx": (pins.INSTALLER_TARGET,),
     }
     if part := own.get("digitalis"):
         files["digitalis"] = tuple(f"{digitalis.DIRECTORY}/{name}" for name in part["files"])
@@ -3765,11 +3748,9 @@ def component_manifest(dest, own, records, *, next_only=False):
     return manifest
 
 
-def copy_public_files(own, manager, dest, community=None, flutter=None):
+def copy_public_files(own, manager, dest):
     """Into the package tree `dest`: the bundled script, byte for byte from package/ at the recorded ModAVD commit,
-    and the programs from the manager ZIP (both checked by public_sources); with `community` (the community manager's
-    ZIP, checked by community_release into own["community"]) only COMMUNITY_EXE at the root and its NOTICE as
-    COMMUNITY_NOTICE; with FlutterUI only its recorded files. Check again against the snapshot before writing."""
+    and the programs from the manager ZIP (both checked by public_sources)."""
     scripts = {"tools/" + n: n for n in PACKAGE_TOOLS}
     for rel, name in scripts.items():
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -3779,32 +3760,6 @@ def copy_public_files(own, manager, dest, community=None, flutter=None):
         for built, rel in MODAVD_FILES.items():
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             (dest / rel).write_bytes(z.read(built))
-    if community:
-        recorded = own.get("community")
-        if not recorded:
-            raise ValueError("--community-manager was not checked (public_sources records it)")
-        with zipfile.ZipFile(community) as z:
-            for built, rel, key in [(COMMUNITY_EXE, COMMUNITY_EXE, "sha256"), ("NOTICE", COMMUNITY_NOTICE, "notice_sha256")]:
-                data = z.read(built)
-                if hashlib.sha256(data).hexdigest() != recorded[key]:
-                    raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
-                (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-                (dest / rel).write_bytes(data)
-    if flutter:
-        recorded = own.get("community_flutter")
-        if not recorded or sha(flutter) != recorded["zip_sha256"]:
-            raise ValueError("FlutterUI ZIP not checked or changed since it was checked")
-        with zipfile.ZipFile(flutter) as z:
-            for rel, digest in recorded["files"].items():
-                built = FLUTTER_INPUTS.get(rel, rel)
-                data = z.read(built)
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise ValueError(f"{built} changed since it was checked")
-                target = dest / safe_rel(rel)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open("xb") as out:
-                    out.write(data)
-
 
 def package_licenses(package, launcher, own=None):
     """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
@@ -3935,15 +3890,12 @@ def next_distribution_notices(dest):
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source, digitalis_part=None):
+def extend_texts(dest, go, kernelsu=None, bridge=None, *, bridge_source, digitalis_part=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
-    (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
-    package carries the community manager (`community`: own["community"], whose tag they name). Every anchor has to
-    be there exactly once."""
+    (`go`: the Go version the manager was built with). Every anchor has to be there exactly once."""
     def fill(text):
-        text = fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
-        return text.replace("{{COMMUNITY_TAG}}", community["tag"]) if community else text
+        return fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
     path = dest / "LICENSES/NOTICE.txt"
     text = path.read_text(encoding="utf-8-sig")
     for old, new in ICON_NOTICE_EDITS + SCRIPT_NOTICE_EDITS:
@@ -3971,11 +3923,6 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     if len(part3) != 1:
         raise ValueError("NOTICE.txt: the Part 3 heading not found exactly once")
     additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
-    if community:
-        additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
-    if flutter:
-        flutter_txt, flutter_csv = flutter_notices(flutter)
-        additions += flutter_txt.rstrip("\n") + "\n\n"
     if kernelsu:
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
@@ -4023,16 +3970,6 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     added = list(csv.reader(io.StringIO(fill(NOTICE_ADDITIONS_CSV.read_text(encoding="utf-8")))))
     if added[0] != rows[0]:
         raise ValueError("config/notice-additions.csv: header differs from NOTICE.csv")
-    if community:
-        more = list(csv.reader(io.StringIO(fill(NOTICE_COMMUNITY_CSV.read_text(encoding="utf-8")))))
-        if more[0] != rows[0]:
-            raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
-        added += more[1:]
-    if flutter:
-        more = list(csv.reader(io.StringIO(flutter_csv)))
-        if more[0] != rows[0]:
-            raise ValueError("config/notice-community-flutter.csv: header differs from NOTICE.csv")
-        added += more[1:]
     if kernelsu:
         more = list(csv.reader(io.StringIO(ksu_csv)))
         if more[0] != rows[0]:
@@ -4130,9 +4067,19 @@ def zip_members(archive, prefix):
     return got
 
 
-def verify_zip(args):
-    out = Path(args.output)
-    data = load(out / "snapshot.json")
+def full_package_folder(out, data):
+    """Where assemble puts what the full package has on top of the standard one. Below release/, so that the privacy scan
+    reads it like the standard package's folder."""
+    return Path(out) / "release" / Path(next(p["file"] for p in data["packages"] if p["full"])).stem
+
+
+def differing(expected, got):
+    return ", ".join(sorted(path for path in expected.keys() | got.keys() if expected.get(path) != got.get(path))[:10])
+
+
+def verify_standard_zip(out, data):
+    """The standard package: its ZIP against its folder, the manifest, the notices, no trace of a community interface.
+    Returns {path: SHA-256} of its files."""
     name = package_name(data["version"])
     tree = out / "release" / name
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
@@ -4140,27 +4087,19 @@ def verify_zip(args):
     check_bundled_bridge(tree, data.get("own") or {})
     check_bundled_digitalis(tree, data.get("own") or {})
     expected = map_files(tree)
-    flutter = (data.get("own") or {}).get("community_flutter")
-    roots = {n.lower() for n in FLUTTER_INPUTS}
-    found = {n: h for n, h in expected.items() if n.lower() in roots or n.lower().startswith(FLUTTER_ROOT)}
-    if found != (flutter["files"] if flutter else {}):
-        raise ValueError("FlutterUI files differ from snapshot.json")
-    if flutter:
-        txt, table = flutter_notices(flutter)
-        rows = list(csv.reader(io.StringIO(table)))[1:]
-        for folder in ("LICENSES", "sdk/emulator"):
-            notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
-            csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
-            if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
-                raise ValueError(f"{folder}: missing FlutterUI notices")
+    if extra := sorted(filter(in_full_package_only, expected)):
+        raise ValueError(f"{name}: only the full package may have {', '.join(extra[:10])}")
+    for rel in (MANIFEST, *(f"{folder}/NOTICE.{ext}" for folder in ("LICENSES", "sdk/emulator") for ext in ("txt", "csv"))):
+        if rel in expected and (named := [ui["repository"] for ui in pins.COMMUNITY.values()
+                                          if ui["repository"] in (tree / rel).read_text(encoding="utf-8-sig")]):
+            raise ValueError(f"{name}: {rel} names {', '.join(named)}, which only the full package has")
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()
     # The package root is the ModAVD root (no versioned top-level folder): MirrorChyan diffs files by path.
     archive = out / (name + ".zip")
     got = zip_members(archive, "")
     if expected != got:
-        differing = sorted(path for path in expected.keys() | got.keys() if expected.get(path) != got.get(path))
         raise ValueError(f"{archive.name}: file set or contents differ from release directory (a top-level folder is not allowed): "
-                         + ", ".join(differing[:10]))
+                         + differing(expected, got))
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
     verified = checks.check_manifest(tree)
@@ -4176,8 +4115,51 @@ def verify_zip(args):
                 or load(path)["archive"] != runtime["archive"] or data["window"] != verified.get("window")):
             raise ValueError("Independent window archive identity differs from packing snapshot")
         check_notice_coverage(tree)
-    save(out / "logs/verify-zip.json", {"files": len(expected), "hash_differences": 0, "excluded": len(removed), "utf8": True, "top_level_folder": False})
     print(f"ZIP verified: {len(expected)} files at the package root; slash paths; UTF-8 flags; excluded files absent; manifest matches")
+    return expected
+
+
+def verify_full_zip(out, data, standard):
+    """The full package: exactly the `standard` files (so also the same manifest, byte for byte) plus the files of the
+    selected community releases and their notice. Nothing else of the community may be in it."""
+    folder = full_package_folder(out, data)
+    archive = out / (folder.name + ".zip")
+    community = {COMMUNITY_NOTICE: hashlib.sha256(community_notice(data["own"]).encode("utf-8")).hexdigest()}
+    for _, part in community_parts(data["own"]):
+        community.update(part["files"])
+    if outside := sorted(n for n in community if not in_full_package_only(n)):
+        raise ValueError(f"{archive.name}: not registered for the full package: {', '.join(outside[:10])}")
+    if {n.lower() for n in community} & {n.lower() for n in standard}:
+        raise ValueError(f"{archive.name}: a community file would replace one of the standard package")
+    if (staged := map_files(folder)) != community:
+        raise ValueError(f"{folder.name}: files differ from the selected community releases: {differing(community, staged)}")
+    expected, got = {**standard, **community}, zip_members(archive, "")
+    if expected != got:
+        raise ValueError(f"{archive.name} is not the standard package plus the community files: {differing(expected, got)}")
+    print(f"ZIP verified: {archive.name} is the standard package plus {len(community)} community files")
+    return len(community)
+
+
+def verify_zip(args):
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    standard = verify_standard_zip(out, data)
+    community = verify_full_zip(out, data, standard)
+    excluded = len((out / "removed-files.txt").read_text(encoding="utf-8").splitlines())
+    save(out / "logs/verify-zip.json", {"files": len(standard), "full_package_adds": community, "hash_differences": 0, "excluded": excluded, "utf8": True, "top_level_folder": False})
+
+
+def full_package(args):
+    """Add the staged community files to a copy of the standard ZIP, once that ZIP is verified."""
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    verify_standard_zip(out, data)
+    folder = full_package_folder(out, data)
+    archive = out / (folder.name + ".zip")
+    if archive.exists():
+        raise ValueError(f"{archive} already exists; use a clean owned output")
+    shutil.copyfile(out / (package_name(data["version"]) + ".zip"), archive)
+    run(args.sevenzip, "a", "-tzip", "-mcu=on", "-mx=6", "-mmt=8", archive.resolve(), "*", cwd=folder)
 
 
 def patch_header(header, keep):
@@ -5204,10 +5186,7 @@ def next_only_sources(out, dest, data, args):
         text += ksu_sources_text(profile)
     if own.get("bridge_next"):
         text += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
-    if flutter := own.get("community_flutter"):
-        text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
-                 f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
-                 f"{flutter['zip']} SHA-256 {flutter['zip_sha256']}; no community CLI.\n")
+    text += community_sources_text(own)
     (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Next-only sources: {len(summary)} verified shared and current sources; no Classic build export")
@@ -5241,7 +5220,7 @@ def sources(args):
         raise ValueError(f"Other manifest projects changed; review prebuilt source attachments first: {unsupported}")
     replaced = {p.replace("/", "-") + "-" + old[p][:12] + ".tar.xz" for p in source_projects if new[p] != old[p]}
     installer = (data.get("own") or {}).get("installer")
-    flutter = (data.get("own") or {}).get("community_flutter")
+    community = community_sources_text(data.get("own") or {})
     summary = []
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
@@ -5249,7 +5228,7 @@ def sources(args):
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
             continue
-        if data["build"] == "mas30" and (installer or flutter) and name == "SOURCES.txt":
+        if data["build"] == "mas30" and (installer or community) and name == "SOURCES.txt":
             if sha(baseline / "source" / name) != expected:
                 raise ValueError(f"Reused source hash differs: {name}")
             continue
@@ -5331,13 +5310,10 @@ def sources(args):
         sources_txt = dest / "SOURCES.txt"
         first = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         sources_txt.write_text(first.rstrip("\n") + "\n" + window_sources_text(window), encoding="utf-8")
-    if flutter:
+    if community:
         sources_txt = dest / "SOURCES.txt"
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
-        section = (f"\n社区版管理器 / Community manager (unofficial): {FLUTTER_EXE} + {FLUTTER_ROOT}\n"
-                   f"  {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}\n"
-                   f"  {flutter['zip']} SHA-256 {flutter['zip_sha256']}; ModAVD.exe renamed, no community CLI.\n")
-        sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + community, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -5417,9 +5393,8 @@ def own_sources(out, dest, own):
             continue
         part = own[key]
         parts.append((pins.REPOSITORIES[key], part["repo"], part["commit"], []))
-    for folder, key in (("ModAVD-NuxtUI", "community"), ("ModAVD-FlutterUI", "community_flutter")):
-        if part := own.get(key):
-            parts.append((folder, part["source_checkout"], part["source_commit"], []))
+    for key, part in community_parts(own):
+        parts.append((pins.REPOSITORIES[key], part["source_checkout"], part["source_commit"], []))
     if (next_module := own.get("kernelsu_next_module")) and next_module["commit"] != own["kernelsu"]["commit"]:
         parts.append(("ModAVDKernelSU-NextModule", next_module["repo"], next_module["commit"], []))
     work = out / "work/modavd-src"
@@ -5556,23 +5531,26 @@ def annotated_manifest(template, expected, build, series, upstream, published_se
 
 
 def release_assets(out):
-    """Main ZIP (no top-level folder) and source bundle, in table order."""
-    version = load(Path(out) / "snapshot.json")["version"]
-    return [Path(out) / (package_name(version) + ".zip"), Path(out) / f"ModAVD-{version}-sources.zip"]
+    """The packages (no top-level folder) and the source bundle, in table order."""
+    data = load(Path(out) / "snapshot.json")
+    return [Path(out) / name for name in [*(p["file"] for p in data["packages"]), f"ModAVD-{data['version']}-sources.zip"]]
 
 
 def sums(args):
     out = Path(args.output)
     assets = release_assets(out)
     if sorted(out.glob("ModAVD-*.zip")) != sorted(assets):
-        raise ValueError("Expected exactly the main and source ZIPs")
+        raise ValueError("Expected exactly these ZIPs: " + ", ".join(p.name for p in assets))
     text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
     (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
     expected = {p.name: sha(p) for p in files}
     if read_sums(out / "source/SHA256SUMS.txt") != expected:
         raise ValueError("Internal source checksums differ")
-    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)} for p in [*assets, *files]})
+    # release_records.recorded_packages reads the package list back from here
+    packages = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in load(out / "snapshot.json")["packages"]}
+    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p), **packages.get(p.name, {})}
+                                       for p in [*assets, *files]})
     print(f"Checksums: {len(assets)} outer assets, {len(files)} inner source files")
 
 
@@ -5648,8 +5626,8 @@ COMPONENT_LABELS = {
     "kernelsu": ("KernelSU 模块", "KernelSU modules"), "bridge": ("执行桥", "Execution bridge"),
     "digitalis": ("Digitalis 转译层", "Digitalis translator"),
     "installerx": ("InstallerX-Revived", "InstallerX-Revived"),
-    "community_nuxtui": ("社区 NuxtUI", "Community NuxtUI"),
-    "community_flutter": ("社区 FlutterUI", "Community FlutterUI"),
+    **{name: tuple(f"{word} {ui['repository'].removeprefix('ModAVD-')}" for word in ("社区", "Community"))
+       for name, ui in pins.COMMUNITY.items()},
 }
 
 
@@ -5714,7 +5692,8 @@ def render_release_changes(entry, english=False):
             version = f"{previous} → {current}"
         else:
             version = f"New: {current}" if english else f"新增 {current}"
-        blocks.append(f"- **{label} {version}**")
+        only = ("" if name not in pins.COMMUNITY else " (only in the -full package)" if english else "（只在 full 包里）")
+        blocks.append(f"- **{label} {version}**{only}")
         for category in checks.CATEGORIES:
             for index in update["items"].get(category, ()):
                 blocks.append(f"  - {get(category)[index]}")
@@ -5760,7 +5739,7 @@ def render_notes(fields):
 
 
 # A rendered asset row is this long whatever the file: name, size and hash all sit below the separator.
-SAMPLE_ASSETS = {"MAIN_ROW": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
+SAMPLE_ASSETS = {"PACKAGE_ROWS": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
                  "BUNDLE_ROW": "| `ModAVD-0.0.0-sources.zip` | 1 字节 | `" + "0" * 64 + "` |", "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
 
 
@@ -5813,16 +5792,16 @@ def notes(args):
             raise ValueError("Release notes update policy differs from the Next-only package")
     else:
         require_dual_engine_policy(log[0], data)
-    main, archive = release_assets(out)
+    *packages, archive = release_assets(out)
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
+              "PACKAGE_ROWS": "\n".join(map(row, packages)), "BUNDLE_ROW": row(archive),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
     text = render_notes(fields)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [main, archive]})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [*packages, archive]})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
 
@@ -5843,7 +5822,7 @@ def privacy_release(args):
     for scope in ["release", "patches", "source"]:
         for p in sorted((out / scope).rglob("*")):
             if p.is_file():
-                # ZIP already verified against release directory; archive members are scanned here.
+                # ZIPs already verified against release directory; archive members are scanned here.
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
@@ -6063,7 +6042,7 @@ def main():
     global HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, WINDOW_SOURCE_LOCK, PATCH_SERIES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
-                                            "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
+                                            "assemble", "full-package", "verify-zip", "patches", "replay", "incoming", "sources",
                                             "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
@@ -6124,7 +6103,7 @@ def main():
     args.package = args.package or str(content / "package")
     commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
-                "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
+                "assemble": assemble, "full-package": full_package, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
                 "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,
                 "notes-budget": notes_budget_command, "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "incoming-pr": incoming_pr_command, "next-version": next_version_command,

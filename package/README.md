@@ -9,7 +9,7 @@ Release 主包里自带的脚本和许可证文本。包里的 `modavd-bridge.ps
 | 文件 | 做什么 |
 | --- | --- |
 | `modavd-bridge.ps1` | 给安卓 14 老实例装上、卸掉或核对 arm64 执行桥，在包的 `tools\` 里。用法见文件开头的说明。执行桥已停止开发，源码在 [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge)，说明见文档站[归档](https://modavd.github.io/archive/bridge) |
-| `LICENSES/` | 第三方许可证全文，以及 `NOTICE.txt`、`NOTICE.csv` 的底稿。组包时 [`release_tools.py`](../tools/pubrel/release_tools.py) 换上版本号、补上各组件的条目，再放进包的 `LICENSES\`。它按原文查找要替换的段落，改 `NOTICE.txt` 前先看 `extend_texts` 和 `ICON_NOTICE_EDITS`。摘要见 [THIRD_PARTY.md](../THIRD_PARTY.md) |
+| `LICENSES/` | 第三方许可证全文，以及 `NOTICE.txt`、`NOTICE.csv` 的底稿。组包时 [`release_tools.py`](../tools/pubrel/release_tools.py) 换上版本号、补上各组件的条目，再放进包的 `LICENSES\`。社区界面的说明不进 `NOTICE`，单独放在 full 包的 `LICENSES\ModAVD-community-NOTICE.txt`。它按原文查找要替换的段落，改 `NOTICE.txt` 前先看 `extend_texts` 和 `ICON_NOTICE_EDITS`。摘要见 [THIRD_PARTY.md](../THIRD_PARTY.md) |
 | `LICENSE` | AGPL-3.0 全文，本目录脚本的许可证 |
 | `tests/` | `modavd-bridge.ps1` 的离线测试，不随包发出：`pwsh -NoProfile -File package/tests/test-bridge-sync.ps1` |
 

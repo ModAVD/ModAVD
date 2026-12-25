@@ -34,7 +34,7 @@ flowchart LR
   engine -->|runs| guest["Android 17 instance<br/>Digitalis, KernelSU, host IME, app list launcher"]
 ```
 
-Each component is developed and released in its own repository. This repository assembles them and the engine into the full package. For details see [Architecture](https://modavd.github.io/en/develop/architecture).
+Each component is developed and released in its own repository. This repository assembles them and the engine into the Windows package. For details see [Architecture](https://modavd.github.io/en/develop/architecture).
 
 ## Where to start
 
@@ -64,7 +64,7 @@ Each component is developed and released in its own repository. This repository 
 | | [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream), [ModAVDLibslirp](https://github.com/ModAVD/ModAVDLibslirp) | Graphics; user-mode networking | Read the highest-numbered `next/release/0.<N>` branch ([graphics](https://github.com/ModAVD/ModAVDGfxstream/branches/all?query=next%2Frelease%2F), [networking](https://github.com/ModAVD/ModAVDLibslirp/branches/all?query=next%2Frelease%2F)) |
 | | [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) | Crash handling, used to build the window program | No longer updated |
 | Third-party mirrors and source | [ModAVDInstallerX](https://github.com/ModAVD/ModAVDInstallerX), [ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg), [ModAVDx264](https://github.com/ModAVD/ModAVDx264), [ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip), [ModAVDQt](https://github.com/ModAVD/ModAVDQt) | An unmodified mirror of the bundled installer InstallerX-Revived; the corresponding source of third-party libraries in the package | Stored as is |
-| Community UIs | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI), [ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI), [ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI), [ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | Other interfaces for the manager. The package includes beta builds of the first two; Mac-UI is for Apple Silicon | Community-maintained, unofficial |
+| Community UIs | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI), [ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI), [ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI), [ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | Other interfaces for the manager. The `-win-x64-full.zip` package includes beta builds of the first two; Mac-UI is for Apple Silicon | Community-maintained, unofficial |
 | Discontinued | [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge) | The old ARM64 execution bridge and launch prefetch | Archived |
 
 ## Platforms

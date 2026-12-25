@@ -143,6 +143,73 @@ class Files(unittest.TestCase):
         failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
         self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)
 
+    def test_single_package_of_an_old_release_compares_with_the_full_one(self):
+        """Up to 0.59.0 the only package had the community interfaces and listed them; now the full one has the same files,
+        a notice of its own for them and the standard manifest. Only that is expected, not one changed file."""
+        ui = {"community_nuxtui": {"ModAVD-NuxtUI(beta).exe": b"nuxt", "LICENSES/ModAVD-NuxtUI-NOTICE.txt": b"n"},
+              "community_flutter": {"ModAVD-FlutterUI(beta).exe": b"flutter", "ui/flutter/a.dll": b"a"}}
+        community = {n: d for files in ui.values() for n, d in files.items()}
+
+        def record(files):
+            return {n: {"size": len(d), "sha256": sha(d)} for n, d in files.items()}
+
+        def package(name, files, listed, components, **manifest):
+            data = {"version": "0.59.0", "files": record(listed), "components": components, **manifest}
+            return bundle(self.dir / name, [*files.items(), ("modavd-manifest.json", json.dumps(data))])
+        program = {"ModAVD.exe": b"program"}
+        manager = {"manager": {"files": record(program)}}
+        old_files = {**program, **community, "LICENSES/NOTICE.txt": b"everything"}
+        old_components = {**manager, **{k: {"files": record(v)} for k, v in ui.items()}}
+        old = package("old.zip", old_files, old_files, old_components)
+        standard = {**program, "LICENSES/NOTICE.txt": b"standard"}
+        notice = {"LICENSES/ModAVD-community-NOTICE.txt": b"community"}
+        full = package("full.zip", {**standard, **community, **notice}, standard, manager)
+        expected = ["different  LICENSES/NOTICE.txt", "extra      LICENSES/ModAVD-community-NOTICE.txt", "different  modavd-manifest.json"]
+        self.assertEqual(compare.compare(full, old, single=True), ([], expected, 7))
+        # Between two releases that both have two packages, none of that is expected.
+        self.assertEqual(compare.compare(full, old)[0], ["extra      LICENSES/ModAVD-community-NOTICE.txt", "different  modavd-manifest.json"])
+
+        def failures(files, listed=standard, components=manager, published=old, **manifest):
+            return compare.compare(package("bad.zip", files, listed, components, **manifest), published, single=True)[0]
+        good = {**standard, **community, **notice}
+        self.assertEqual(failures({**good, "ui/flutter/a.dll": b"b"}), ["different  ui/flutter/a.dll"])
+        self.assertEqual(failures({n: d for n, d in good.items() if n != "ui/flutter/a.dll"}), ["missing    ui/flutter/a.dll"])
+        self.assertEqual(failures({**good, "ui/flutter/new.dll": b"x"}), ["extra      ui/flutter/new.dll"])
+        self.assertEqual(failures({**standard, **notice}), [f"missing    {n}" for n in sorted(community)])
+        changed = {**standard, "ModAVD.exe": b"changed"}
+        self.assertEqual(failures({**good, **changed}, changed, {"manager": {"files": record({"ModAVD.exe": b"changed"})}}),
+                         ["different  ModAVD.exe", "different  modavd-manifest.json"])
+        # The manifest is only excused for the interfaces' own records.
+        self.assertEqual(failures(good, min_updater="v0.1.0"), ["different  modavd-manifest.json"])
+        self.assertEqual(failures(good, {**standard, "ModAVD-NuxtUI(beta).exe": b"nuxt"}), ["different  modavd-manifest.json"])
+        self.assertEqual(failures(good, components={}), ["different  modavd-manifest.json"])
+        wrong = package("wrong.zip", {**old_files, "ui/flutter/a.dll": b"b"}, old_files, old_components)
+        with self.assertRaisesRegex(ValueError, "ui/flutter/a.dll is not registered as shipped"):
+            failures({**good, "ui/flutter/a.dll": b"b"}, published=wrong)
+
+    def test_comparison_picks_the_package_by_the_published_checksums(self):
+        built = self.dir / "built"
+        built.mkdir()
+        names = {}
+
+        def published(version, *kinds):
+            sums = self.dir / f"{version}.SHA256SUMS.txt"
+            sums.write_text("".join(f"{'0' * 64}  ModAVD-{version}-{k}.zip\n" for k in kinds), encoding="utf-8")
+            names.clear()
+
+            def one(path, _, single):
+                names[path.name] = single
+                return [], [], 1
+            with mock.patch.object(compare, "fetch"), mock.patch.object(compare, "compare", side_effect=one), \
+                    mock.patch.object(sys, "argv", ["x", "--version", version, "--built", str(built), "--sums", str(sums)]), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(compare.main(), 0)
+            return dict(names)
+        self.assertEqual(published("0.59.0", "win-x64", "sources"),
+                         {"ModAVD-0.59.0-win-x64-full.zip": True, "ModAVD-0.59.0-sources.zip": False})
+        self.assertEqual(published("0.60.0", "win-x64-full", "win-x64", "sources"),
+                         {f"ModAVD-0.60.0-{k}.zip": False for k in ("win-x64-full", "win-x64", "sources")})
+
     def test_public_rules_scan_says_so(self):
         out = self.dir / "package"
         for name in ("release/a.txt", "patches/a.patch", "source/a.txt", "SHA256SUMS.txt", "release-assets.json",
