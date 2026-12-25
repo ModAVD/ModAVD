@@ -69,7 +69,9 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ env.DIGITALIS_WORK }}/companion-sources
-          key: guest-companion-pr806-android17-v1-${{ hashFiles('incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json') }}
+          key: guest-companion-pr806-android17-v1-${{ hashFiles('incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json', 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json') }}
+          restore-keys: |
+            guest-companion-pr806-android17-v1-
       - name: Fetch exact companion sources
         run: |
           python3 "$QA_DIR/fetch-guest-companion-aosp.py" --top "$DIGITALIS_WORK/aosp" --overlay "$DIGITALIS_WORK/companion-sources" --build-tools "$GUEST_BUILD_TOOLS" --jobs 4 fetch

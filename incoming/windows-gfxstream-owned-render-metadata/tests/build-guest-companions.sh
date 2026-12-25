@@ -157,6 +157,33 @@ for pass in 1 2 3; do
     python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" leaf --missing "$leaf_report"
 done
 test "$leaf_complete" = true
+# The product-configured Soong invocation can add implicit Ninja goals that
+# are not present in a direct graph query of the individual output paths.
+# Run the identical final m invocation in Ninja dry-run mode before any real
+# compilation, and resolve only reported missing inputs from the pinned lock.
+dry_complete=false
+for pass in 1 2 3 4 5 6 7 8; do
+    dry_log="$root/out/guest-companion-ninja-dry-run-$pass.log"
+    if NINJA_ARGS=-n m -j4 "${targets[@]}" >"$dry_log" 2>&1; then
+        tail -n 5 "$dry_log"
+        dry_complete=true
+        break
+    fi
+    tail -n 30 "$dry_log" >&2
+    python3 - "$dry_log" "$leaf_report" <<'PYDRY'
+import pathlib,re,sys
+log,out=map(pathlib.Path,sys.argv[1:])
+text=log.read_text()
+paths=sorted(set(re.findall(r"ninja: '([^'\n]+)', needed by '[^'\n]+', missing and no known rule to make it",text)))
+if not paths:
+    out.write_text("")
+else:
+    out.write_text(f"Ninja dry-run reported {len(paths)} missing inputs\n"+"".join(f"missing input: {p}\n" for p in paths))
+PYDRY
+    if [[ "$pass" == 8 || ! -s "$leaf_report" ]]; then break; fi
+    python3 "$here/fetch-guest-companion-aosp.py" --top "$root" --overlay "$overlay" --build-tools "$tools" leaf --missing "$leaf_report"
+done
+test "$dry_complete" = true
 m -j4 "${targets[@]}"
 test -s "$sf" && test -s "$hwc" && test -s "$hal"
 test -x "$host_bindgen"

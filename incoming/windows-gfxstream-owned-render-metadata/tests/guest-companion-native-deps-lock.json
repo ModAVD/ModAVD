@@ -2,6 +2,17 @@
   "android17_superproject": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892",
   "projects": [
     {
+      "id": "linux-clang-abi-tools",
+      "path": "prebuilts/clang-tools",
+      "url": "https://android.googlesource.com/platform/prebuilts/clang-tools",
+      "commit": "6d1683899a1fbb8e46424a231412b7cfe0151e28",
+      "modules": [],
+      "initial": true,
+      "cone": [
+        "linux-x86"
+      ]
+    },
+    {
       "id": "native-yasm",
       "path": "prebuilts/misc",
       "url": "https://android.googlesource.com/platform/prebuilts/misc",

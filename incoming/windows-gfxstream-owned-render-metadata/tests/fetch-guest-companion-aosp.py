@@ -246,6 +246,8 @@ def materialize_missing_leaf_inputs():
     missing=[line.removeprefix("missing input: ") for line in report.splitlines()
              if line.startswith("missing input: ")]
     count=re.search(r"^checked \d+ leaf inputs; (\d+) missing$",report,re.M)
+    if count is None:
+        count=re.search(r"^Ninja dry-run reported (\d+) missing inputs$",report,re.M)
     if not count or not missing or int(count[1])!=len(missing):
         raise RuntimeError("Invalid or empty selected Ninja leaf-input report")
     base=json.loads((here/"guest-hal-aosp-lock.json").read_text())
