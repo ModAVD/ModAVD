@@ -1,0 +1,1116 @@
+From 19660d45cdca0cb74e92bc0a31aaace389def2fe Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:21 +0100
+Subject: [PATCH] gfxstream: unit-test the BC7 encoder with a C++ copy of the
+ shader
+
+The tests can't run SPIR-V, so astc_to_bc7_reference.h repeats the steps of
+astc_to_bc7.comp in C++, like the test of the BC3 encoder does, and adds a
+BC7 decoder written from the format specification. The tests check that the
+decoded error is the one the encoder worked with (so every bit is in its
+place), that one-color, opaque and transparent blocks are exact, and that all
+five modes and all 64 ways to split a block work.
+
+The C++ encoder and decoder share the tables of the splits, so these tests
+alone could not notice a wrong table. bc7_split_vectors.h has a block for
+each split, with the texels that Mesa's decoder gives for it. Another test
+finds the tables in the compiled shader and compares them with the C++ ones.
+---
+ host/vulkan/emulated_textures/BUILD.bazel     |   7 +-
+ .../astc_bc3_policy_unittest.cpp              | 185 +++++-
+ .../testing/astc_to_bc7_reference.h           | 548 ++++++++++++++++++
+ .../testing/bc7_split_vectors.h               | 295 ++++++++++
+ 4 files changed, 1033 insertions(+), 2 deletions(-)
+ create mode 100644 host/vulkan/emulated_textures/testing/astc_to_bc7_reference.h
+ create mode 100644 host/vulkan/emulated_textures/testing/bc7_split_vectors.h
+
+diff --git a/host/vulkan/emulated_textures/BUILD.bazel b/host/vulkan/emulated_textures/BUILD.bazel
+index 01dde8f..01acc22 100644
+--- a/host/vulkan/emulated_textures/BUILD.bazel
++++ b/host/vulkan/emulated_textures/BUILD.bazel
+@@ -45,7 +45,12 @@ cc_library(
+ 
+ cc_test(
+     name = "modavd_astc_policy_tests",
+-    srcs = ["astc_bc3_policy_unittest.cpp"],
++    srcs = [
++        "astc_bc3_policy_unittest.cpp",
++        "shaders/decompression_shaders.h",
++        "testing/astc_to_bc7_reference.h",
++        "testing/bc7_split_vectors.h",
++    ],
+     copts = GFXSTREAM_HOST_COPTS,
+     local_defines = GFXSTREAM_HOST_DEFINES,
+     linkopts = GFXSTREAM_HOST_LINKOPTS,
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 0a96104..bac39a4 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -12,7 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
+-// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 / BC7 decision and encoder.
++// MAS local (ModAVD/ModAVD#254): tests for the per-image ASTC -> BC3 / BC7 decision and encoders.
+ 
+ #include <gtest/gtest.h>
+ 
+@@ -22,10 +22,16 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdlib>
++#include <iterator>
++#include <map>
++#include <set>
+ #include <string>
+ #include <vector>
+ 
+ #include "emulated_textures/astc_bc3_stats.h"
++#include "emulated_textures/shaders/decompression_shaders.h"
++#include "emulated_textures/testing/astc_to_bc7_reference.h"
++#include "emulated_textures/testing/bc7_split_vectors.h"
+ 
+ namespace gfxstream {
+ namespace host {
+@@ -814,6 +820,183 @@ TEST(AstcToBc3Encoder, EdgeBlockRepeatsTheLastColumn) {
+     EXPECT_GT(worstUnclamped, 32u);
+ }
+ 
++// Encodes and decodes a block with the BC7 encoder of shaders/astc_to_bc7.comp, transcribed to C++.
++// The error must be the one that the encoder expected: then every bit is where it belongs.
++bc7::Texels bc7RoundTrip(const bc7::Texels& in, std::set<int>* modes = nullptr) {
++    uint32_t expected = 0;
++    bc7::Texels out{};
++    const int mode = bc7::decodeBlock(bc7::encodeBlock(in, &expected), &out);
++    EXPECT_GE(mode, 0);
++    if (modes) modes->insert(mode);
++    uint32_t error = 0;
++    for (int t = 0; t < 16; ++t)
++        for (int c = 0; c < 4; ++c) error += (out[t][c] - in[t][c]) * (out[t][c] - in[t][c]);
++    EXPECT_EQ(error, expected) << "mode " << mode;
++    return out;
++}
++
++uint32_t maxAbsDiff(const bc7::Texels& a, const bc7::Texels& b) {
++    uint32_t m = 0;
++    for (int t = 0; t < 16; ++t)
++        for (int c = 0; c < 4; ++c)
++            m = std::max(m, std::max(a[t][c], b[t][c]) - std::min(a[t][c], b[t][c]));
++    return m;
++}
++
++uint32_t randomByte(uint32_t* seed) { return lcg(seed) >> 24; }
++bc7::UVec4 randomTexel(uint32_t* seed) {
++    return {randomByte(seed), randomByte(seed), randomByte(seed), randomByte(seed)};
++}
++
++TEST(AstcToBc7Encoder, ConstantBlocksAreExact) {
++    for (uint32_t v = 0; v < 256; ++v) {
++        bc7::Texels t;
++        t.fill({v, 255 - v, v ^ 0x55, v * 7 % 256});
++        EXPECT_EQ(bc7RoundTrip(t), t) << v;
++    }
++}
++
++TEST(AstcToBc7Encoder, FullyOpaqueAndFullyTransparentBlocksStaySo) {
++    uint32_t seed = 5;
++    std::set<int> modes;
++    for (int n = 0; n < 4000; ++n) {
++        const uint32_t alpha = n % 2 ? 255 : 0;
++        const uint32_t range = 1 + randomByte(&seed);  // from flat blocks to noise
++        bc7::Texels t;
++        for (auto& texel : t) {
++            texel = randomTexel(&seed);
++            for (int c = 0; c < 3; ++c) texel[c] = 128 + texel[c] * range / 256 - range / 2;
++            texel[3] = alpha;
++        }
++        for (const auto& texel : bc7RoundTrip(t, &modes)) EXPECT_EQ(texel[3], alpha);
++        // Two colors with only odd (or even) values: a p-bit that suits them is wrong for alpha.
++        const uint32_t lowBit = 1 - alpha % 2;
++        for (auto& texel : t) {
++            texel = t[lcg(&seed) >> 31];
++            for (int c = 0; c < 3; ++c) texel[c] = (texel[c] & ~1u) | lowBit;
++        }
++        for (const auto& texel : bc7RoundTrip(t, &modes)) EXPECT_EQ(texel[3], alpha);
++    }
++    EXPECT_EQ(modes, (std::set<int>{1, 4, 5, 6, 7}));  // every mode was checked
++}
++
++// The texels of an ASTC block with one partition and one weight plane.
++TEST(AstcToBc7Encoder, OneLineInRgbaIsAlmostLossless) {
++    uint32_t seed = 9;
++    for (int n = 0; n < 4000; ++n) {
++        const auto e0 = randomTexel(&seed), e1 = randomTexel(&seed);
++        bc7::Texels t;
++        for (auto& texel : t) {
++            const uint32_t w = lcg(&seed) >> 28 << 2;
++            for (int c = 0; c < 4; ++c) texel[c] = (e0[c] * (64 - w) + e1[c] * w + 32) >> 6;
++        }
++        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 255u / 15 / 2);  // half of one of 15 steps
++    }
++}
++
++// The texels of an ASTC block with two weight planes, for each channel that can be the separate
++// one.
++TEST(AstcToBc7Encoder, SeparateChannelKeepsItsOwnValues) {
++    uint32_t seed = 13;
++    for (int n = 0; n < 4000; ++n) {
++        const auto e0 = randomTexel(&seed), e1 = randomTexel(&seed);
++        bc7::Texels t;
++        for (auto& texel : t) {
++            texel = lcg(&seed) >> 31 ? e0 : e1;
++            texel[n % 4] = lcg(&seed) >> 31 ? e0[n % 4] : e1[n % 4];
++        }
++        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 4u);  // rounded endpoints, no missing colors
++    }
++}
++
++// The decoder, and with it the C++ tables, against blocks that another decoder has decoded.
++TEST(Bc7Tables, DecoderAgreesWithMesaForEverySplit) {
++    for (uint32_t splitId = 0; splitId < 64; ++splitId) {
++        const auto& v = bc7::kSplitVectors[splitId];
++        const bc7::Block block = {v.block[0], v.block[1], v.block[2], v.block[3]};
++        const int mode = splitId % 2 ? 7 : 1;
++        ASSERT_EQ(block[0] >> (mode + 1) & 63, splitId);
++        bc7::Texels texels;
++        ASSERT_EQ(bc7::decodeBlock(block, &texels), mode);
++        for (int t = 0; t < 16; ++t) {
++            const auto& c = texels[t];
++            EXPECT_EQ(c[0] | c[1] << 8 | c[2] << 16 | c[3] << 24, v.texels[t])
++                << "split " << splitId << " texel " << t;
++        }
++    }
++}
++
++// The arrays of 32-bit constants in a SPIR-V module.
++std::vector<std::vector<uint32_t>> constantArrays(const uint32_t* code, size_t numWords) {
++    constexpr uint32_t kOpConstant = 43, kOpConstantComposite = 44;
++    constexpr size_t kHeaderWords = 5;
++    std::map<uint32_t, uint32_t> constants;
++    std::vector<std::vector<uint32_t>> arrays;
++    for (size_t i = kHeaderWords, length; i < numWords; i += length) {
++        const uint32_t opcode = code[i] & 0xffff;
++        length = code[i] >> 16;
++        if (length == 0 || i + length > numWords) break;
++        if (opcode == kOpConstant && length == 4) constants[code[i + 2]] = code[i + 3];
++        if (opcode != kOpConstantComposite) continue;
++        std::vector<uint32_t> values;
++        for (size_t k = i + 3; k < i + length; ++k) {
++            const auto it = constants.find(code[k]);
++            if (it != constants.end()) values.push_back(it->second);
++        }
++        if (values.size() == length - 3) arrays.push_back(values);
++    }
++    return arrays;
++}
++
++// The tables in the compiled shader against the C++ ones.
++TEST(Bc7Tables, CompiledShaderHasTheSameTables) {
++    const auto arrays = constantArrays(decompression_shaders::AstcToBc7_2D,
++                                       std::size(decompression_shaders::AstcToBc7_2D));
++    std::vector<uint32_t> subsets;  // the shader packs two of them into 32 bits
++    for (int i = 0; i < 64; i += 2) {
++        subsets.push_back(bc7::kSubsets[i] | bc7::kSubsets[i + 1] << 16);
++    }
++    const std::vector<uint32_t> anchors(std::begin(bc7::kSecondAnchor),
++                                        std::end(bc7::kSecondAnchor));
++    EXPECT_EQ(std::count(arrays.begin(), arrays.end(), subsets), 1);
++    EXPECT_EQ(std::count(arrays.begin(), arrays.end(), anchors), 1);
++}
++
++// Two lines that have nothing in common, for every way to split the block.
++TEST(AstcToBc7Encoder, EveryTwoSubsetSplitWorks) {
++    for (uint32_t alpha : {255u, 100u}) {
++        // Values that the indices of mode 1 (3 bits) and mode 7 (2 bits) can give.
++        const uint32_t steps[4] = {0, 140, alpha == 255 ? 40u : 47u, alpha == 255 ? 100u : 93u};
++        for (uint32_t splitId = 0; splitId < 64; ++splitId) {
++            bc7::Texels t;
++            uint32_t count[2] = {};
++            for (uint32_t i = 0; i < 16; ++i) {
++                const uint32_t subset = bc7::kSubsets[splitId] >> i & 1;
++                const uint32_t v = steps[(count[subset]++) % 4];
++                t[i] =
++                    subset ? bc7::UVec4{250 - v, 20, v, 255} : bc7::UVec4{10, 20 + v, 240, alpha};
++            }
++            std::set<int> modes;
++            EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t, &modes)), 4u) << splitId;
++            EXPECT_EQ(modes, (std::set<int>{alpha == 255 ? 1 : 7})) << splitId;
++        }
++    }
++}
++
++// The same edge block as for BC3 above.
++TEST(AstcToBc7Encoder, EdgeBlockRepeatsTheLastColumn) {
++    uint32_t seed = 11;
++    for (int n = 0; n < 500; ++n) {
++        const auto c0 = randomTexel(&seed), c1 = randomTexel(&seed);
++        bc7::Texels t;
++        for (uint32_t y = 0; y < 4; ++y) {
++            const auto& color = lcg(&seed) >> 31 ? c0 : c1;
++            for (uint32_t x = 0; x < 4; ++x) t[4 * y + x] = color;
++        }
++        EXPECT_LE(maxAbsDiff(t, bc7RoundTrip(t)), 1u);
++    }
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host
+diff --git a/host/vulkan/emulated_textures/testing/astc_to_bc7_reference.h b/host/vulkan/emulated_textures/testing/astc_to_bc7_reference.h
+new file mode 100644
+index 0000000..525fb79
+--- /dev/null
++++ b/host/vulkan/emulated_textures/testing/astc_to_bc7_reference.h
+@@ -0,0 +1,548 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): the BC7 encoder of shaders/astc_to_bc7.comp in C++, for the unit
++// tests, which can't run the SPIR-V. Same steps, names and float32 arithmetic; what is a clustered
++// operation there is a loop over the 16 texels here. Keep the two the same. GLSL's round() may
++// round .5 either way, this one rounds to even like most GPUs.
++// Also a plain BC7 decoder, written from the format specification and not from the shader. It
++// shares the two tables with the encoder. bc7_split_vectors.h is there to notice if they are wrong.
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++namespace bc7 {
++
++using Vec4 = std::array<float, 4>;
++using UVec4 = std::array<uint32_t, 4>;
++using Texels = std::array<UVec4, 16>;  // texel (x, y) is number 4 * y + x
++using Block = std::array<uint32_t, 4>;
++using Mask = std::array<bool, 4>;
++
++// "Partition table for 2-subset BPTC" of the specification: bit n is the subset of texel n.
++constexpr uint32_t kSubsets[64] = {
++    0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80, 0xc800, 0xffec, 0xfe80,
++    0xe800, 0xffe8, 0xff00, 0xfff0, 0xf000, 0xf710, 0x008e, 0x7100, 0x08ce, 0x008c, 0x7310,
++    0x3100, 0x8cce, 0x088c, 0x3110, 0x6666, 0x366c, 0x17e8, 0x0ff0, 0x718e, 0x399c, 0xaaaa,
++    0xf0f0, 0x5a5a, 0x33cc, 0x3c3c, 0x55aa, 0x9696, 0xa55a, 0x73ce, 0x13c8, 0x324c, 0x3bdc,
++    0x6996, 0xc33c, 0x9966, 0x0660, 0x0272, 0x04e4, 0x4e40, 0x2720, 0xc936, 0x936c, 0x39c6,
++    0x639c, 0x9336, 0x9cc6, 0x817e, 0xe718, 0xccf0, 0x0fcc, 0x7744, 0xee22};
++// "BPTC anchor index values for the second subset of two-subset partitioning".
++constexpr uint32_t kSecondAnchor[64] = {
++    15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2,  8, 2, 2, 8,
++    8,  15, 2,  8,  2,  2,  8,  8,  2,  2,  15, 15, 6,  8,  2,  8,  15, 15, 2, 8, 2, 2,
++    2,  15, 15, 6,  6,  2,  6,  8,  15, 15, 2,  2,  15, 15, 15, 15, 15, 2,  2, 15};
++
++struct Encoding {
++    uint32_t mode = 0;
++    uint32_t error = 0;
++    UVec4 endpoint0{}, endpoint1{}, maxIndex{};
++    std::array<UVec4, 16> index{};
++};
++
++struct Bounds {
++    UVec4 minTexel, maxTexel;
++};
++
++inline float dot(const Vec4& a, const Vec4& b) {
++    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
++}
++
++using Mat4 = std::array<Vec4, 4>;
++
++inline Mat4 getCovariance(const std::array<Vec4, 16>& diff) {
++    Mat4 cov{};
++    for (const Vec4& d : diff)
++        for (int i = 0; i < 4; ++i)
++            for (int k = 0; k < 4; ++k) cov[i][k] += d[i] * d[k];
++    return cov;
++}
++
++inline Vec4 getPrincipalAxis(Mat4 cov) {
++    const float trace = cov[0][0] + cov[1][1] + cov[2][2] + cov[3][3];
++    if (trace == 0.0f) return {};
++    for (Vec4& column : cov)
++        for (float& v : column) v /= trace;
++    for (int n = 0; n < 4; ++n) {
++        Mat4 square{};
++        for (int i = 0; i < 4; ++i)
++            for (int k = 0; k < 4; ++k)
++                for (int j = 0; j < 4; ++j) square[i][k] += cov[j][k] * cov[i][j];
++        cov = square;
++    }
++    int largest = 0;
++    for (int i = 1; i < 4; ++i)
++        if (cov[i][i] > cov[largest][largest]) largest = i;
++    Vec4 axis = cov[largest];
++    const float length = std::sqrt(dot(axis, axis));
++    for (float& v : axis) v /= length;
++    return axis;
++}
++
++inline std::array<float, 16> getPosition(const std::array<Vec4, 16>& diff, const Vec4& axis) {
++    std::array<float, 16> projection;
++    for (int t = 0; t < 16; ++t) projection[t] = dot(diff[t], axis);
++    const auto [first, last] = std::minmax_element(projection.begin(), projection.end());
++    const float start = *first, length = std::max(*last - *first, 1.0f / 256.0f);
++    for (float& p : projection) p = (p - start) / length;
++    return projection;
++}
++
++inline uint32_t expandBits(uint32_t value, uint32_t numBits) {
++    return value << (8 - numBits) | value >> (2 * numBits - 8);
++}
++
++inline uint32_t quantize(float endpoint, uint32_t numBits) {
++    const float maxValue = static_cast<float>((1u << numBits) - 1);
++    return expandBits(static_cast<uint32_t>(std::nearbyint(endpoint * maxValue / 255.0f)), numBits);
++}
++
++inline uint32_t quantizeWithPBit(float endpoint, uint32_t numBits, uint32_t pBit) {
++    const float maxHighBits = static_cast<float>((1u << (numBits - 1)) - 1);
++    const float highBits =
++        (endpoint * static_cast<float>((1u << numBits) - 1) / 255.0f - static_cast<float>(pBit)) *
++        0.5f;
++    const float rounded = std::clamp(std::nearbyint(highBits), 0.0f, maxHighBits);
++    return expandBits(static_cast<uint32_t>(rounded) << 1 | pBit, numBits);
++}
++
++inline void quantizeEndpoints(const Bounds& bounds, const Mask& isOnAxis, const Vec4& endpoint0,
++                              const Vec4& endpoint1, Encoding* e) {
++    if (e->mode == 4 || e->mode == 5) {
++        for (int c = 0; c < 4; ++c) {
++            const uint32_t numBits = (e->mode == 4 ? 5 : 7) + (isOnAxis[c] ? 0 : 1);
++            e->endpoint0[c] = quantize(endpoint0[c], numBits);
++            e->endpoint1[c] = quantize(endpoint1[c], numBits);
++        }
++        return;
++    }
++    const uint32_t numBits = e->mode == 6 ? 8 : (e->mode == 1 ? 7 : 6);
++    const Vec4 endpoints[2] = {endpoint0, endpoint1};
++    UVec4 rounded[2][2];  // by endpoint and p-bit
++    float error[2][2] = {};
++    for (int i = 0; i < 2; ++i) {
++        for (uint32_t pBit = 0; pBit < 2; ++pBit) {
++            Vec4 d;
++            for (int c = 0; c < 4; ++c) {
++                rounded[i][pBit][c] =
++                    e->mode == 1 && c == 3 ? 255 : quantizeWithPBit(endpoints[i][c], numBits, pBit);
++                d[c] = static_cast<float>(rounded[i][pBit][c]) - endpoints[i][c];
++            }
++            error[i][pBit] = dot(d, d);
++        }
++    }
++    if (e->mode == 1) {
++        for (int pBit = 0; pBit < 2; ++pBit) error[0][pBit] = error[1][pBit] += error[0][pBit];
++    }
++    for (int i = 0; i < 2; ++i) {
++        bool isOdd = error[i][1] < error[i][0];
++        if (e->mode == 6 && bounds.minTexel[3] == 255) isOdd = true;
++        if (bounds.maxTexel[3] == 0) isOdd = false;
++        (i ? e->endpoint1 : e->endpoint0) = rounded[i][isOdd];
++    }
++}
++
++inline Encoding encode(const Texels& texels, const Bounds& bounds, uint32_t mode,
++                       const UVec4& maxIndex, const std::array<bool, 16>& isInSubset,
++                       const Vec4& mean, const Mask& isOnAxis,
++                       const std::array<Vec4, 16>& position) {
++    Vec4 a{}, b{}, c{}, sum0{}, sum1{};
++    for (int t = 0; t < 16; ++t) {
++        if (!isInSubset[t]) continue;
++        for (int k = 0; k < 4; ++k) {
++            const float steps = static_cast<float>(maxIndex[k]);
++            const float weight1 = std::nearbyint(position[t][k] * steps) / steps;
++            const float weight0 = 1.0f - weight1;
++            const float diff = static_cast<float>(texels[t][k]) - mean[k];
++            a[k] += weight0 * weight0;
++            b[k] += weight0 * weight1;
++            c[k] += weight1 * weight1;
++            sum0[k] += weight0 * diff;
++            sum1[k] += weight1 * diff;
++        }
++    }
++    Vec4 endpoint0, endpoint1;
++    for (int k = 0; k < 4; ++k) {
++        const float determinant = std::max(a[k] * c[k] - b[k] * b[k], 1.0f / 256.0f);
++        endpoint0[k] =
++            std::clamp(mean[k] + (c[k] * sum0[k] - b[k] * sum1[k]) / determinant, 0.0f, 255.0f);
++        endpoint1[k] =
++            std::clamp(mean[k] + (a[k] * sum1[k] - b[k] * sum0[k]) / determinant, 0.0f, 255.0f);
++    }
++
++    Encoding result;
++    result.mode = mode;
++    result.maxIndex = maxIndex;
++    quantizeEndpoints(bounds, isOnAxis, endpoint0, endpoint1, &result);
++
++    for (int t = 0; t < 16; ++t) {
++        Vec4 projection, lengthSquared;
++        float axisProjection = 0.0f, axisLength = 0.0f;
++        for (int k = 0; k < 4; ++k) {
++            const float start = static_cast<float>(result.endpoint0[k]);
++            const float line = static_cast<float>(result.endpoint1[k]) - start;
++            projection[k] = (static_cast<float>(texels[t][k]) - start) * line;
++            lengthSquared[k] = line * line;
++            if (isOnAxis[k]) {
++                axisProjection += projection[k];
++                axisLength += lengthSquared[k];
++            }
++        }
++        for (int k = 0; k < 4; ++k) {
++            const float p = isOnAxis[k] ? axisProjection / std::max(axisLength, 1.0f)
++                                        : projection[k] / std::max(lengthSquared[k], 1.0f);
++            const uint32_t index = static_cast<uint32_t>(
++                std::nearbyint(std::clamp(p, 0.0f, 1.0f) * static_cast<float>(maxIndex[k])));
++            result.index[t][k] = index;
++            const uint32_t weight = (index * 64 + maxIndex[k] / 2) / maxIndex[k];
++            const uint32_t decoded =
++                (result.endpoint0[k] * (64 - weight) + result.endpoint1[k] * weight + 32) >> 6;
++            const int error = static_cast<int>(decoded) - static_cast<int>(texels[t][k]);
++            if (isInSubset[t]) result.error += static_cast<uint32_t>(error * error);
++        }
++    }
++    return result;
++}
++
++inline Encoding encodeSolidBlock(const UVec4& texel) {
++    Encoding result;
++    result.mode = 5;
++    result.maxIndex.fill(3);
++    result.index.fill({1, 1, 1, 0});
++    for (int c = 0; c < 3; ++c) {
++        const bool isMirrored = texel[c] > 127;
++        const uint32_t color = isMirrored ? 255 - texel[c] : texel[c];
++        result.endpoint0[c] = isMirrored ? 255 - color : color;
++        result.endpoint1[c] = isMirrored ? 254 - color : color + 1;
++    }
++    result.endpoint0[3] = result.endpoint1[3] = texel[3];
++    return result;
++}
++
++inline float getOffAxisVariance(float count, const Vec4& sum, const Mat4& products) {
++    float trace = 0.0f, squares = 0.0f;
++    for (int i = 0; i < 4; ++i) {
++        for (int k = 0; k < 4; ++k) {
++            const float cov = products[i][k] - sum[i] * sum[k] / count;
++            squares += cov * cov;
++            if (i == k) trace += cov;
++        }
++    }
++    return trace - std::sqrt(squares);
++}
++
++inline uint32_t findBestSplit(const std::array<Vec4, 16>& diff) {
++    const Mat4 all = getCovariance(diff);
++    uint32_t best = 0;
++    float smallest = 1e30f;
++    for (uint32_t splitId = 0; splitId < 64; ++splitId) {
++        Vec4 sum{}, otherSum{};
++        Mat4 products{}, otherProducts{};
++        float count = 0.0f;
++        for (int t = 0; t < 16; ++t) {
++            if (!(kSubsets[splitId] >> t & 1)) continue;
++            count += 1.0f;
++            for (int i = 0; i < 4; ++i) {
++                sum[i] += diff[t][i];
++                for (int k = 0; k < 4; ++k) products[i][k] += diff[t][i] * diff[t][k];
++            }
++        }
++        for (int i = 0; i < 4; ++i) {
++            otherSum[i] = -sum[i];
++            for (int k = 0; k < 4; ++k) otherProducts[i][k] = all[i][k] - products[i][k];
++        }
++        const float variance = getOffAxisVariance(count, sum, products) +
++                               getOffAxisVariance(16.0f - count, otherSum, otherProducts);
++        if (variance < smallest) {
++            smallest = variance;
++            best = splitId;
++        }
++    }
++    return best;
++}
++
++inline Encoding encodeSubset(const Texels& texels, const Bounds& bounds, uint32_t mode,
++                             const std::array<bool, 16>& isInSubset) {
++    float count = 0.0f;
++    Vec4 mean{};
++    for (int t = 0; t < 16; ++t) {
++        if (!isInSubset[t]) continue;
++        count += 1.0f;
++        for (int k = 0; k < 4; ++k) mean[k] += static_cast<float>(texels[t][k]);
++    }
++    for (float& m : mean) m /= count;
++    std::array<Vec4, 16> diff{};
++    for (int t = 0; t < 16; ++t)
++        for (int k = 0; k < 4; ++k)
++            if (isInSubset[t]) diff[t][k] = static_cast<float>(texels[t][k]) - mean[k];
++    const auto axisPosition = getPosition(diff, getPrincipalAxis(getCovariance(diff)));
++    std::array<Vec4, 16> position;
++    for (int t = 0; t < 16; ++t) position[t].fill(axisPosition[t]);
++    UVec4 maxIndex;
++    maxIndex.fill(mode == 1 ? 7 : 3);
++    return encode(texels, bounds, mode, maxIndex, isInSubset, mean, {true, true, true, true},
++                  position);
++}
++
++inline void clearTopBitOfAnchor(Encoding* e, uint32_t anchor) {
++    for (int k = 0; k < 4; ++k) {
++        if (e->index[anchor][k] <= e->maxIndex[k] / 2) continue;
++        std::swap(e->endpoint0[k], e->endpoint1[k]);
++        for (UVec4& index : e->index) index[k] = e->maxIndex[k] - index[k];
++    }
++}
++
++struct BitWriter {
++    Block block{};
++    uint32_t offset = 0;
++    void put(uint32_t numBits, uint32_t value) {
++        for (uint32_t i = 0; i < numBits; ++i, ++offset)
++            block[offset / 32] |= (value >> i & 1) << (offset % 32);
++    }
++};
++
++inline Block packTwoLines(const Encoding& e, uint32_t ownChannel) {
++    uint32_t channels[4] = {0, 1, 2, ownChannel};
++    if (ownChannel < 3) channels[ownChannel] = 3;
++    const uint32_t colorBits = e.mode == 4 ? 5 : 7;
++    const bool isColorFiner = e.maxIndex[channels[0]] == 7;
++    BitWriter bits;
++    bits.put(e.mode + 1, 1u << e.mode);
++    bits.put(2, (ownChannel + 1) % 4);
++    if (e.mode == 4) bits.put(1, isColorFiner);
++    for (int i = 0; i < 4; ++i) {
++        const uint32_t numBits = i < 3 ? colorBits : colorBits + 1;
++        bits.put(numBits, e.endpoint0[channels[i]] >> (8 - numBits));
++        bits.put(numBits, e.endpoint1[channels[i]] >> (8 - numBits));
++    }
++    const uint32_t first = isColorFiner ? ownChannel : channels[0];
++    const uint32_t second = isColorFiner ? channels[0] : ownChannel;
++    for (int t = 0; t < 16; ++t) bits.put(t ? 2 : 1, e.index[t][first]);
++    const uint32_t secondBits = e.mode == 4 ? 3 : 2;
++    for (int t = 0; t < 16; ++t) bits.put(t ? secondBits : secondBits - 1, e.index[t][second]);
++    return bits.block;
++}
++
++inline Block packWithPBits(const Encoding e[2], uint32_t splitId) {
++    const uint32_t mode = e[0].mode;
++    const int numSubsets = mode == 6 ? 1 : 2;
++    const uint32_t endpointBits = mode == 6 ? 7 : (mode == 1 ? 6 : 5);
++    const uint32_t indexBits = mode == 6 ? 4 : (mode == 1 ? 3 : 2);
++    BitWriter bits;
++    bits.put(mode + 1, 1u << mode);
++    if (numSubsets == 2) bits.put(6, splitId);
++    for (int c = 0; c < (mode == 1 ? 3 : 4); ++c) {
++        for (int i = 0; i < numSubsets; ++i) {
++            bits.put(endpointBits, e[i].endpoint0[c] >> (8 - endpointBits));
++            bits.put(endpointBits, e[i].endpoint1[c] >> (8 - endpointBits));
++        }
++    }
++    for (int i = 0; i < numSubsets; ++i) {
++        bits.put(1, e[i].endpoint0[0] >> (7 - endpointBits));
++        if (mode != 1) bits.put(1, e[i].endpoint1[0] >> (7 - endpointBits));
++    }
++    for (uint32_t t = 0; t < 16; ++t) {
++        const uint32_t subset = numSubsets == 2 ? kSubsets[splitId] >> t & 1 : 0;
++        const bool isAnchor = t == 0 || (numSubsets == 2 && t == kSecondAnchor[splitId]);
++        bits.put(isAnchor ? indexBits - 1 : indexBits, e[subset].index[t][0]);
++    }
++    return bits.block;
++}
++
++// Encodes a block. `error` gets the squared error that the encoder expects.
++inline Block encodeBlock(const Texels& texels, uint32_t* error = nullptr) {
++    Bounds bounds{texels[0], texels[0]};
++    UVec4 sum{};
++    for (const UVec4& texel : texels) {
++        for (int k = 0; k < 4; ++k) {
++            bounds.minTexel[k] = std::min(bounds.minTexel[k], texel[k]);
++            bounds.maxTexel[k] = std::max(bounds.maxTexel[k], texel[k]);
++            sum[k] += texel[k];
++        }
++    }
++    if (error) *error = 0;
++    if (bounds.minTexel == bounds.maxTexel) return packTwoLines(encodeSolidBlock(texels[0]), 3);
++
++    Vec4 mean;
++    for (int k = 0; k < 4; ++k) mean[k] = static_cast<float>(sum[k]) / 16.0f;
++    std::array<Vec4, 16> diff;
++    for (int t = 0; t < 16; ++t)
++        for (int k = 0; k < 4; ++k) diff[t][k] = static_cast<float>(texels[t][k]) - mean[k];
++    const Mat4 cov = getCovariance(diff);
++
++    std::array<bool, 16> all;
++    all.fill(true);
++    const Mask allChannels = {true, true, true, true};
++    std::array<Vec4, 16> position;
++    const auto linePosition = getPosition(diff, getPrincipalAxis(cov));
++    for (int t = 0; t < 16; ++t) position[t].fill(linePosition[t]);
++    Encoding best[2];
++    best[0] = encode(texels, bounds, 6, {15, 15, 15, 15}, all, mean, allChannels, position);
++
++    uint32_t ownChannel = 0;
++    float bestScore = -1.0f, axisVariance = 0.0f;
++    Vec4 axis{};
++    for (uint32_t candidate = 0; candidate < 4; ++candidate) {
++        Mat4 lineCov = cov;
++        for (uint32_t i = 0; i < 4; ++i)
++            for (uint32_t k = 0; k < 4; ++k)
++                if (i == candidate || k == candidate) lineCov[i][k] = 0.0f;
++        const Vec4 lineAxis = getPrincipalAxis(lineCov);
++        Vec4 product;
++        for (int i = 0; i < 4; ++i) product[i] = dot(lineCov[i], lineAxis);
++        const float variance = dot(lineAxis, product);
++        if (variance + cov[candidate][candidate] > bestScore) {
++            bestScore = variance + cov[candidate][candidate];
++            axisVariance = variance;
++            axis = lineAxis;
++            ownChannel = candidate;
++        }
++    }
++    Mask isOnAxis = allChannels;
++    isOnAxis[ownChannel] = false;
++    const auto axisPosition = getPosition(diff, axis);
++    for (int t = 0; t < 16; ++t) {
++        position[t].fill(axisPosition[t]);
++        const uint32_t first = bounds.minTexel[ownChannel], last = bounds.maxTexel[ownChannel];
++        position[t][ownChannel] = static_cast<float>(texels[t][ownChannel] - first) /
++                                  std::max(static_cast<float>(last - first), 1.0f);
++    }
++    Encoding other = encode(texels, bounds, 5, {3, 3, 3, 3}, all, mean, isOnAxis, position);
++    if (other.error < best[0].error) best[0] = other;
++
++    uint32_t splitId = 0;
++    uint32_t bestError = best[0].error;
++    if (bestError > 4 * 4 * 16) {
++        const bool isAxisFiner = axisVariance > cov[ownChannel][ownChannel];
++        UVec4 maxIndex;
++        for (int k = 0; k < 4; ++k) maxIndex[k] = isOnAxis[k] == isAxisFiner ? 7 : 3;
++        other = encode(texels, bounds, 4, maxIndex, all, mean, isOnAxis, position);
++        if (other.error < best[0].error) best[0] = other;
++
++        splitId = findBestSplit(diff);
++        const uint32_t mode = bounds.minTexel[3] == 255 ? 1 : 7;
++        std::array<bool, 16> isFirst, isSecond;
++        for (int t = 0; t < 16; ++t) {
++            isSecond[t] = kSubsets[splitId] >> t & 1;
++            isFirst[t] = !isSecond[t];
++        }
++        const Encoding first = encodeSubset(texels, bounds, mode, isFirst);
++        Encoding second = encodeSubset(texels, bounds, mode, isSecond);
++        bestError = best[0].error;
++        if (first.error + second.error < bestError) {
++            clearTopBitOfAnchor(&second, kSecondAnchor[splitId]);
++            bestError = first.error + second.error;
++            best[0] = first;
++            best[1] = second;
++        }
++    }
++    if (error) *error = bestError;
++    clearTopBitOfAnchor(&best[0], 0);
++    const bool hasTwoLines = best[0].mode == 4 || best[0].mode == 5;
++    return hasTwoLines ? packTwoLines(best[0], ownChannel) : packWithPBits(best, splitId);
++}
++
++// Decodes a block of the modes that the shader uses: 1, 4, 5, 6 and 7. Returns the mode, or -1 for
++// any other one.
++inline int decodeBlock(const Block& block, Texels* texels) {
++    uint32_t offset = 0;
++    auto get = [&](uint32_t numBits) {
++        uint32_t value = 0;
++        for (uint32_t i = 0; i < numBits; ++i, ++offset)
++            value |= (block[offset / 32] >> (offset % 32) & 1) << i;
++        return value;
++    };
++    int mode = 0;
++    while (mode < 8 && !get(1)) ++mode;
++    struct ModeInfo {
++        int mode, numSubsets, partitionBits, rotationBits, indexSelectionBits, colorBits, alphaBits,
++            pBitsPerSubset, indexBits, secondIndexBits;
++    };
++    constexpr ModeInfo kModes[] = {{1, 2, 6, 0, 0, 6, 0, 1, 3, 0},
++                                   {4, 1, 0, 2, 1, 5, 6, 0, 2, 3},
++                                   {5, 1, 0, 2, 0, 7, 8, 0, 2, 2},
++                                   {6, 1, 0, 0, 0, 7, 7, 2, 4, 0},
++                                   {7, 2, 6, 0, 0, 5, 5, 2, 2, 0}};
++    const auto* info = std::find_if(std::begin(kModes), std::end(kModes),
++                                    [&](const ModeInfo& m) { return m.mode == mode; });
++    if (info == std::end(kModes)) return -1;
++
++    const uint32_t partition = get(info->partitionBits);
++    const uint32_t rotation = get(info->rotationBits);
++    const uint32_t indexSelection = get(info->indexSelectionBits);
++    const int numEndpoints = 2 * info->numSubsets;
++    uint32_t endpoints[4][4];
++    for (int c = 0; c < 4; ++c)
++        for (int e = 0; e < numEndpoints; ++e)
++            endpoints[e][c] = get(c < 3 ? info->colorBits : info->alphaBits);
++    uint32_t pBits[4] = {};
++    for (int i = 0; i < info->pBitsPerSubset * info->numSubsets; ++i) pBits[i] = get(1);
++    for (int e = 0; e < numEndpoints; ++e) {
++        for (int c = 0; c < 4; ++c) {
++            uint32_t numBits = c < 3 ? info->colorBits : info->alphaBits;
++            uint32_t& value = endpoints[e][c];
++            if (numBits == 0) {
++                value = 255;
++                continue;
++            }
++            if (info->pBitsPerSubset) {
++                value = value << 1 | pBits[info->pBitsPerSubset == 2 ? e : e / 2];
++                ++numBits;
++            }
++            value <<= 8 - numBits;
++            value |= value >> numBits;
++        }
++    }
++
++    const uint32_t subsets = info->numSubsets == 2 ? kSubsets[partition] : 0;
++    const int secondAnchor = info->numSubsets == 2 ? int(kSecondAnchor[partition]) : 0;
++    uint32_t indices[2][16];
++    for (int t = 0; t < 16; ++t)
++        indices[0][t] = get(info->indexBits - (t == 0 || t == secondAnchor ? 1 : 0));
++    for (int t = 0; t < 16; ++t)
++        indices[1][t] = info->secondIndexBits ? get(info->secondIndexBits - (t == 0 ? 1 : 0)) : 0;
++    if (offset != 128) return -1;
++
++    constexpr uint32_t kWeights2[] = {0, 21, 43, 64};
++    constexpr uint32_t kWeights3[] = {0, 9, 18, 27, 37, 46, 55, 64};
++    constexpr uint32_t kWeights4[] = {0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64};
++    auto weightOf = [&](int numBits, uint32_t index) {
++        return numBits == 2 ? kWeights2[index] : numBits == 3 ? kWeights3[index] : kWeights4[index];
++    };
++    for (int t = 0; t < 16; ++t) {
++        uint32_t colorWeight = weightOf(info->indexBits, indices[0][t]);
++        uint32_t alphaWeight = colorWeight;
++        if (info->secondIndexBits) alphaWeight = weightOf(info->secondIndexBits, indices[1][t]);
++        if (indexSelection) std::swap(colorWeight, alphaWeight);
++        const uint32_t (*e)[4] = endpoints + 2 * (subsets >> t & 1);
++        UVec4& out = (*texels)[t];
++        for (int c = 0; c < 4; ++c) {
++            const uint32_t w = c < 3 ? colorWeight : alphaWeight;
++            out[c] = ((64 - w) * e[0][c] + w * e[1][c] + 32) >> 6;
++        }
++        if (rotation) std::swap(out[3], out[rotation - 1]);
++    }
++    return mode;
++}
++
++}  // namespace bc7
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/testing/bc7_split_vectors.h b/host/vulkan/emulated_textures/testing/bc7_split_vectors.h
+new file mode 100644
+index 0000000..eab836f
+--- /dev/null
++++ b/host/vulkan/emulated_textures/testing/bc7_split_vectors.h
+@@ -0,0 +1,295 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// MAS local (ModAVD/ModAVD#254): one BC7 block for each of the 64 ways to split a block into two
++// subsets, mode 1 for the even ones and mode 7 for the odd ones, with random endpoints and indices.
++// The texels were decoded by Mesa 27.0.0-devel (src/util/format/texcompress_bptc_tmp.h), not by code
++// or tables of this repository, so that a wrong table can be noticed.
++
++#include <cstdint>
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++namespace bc7 {
++
++struct SplitVector {
++    uint32_t block[4];
++    uint32_t texels[16];  // R in the lowest byte, A in the highest one
++};
++
++constexpr SplitVector kSplitVectors[64] = {
++    {{0xe124b602, 0x8b9a74ab, 0x64e1b3ac, 0x00174626},
++     {0xff2eafdb, 0xffb5585e, 0xffe19c5e, 0xffe19c5e, 0xff70849e, 0xffb5585e, 0xffc99ba0,
++      0xffe99d48, 0xff70849e, 0xff897587, 0xffb99acb, 0xffc19ab6, 0xff2eafdb, 0xff2eafdb,
++      0xffe99d48, 0xffe99d48}},
++    {{0xf2ad8180, 0xfed75123, 0x8a94501a, 0x12751a71},
++     {0xa2db41b2, 0x64f323af, 0x45ff14ae, 0x4dd7ae96, 0x83e732b1, 0x45ff14ae, 0xa2db41b2,
++      0x344775da, 0x64f323af, 0x64f323af, 0x45ff14ae, 0x4dd7ae96, 0x83e732b1, 0x64f323af,
++      0xa2db41b2, 0x4dd7ae96}},
++    {{0x96573f0a, 0x46ea7191, 0x13d2ea5d, 0x9db4cf31},
++     {0xff1844fd, 0xffd3d697, 0xffebeb97, 0xffc8cb97, 0xff1844fd, 0xffa3aa97, 0xffdfe097,
++      0xffc8cb97, 0xffd51870, 0xffc8cb97, 0xffa3aa97, 0xffd3d697, 0xffa02498, 0xffd3d697,
++      0xffbabf97, 0xffafb497}},
++    {{0x8e0f4380, 0x9e43c23e, 0x268a56bc, 0xe7e1f2d2},
++     {0xaacb79eb, 0xa5aa3d52, 0xa5aa3d52, 0x60d29c82, 0xa7bb5ca1, 0xa5aa3d52, 0x9eae0ca6,
++      0x9eae0ca6, 0xaacb79eb, 0xaacb79eb, 0x9eae0ca6, 0x9eae0ca6, 0xa29a2008, 0x41e3e371,
++      0x9eae0ca6, 0x60d29c82}},
++    {{0xeec01f12, 0x4a8ca751, 0x12bbe422, 0xa9cdf49d},
++     {0xff29545b, 0xff285a4a, 0xff276925, 0xff286236, 0xff2a467e, 0xff276925, 0xff285a4a,
++      0xff4846c4, 0xff29545b, 0xff267602, 0xff285a4a, 0xff6755cc, 0xff276f13, 0xff294d6d,
++      0xffa973de, 0xff4846c4}},
++    {{0xfc958580, 0x3cc0494f, 0x88dfc4db, 0x78d703d9},
++     {0x8a9a9ab2, 0xff3c9696, 0x39690cf4, 0x203000fb, 0xb07b99a9, 0x6ddf24e7, 0x6ddf24e7,
++      0x39690cf4, 0xff3c9696, 0x39690cf4, 0x39690cf4, 0x54a618ee, 0x6ddf24e7, 0x203000fb,
++      0x203000fb, 0x6ddf24e7}},
++    {{0x8d219e1a, 0x63680239, 0x06cd666e, 0xea1e9eae},
++     {0xffb49452, 0xffc27543, 0xffce5935, 0xff920f52, 0xff8fe77a, 0xffdb3e28, 0xff734b7a,
++      0xff8a1d5b, 0xffe7221a, 0xff920f52, 0xff734b7a, 0xff64688d, 0xff990048, 0xff8a1d5b,
++      0xff734b7a, 0xff832c65}},
++    {{0x00a30780, 0x590d22c8, 0x57dfd022, 0x16a31f2f},
++     {0xc2357279, 0xc2357279, 0xc2357279, 0xdf484c8e, 0xfb5928a2, 0xfb5928a2, 0xa6249665,
++      0x8d0f5404, 0xc2357279, 0xa6249665, 0xbf117604, 0xbf117604, 0xfb5928a2, 0x8d0f5404,
++      0xef149604, 0xef149604}},
++    {{0xdd9e7422, 0x70e04de3, 0x52de38ed, 0x2db9938c},
++     {0xffc9afd9, 0xffcfc7df, 0xffcfc7df, 0xffcdbbdd, 0xffc7a4d7, 0xffcdbbdd, 0xffc498d4,
++      0xffd2d2e2, 0xffc498d4, 0xffc498d4, 0xffc9afd9, 0xff3ac6ce, 0xffcfc7df, 0xffcfc7df,
++      0xff3aa8bd, 0xff3a1266}},
++    {{0xe6cb8980, 0x083db87b, 0x59627ba2, 0xd4d02589},
++     {0xf704f775, 0xb005d191, 0xb614df34, 0x61ebf3fb, 0x6707a8af, 0xb614df34, 0x9a5be675,
++      0xb614df34, 0xb614df34, 0x7da4ecba, 0x7da4ecba, 0x9a5be675, 0x7da4ecba, 0x7da4ecba,
++      0x7da4ecba, 0x9a5be675}},
++    {{0xdc4cda2a, 0xa4e4fbd6, 0x485ae539, 0x8b4427a7},
++     {0xff937484, 0xff97a1b1, 0xff915868, 0xff937484, 0xff937484, 0xff99bdcd, 0xff9692a2,
++      0xffd1cfc2, 0xff948393, 0xff796e4c, 0xff4e3e12, 0xff64562f, 0xff796e4c, 0xff8f8568,
++      0xff64562f, 0xff796e4c}},
++    {{0xf9a8cb80, 0xeb30a9f2, 0x3fdc4855, 0x6c00d4fe},
++     {0xa28ecb48, 0xc3eb9aaa, 0xc3eb9aaa, 0xa28ecb48, 0xb3beb27a, 0xb3beb27a, 0xb3beb27a,
++      0xa28ecb48, 0x9261e318, 0x9261e318, 0x9261e318, 0xebaa51cb, 0xb3beb27a, 0xf27978c7,
++      0xff14c7be, 0xebaa51cb}},
++    {{0xa57ad932, 0x37585015, 0x960739b8, 0x57302520},
++     {0xffd24a70, 0xffdf5666, 0xffaa2590, 0xff494792, 0xffaa2590, 0xff6e165e, 0xff503d88,
++      0xff503d88, 0xff5f2973, 0xff5f2973, 0xff6e165e, 0xff503d88, 0xff672068, 0xff3a5aa7,
++      0xff5f2973, 0xff672068}},
++    {{0x21158d80, 0xf7339f7a, 0x1f4f3f94, 0xef05ba8a},
++     {0x79e3f3b2, 0xa1e8f37d, 0x79e3f3b2, 0xa1e8f37d, 0xa1e8f37d, 0xf3f3f310, 0xa1e8f37d,
++      0xf3f3f310, 0x89d0ce62, 0xa2a2cb08, 0xa2a2cb08, 0x89d0ce62, 0x7de7cf8e, 0x96b9cc34,
++      0x7de7cf8e, 0x96b9cc34}},
++    {{0x52ce023a, 0xc1d3364d, 0x44427dc0, 0x74b57f9d},
++     {0xff043408, 0xff095085, 0xff043408, 0xff053b27, 0xff75d098, 0xff7bd26d, 0xff77d18a,
++      0xff7cd260, 0xff7ed352, 0xff7ed352, 0xff75d098, 0xff7bd26d, 0xff7bd26d, 0xff79d17b,
++      0xff7cd260, 0xff74d0a5}},
++    {{0xb390cf80, 0x08c30e49, 0x4849434c, 0x643e98dc},
++     {0x8a15af43, 0x9208e392, 0x8e0fca6b, 0x8a15af43, 0x861c961c, 0x9208e392, 0x861c961c,
++      0x8a15af43, 0x9208e392, 0x9208e392, 0x8a15af43, 0x861c961c, 0x20ae3079, 0x2061829a,
++      0x20d30869, 0x2061829a}},
++    {{0x538d2a42, 0x2d4eade0, 0xe6a8e2b9, 0xa5084706},
++     {0xffab9bb4, 0xffab9bb4, 0xff9bc3c6, 0xffb08eaf, 0xffe14c50, 0xff96d0cb, 0xffb581a9,
++      0xffa0b6c0, 0xffc382a4, 0xffcb738d, 0xffada9e1, 0xffab9bb4, 0xffada9e1, 0xffd26679,
++      0xffcb738d, 0xffbc8fb8}},
++    {{0x10f2d180, 0xed95af30, 0x5603e229, 0x629c364a},
++     {0xc7b6655d, 0x1f60aa59, 0x0049d382, 0x1f60aa59, 0x67dac4c2, 0x98c7948e, 0x38ebf3f3,
++      0x0049d382, 0xc7b6655d, 0x38ebf3f3, 0x98c7948e, 0x67dac4c2, 0x67dac4c2, 0xc7b6655d,
++      0x67dac4c2, 0x98c7948e}},
++    {{0x6ef5884a, 0x20c5141c, 0xca9c72df, 0xdc31a73c},
++     {0xffb05c38, 0xff916928, 0xffd24e48, 0xffa16330, 0xffe14750, 0xffc25440, 0xfff14058,
++      0xffc25440, 0xff987a9b, 0xffc25440, 0xffe14750, 0xff817020, 0xff987a9b, 0xffb544bd,
++      0xff70c56c, 0xffe14750}},
++    {{0xf21c1380, 0xd0768762, 0x13c222cf, 0xa4e6c942},
++     {0x4108c382, 0xe3794192, 0xe3794192, 0xb28d75a0, 0x364ba85f, 0x2b908c3b, 0xe3794192,
++      0x4db6dfbe, 0x2b908c3b, 0x364ba85f, 0x2b908c3b, 0x4db6dfbe, 0x4108c382, 0x364ba85f,
++      0x2b908c3b, 0x2b908c3b}},
++    {{0xc4184352, 0x43682219, 0xa24f100c, 0x4998b54b},
++     {0xff5c4941, 0xff793f54, 0xff020a06, 0xff041821, 0xff425330, 0xffc72287, 0xff425330,
++      0xff07253c, 0xff933565, 0xffad2c76, 0xff425330, 0xff793f54, 0xff285c1f, 0xff5c4941,
++      0xff425330, 0xff425330}},
++    {{0xb90e9580, 0xce0631df, 0x0f876de1, 0xa55ca37c},
++     {0xb8c68590, 0x71cb1808, 0x71cb1808, 0x94c84d4b, 0x952d18d6, 0xdbc3bad3, 0xb8c68590,
++      0xb8c68590, 0xc30818cb, 0x387918eb, 0xb8c68590, 0xb8c68590, 0x952d18d6, 0x952d18d6,
++      0x665418e1, 0x94c84d4b}},
++    {{0x1754475a, 0x6829bbfb, 0xb5887e50, 0xf2064d51},
++     {0xff75e027, 0xffa1ed1c, 0xff5fd92d, 0xff30cb39, 0xff30cb39, 0xff8be622, 0xff75e027,
++      0xff30cb39, 0xff8e599f, 0xff8be622, 0xff8be622, 0xff5fd92d, 0xff956cd5, 0xff874565,
++      0xff46d133, 0xff04bd44}},
++    {{0x4e225780, 0x47feaf70, 0xd00c2978, 0xf1437ec9},
++     {0x55ffe74d, 0x18a38b54, 0x2d7dc531, 0x18a38b54, 0xc745f724, 0xc745f724, 0x4159fb10,
++      0x2d7dc531, 0x7ac2ec40, 0x55ffe74d, 0x2d7dc531, 0x2d7dc531, 0x55ffe74d, 0xa282f231,
++      0xc745f724, 0x18a38b54}},
++    {{0x4dd82162, 0x76e83af8, 0x47574643, 0x5c71400c},
++     {0xffc4dc86, 0xff64be84, 0xff7d4c6b, 0xff736b65, 0xff7cc585, 0xffdbe387, 0xff95cd85,
++      0xff930e76, 0xffdbe387, 0xffdbe387, 0xff64be84, 0xff930e76, 0xff36af83, 0xffdbe387,
++      0xff36af83, 0xffadd486}},
++    {{0xfa6f9980, 0xb2de7348, 0xea5eef73, 0xc1a201cb},
++     {0xdf5d96f7, 0xe47a76ca, 0xea99549a, 0xefb6346d, 0x2c9e3cd7, 0xdf5d96f7, 0xdf5d96f7,
++      0xdf5d96f7, 0x57b351a4, 0xdf5d96f7, 0xea99549a, 0xea99549a, 0x57b351a4, 0x2c9e3cd7,
++      0xdf5d96f7, 0xefb6346d}},
++    {{0xb2ff016a, 0x0a3afc05, 0xe2f4add8, 0x9ebd599f},
++     {0xff352c25, 0xffad38b1, 0xff7caabb, 0xff352c25, 0xff74a9d0, 0xffad38b1, 0xffad38b1,
++      0xff5b788d, 0xff352c25, 0xff8c85b8, 0xff9d5db4, 0xff74a9d0, 0xff4e5d68, 0xff9d5db4,
++      0xffad38b1, 0xff5b788d}},
++    {{0x845adb80, 0x776578f0, 0xd7198d6d, 0x303f98d7},
++     {0x47c7ca5d, 0x739dab5d, 0x8e6dbe24, 0x5d5d9624, 0x1cefe75d, 0x6d62a324, 0x7e68b124,
++      0x739dab5d, 0x9e758e5d, 0x5d5d9624, 0x5d5d9624, 0x1cefe75d, 0x8e6dbe24, 0x8e6dbe24,
++      0x9e758e5d, 0x1cefe75d}},
++    {{0xa7863172, 0x56ee8638, 0x431160ac, 0x8f9e32ee},
++     {0xff5ae3c7, 0xff69d1b9, 0xffb87470, 0xff28a1e1, 0xff79bfab, 0xff58e2ad, 0xff50d8b6,
++      0xff40c1c8, 0xff30acd9, 0xff58e2ad, 0xff28a1e1, 0xffc76262, 0xff30acd9, 0xffc76262,
++      0xff88ad9c, 0xff99988d}},
++    {{0x71b91d80, 0x3bdf17ed, 0xfd79b4fc, 0xb72c70ef},
++     {0x7d68bf57, 0x7d68bf57, 0x9e3c7dbe, 0x7d68bf57, 0xbee78e8e, 0xe474836d, 0xf73c7d5d,
++      0xbee78e8e, 0xbee78e8e, 0xf73c7d5d, 0xe474836d, 0xbee78e8e, 0x9e3c7dbe, 0x7d68bf57,
++      0x9e3c7dbe, 0x8e519d8b}},
++    {{0x1f00027a, 0xf50f4afe, 0x96401e16, 0x25d00e37},
++     {0xffd5f908, 0xff485f62, 0xff85d1c1, 0xff597e7b, 0xffc6ee07, 0xff6cad00, 0xff8ac202,
++      0xff76b5aa, 0xff2b2833, 0xffc6ee07, 0xffd5f908, 0xffd5f908, 0xff3a434a, 0xff597e7b,
++      0xff76b5aa, 0xffc6ee07}},
++    {{0xa6c95f80, 0xbe695303, 0x152659e7, 0x1d400baa},
++     {0xb2cb0028, 0x97c5105d, 0x7e4fa96f, 0x6966a7b0, 0x557da6ef, 0x7cc02096, 0xb2cb0028,
++      0x9238aa30, 0x9238aa30, 0xb2cb0028, 0xb2cb0028, 0x7e4fa96f, 0x7e4fa96f, 0x557da6ef,
++      0x97c5105d, 0xb2cb0028}},
++    {{0x9a9df382, 0xb997d965, 0x15d05f38, 0xd8dd5443},
++     {0xffe595cd, 0xff7cb09c, 0xffbe95d4, 0xff7cb09c, 0xffe595cd, 0xff9dcda0, 0xffe595cd,
++      0xffbde8a3, 0xffcb95d2, 0xff7cb09c, 0xffcb95d2, 0xff5c9599, 0xff9695db, 0xffcdf5a5,
++      0xffbe95d4, 0xff9dcda0}},
++    {{0x38f4a180, 0x334710d7, 0xfaee9759, 0x28b1c83b},
++     {0x2c6dae96, 0xef340cf7, 0x6c5a79b6, 0x2c6dae96, 0x75cf8ec7, 0x9dd269ca, 0xc7d441cc,
++      0xefd71ccf, 0x2c6dae96, 0xaf4741d7, 0x6c5a79b6, 0x6c5a79b6, 0x75cf8ec7, 0x9dd269ca,
++      0x9dd269ca, 0x75cf8ec7}},
++    {{0x2762bc8a, 0x6f2e177f, 0x15f5927f, 0x50fe15e2},
++     {0xffc7ecd7, 0xff912c24, 0xffd7c59e, 0xff944557, 0xff9d85d9, 0xffcfd8ba, 0xff9d85d9,
++      0xfff7762a, 0xffe79d63, 0xff9a6ca6, 0xffbffff3, 0xff912c24, 0xff912c24, 0xffc7ecd7,
++      0xff965270, 0xffcfd8ba}},
++    {{0xda01a380, 0xb827acc9, 0xfa6be8d6, 0x695c06ae},
++     {0xcf41a924, 0xcf41a924, 0x6f89c2b4, 0x6f89c2b4, 0xbebecf04, 0xd7049634, 0x30b2d3d3,
++      0x30b2d3d3, 0x30b2d3d3, 0xef349e75, 0xcf41a924, 0xcf41a924, 0x6f89c2b4, 0xb05daf94,
++      0xc681bc14, 0xcf41a924}},
++    {{0xd8bfff92, 0xcc0f3c67, 0x5bfafd66, 0x8e91d6ed},
++     {0xff41a8fd, 0xff6cc5fd, 0xffa07e77, 0xffd144aa, 0xffd144aa, 0xff88995f, 0xff49aefd,
++      0xff6cc5fd, 0xff64bffd, 0xff41a8fd, 0xffff0edb, 0xff5acf2e, 0xff71b446, 0xffd144aa,
++      0xff49aefd, 0xff53b4fd}},
++    {{0x3dc9a580, 0x64e6d2b5, 0x68b5904d, 0x8d37ff73},
++     {0x249e6d34, 0x8e318e82, 0x596128cb, 0x8e318e82, 0x596128cb, 0xa6149e4d, 0x596128cb,
++      0xa6149e4d, 0x75507dba, 0x358a5666, 0xa6149e4d, 0x249e6d34, 0x75507dba, 0x596128cb,
++      0x5d6d6def, 0x48753f99}},
++    {{0x29ed659a, 0x2f0a2d96, 0x3da3c18a, 0xf7c6cb23},
++     {0xffbf5a97, 0xff7d6764, 0xff8b5558, 0xffa3dbd7, 0xff70796f, 0xffb390b2, 0xffafa5bc,
++      0xff9a404c, 0xffabb7c5, 0xff9a404c, 0xffa82e41, 0xffbb6ca0, 0xffb51c35, 0xffa3dbd7,
++      0xffa7c9ce, 0xff8b5558}},
++    {{0xfaf52780, 0xcad8d10b, 0xcfc2f797, 0xb73bbeef},
++     {0xaf8214c1, 0xafcb6ae4, 0x2ccf14f7, 0xafcb6ae4, 0x3ce765ff, 0x2ccf14f7, 0xafcb6ae4,
++      0x2ccf14f7, 0xafcb6ae4, 0x2ccf14f7, 0xafcb6ae4, 0x6caa14dc, 0x2ccf14f7, 0x74da68f2,
++      0xaf8214c1, 0xafcb6ae4}},
++    {{0xdc21eda2, 0xd1c1a67d, 0x44c0ebba, 0x6f476b41},
++     {0xff44f5b5, 0xffeb9b83, 0xffec7526, 0xffec8144, 0xff81a15d, 0xff62cc8a, 0xffed6808,
++      0xffec8144, 0xffeb8e62, 0xffeaa8a1, 0xff8f8d47, 0xff70b874, 0xffeb9b83, 0xffeab4bf,
++      0xffeb8e62, 0xff70b874}},
++    {{0xc7ce6980, 0xf44c6878, 0x5129cff9, 0x720da9d2},
++     {0x9e8ef7cf, 0x9bd2a8cc, 0x9bd2a8cc, 0x45ff3434, 0x9e8ef7cf, 0x9dafd1ce, 0x79dc3137,
++      0x45ff3434, 0x92cb3038, 0x45ff3434, 0x9e8ef7cf, 0x9e8ef7cf, 0x5eee3335, 0x9e8ef7cf,
++      0x9af382cb, 0x9dafd1ce}},
++    {{0x21c6c3aa, 0xccd8683c, 0xfa2e92b3, 0x2764376f},
++     {0xff35c235, 0xff33d227, 0xffaf1a72, 0xff9ba539, 0xff3c816c, 0xff3c816c, 0xffa36b50,
++      0xff35c235, 0xff3c816c, 0xff97c02d, 0xff30f10c, 0xff33d227, 0xff97c02d, 0xff97c02d,
++      0xff32e11a, 0xff32e11a}},
++    {{0x90b96b80, 0x62e9fadb, 0xebe43442, 0xc0e41c74},
++     {0x6060b35c, 0x5262b18e, 0xdb10dea2, 0xdb10dea2, 0xf310fb82, 0x4565aebe, 0xdb10dea2,
++      0xf310fb82, 0xf310fb82, 0xdb10dea2, 0x5262b18e, 0xaa10a2e3, 0xf310fb82, 0xf310fb82,
++      0x6d5db62c, 0x4565aebe}},
++    {{0x2e3d05b2, 0x5ead3681, 0xf7d03d5f, 0xff0f0922},
++     {0xff780414, 0xff439247, 0xff4a7564, 0xffad2e64, 0xff3cad2c, 0xffd24c9c, 0xff780414,
++      0xff515a7f, 0xff515a7f, 0xff8a122f, 0xffc03e81, 0xff3cad2c, 0xff780414, 0xff3f9f3a,
++      0xff3cad2c, 0xfff568d1}},
++    {{0xdb43ad80, 0xc07f9a1b, 0x54a09325, 0x9e4618a7},
++     {0x1b485864, 0x240c3475, 0x5561dfe7, 0x5561dfe7, 0x552ccfdf, 0x55cffff7, 0x240c3475,
++      0x240c3475, 0x55cffff7, 0x552ccfdf, 0x11877e52, 0x240c3475, 0x08c3a241, 0x08c3a241,
++      0x552ccfdf, 0x5561dfe7}},
++    {{0xf70817ba, 0x4bc40bf6, 0x9def7bcb, 0x20527280},
++     {0xff68cf6e, 0xff8babf0, 0xffc055d9, 0xffb7bf83, 0xff7dcb73, 0xfff302c3, 0xfff302c3,
++      0xff55d368, 0xffe21eca, 0xffb7bf83, 0xff7dcb73, 0xffad74e1, 0xffd139d2, 0xff2edb5e,
++      0xff7dcb73, 0xfff302c3}},
++    {{0xae4aef80, 0xef2b161e, 0x30fa8daa, 0x48b05cad},
++     {0x48e64554, 0x48e64554, 0x48e64554, 0x48e64554, 0x7ae8544e, 0xc369aaaa, 0x7d558e75,
++      0x48e64554, 0x18e33859, 0x7d558e75, 0xc369aaaa, 0x7ae8544e, 0x18e33859, 0x7ae8544e,
++      0x18e33859, 0x48e64554}},
++    {{0x279e7ac2, 0xf078391d, 0x1c27b4b0, 0xbc89fce8},
++     {0xffaa7aea, 0xff552cb1, 0xffc376eb, 0xff0e93e7, 0xff2e0ee7, 0xff2e0ee7, 0xff411dcc,
++      0xff0e93e7, 0xff5a87e9, 0xffb77a26, 0xff0e93e7, 0xff5a87e9, 0xffc376eb, 0xffaa7aea,
++      0xff0e93e7, 0xff418be8}},
++    {{0xe1833180, 0xf7450ed1, 0x857fb65e, 0x053dbf04},
++     {0x9aefbb6d, 0x69eba261, 0xbaf38208, 0x69eba261, 0xfff7ef86, 0x10921079, 0x10921079,
++      0x48b23554, 0x9aefbb6d, 0xfff7ef86, 0x10921079, 0x69eba261, 0x9aefbb6d, 0x9aefbb6d,
++      0x69eba261, 0x69eba261}},
++    {{0xe971abca, 0x5e842120, 0x8ea9c270, 0x6a14b963},
++     {0xff596385, 0xff596385, 0xff273244, 0xff495370, 0xff374259, 0xff495370, 0xff9d085c,
++      0xff495370, 0xff6a739a, 0xffc185e9, 0xffa72b84, 0xffa72b84, 0xff6a739a, 0xff374259,
++      0xffa72b84, 0xff495370}},
++    {{0x5a2c7380, 0xf4d5c188, 0xd07818ba, 0xbe8910ad},
++     {0x4fbb176e, 0x4fbb176e, 0x4fbb176e, 0x4fbb176e, 0x349e148e, 0x3f618251, 0x349e148e,
++      0x6bda194c, 0x3cd7e7d7, 0x3f618251, 0x3cd7e7d7, 0x6bda194c, 0x6bda194c, 0x41285110,
++      0x86f71c2c, 0x6bda194c}},
++    {{0x0f0322d2, 0x013d926a, 0xdd61f192, 0x892bc75b},
++     {0xff06ab8b, 0xffdd4225, 0xff8c598e, 0xff222632, 0xffdd4225, 0xff9f5375, 0xff127365,
++      0xff1a4b4b, 0xff9f5375, 0xff165e58, 0xff222632, 0xff8c598e, 0xff0a987e, 0xff0a987e,
++      0xff785ea8, 0xff8c598e}},
++    {{0xc9db3580, 0x34c3c9db, 0xf2e96bc7, 0x2dad65ef},
++     {0xc27bae8d, 0xc27bae8d, 0xcff70cf7, 0xcff70cf7, 0xab57a6b7, 0x753ce74d, 0xcff70cf7,
++      0xab57a6b7, 0xb1ba54bf, 0x93799f85, 0xc27bae8d, 0x96349edf, 0xb1ba54bf, 0xc27bae8d,
++      0xc27bae8d, 0x753ce74d}},
++    {{0xa30869da, 0x69230dfb, 0x1b115f15, 0x2e8f0aec},
++     {0xffa7efa7, 0xffb6aabd, 0xffa794b8, 0xff6de490, 0xff9ceda3, 0xffa7efa7, 0xff997db4,
++      0xff5c20a1, 0xffa794b8, 0xff9ceda3, 0xff78e695, 0xff5c20a1, 0xffc5c1c1, 0xff7a4daa,
++      0xff85e89a, 0xff9ceda3}},
++    {{0x358f7780, 0x5b4bf4b8, 0x9e402c96, 0xe1868e9f},
++     {0x3d6565cc, 0x045d4d8e, 0x24b6ffae, 0x60547141, 0x60547141, 0x045d4d8e, 0x596971eb,
++      0x60547141, 0x60547141, 0x4186ba79, 0x596971eb, 0x206159ad, 0x3d6565cc, 0x24b6ffae,
++      0x60547141, 0x045d4d8e}},
++    {{0x3afba0e2, 0x91ddca49, 0x3a0b3e63, 0xe5296080},
++     {0xff434a93, 0xff9b72bf, 0xff65b172, 0xff3c95b3, 0xff8e81ac, 0xff9b72bf, 0xff462683,
++      0xff434a93, 0xff9b72bf, 0xff4bd04d, 0xff434a93, 0xff434a93, 0xff8e81ac, 0xff3d83ab,
++      0xff3f71a3, 0xff74a087}},
++    {{0xee19b980, 0x03a775c9, 0x4eda4b86, 0xf2fb8233},
++     {0x96759634, 0x4caca97a, 0x5d6fb478, 0x96759634, 0x9a4f822b, 0x96759634, 0x6d34be75,
++      0x3ce79e7d, 0x9a4f822b, 0xa2005918, 0x3ce79e7d, 0x5d6fb478, 0x5d6fb478, 0x9e266d21,
++      0xa2005918, 0x5d6fb478}},
++    {{0xd509ceea, 0x76d30c05, 0xfd27522c, 0xfb39ea3d},
++     {0xffd82e48, 0xff7bc86c, 0xff7bc86c, 0xff52d3d7, 0xff52d3d7, 0xff62cfad, 0xff52d3d7,
++      0xffdb163a, 0xff62cfad, 0xffcaab91, 0xffd35f65, 0xffcaab91, 0xffd82e48, 0xffd35f65,
++      0xffc7c39f, 0xff73ca81}},
++    {{0x09bb3b80, 0x7afcdc6b, 0xcf4856b3, 0x7654dbfc},
++     {0xa168d282, 0x867dc7be, 0x867dc7be, 0x38aaf3c3, 0x7f9f9671, 0x867dc7be, 0x9373cca1,
++      0xa168d282, 0x5ba5c69b, 0x5ba5c69b, 0x5ba5c69b, 0xae5dd765, 0x867dc7be, 0x5ba5c69b,
++      0x38aaf3c3, 0xa29a6949}},
++    {{0x484e80f2, 0x90ba612a, 0x4f76a3c5, 0xfac78602},
++     {0xff439321, 0xff5810e9, 0xff5526c8, 0xff4a6862, 0xffdda422, 0xffdda422, 0xfff39b12,
++      0xfff39b12, 0xff4a6862, 0xff40a900, 0xffa3bb4a, 0xffe8a01a, 0xff5526c8, 0xff477e42,
++      0xffa3bb4a, 0xffd1a92a}},
++    {{0x4affbd80, 0x6de051ec, 0x9c61a242, 0xad1f7c96},
++     {0x35a19cf7, 0x28865bfb, 0x30102851, 0x5e6a6728, 0x41badbf3, 0x1c6d1cff, 0x75968614,
++      0x473c473d, 0x75968614, 0x75968614, 0x473c473d, 0x30102851, 0x35a19cf7, 0x1c6d1cff,
++      0x28865bfb, 0x28865bfb}},
++    {{0x133e27fa, 0x2f4dca72, 0x567bef13, 0x58aac13f},
++     {0xff97c1b2, 0xff32a7e3, 0xffc772cf, 0xff84bcbc, 0xff5ab1d0, 0xff46acd9, 0xffef4e12,
++      0xffabc6a9, 0xffcd6db4, 0xffc772cf, 0xffd8637f, 0xff5ab1d0, 0xffd2689a, 0xffcd6db4,
++      0xffe9532d, 0xff97c1b2}},
++    {{0x11293f80, 0x2ca4f328, 0xeaf4e348, 0xa526d8c6},
++     {0x9f734a27, 0x7941798a, 0x754f3f29, 0x9f734a27, 0xc7965524, 0xaed79604, 0x754f3f29,
++      0x9f734a27, 0x4d2c342c, 0x7941798a, 0x8a72835e, 0x9da68c30, 0x754f3f29, 0x7941798a,
++      0x8a72835e, 0x8a72835e}},
++};
++
++}  // namespace bc7
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+-- 
+2.56.1.windows.2
+
