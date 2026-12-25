@@ -52,8 +52,8 @@ def next_source_support():
 FIRST_NEW_BUILD = 33
 # The build ID: Pkg.BuildId=mas-<N> up to mas41; from the 0.42 rebuild on it is the version the emulator was built for,
 # Pkg.BuildId=0.<N>.0, and the manifest, machine line and changelog.json write that string where they had N (the
-# tools take -Build 0.<N>). Directories named after the build follow: sdk-0.42.0, patches/qemu/0.42.0,
-# manifest-0.42.0.xml; the published masN ones keep their names.
+# tools take -Build 0.<N>). Directories named after the build follow: sdk-0.53.0, patches/qemu/0.53.0,
+# manifest-0.53.0.xml; the published masN ones keep their names.
 LAST_LEGACY_BUILD = 41
 # AUTO-MAS up to 5.8.0 checks Pkg.BuildId=mas-<N> (N >= 25) before it starts an instance and takes anything else for an
 # outdated build, so it cannot start a 0.N.0 build; 5.9.0-beta.1 dropped that check (it runs everything through the
@@ -4740,8 +4740,8 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
         end += 1
 
-    # notes: newest first. The list starts at its first note about a directory (- `qemu/0.43.0` 的 …) or about a
-    # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
+    # notes: newest first. The list starts at its first note about a directory (- `qemu/0.53.0` 的 …) or about a
+    # version (- 0.53.0 的 Crashpad 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
     # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
     # right under the table.
     head, end = base_table(lines, "| 目录 |")

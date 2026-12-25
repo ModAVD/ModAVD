@@ -10,7 +10,6 @@
 | --- | --- |
 | [`build/`](build/README.md) | 编新引擎的窗口程序 `fishtank.exe`：检出精简源码（`manifests/window.xml`、`window-sparse.ps1`），用 `fishtank.py` 编，用 `package-window.py` 打成独立归档。经典引擎的 `build-sdk.ps1` 也在这里，已停用 |
 | [`build/next/`](build/next/README.md) | 编新引擎：`build-next.ps1` 回放 `patches/next/` 的补丁、用 Bazel 编出成品 ZIP、跑单测、去掉 `android.exe`、写自编标记。成品 ZIP 和 `build-next-manifest.json` 直接进发版 |
-| [`installer/`](installer/README.md) | `build-installer.ps1`：把发版 zip 编成 Inno Setup 安装程序 `ModAVD-<版本>-win-x64-setup.exe`（还没接进发版流程） |
 | [`pubrel/`](pubrel/README.md) | `release.ps1`：组包、导出并回放补丁、源码包、Release 说明、隐私扫描，可选创建 GitHub 草稿 |
 
 CI 用的检查（`checks.py`、`privacy.py`、白名单）在仓库的 [`scripts/`](../scripts/)，发版工具直接用那一份。

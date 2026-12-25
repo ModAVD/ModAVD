@@ -106,10 +106,6 @@ ModAVD 自己的程序、Digitalis 和 KernelSU 模块仓库的源码归档都�
 
 `ModAVD.exe`、窗口程序和 `qemu-system-x86_64.exe` 的图标是 ModAVD 自己的，**不随包里的任何许可证授权**。见 `NOTICE.txt` 第 2 部分的程序图标条目。
 
-## 安装程序脚本
-
-[`tools/installer/`](tools/installer/) 里的 [`ChineseSimplified.isl`](tools/installer/ChineseSimplified.isl)（简体中文界面文字）原样取自 Inno Setup 官方仓库 [jrsoftware/issrc](https://github.com/jrsoftware/issrc)，译者 Zhenghan Yang（Kira），许可证见 [Inno Setup License](https://jrsoftware.org/files/is/license.txt)。用它编出的安装程序还带有 Inno Setup 的安装和卸载模块，许可证相同，Copyright Jordan Russell、Martijn Laan。
-
 ## 不在包里的
 
 adb 和安卓系统镜像是 Google 的软件，受《Android 软件开发套件许可协议》约束。管理器的「下载组件」或 `tools\modavd.exe components fetch` 在你同意协议后从官方渠道下载。

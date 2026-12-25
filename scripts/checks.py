@@ -782,7 +782,7 @@ def replay(root, work):
         check_platforms(s)
         check_base_row(base_text, s)
         directory = s["dir"]
-        # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
+        # from 0.42 new series directories are named after the version (qemu/0.53.0): the second part may have dots,
         # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
         # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
         # window-only build, under window/ (window/qemu/0.54.0).

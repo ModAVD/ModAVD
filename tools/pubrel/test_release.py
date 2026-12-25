@@ -3945,9 +3945,9 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
 
 
-    def test_annotated_manifest_mas36(self):
+    def test_annotated_manifest_classic_release(self):
         root = self.folder()
-        published = release.REPO / "manifests/manifest-mas36.xml"
+        published = release.REPO / "manifests/manifest-0.53.0.xml"
         expected = ET.fromstring(published.read_bytes())
         revisions = {p.get("path"): p.get("revision") for p in expected.findall("project")}
         recorded = release.load(release.REPO / "patches/series.json")
@@ -3956,9 +3956,9 @@ class ReleaseChecks(unittest.TestCase):
         for s in release.load(HERE / "config/mas30.json")["series"]:
             actual = next(r for r in recorded if (r["repo"], r["base"], r["head"]) ==
                           (s["repo"], s["base"], revisions[s["repo"]]))
-            series.append({**actual, "dir": s["dir"].split("/")[0] + "/mas36"})
+            series.append({**actual, "dir": s["dir"].split("/")[0] + "/0.53.0"})
         tracked = [published, release.REPO / "patches/series.json"]
-        tracked += sorted((release.REPO / "release").glob("0.36.0.*"))
+        tracked += sorted((release.REPO / "release").glob("0.53.0.*"))
         patches = []
         for s in series:
             actual = next(r for r in recorded if (r["repo"], r["base"], r["head"]) == (s["repo"], s["base"], s["head"]))
@@ -3973,13 +3973,13 @@ class ReleaseChecks(unittest.TestCase):
             for s in series:
                 if p.get("path") == s["repo"]:
                     p.set("revision", s["base"])
-        manifests = [("manifest-mas36.xml", expected), ("manifest-aosp-base.xml", base)]
+        manifests = [("manifest-0.53.0.xml", expected), ("manifest-aosp-base.xml", base)]
         directories = {s["repo"]: s["dir"] for s in recorded if any(
             (s["repo"], s["base"], s["head"]) == (r["repo"], r["base"], r["head"]) for r in series)}
-        self.assertEqual(directories, {"external/qemu": "qemu/mas36", "hardware/google/gfxstream": "gfxstream/mas35",
+        self.assertEqual(directories, {"external/qemu": "qemu/0.53.0", "hardware/google/gfxstream": "gfxstream/0.53.0",
                                        "external/crashpad": "crashpad/module-version22"})
         for name, tree in manifests:
-            text = release.annotated_manifest(template, tree, "mas36", series, "37.2.10", recorded)
+            text = release.annotated_manifest(template, tree, "0.53.0", series, "37.2.10", recorded)
             (root / name).write_text(text, encoding="utf-8")
             comments = dict(re.findall(r"<!-- (\S+)：AOSP 基准 [0-9a-f]{40}，补丁系列 patches/(\S+) =", text))
             self.assertEqual(comments, directories)
