@@ -53,12 +53,12 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 | 组件 | 各组件的 Release。发版提交里有 `release/<版本>.components.json` 就按它取，没有就取最新 |
 | 新引擎、窗口 | ModAVDPrebuilts 的 Release |
 | `qemu-img.exe` 等共享文件 | v0.53.0 的整包和源码包 |
-| 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希 |
+| 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希；标着 `git-archive` 的从登记的公开提交生成 |
 | 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码 |
 
 隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**。
 
-PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比：程序文件必须全部相同，`modavd-src.tar.xz` 里的源码也逐个文件比；许可和源码说明由工具生成，有差异只列出来。0.59.0 及以前只有一个带社区界面的包，拿它和重拼的 full 包比：清单不再登记社区界面、多一份 `LICENSES/ModAVD-community-NOTICE.txt` 是预期的，社区界面的文件照样逐个比。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
+PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比：程序文件必须全部相同，`modavd-src.tar.xz` 里的源码也逐个文件比；许可和源码说明由工具生成，有差异只列出来；发布后才登记进 `next-source-lock.json` 的源码文件也只列出来。0.59.0 及以前只有一个带社区界面的包，拿它和重拼的 full 包比：清单不再登记社区界面、多一份 `LICENSES/ModAVD-community-NOTICE.txt` 是预期的，社区界面的文件照样逐个比。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
 
 只有走发版 PR 的版本能这样拼。发版记录挂在 Release 附件上的版本没有一个提交带着汇总好的更新内容和组件表，`content` 没有可填的：不登记它，登记表留着上一个能重拼的版本。
 

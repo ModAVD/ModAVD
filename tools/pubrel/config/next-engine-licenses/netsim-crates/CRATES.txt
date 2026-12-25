@@ -3,8 +3,9 @@ Rust crates in bin/netsimd.exe and bin/netsim.exe
 138 crates: name, version, license, source. 73 of them left source paths in the programs. The other 65 are
 inferred: their dependencies on Windows x86-64, as declared in the Cargo.toml files of the crates and the
 BUILD files of tools/netsim. Procedural macros and build scripts run only during the build and are not listed.
-netsimd.exe reports version 1.0.34+17018400, whose source commit is not recorded. The versions are those that
-the source of netsim 1.0.35 selects (tools/netsim commit 80f683d1787d, cargo/local_rust_crates.bzl).
+The versions are those of platform/external/rust/android-crates-io at 83dd07c967ca, the last merge there before
+the netsim commit a8d57243d843; the source positions in the programs fit them. pica, casimir and cxx come from
+repositories of their own.
 "std" is the Rust standard library, which itself contains hashbrown 0.16.1 and rustc-demangle 0.1.26.
 
 Crates offered under a choice that includes Apache-2.0 are used under Apache-2.0, crates offered under
@@ -16,19 +17,19 @@ anyhow                 1.0.104                MIT OR Apache-2.0                 
 atomic-waker           1.1.2                  Apache-2.0 OR MIT                         https://crates.io/crates/atomic-waker/1.1.2
 base64                 0.23.1                 MIT OR Apache-2.0                         https://crates.io/crates/base64/0.23.1
 byteorder              1.5.0                  Unlicense OR MIT                          https://crates.io/crates/byteorder/1.5.0
-bytes                  1.12.1                 MIT                                       https://crates.io/crates/bytes/1.12.1
+bytes                  1.12.2                 MIT                                       https://crates.io/crates/bytes/1.12.2
 casimir                0.1.0                  Apache-2.0                                https://github.com/google/casimir/tree/50476e85f54349178c455844039b62ce9261e5f3
 cfg-if                 1.0.5                  MIT OR Apache-2.0                         https://crates.io/crates/cfg-if/1.0.5
 chacha20               0.10.2                 MIT OR Apache-2.0                         https://crates.io/crates/chacha20/0.10.2
 chrono                 0.4.45                 MIT OR Apache-2.0                         https://crates.io/crates/chrono/0.4.45
-clap                   4.6.1                  MIT OR Apache-2.0                         https://crates.io/crates/clap/4.6.1
-clap_builder           4.6.0                  MIT OR Apache-2.0                         https://crates.io/crates/clap_builder/4.6.0
-clap_lex               1.1.1                  MIT OR Apache-2.0                         https://crates.io/crates/clap_lex/1.1.1
+clap                   4.6.3                  MIT OR Apache-2.0                         https://crates.io/crates/clap/4.6.3
+clap_builder           4.6.2                  MIT OR Apache-2.0                         https://crates.io/crates/clap_builder/4.6.2
+clap_lex               1.1.2                  MIT OR Apache-2.0                         https://crates.io/crates/clap_lex/1.1.2
 cpufeatures            0.3.1                  MIT OR Apache-2.0                         https://crates.io/crates/cpufeatures/0.3.1
-crc32fast              1.5.2                  MIT OR Apache-2.0                         https://crates.io/crates/crc32fast/1.5.2
+crc32fast              1.5.5                  MIT OR Apache-2.0                         https://crates.io/crates/crc32fast/1.5.5
 cxx                    1.0.175                MIT OR Apache-2.0                         https://crates.io/crates/cxx/1.0.175
-equivalent             1.0.2                  Apache-2.0 OR MIT                         https://crates.io/crates/equivalent/1.0.2
-flate2                 1.1.9                  MIT OR Apache-2.0                         https://crates.io/crates/flate2/1.1.9
+equivalent             1.0.3                  Apache-2.0 OR MIT                         https://crates.io/crates/equivalent/1.0.3
+flate2                 1.1.11                 MIT OR Apache-2.0                         https://crates.io/crates/flate2/1.1.11
 fnv                    1.0.7                  Apache-2.0 OR MIT                         https://crates.io/crates/fnv/1.0.7
 foldhash               0.2.0                  Zlib                                      https://crates.io/crates/foldhash/0.2.0
 form_urlencoded        1.2.2                  MIT OR Apache-2.0                         https://crates.io/crates/form_urlencoded/1.2.2
@@ -40,12 +41,12 @@ futures-io             0.3.34                 MIT OR Apache-2.0                 
 futures-sink           0.3.34                 MIT OR Apache-2.0                         https://crates.io/crates/futures-sink/0.3.34
 futures-task           0.3.34                 MIT OR Apache-2.0                         https://crates.io/crates/futures-task/0.3.34
 futures-util           0.3.34                 MIT OR Apache-2.0                         https://crates.io/crates/futures-util/0.3.34
-getrandom              0.2.12                 MIT OR Apache-2.0                         https://crates.io/crates/getrandom/0.2.12
+getrandom              0.2.16                 MIT OR Apache-2.0                         https://crates.io/crates/getrandom/0.2.16
 getrandom              0.4.3                  MIT OR Apache-2.0                         https://crates.io/crates/getrandom/0.4.3
-glam                   0.33.6                 MIT OR Apache-2.0                         https://crates.io/crates/glam/0.33.6
+glam                   0.34.3                 MIT OR Apache-2.0                         https://crates.io/crates/glam/0.34.3
 grpcio                 0.13.0                 Apache-2.0                                https://crates.io/crates/grpcio/0.13.0
 grpcio-sys             0.13.0+1.56.2-patched  Apache-2.0                                https://crates.io/crates/grpcio-sys/0.13.0+1.56.2-patched
-h2                     0.4.19                 MIT                                       https://crates.io/crates/h2/0.4.19
+h2                     0.4.20                 MIT                                       https://crates.io/crates/h2/0.4.20
 hashbrown              0.16.1                 MIT OR Apache-2.0                         https://crates.io/crates/hashbrown/0.16.1
 hashbrown              0.17.1                 MIT OR Apache-2.0                         https://crates.io/crates/hashbrown/0.17.1
 hex                    0.4.3                  MIT OR Apache-2.0                         https://crates.io/crates/hex/0.4.3
@@ -54,7 +55,7 @@ http-body              1.1.0                  MIT                               
 http-body-util         0.1.5                  MIT                                       https://crates.io/crates/http-body-util/0.1.5
 httparse               1.10.1                 MIT OR Apache-2.0                         https://crates.io/crates/httparse/1.10.1
 httpdate               1.0.3                  MIT OR Apache-2.0                         https://crates.io/crates/httpdate/1.0.3
-hyper                  1.11.1                 MIT                                       https://crates.io/crates/hyper/1.11.1
+hyper                  1.12.0                 MIT                                       https://crates.io/crates/hyper/1.12.0
 hyper-util             0.1.21                 MIT                                       https://crates.io/crates/hyper-util/0.1.21
 icu_collections        2.2.0                  Unicode-3.0                               https://crates.io/crates/icu_collections/2.2.0
 icu_locale_core        2.2.0                  Unicode-3.0                               https://crates.io/crates/icu_locale_core/2.2.0
@@ -69,17 +70,17 @@ indexmap               2.14.2                 Apache-2.0 OR MIT                 
 ipnet                  2.12.2                 MIT OR Apache-2.0                         https://crates.io/crates/ipnet/2.12.2
 itoa                   1.0.18                 MIT OR Apache-2.0                         https://crates.io/crates/itoa/1.0.18
 jiff                   0.2.32                 Unlicense OR MIT                          https://crates.io/crates/jiff/0.2.32
-jiff-tzdb              0.1.8                  Unlicense OR MIT                          https://crates.io/crates/jiff-tzdb/0.1.8
-lazy_static            1.5.0                  MIT OR Apache-2.0                         https://crates.io/crates/lazy_static/1.5.0
+jiff-tzdb              1.0.0                  Unlicense OR MIT                          https://crates.io/crates/jiff-tzdb/1.0.0
+lazy_static            1.5.1                  MIT OR Apache-2.0                         https://crates.io/crates/lazy_static/1.5.1
 libc                   0.2.189                MIT OR Apache-2.0                         https://crates.io/crates/libc/0.2.189
-libz-sys               1.1.29                 MIT OR Apache-2.0                         https://crates.io/crates/libz-sys/1.1.29
+libz-sys               1.1.31                 MIT OR Apache-2.0                         https://crates.io/crates/libz-sys/1.1.31
 litemap                0.8.3                  Unicode-3.0                               https://crates.io/crates/litemap/0.8.3
 lock_api               0.4.14                 MIT OR Apache-2.0                         https://crates.io/crates/lock_api/0.4.14
-log                    0.4.34                 MIT OR Apache-2.0                         https://crates.io/crates/log/0.4.34
+log                    0.4.35                 MIT OR Apache-2.0                         https://crates.io/crates/log/0.4.35
 matchers               0.2.0                  MIT                                       https://crates.io/crates/matchers/0.2.0
 memchr                 2.8.3                  Unlicense OR MIT                          https://crates.io/crates/memchr/2.8.3
 minimal-lexical        0.2.1                  MIT OR Apache-2.0                         https://crates.io/crates/minimal-lexical/0.2.1
-mio                    1.2.3                  MIT                                       https://crates.io/crates/mio/1.2.3
+mio                    1.2.4                  MIT                                       https://crates.io/crates/mio/1.2.4
 nom                    7.1.3                  MIT                                       https://crates.io/crates/nom/7.1.3
 num-bigint             0.5.1                  MIT OR Apache-2.0                         https://crates.io/crates/num-bigint/0.5.1
 num-integer            0.1.47                 MIT OR Apache-2.0                         https://crates.io/crates/num-integer/0.1.47
@@ -90,14 +91,14 @@ parking_lot_core       0.9.12                 MIT OR Apache-2.0                 
 pdl-compiler           0.5.2                  Apache-2.0                                https://crates.io/crates/pdl-compiler/0.5.2
 pdl-runtime            0.5.2                  Apache-2.0                                https://crates.io/crates/pdl-runtime/0.5.2
 percent-encoding       2.3.2                  MIT OR Apache-2.0                         https://crates.io/crates/percent-encoding/2.3.2
-pica                   0.2.1                  Apache-2.0                                https://github.com/google/pica/tree/f6ce4d11cd132bdf5d0e7a767eebd47f0ed13025
+pica                   0.2.0                  Apache-2.0                                https://crates.io/crates/pica/0.2.0
 pin-project-lite       0.2.17                 Apache-2.0 OR MIT                         https://crates.io/crates/pin-project-lite/0.2.17
-pin-utils              0.1.0                  MIT OR Apache-2.0                         https://crates.io/crates/pin-utils/0.1.0
+pin-utils              0.1.1                  MIT OR Apache-2.0                         https://crates.io/crates/pin-utils/0.1.1
 potential_utf          0.1.6                  Unicode-3.0                               https://crates.io/crates/potential_utf/0.1.6
 protobuf               3.7.2                  MIT AND BSD-3-Clause                      https://crates.io/crates/protobuf/3.7.2
 protobuf-json-mapping  3.7.2                  MIT                                       https://crates.io/crates/protobuf-json-mapping/3.7.2
 protobuf-support       3.7.2                  MIT                                       https://crates.io/crates/protobuf-support/3.7.2
-rand                   0.10.2                 MIT OR Apache-2.0                         https://crates.io/crates/rand/0.10.2
+rand                   0.10.3                 MIT OR Apache-2.0                         https://crates.io/crates/rand/0.10.3
 rand_core              0.10.1                 MIT OR Apache-2.0                         https://crates.io/crates/rand_core/0.10.1
 regex-automata         0.4.18                 MIT OR Apache-2.0                         https://crates.io/crates/regex-automata/0.4.18
 regex-syntax           0.8.11                 (MIT OR Apache-2.0) AND Unicode-DFS-2016  https://crates.io/crates/regex-syntax/0.8.11
@@ -105,23 +106,23 @@ ring                   0.17.2                 ISC AND OpenSSL AND MIT           
 rustc-demangle         0.1.26                 MIT OR Apache-2.0                         https://crates.io/crates/rustc-demangle/0.1.26
 scopeguard             1.2.0                  MIT OR Apache-2.0                         https://crates.io/crates/scopeguard/1.2.0
 serde                  1.0.228                MIT OR Apache-2.0                         https://crates.io/crates/serde/1.0.228
-serde-xml-rs           0.6.0                  MIT                                       https://crates.io/crates/serde-xml-rs/0.6.0
+serde-xml-rs           0.7.1                  MIT                                       https://crates.io/crates/serde-xml-rs/0.7.1
 serde_core             1.0.228                MIT OR Apache-2.0                         https://crates.io/crates/serde_core/1.0.228
-serde_json             1.0.151                MIT OR Apache-2.0                         https://crates.io/crates/serde_json/1.0.151
+serde_json             1.0.154                MIT OR Apache-2.0                         https://crates.io/crates/serde_json/1.0.154
 sharded-slab           0.1.7                  MIT                                       https://crates.io/crates/sharded-slab/0.1.7
 slab                   0.4.12                 MIT                                       https://crates.io/crates/slab/0.4.12
-smallvec               1.16.0                 MIT OR Apache-2.0                         https://crates.io/crates/smallvec/1.16.0
+smallvec               1.16.6                 MIT OR Apache-2.0                         https://crates.io/crates/smallvec/1.16.6
 socket2                0.6.5                  MIT OR Apache-2.0                         https://crates.io/crates/socket2/0.6.5
 spin                   0.12.3                 MIT                                       https://crates.io/crates/spin/0.12.3
 stable_deref_trait     1.2.1                  MIT OR Apache-2.0                         https://crates.io/crates/stable_deref_trait/1.2.1
 std                    1.94.1                 (MIT OR Apache-2.0) AND Unicode-3.0       https://github.com/rust-lang/rust/tree/1.94.1/library
 strsim                 0.11.1                 MIT                                       https://crates.io/crates/strsim/0.11.1
-thiserror              2.0.18                 MIT OR Apache-2.0                         https://crates.io/crates/thiserror/2.0.18
+thiserror              2.0.21                 MIT OR Apache-2.0                         https://crates.io/crates/thiserror/2.0.21
 thread_local           1.1.10                 MIT OR Apache-2.0                         https://crates.io/crates/thread_local/1.1.10
 tinystr                0.8.4                  Unicode-3.0                               https://crates.io/crates/tinystr/0.8.4
 tokio                  1.54.1                 MIT                                       https://crates.io/crates/tokio/1.54.1
 tokio-stream           0.1.19                 MIT                                       https://crates.io/crates/tokio-stream/0.1.19
-tokio-util             0.7.19                 MIT                                       https://crates.io/crates/tokio-util/0.7.19
+tokio-util             0.7.20                 MIT                                       https://crates.io/crates/tokio-util/0.7.20
 tower-layer            0.3.3                  MIT                                       https://crates.io/crates/tower-layer/0.3.3
 tower-service          0.3.3                  MIT                                       https://crates.io/crates/tower-service/0.3.3
 tracing                0.1.44                 MIT                                       https://crates.io/crates/tracing/0.1.44
@@ -134,24 +135,24 @@ unicode-bidi           0.3.18                 MIT OR Apache-2.0                 
 untrusted              0.9.0                  ISC                                       https://crates.io/crates/untrusted/0.9.0
 url                    2.5.8                  MIT OR Apache-2.0                         https://crates.io/crates/url/2.5.8
 utf8_iter              1.0.4                  Apache-2.0 OR MIT                         https://crates.io/crates/utf8_iter/1.0.4
-want                   0.3.1                  MIT                                       https://crates.io/crates/want/0.3.1
+want                   0.3.2                  MIT                                       https://crates.io/crates/want/0.3.2
 winapi-util            0.1.11                 Unlicense OR MIT                          https://crates.io/crates/winapi-util/0.1.11
-windows-link           0.2.1                  MIT OR Apache-2.0                         https://crates.io/crates/windows-link/0.2.1
+windows-link           0.100.0                MIT OR Apache-2.0                         https://crates.io/crates/windows-link/0.100.0
 windows-sys            0.61.2                 MIT OR Apache-2.0                         https://crates.io/crates/windows-sys/0.61.2
 writeable              0.6.4                  Unicode-3.0                               https://crates.io/crates/writeable/0.6.4
-xml-rs                 0.8.20                 MIT                                       https://crates.io/crates/xml-rs/0.8.20
+xml-rs                 0.8.29                 MIT                                       https://crates.io/crates/xml-rs/0.8.29
 yoke                   0.8.3                  Unicode-3.0                               https://crates.io/crates/yoke/0.8.3
-zerocopy               0.8.57                 BSD-2-Clause OR Apache-2.0 OR MIT         https://crates.io/crates/zerocopy/0.8.57
+zerocopy               0.8.63                 BSD-2-Clause OR Apache-2.0 OR MIT         https://crates.io/crates/zerocopy/0.8.63
 zerofrom               0.1.8                  Unicode-3.0                               https://crates.io/crates/zerofrom/0.1.8
 zerotrie               0.2.5                  Unicode-3.0                               https://crates.io/crates/zerotrie/0.2.5
 zerovec                0.11.8                 Unicode-3.0                               https://crates.io/crates/zerovec/0.11.8
 zip                    0.6.6                  MIT                                       https://crates.io/crates/zip/0.6.6
-zlib-rs                0.6.7                  Zlib                                      https://crates.io/crates/zlib-rs/0.6.7
+zlib-rs                0.6.8                  Zlib                                      https://crates.io/crates/zlib-rs/0.6.8
 zmij                   1.0.23                 MIT                                       https://crates.io/crates/zmij/1.0.23
 
 ==============================================================================
 aho-corasick 1.1.5 (COPYING), byteorder 1.5.0 (COPYING), jiff 0.2.32 (COPYING),
-jiff-tzdb 0.1.8 (COPYING), memchr 2.8.3 (COPYING), winapi-util 0.1.11 (COPYING)
+jiff-tzdb 1.0.0 (COPYING), memchr 2.8.3 (COPYING), winapi-util 0.1.11 (COPYING)
 ==============================================================================
 
 This project is dual-licensed under the Unlicense and MIT licenses.
@@ -160,7 +161,7 @@ You may use this code under the terms of either license.
 
 ==============================================================================
 aho-corasick 1.1.5 (LICENSE-MIT), byteorder 1.5.0 (LICENSE-MIT), jiff 0.2.32 (LICENSE-MIT),
-jiff-tzdb 0.1.8 (LICENSE-MIT), memchr 2.8.3 (LICENSE-MIT)
+jiff-tzdb 1.0.0 (LICENSE-MIT), memchr 2.8.3 (LICENSE-MIT)
 ==============================================================================
 
 The MIT License (MIT)
@@ -186,8 +187,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-anstyle 1.0.14 (LICENSE-APACHE), clap 4.6.1 (LICENSE-APACHE), clap_builder 4.6.0 (LICENSE-APACHE),
-crc32fast 1.5.2 (LICENSE-APACHE), hex 0.4.3 (LICENSE-APACHE)
+anstyle 1.0.14 (LICENSE-APACHE), clap 4.6.3 (LICENSE-APACHE), clap_builder 4.6.2 (LICENSE-APACHE),
+crc32fast 1.5.5 (LICENSE-APACHE), hex 0.4.3 (LICENSE-APACHE)
 ==============================================================================
 
                                  Apache License
@@ -396,7 +397,7 @@ crc32fast 1.5.2 (LICENSE-APACHE), hex 0.4.3 (LICENSE-APACHE)
 ==============================================================================
 anyhow 1.0.104 (LICENSE-APACHE), cxx 1.0.175 (LICENSE-APACHE), itoa 1.0.18 (LICENSE-APACHE),
 libc 0.2.189 (LICENSE-APACHE), serde 1.0.228 (LICENSE-APACHE), serde_core 1.0.228 (LICENSE-APACHE),
-serde_json 1.0.151 (LICENSE-APACHE), std 1.94.1 (LICENSE-APACHE), thiserror 2.0.18 (LICENSE-APACHE)
+serde_json 1.0.154 (LICENSE-APACHE), std 1.94.1 (LICENSE-APACHE), thiserror 2.0.21 (LICENSE-APACHE)
 ==============================================================================
 
                               Apache License
@@ -578,18 +579,18 @@ END OF TERMS AND CONDITIONS
 
 ==============================================================================
 atomic-waker 1.1.2 (LICENSE-APACHE), base64 0.23.1 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE),
-equivalent 1.0.2 (LICENSE-APACHE), flate2 1.1.9 (LICENSE-APACHE), fnv 1.0.7 (LICENSE-APACHE),
+equivalent 1.0.3 (LICENSE-APACHE), flate2 1.1.11 (LICENSE-APACHE), fnv 1.0.7 (LICENSE-APACHE),
 form_urlencoded 1.2.2 (LICENSE-APACHE), hashbrown 0.16.1 (LICENSE-APACHE),
 hashbrown 0.17.1 (LICENSE-APACHE), httparse 1.10.1 (LICENSE-APACHE), idna 1.1.0 (LICENSE-APACHE),
 idna_adapter 1.2.2 (LICENSE-APACHE), indexmap 2.14.2 (LICENSE-APACHE),
-lazy_static 1.5.0 (LICENSE-APACHE), libz-sys 1.1.29 (LICENSE-APACHE),
-lock_api 0.4.14 (LICENSE-APACHE), log 0.4.34 (LICENSE-APACHE), num-bigint 0.5.1 (LICENSE-APACHE),
+lazy_static 1.5.1 (LICENSE-APACHE), libz-sys 1.1.31 (LICENSE-APACHE),
+lock_api 0.4.14 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), num-bigint 0.5.1 (LICENSE-APACHE),
 num-integer 0.1.47 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE),
 once_cell 1.21.4 (LICENSE-APACHE), parking_lot 0.12.5 (LICENSE-APACHE),
 parking_lot_core 0.9.12 (LICENSE-APACHE), percent-encoding 2.3.2 (LICENSE-APACHE),
 regex-automata 0.4.18 (LICENSE-APACHE), regex-syntax 0.8.11 (LICENSE-APACHE),
 rustc-demangle 0.1.26 (LICENSE-APACHE), scopeguard 1.2.0 (LICENSE-APACHE),
-smallvec 1.16.0 (LICENSE-APACHE), socket2 0.6.5 (LICENSE-APACHE),
+smallvec 1.16.6 (LICENSE-APACHE), socket2 0.6.5 (LICENSE-APACHE),
 stable_deref_trait 1.2.1 (LICENSE-APACHE), thread_local 1.1.10 (LICENSE-APACHE),
 tungstenite 0.30.0 (LICENSE-APACHE), unicode-bidi 0.3.18 (LICENSE-APACHE),
 url 2.5.8 (LICENSE-APACHE)
@@ -848,7 +849,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ==============================================================================
-bytes 1.12.1 (LICENSE)
+bytes 1.12.2 (LICENSE)
 ==============================================================================
 
 Copyright (c) 2018 Carl Lerche
@@ -1535,7 +1536,7 @@ limitations under the License.
 
 
 ==============================================================================
-clap_lex 1.1.1 (LICENSE-APACHE)
+clap_lex 1.1.2 (LICENSE-APACHE)
 ==============================================================================
 
                                  Apache License
@@ -2248,7 +2249,7 @@ policies, either expressed or implied, of Dmitry Vyukov.
 
 
 ==============================================================================
-getrandom 0.2.12 (LICENSE-APACHE), getrandom 0.4.3 (LICENSE-APACHE)
+getrandom 0.2.16 (LICENSE-APACHE), getrandom 0.4.3 (LICENSE-APACHE)
 ==============================================================================
 
                               Apache License
@@ -2454,7 +2455,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-glam 0.33.6 (LICENSE-APACHE)
+glam 0.34.3 (LICENSE-APACHE)
 ==============================================================================
 
                               Apache License
@@ -2866,7 +2867,7 @@ grpcio 0.13.0 (LICENSE), grpcio-sys 0.13.0+1.56.2-patched (LICENSE)
    limitations under the License.
 
 ==============================================================================
-h2 0.4.19 (LICENSE)
+h2 0.4.20 (LICENSE)
 ==============================================================================
 
 Copyright (c) 2017 h2 authors
@@ -3338,7 +3339,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 
 ==============================================================================
-hyper 1.11.1 (LICENSE)
+hyper 1.12.0 (LICENSE)
 ==============================================================================
 
 Copyright (c) 2014-2026 Sean McArthur
@@ -3919,7 +3920,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-mio 1.2.3 (LICENSE)
+mio 1.2.4 (LICENSE)
 ==============================================================================
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
@@ -4175,7 +4176,7 @@ pdl-compiler 0.5.2 (LICENSE), pdl-runtime 0.5.2 (LICENSE), utf8_iter 1.0.4 (LICE
    limitations under the License.
 
 ==============================================================================
-pica 0.2.1 (LICENSE)
+pica 0.2.0 (LICENSE)
 ==============================================================================
 
  Apache License
@@ -4563,7 +4564,7 @@ pin-project-lite 0.2.17 (LICENSE-APACHE)
    END OF TERMS AND CONDITIONS
 
 ==============================================================================
-pin-utils 0.1.0 (LICENSE-APACHE)
+pin-utils 0.1.1 (LICENSE-APACHE)
 ==============================================================================
 
                               Apache License
@@ -4854,7 +4855,7 @@ standalone and requires a support library to be linked with it.  This
 support library is itself covered by the above license.
 
 ==============================================================================
-rand 0.10.2 (COPYRIGHT)
+rand 0.10.3 (COPYRIGHT)
 ==============================================================================
 
 Copyrights in the Rand project are retained by their contributors. No
@@ -4871,7 +4872,7 @@ The Rand project includes code from the Rust project
 published under these same licenses.
 
 ==============================================================================
-rand 0.10.2 (LICENSE-APACHE)
+rand 0.10.3 (LICENSE-APACHE)
 ==============================================================================
 
                               Apache License
@@ -5556,7 +5557,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-serde-xml-rs 0.6.0 (LICENSE)
+serde-xml-rs 0.7.1 (LICENSE)
 ==============================================================================
 
 MIT License
@@ -5734,7 +5735,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-tokio 1.54.1 (LICENSE), tokio-stream 0.1.19 (LICENSE), tokio-util 0.7.19 (LICENSE)
+tokio 1.54.1 (LICENSE), tokio-stream 0.1.19 (LICENSE), tokio-util 0.7.20 (LICENSE)
 ==============================================================================
 
 MIT License
@@ -5960,7 +5961,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 
 ==============================================================================
-want 0.3.1 (LICENSE)
+want 0.3.2 (LICENSE)
 ==============================================================================
 
 Copyright (c) 2018-2019 Sean McArthur
@@ -6011,7 +6012,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ==============================================================================
-windows-link 0.2.1 (license-apache-2.0), windows-sys 0.61.2 (license-apache-2.0)
+windows-link 0.100.0 (license-apache-2.0), windows-sys 0.61.2 (license-apache-2.0)
 ==============================================================================
 
                                  Apache License
@@ -6217,7 +6218,7 @@ windows-link 0.2.1 (license-apache-2.0), windows-sys 0.61.2 (license-apache-2.0)
    limitations under the License.
 
 ==============================================================================
-xml-rs 0.8.20 (LICENSE)
+xml-rs 0.8.29 (LICENSE)
 ==============================================================================
 
 The MIT License (MIT)
@@ -6243,7 +6244,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ==============================================================================
-zerocopy 0.8.57 (LICENSE-APACHE)
+zerocopy 0.8.63 (LICENSE-APACHE)
 ==============================================================================
 
                                  Apache License
@@ -6450,7 +6451,7 @@ zerocopy 0.8.57 (LICENSE-APACHE)
 
 
 ==============================================================================
-zerocopy 0.8.57 (LICENSE-BSD)
+zerocopy 0.8.63 (LICENSE-BSD)
 ==============================================================================
 
 Copyright 2019 The Fuchsia Authors.
@@ -6479,7 +6480,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ==============================================================================
-zlib-rs 0.6.7 (LICENSE)
+zlib-rs 0.6.8 (LICENSE)
 ==============================================================================
 
 (C) 2024 Trifecta Tech Foundation 

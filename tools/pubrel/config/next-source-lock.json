@@ -123,6 +123,20 @@
       "historical_patch": "0001-Add-cross-compile-support-for-clang-cl.patch",
       "patch_container": "uncompressed tar under the original AOSP .tar.xz filename",
       "basis": "This AOSP archive revision is in the official v0.53.0 manifest and its PACKAGES.TXT registers this upstream snapshot. The AOSP tree contains the separate clang-cl patch archive. The snapshot header says X264_BUILD 148. The script is historical evidence, not proof of the exact modern Bazel MSVC .lib build recipe."
+    },
+    "netsim": {
+      "description": "netsim 1.0.34, the AOSP source of the prebuilt netsimd.exe and netsim.exe (commit a8d57243d843); netsimd.exe contains GLib, see above",
+      "spdx": "Apache-2.0",
+      "version": "1.0.34+17018400",
+      "source_archive": "tools-netsim-a8d57243d843.tar",
+      "aosp_repo": "https://android.googlesource.com/platform/tools/netsim",
+      "aosp_commit": "a8d57243d8435528e7fa48a3ddab4f7b4e843db4",
+      "aosp_tree": "7fcec757cdf926c07d3a9703491bf32ac2fce91a",
+      "prebuilt_sha256": {
+        "bin/netsim.exe": "5703df64bac31101e73d712891d021a5c8bbad1b728361d5173afb377b3d1938",
+        "bin/netsimd.exe": "1ab9a919c3088aab83ee45dac7f122672ddfecf2566aaad80f895935a8e39356"
+      },
+      "basis": "AOSP does not record the source commit of these files. netsimd.exe reports 1.0.34+17018400, and the source file and line of its log calls fit this commit on emu-main-dev, but neither the merge before it (892c4e12fb61) nor the one after it (e5b2ccc86028). netsim.exe was added together with it, by commit 2ab013f91213 of platform/prebuilts/android-emulator-build/common (Update netsim to 17018400)."
     }
   },
   "reviewed_build_inputs": {
@@ -231,6 +245,13 @@
       "url": "https://android.googlesource.com/platform/build/bazel/+archive/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/sevenzip/24.09.tar.gz",
       "size": 8138,
       "sha256": "76376909d3d86cb89b87fcc0ac0d616be4e47affc706eda930ad0101d2397c9c"
+    },
+    "tools-netsim-a8d57243d843.tar": {
+      "url": "https://android.googlesource.com/platform/tools/netsim",
+      "transport": "git-archive",
+      "git_commit": "a8d57243d8435528e7fa48a3ddab4f7b4e843db4",
+      "size": 22343680,
+      "sha256": "2cdc9ce21c4de7f0bf6d1f65a14d388c8cc1d02daf123d65569d76ca54e2abc5"
     },
     "x264-module-0.148.tar.gz": {
       "url": "https://android.googlesource.com/platform/build/bazel/+archive/3085c55124eb9bcf544c56032d154a1c7b3bdbf6/registry/modules/x264/0.148.tar.gz",

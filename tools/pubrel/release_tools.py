@@ -1475,6 +1475,7 @@ def preflight(args):
             _, lock = next_source_inputs(args.baseline, engine_info,
                                          shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
             next_source_support().check_firmware_zip(next_engine, lock)
+            next_source_support().check_prebuilt_programs_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
@@ -2528,9 +2529,11 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
-    # A reused engine was checked when it was released. The one of 0.59.0 came out before this check and its manifest has
-    # no linkedLibraries; 0.59.0 is only packaged again to compare it with its release (package-from-releases.ps1 -Rebuild).
-    if marker_key == package_key and marker_version != "0.59.0":
+    # An engine that is already released was checked then: one reused by this release, or the same release packaged again to
+    # compare it (package-from-releases.ps1 -Rebuild), which this checkout's BASE.md records with its hash.
+    history = REPO / "patches/BASE.md"
+    row = next_engine_row(history.read_text(encoding="utf-8-sig"), marker_version) if history.is_file() else None
+    if marker_key == package_key and not (row and row[2] == digest):
         engine_notices.check_engine(archive, members, manifest, engine_notices.load_registry())
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:

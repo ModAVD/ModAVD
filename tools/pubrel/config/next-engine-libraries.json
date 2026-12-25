@@ -550,7 +550,7 @@
         "netsim/protobuf/third_party/utf8_range/LICENSE": "02de69b64fc36d9e938f418e52723e42f0b2b226d58a9cb3c8dcbdf7059f5074",
         "netsim/zlib/LICENSE": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243"
       },
-      "note": "netsim itself is Apache-2.0; both programs also contain gRPC, Abseil and message tables generated from the googleapis and xDS definitions (Apache-2.0), protobuf and address_sorting (BSD-3-Clause), utf8_range (MIT), c-ares (MIT, BSD-3-Clause and ISC), xxHash (BSD-2-Clause) and zlib (Zlib), and netsimd.exe also contains RootCanal and BoringSSL (Apache-2.0), {fmt} (MIT) and libslirp (BSD-3-Clause and MIT). netsimd.exe reports version 1.0.34+17018400; Google does not record the source commit of these prebuilt files."
+      "note": "netsim itself is Apache-2.0; both programs also contain gRPC, Abseil and message tables generated from the googleapis and xDS definitions (Apache-2.0), protobuf and address_sorting (BSD-3-Clause), utf8_range (MIT), c-ares (MIT, BSD-3-Clause and ISC), xxHash (BSD-2-Clause) and zlib (Zlib), and netsimd.exe also contains RootCanal and BoringSSL (Apache-2.0), {fmt} (MIT) and libslirp (BSD-3-Clause and MIT). The programs are netsim 1.0.34; their source is `tools-netsim-a8d57243d843.tar` in `ModAVD-<version>-sources.zip` of the release."
     },
     {
       "name": "netsim and RootCanal protocol definitions",
@@ -588,7 +588,7 @@
         "bin/netsimd.exe"
       ],
       "texts": {
-        "netsim-crates/CRATES.txt": "2d077cafaec9784760466a89b9c365bac829cc45ae888ca896b7d6d76a9f5dec"
+        "netsim-crates/CRATES.txt": "cda4eca8c6e6fdb1e7fc43e95e6a8148c424caa7093aac34e219c30d8356d20c"
       },
       "note": "This entry is a set of 138 crates; CRATES.txt lists the version, license and source of each one. 73 of them left source paths in the programs, the others are inferred from the declared dependencies."
     },

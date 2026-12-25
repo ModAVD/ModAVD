@@ -3,7 +3,8 @@
 The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The archive of
 ModAVD's own sources is compared by its members too. The license and source texts are written by the packaging tools and
 change with them, and so does next-source-lock.json, a copy of their configuration. Their differences are listed and do
-not fail the comparison; every program and source file has to be the same, those named in the lock included.
+not fail the comparison; every program and source file has to be the same, those named in the lock included. A source file
+that the lock has only got since that release is listed as well.
 
 Up to 0.59.0 a release had one package, with the community interfaces in it and in its manifest. It is compared with the
 full package built now: there the manifest does not list them and their notices are a file of their own. That difference
@@ -21,6 +22,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
+import next_source_closure as next_sources
 from package_inputs import MODAVD, fetch
 from release_records import release_packages
 from release_tools import COMMUNITY_NOTICE, OWN_SOURCES_NAME, read_sums
@@ -73,6 +75,12 @@ def differences(built, published):
     return lines
 
 
+def registered_later(line):
+    """A third-party source file that next-source-lock.json has only got since that release."""
+    kind, name = line.split(None, 1)
+    return kind == "extra" and re.fullmatch(r"ModAVD-[0-9.]+-sources/[^/]+", name) and name.rsplit("/", 1)[1] in next_sources.load_lock()["assets"]
+
+
 def manifest_without_texts(path):
     """The package manifest minus the records of the generated texts, or None for the source bundle."""
     with zipfile.ZipFile(path) as z:
@@ -104,6 +112,7 @@ def compare(built, published, single=False):
         before = manifest_without_texts(published)
         if manifest_without_texts(built) == (without_community(before, old) if single else before):
             texts.append(f"different  {MANIFEST}")
+    texts += [x for x in lines if registered_later(x)]
     return [x for x in lines if x not in texts], texts, len(old)
 
 
@@ -126,7 +135,7 @@ def main():
             print(f"{name}{f' (the only package of that release, compared with {full})' if single else ''}: {count} files, "
                   f"{len(failures)} unexpected differences, {len(texts)} expected ones")
             print("".join(f"  {line}\n" for line in failures), end="")
-            print("".join(f"  {line}  (generated text{' or the split into two packages' if single else ''})\n" for line in texts),
+            print("".join(f"  {line}  (generated text{' or the split into two packages' if single else ' or a source file registered later'})\n" for line in texts),
                   end="", flush=True)
     return 1 if failed else 0
 

@@ -2908,12 +2908,6 @@ class ReleaseChecks(unittest.TestCase):
             release.save(manifest, {**data, "linkedLibraries": linked})
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 release.next_engine_info(archive, manifest, "0.50.0")
-        (root / "released").mkdir()
-        released, old = self.engine_artifact(root / "released", files=programs, version="0.59.0")
-        before = release.load(old)
-        del before["linkedLibraries"]
-        release.save(old, before)
-        release.next_engine_info(released, old, "0.59.0")  # released before the check, packaged again only to compare
         del data["linkedLibraries"]
         release.save(manifest, data)
         with self.assertRaisesRegex(ValueError, "rebuild the engine"):
@@ -2921,6 +2915,45 @@ class ReleaseChecks(unittest.TestCase):
         release.save(manifest, {**data, "linkedlibraries": {}})
         with self.assertRaisesRegex(ValueError, "noncanonical field 'linkedlibraries'"):
             release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_netsim_source_belongs_to_the_shipped_programs(self):
+        lock, registry = next_sources.load_lock(), engine_notices.load_registry()
+        netsim = lock["components"]["netsim"]
+        asset = lock["assets"][netsim["source_archive"]]
+        self.assertEqual(netsim["prebuilt_sha256"], {f: registry["prebuilt"][f] for f in ("bin/netsim.exe", "bin/netsimd.exe")})
+        self.assertEqual((asset["transport"], asset["url"], asset["git_commit"]), ("git-archive", netsim["aosp_repo"], netsim["aosp_commit"]))
+        note = next(e["note"] for e in registry["libraries"] if e["repo"] == "netsim")
+        self.assertIn(f"`{netsim['source_archive']}`", note)
+        info = {"artifact": {"sha256": "1" * 64}, "base_commit": "2" * 40}
+        self.assertIn(f"{asset['url']} (git archive of commit {netsim['aosp_commit']})\n", next_sources.describe(lock, info))
+
+        engine = self.folder() / "engine.zip"
+        programs = {"bin/netsim.exe": b"client", "bin/netsimd.exe": b"daemon"}
+        fixture = {"components": {"netsim": {"prebuilt_sha256": {n: hashlib.sha256(d).hexdigest() for n, d in programs.items()}}}}
+        for files, good in ((programs, True), ({**programs, "bin/netsimd.exe": b"other"}, False), ({"bin/netsimd.exe": b"daemon"}, False)):
+            with zipfile.ZipFile(engine, "w") as z:
+                for name, data in files.items():
+                    z.writestr("emulator/" + name, data)
+            with self.subTest(files=files), contextlib.nullcontext() if good else self.assertRaisesRegex(ValueError, "whose source is registered"):
+                next_sources.check_prebuilt_programs_zip(engine, fixture)
+
+    def test_released_engine_is_packaged_again_without_a_license_check(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        data = release.load(manifest)
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        (root / "patches").mkdir()
+
+        def package_again(digest):
+            row = (f"| 0.50.0 | 0.50.0 | {digest} | next/goldfish/17124834 | " + self.qemu_base() + " | "
+                   + self.gfxstream_base() + " |")
+            (root / "patches/BASE.md").write_bytes(self.next_engine_base(root, row).read_bytes())
+            with mock.patch.object(release, "REPO", root):
+                return release.next_engine_info(archive, manifest, "0.50.0")["version"]
+        self.assertEqual(package_again(release.sha(archive)), "0.50.0")
+        with self.assertRaisesRegex(ValueError, "rebuild the engine with the current build-next.ps1"):
+            package_again("0" * 64)
 
     def test_new_engine_zip_hash_must_match_the_manifest(self):
         root = self.folder()

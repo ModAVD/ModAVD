@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 import zipfile
@@ -133,6 +134,23 @@ def fetch_commit(url, commit, dest, blobs=()):
             git(dest, "fetch", "-q", "--depth=1", "--no-tags", url, blob)
 
 
+def archive_commit(name, record, dest):
+    """A source archive that is no published file: `git archive` of its commit gives the same bytes everywhere."""
+    commit = record["git_commit"]
+    with tempfile.TemporaryDirectory(dir=dest) as folder:
+        repo = Path(folder) / "source"
+        repo.mkdir()
+        git(repo, "init", "-q")
+        git(repo, "fetch", "-q", "--depth=1", "--no-tags", record["url"], commit)
+        made = Path(folder) / name
+        git(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.attributesFile=", "-c", "tar.umask=0002",
+            "archive", "--format=tar", f"--prefix={Path(name).stem}/", f"--output={made}", commit)
+        if digest_of(made) != record["sha256"]:
+            raise ValueError(f"{name}: git archive of {commit} gives SHA-256 {digest_of(made)}, "
+                             f"next-source-lock.json has {record['sha256']}")
+        made.replace(dest / name)
+
+
 def window_objects(content, version, root):
     lock, records = window_source.read_lock(
         (content / "tools/build/window-source-lock.json").read_bytes(), (content / window_source.MANIFEST_NAME).read_bytes(),
@@ -158,9 +176,12 @@ def main():
     frozen = {n: h for n, h in read_sums(HERE / "config/mas30.SHA256SUMS.txt").items() if not n.endswith(".zip")}
     take_members([root / "sources" / f for f in parts["sources"]["files"]], frozen, baseline / "source")
     (baseline / "SHA256SUMS-sources.txt").write_text("".join(f"{h}  {n}\n" for n, h in frozen.items()), encoding="utf-8")
-    extra = {n: record["sha256"] for n, record in next_sources.load_lock()["assets"].items()}
-    take_members([root / "next-sources" / f for f in parts["next-sources"]["files"]], extra,
-                 baseline / next_sources.BASELINE_DIR)
+    extra = next_sources.load_lock()["assets"]
+    archives = {n: record for n, record in extra.items() if record.get("transport") == "git-archive"}
+    take_members([root / "next-sources" / f for f in parts["next-sources"]["files"]],
+                 {n: record["sha256"] for n, record in extra.items() if n not in archives}, baseline / next_sources.BASELINE_DIR)
+    for name, record in archives.items():
+        archive_commit(name, record, baseline / next_sources.BASELINE_DIR)
     # Everything needed is out of these two; the runner's disk is small.
     for name in ("sources", "next-sources"):
         shutil.rmtree(root / name)

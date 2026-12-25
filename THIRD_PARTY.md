@@ -43,7 +43,7 @@
 
 其余宽松许可证的库都列在 `notice.md` 里。protobuf、BoringSSL、libvpx、dav1d、AOM、libpng、zlib 等由 AOSP 的构建写进去，版本见 `sbom.spdx.json`；gRPC、WebRTC、libslirp、Mesa、LLVM 等没有在 AOSP 里声明许可证的库，ANGLE、netsim 这些预编译文件，以及上面各组件里许可证不同的个别文件，由打包工具按 [`next-engine-libraries.json`](tools/pubrel/config/next-engine-libraries.json) 补上，附许可证全文。
 
-FFmpeg、x264、GLib、7-Zip、SeaBIOS 和 iPXE 的确切版本、来源和 SHA-256 登记在 [`next-source-lock.json`](tools/pubrel/config/next-source-lock.json)，怎么取得见[新引擎的第三方源码](tools/pubrel/NEXT-SOURCE-OFFER.md)。
+FFmpeg、x264、GLib、7-Zip、SeaBIOS、iPXE 和 netsim 的确切版本、来源和 SHA-256 登记在 [`next-source-lock.json`](tools/pubrel/config/next-source-lock.json)，怎么取得见[新引擎的第三方源码](tools/pubrel/NEXT-SOURCE-OFFER.md)。
 
 ## 窗口程序
 
