@@ -100,6 +100,8 @@ the public upstream bases (`upstream`, each
 `platform/external/qemu`; they are not the same thing) and gfxstream at `hardware/google/gfxstream`; a
 missing directory or commit stops the build and names the project), the artifact name, size and SHA-256, the
 marker's SHA-256, version and per-file hashes, the duration of each phase and the Bazel version number.
+`linkedLibraries` lists the third-party repositories on each program's link command; packaging checks the license
+notices against it (see [Third-party sources of the new engine](../../pubrel/NEXT-SOURCE-OFFER.md#when-the-engine-gains-a-library-or-a-program)).
 
 The QEMU commit in `upstream` is the `next/qemu/` group's `base`, not the locally patched commit.
 

@@ -645,6 +645,53 @@ function Get-NextDependencyArguments([string[]]$Common, [string]$Target) {
     return @('cquery') + $Common + @('--config=release', '--output=starlark', $expr, $query)
 }
 
+# 成品里从源码编出来的程序（Bazel 目标 -> 包内路径）。它们的链接命令里出现的第三方仓库记进构建清单的 linkedLibraries，
+# 打包时（tools/pubrel/next_engine_notices.py）核对每个都有许可证声明。以后新增的程序漏加在这里，打包时会报错。
+$LinkedPrograms = [ordered]@{
+    'emulator/launcher:emulator' = 'emulator.exe'
+    'emulator/launcher/emulator-check:emulator-check' = 'emulator-check.exe'
+    'emulator/launcher/mksdcard:mksdcard' = 'mksdcard.exe'
+    'emulator/crashreport/tool:crashreport' = 'bin/crashreport.exe'
+    'third_party/sparse:img2simg' = 'bin/img2simg.exe'
+    'handler:crashpad_handler' = 'bin/crashpad_handler.exe'
+    ':qemu-system-x86_64' = 'bin/qemu-system-x86_64.exe'
+    'emulator/plugin:goldfish' = 'lib/qemu/goldfish.dll'
+    'host:gfxstream_backend' = 'lib/qemu/gfxstream_backend.dll'
+    ':libvulkan_lvp.dll' = 'lib64/libvulkan_lvp.dll'
+}
+
+# 只查这几个程序的链接动作：整个发布目标的输出有 1 GB 多。
+function Get-NextLinkArguments([string[]]$Common, [string]$Target) {
+    $labels = ($LinkedPrograms.Keys | ForEach-Object { $_.Replace('.', '[.]') }) -join '|'
+    $query = "mnemonic('CppLink', filter('//($labels)`$', deps($Target)))"
+    return @('aquery') + $Common + @('--config=release', '--output=text', '--include_param_files', $query)
+}
+
+function Read-NextLinkedLibraries([string[]]$Lines) {
+    $found = @{}
+    $repos = $null
+    foreach ($line in $Lines) {
+        if ($line.StartsWith('action ', [StringComparison]::Ordinal)) { $repos = $null; continue }
+        if ($line -cmatch '^  Target: [^/\s]*//(\S+)$') {
+            $program = $LinkedPrograms[$Matches[1]]
+            if (!$program) { throw "Next linked libraries: unexpected program $($Matches[1])" }
+            if ($found.ContainsKey($program)) { throw "Next linked libraries: more than one link command for $program" }
+            $repos = $found[$program] = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+            continue
+        }
+        if ($null -eq $repos) { continue }
+        foreach ($m in [regex]::Matches($line, '(?i)(?<![^\s/"''\[,=:])external/([^/\s"'',]+)/[^\s"'',]+[.](?:lib|obj|o|a)(?![A-Za-z0-9_.])')) {
+            [void]$repos.Add($m.Groups[1].Value.TrimEnd('+'))
+        }
+    }
+    $result = [ordered]@{}
+    foreach ($program in $LinkedPrograms.Values) {
+        if (!$found.ContainsKey($program) -or !$found[$program].Count) { throw "Next linked libraries: no link command for $program" }
+        $result[$program] = [string[]]@($found[$program])
+    }
+    return $result
+}
+
 function Read-NextDependencyRepos([string[]]$Lines) {
     $repos = @{}
     foreach ($line in $Lines) {
@@ -1270,13 +1317,14 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path)): $upstream"
         }
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextDependencyArguments $common $target))))
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextLinkArguments $common $target))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
         Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'emulator\bin\android.exe' from the copy, verify the other entries and that no android.exe is left"
         Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase', SHA-256 of emulator.exe and bin/qemu-system-x86_64.exe) and read it back"
-        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, selected third-party inputs, tree, size, SHA-256, marker, durations, Bazel version)"
+        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, selected third-party inputs, linked libraries, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
@@ -1383,6 +1431,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         try {
             $dependencyLines = @(Invoke-NextBazelCapture $bazelProgram ($startupArgs + @(Get-NextDependencyArguments $commonArgs $target)))
             $thirdPartyInputs = Get-NextThirdPartyInputs $source $bazelOutputBase $dependencyLines
+            $linkedLibraries = Read-NextLinkedLibraries @(Invoke-NextBazelCapture $bazelProgram ($startupArgs + @(Get-NextLinkArguments $commonArgs $target)))
         } finally {
             Pop-Location
         }
@@ -1407,6 +1456,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             groups = @(Get-NextManifestGroups $groups)
             upstream = @($upstreamCommits)
             thirdPartyInputs = $thirdPartyInputs
+            linkedLibraries = $linkedLibraries
             artifact = [ordered]@{
                 name = $ZipName
                 size = $artifactSize

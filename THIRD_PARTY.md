@@ -25,23 +25,23 @@
 
 | 组件 | 许可证 | 怎么用 | 在哪些文件里 |
 |---|---|---|---|
-| QEMU 11 | GPL-2.0-only | 编进程序 | `bin\qemu-system-x86_64.exe` |
-| FFmpeg 8.0，启用了 GPL 部分和 libx264 | GPL-2.0-or-later | 静态链接 | `lib\qemu\goldfish.dll` |
+| QEMU 11 | GPL-2.0-only，部分文件 MIT、BSD、SoftFloat-2a 等 | 编进程序 | `bin\qemu-system-x86_64.exe` |
+| FFmpeg 8.0，启用了 GPL 部分和 libx264 | GPL-2.0-or-later，部分文件 MIT、BSD-2-Clause、IJG | 静态链接 | `lib\qemu\goldfish.dll` |
 | x264（API 148） | GPL-2.0-or-later | 静态链接，来自 AOSP 的预编译库 | `lib\qemu\goldfish.dll` |
 | GLib 2.82.2 | LGPL-2.1-or-later | 静态链接 | `bin\qemu-system-x86_64.exe` |
 | libslirp | BSD-3-Clause，部分文件 MIT | 静态链接 | `bin\qemu-system-x86_64.exe` |
-| 7-Zip 24.09（不含 Rar 部分） | LGPL-2.1-or-later、BSD | 编进程序 | 见 `sbom.spdx.json` |
+| 7-Zip 24.09（不含 Rar 部分） | LGPL-2.1-or-later、BSD | 只在编译时用来打包调试符号 | 不在包里 |
 | SeaBIOS、SeaVGABIOS 1.17.0 | LGPL-3.0 | 固件 | `share\qemu\bios*.bin`、`vgabios-*.bin` |
 | iPXE | GPL-2.0，部分文件另有 UBDL 等条款 | 固件 | `share\qemu\efi-*.rom` |
 | QEMU 选项 ROM、键盘映射 | 同 QEMU | 固件和数据 | `share\qemu\` 里的其他文件 |
 | gfxstream | Apache-2.0，部分文件 BSD-3-Clause、ISC、MIT | 动态库 | `lib\qemu\gfxstream_backend.dll` |
 | Crashpad | Apache-2.0 | 独立程序和静态链接 | `bin\crashpad_handler.exe`、`emulator.exe` 等 |
 | netsim | Apache-2.0，`netsimd.exe` 静态链接了 GLib（LGPL-2.1-or-later） | Google 的预编译件，原样随附 | `bin\netsimd.exe`、`bin\netsim.exe` |
-| ANGLE | BSD-3-Clause | 动态库 | `lib64\libEGL.dll`、`libGLESv2.dll`、`libshadertranslator.dll` |
-| Mesa lavapipe | MIT | 动态库 | `lib64\libvulkan_lvp.dll`、`lib64\vulkan\libvulkan_lvp.dll` |
-| Vulkan 加载器 | Apache-2.0、MIT | 动态库 | `lib64\vulkan-1.dll`、`lib64\vulkan\vulkan-1.dll` |
+| ANGLE | BSD-3-Clause，另含 SPIRV-Tools、zlib 等 Apache-2.0、MIT、Zlib 代码 | 动态库 | `lib64\libEGL.dll`、`libGLESv2.dll`、`libshadertranslator.dll` |
+| Mesa lavapipe，静态链接了 LLVM | MIT，部分文件 BSD-2-Clause、BSD-3-Clause、BSL-1.0 等；LLVM 是 Apache-2.0 WITH LLVM-exception | 动态库 | `lib64\libvulkan_lvp.dll`、`lib64\vulkan\libvulkan_lvp.dll` |
+| Vulkan 加载器 | Apache-2.0，部分文件 MIT、HPND-Kevlin-Henney | 动态库 | `lib64\vulkan-1.dll`、`lib64\vulkan\vulkan-1.dll` |
 
-其余宽松许可证的库（protobuf、BoringSSL、libvpx、dav1d、AOM、libpng、zlib 等）列在 `notice.md` 里，版本见 `sbom.spdx.json`。`goldfish.dll` 还静态链接了 gRPC（Apache-2.0）和 WebRTC（BSD-3-Clause），许可证文本在 `NOTICE.txt` 第 1、2 部分。
+其余宽松许可证的库都列在 `notice.md` 里。protobuf、BoringSSL、libvpx、dav1d、AOM、libpng、zlib 等由 AOSP 的构建写进去，版本见 `sbom.spdx.json`；gRPC、WebRTC、libslirp、Mesa、LLVM 等没有在 AOSP 里声明许可证的库，ANGLE、netsim 这些预编译文件，以及上面各组件里许可证不同的个别文件，由打包工具按 [`next-engine-libraries.json`](tools/pubrel/config/next-engine-libraries.json) 补上，附许可证全文。
 
 FFmpeg、x264、GLib、7-Zip、SeaBIOS 和 iPXE 的确切版本、来源和 SHA-256 登记在 [`next-source-lock.json`](tools/pubrel/config/next-source-lock.json)，怎么取得见[新引擎的第三方源码](tools/pubrel/NEXT-SOURCE-OFFER.md)。
 

@@ -1,0 +1,201 @@
+Copyright lines of the MIT-licensed Mesa source files compiled into libvulkan_lvp.dll.
+
+Copyright (C) 2021 Advanced Micro Devices, Inc.
+Copyright (c) 2017-2022 Advanced Micro Devices, Inc.
+Copyright 2011-2012 Advanced Micro Devices, Inc.
+Copyright 2014 Advanced Micro Devices, Inc.
+Copyright 2015 Advanced Micro Devices, Inc.
+Copyright 2016 Advanced Micro Devices, Inc.
+Copyright 2017 Advanced Micro Devices, Inc.
+Copyright 2018 Advanced Micro Devices, Inc.
+Copyright 2023 Advanced Micro Devices, Inc.
+Copyright 2024 Advanced Micro Devices, Inc.
+Copyright 2025 Advanced Micro Devices, Inc.
+Copyright © 2016 Advanced Micro Devices, Inc.
+Copyright © 2018 Advanced Micro Devices, Inc.
+Copyright © 2025 Advanced Micro Devices, Inc.
+Copyright 2013 All Rights Reserved.
+Copyright (C) 2019 Alyssa Rosenzweig
+Copyright © 2025 Arm Ltd
+Copyright © 2026 Arm Ltd
+Copyright © 2016 Bas Nieuwenhuizen
+Copyright © 2021 Bas Nieuwenhuizen
+Copyright 1999-2006 Brian Paul
+Copyright (C) 1999-2005 Brian Paul All Rights Reserved.
+Copyright (C) 1999-2006 Brian Paul All Rights Reserved.
+Copyright (C) 1999-2007 Brian Paul All Rights Reserved.
+Copyright (C) 1999-2008 Brian Paul All Rights Reserved.
+Copyright (C) 2005-2007 Brian Paul All Rights Reserved.
+Copyright (C) 2006 Brian Paul All Rights Reserved.
+Copyright © 2014-2015 Broadcom
+Copyright © 2015 Broadcom
+Copyright © 2018 Broadcom
+Copyright (c) 2012-2019 Christian Rau <rauy@users.sourceforge.net>
+Copyright (C) 2019-2021 Collabora, Ltd.
+Copyright (c) 2022 Collabora Ltd.
+Copyright (c) 2026 Collabora Ltd.
+Copyright 2018 Collabora Ltd.
+Copyright 2020 Collabora, Ltd.
+Copyright 2021 Collabora Ltd.
+Copyright 2022 Collabora Ltd
+Copyright © 2014 - 2015 Collabora, Ltd.
+Copyright © 2021 Collabora Ltd.
+Copyright © 2022 Collabora Ltd
+Copyright © 2022 Collabora Ltd.
+Copyright © 2022 Collabora, LTD
+Copyright © 2022 Collabora, Ltd
+Copyright © 2022 Collabora, Ltd.
+Copyright © 2023 Collabora Ltd.
+Copyright © 2023 Collabora, Ltd.
+Copyright © 2024 Collabora, Ltd.
+Copyright © 2014 Connor Abbott
+Copyright © 2015 Connor Abbott
+Copyright © 2017 Connor Abbott
+Copyright 2008 Dennis Smit
+Copyright © 2017 Faith Ekstrand
+Copyright (C) 2003 Felix Kuehling
+Copyright © 2003 Felix Kuehling
+Copyright 2012 Francisco Jerez
+Copyright © 2022 Friedrich Vock
+Copyright © 2021 Google
+Copyright (C) 2020 Google, Inc.
+Copyright © 2017 Google, Inc.
+Copyright © 2021 Google, Inc.
+Copyright (C) 2025 Google LLC
+Copyright 2021 Google LLC
+Copyright 2022 Google LLC
+Copyright 2023 Google LLC
+Copyright 2024 Google LLC
+Copyright 2026 Google LLC
+Copyright © 2019 Google LLC
+Copyright © 2020 Google LLC
+Copyright (c) 2017-2022 Hans-Kristian Arntzen
+Copyright (c) 2017-2023 Hans-Kristian Arntzen
+Copyright 2026 Igalia S.L.
+Copyright © 2021 Igalia S.L.
+Copyright 2016 Ilia Mirkin.
+Copyright © 2015 Intel
+Copyright (C) 2014 Intel Corporation
+Copyright (C) 2018-2019 Intel Corporation
+Copyright (c) 2015 Intel Corporation
+Copyright 2014 Intel Corporation
+Copyright 2019 Intel Corporation
+Copyright 2023 Intel Corporation
+Copyright 2024 Intel Corporation
+Copyright © 2008, 2010 Intel Corporation
+Copyright © 2009 Intel Corporation
+Copyright © 2009,2012 Intel Corporation
+Copyright © 2009-2012 Intel Corporation
+Copyright © 2010 Intel Corporation
+Copyright © 2014 Intel Corporation
+Copyright © 2015 Intel Corporation
+Copyright © 2015-2023 Intel Corporation
+Copyright © 2016 Intel Corporation
+Copyright © 2017 Intel Corporation
+Copyright © 2018 Intel Corporation
+Copyright © 2019 Intel Corporation
+Copyright © 2020 Intel Corporation
+Copyright © 2021 Intel Corporation
+Copyright © 2022 Intel Corporation
+Copyright © 2025 Intel Corporation
+Copyright (C) 2014 Intel Corporation All Rights Reserved.
+Copyright © 2020 Julian Winkler
+Copyright © 1988-2004 Keith Packard and Bart Massey.
+Copyright 2020 Lag Free Games, LLC
+Copyright 2010 Luca Barbieri
+Copyright (C) 2010 LunarG Inc.
+Copyright (C) 2011 LunarG, Inc.
+Copyright (C) 2011 Marek Olšák <maraeo@gmail.com>
+Copyright 2009 Marek Olšák <maraeo@gmail.com>
+Copyright 2010 Marek Olšák <maraeo@gmail.com>
+Copyright 2011 Marek Olšák <maraeo@gmail.com>
+Copyright 2012 Marek Olšák <maraeo@gmail.com>
+Copyright 2013 Marek Olšák <maraeo@gmail.com>
+Copyright (c) Microsoft Corporation
+Copyright © Microsoft Corporation
+Copyright © 2020 Mike Blumenkrantz
+Copyright 2026 Pavel Ondračka <pavel.ondracka@gmail.com>
+Copyright 2015 Philip Taylor <philip@zaynar.co.uk>
+Copyright 2019 Red Hat.
+Copyright 2020 Red Hat
+Copyright 2020 Red Hat.
+Copyright 2022 Red Hat
+Copyright 2022 Red Hat.
+Copyright 2023 Red Hat
+Copyright 2023 Red Hat.
+Copyright © 2015 Red Hat
+Copyright © 2016 Red Hat
+Copyright © 2016 Red Hat.
+Copyright © 2017 Red Hat
+Copyright © 2018 Red Hat
+Copyright © 2019 Red Hat.
+Copyright © 2021 Red Hat
+Copyright © 2025 Red Hat
+Copyright (C) 2011 Red Hat Inc.
+Copyright 2010 Red Hat Inc.
+Copyright © 2018 Red Hat Inc.
+Copyright © 2025 Red Hat Inc.
+Copyright (C) 2013 Rob Clark <robclark@freedesktop.org>
+Copyright (C) 2014 Rob Clark <robclark@freedesktop.org>
+Copyright (C) 2004 Roland Scheidegger All Rights Reserved.
+Copyright 2020 Serge Martin
+Copyright © 2015 Thomas Helland
+Copyright © 2017 Thomas Helland
+Copyright © 2017 Timothy Arceri
+Copyright © 2023 Timothy Arceri <tarceri@itsqueeze.com>
+Copyright (C) 2025 Valve Corporation
+Copyright 2023 Valve Corporation
+Copyright 2025 Valve Corporation
+Copyright © 2018 Valve Corporation
+Copyright © 2019 Valve Corporation
+Copyright © 2020 Valve Corporation
+Copyright © 2021 Valve Corporation
+Copyright © 2022 Valve Corporation
+Copyright © 2023 Valve Corporation
+Copyright © 2024 Valve Corporation
+Copyright © 2025 Valve Corporation
+Copyright © 2026 Valve Corporation
+Copyright © 2010 Valve Software
+Copyright © 2019 Vasily Khoruzhick <anarsoul@gmail.com>
+Copyright 2010 VMware.
+Copyright (c) 2008 VMware, Inc.
+Copyright 2003 VMware, Inc.
+Copyright 2006 VMware, Inc.
+Copyright 2007 VMware, Inc.
+Copyright 2007-2008 VMware, Inc.
+Copyright 2007-2009 VMware, Inc.
+Copyright 2007-2010 VMware, Inc.
+Copyright 2007-2018 VMware, Inc.
+Copyright 2007-2021 VMware, Inc.
+Copyright 2007-2023 VMware, Inc.
+Copyright 2008 VMware, Inc.
+Copyright 2008-2010 VMware, Inc.
+Copyright 2008-2021 VMware, Inc.
+Copyright 2009 VMware, Inc.
+Copyright 2009-2010 VMware, Inc.
+Copyright 2009-2011 VMware, Inc.
+Copyright 2009-2021 VMware, Inc.
+Copyright 2010 VMware, Inc.
+Copyright 2010, VMware Inc.
+Copyright 2010, VMware, inc.
+Copyright 2010-2012 VMware, Inc.
+Copyright 2010-2018 VMware, Inc.
+Copyright 2010-2021 VMWare, Inc.
+Copyright 2010-2021 VMware, Inc.
+Copyright 2011 VMware, Inc.
+Copyright 2012 VMware, Inc.
+Copyright 2013 VMware, Inc.
+Copyright 2014 VMware, Inc.
+Copyright (C) 2008 VMware, Inc. All Rights Reserved.
+Copyright (C) 2009 VMware, Inc. All Rights Reserved.
+Copyright 2008 VMware, Inc. All rights Reserved.
+Copyright 2008 VMware, Inc. All rights reserved.
+Copyright 2009 VMware, Inc. All Rights Reserved.
+Copyright 2009-2010 VMware, Inc. All Rights Reserved.
+Copyright 2009-2010 VMware, Inc. All rights Reserved.
+Copyright 2010 VMware, Inc. All rights reserved.
+Copyright 2006 VMware, Inc., Bismarck, ND. USA.
+Copyright (c) 2025 Yonggang Luo
+Copyright 2022 Yonggang Luo
+Copyright © 2022 Yonggang Luo
+Copyright 2009 Younes Manton.
