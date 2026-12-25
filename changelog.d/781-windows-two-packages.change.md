@@ -1,2 +1,2 @@
-社区界面只放在 GitHub 上的 -win-x64-full.zip 里，不用就下标准包
-Community UIs are now only in -win-x64-full.zip on GitHub; the standard package is all you need without them
+社区界面移到 GitHub 的 full 包；从 0.55.2 及更早版本更新会移除已装的，可从 full 包取回
+Community UIs moved to the full package on GitHub; updating from 0.55.2 or older removes them, get them back from there
