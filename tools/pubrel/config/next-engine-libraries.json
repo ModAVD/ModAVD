@@ -588,7 +588,7 @@
         "bin/netsimd.exe"
       ],
       "texts": {
-        "netsim-crates/CRATES.txt": "8ca1206c3db9f8316b2408a0c1b897677639f377954be63d5eae9548ac265722"
+        "netsim-crates/CRATES.txt": "cda4eca8c6e6fdb1e7fc43e95e6a8148c424caa7093aac34e219c30d8356d20c"
       },
       "note": "This entry is a set of 138 crates; CRATES.txt lists the version, license and source of each one. 73 of them left source paths in the programs, the others are inferred from the declared dependencies."
     },

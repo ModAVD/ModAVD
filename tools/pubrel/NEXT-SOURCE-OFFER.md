@@ -10,19 +10,19 @@
 
 x264 用的是 AOSP 里的 Windows 预编译库。Google 没有记录它的源码修订号，这里提供同为 API 148 的 AOSP 快照，以及 AOSP 的补丁和构建脚本。
 
-`netsimd.exe` 和 `netsim.exe` 也是 AOSP 里的预编译文件，没有记源码提交。按程序里的版本号和日志位置核对，它们编自 [platform/tools/netsim](https://android.googlesource.com/platform/tools/netsim) 的提交 `a8d57243d843`，这里提供的就是这个提交。`netsimd.exe` 静态链接的 GLib 也在源码包里。
+`netsimd.exe` 和 `netsim.exe` 也是 AOSP 里的预编译文件，没有记源码提交。`netsimd.exe` 的版本号 1.0.34+17018400 和日志位置，只对得上 [platform/tools/netsim](https://android.googlesource.com/platform/tools/netsim) 的 `emu-main-dev` 分支上的提交 `a8d57243d843`；`netsim.exe` 是[同一次更新](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/2ab013f91213b9c18462a5ffa87c226428facbf8)放进来的。这里提供的就是这个提交，从 0.59.0 之后的版本开始带。`netsimd.exe` 静态链接的 GLib 也在源码包里。
 
 ### 发版前准备
 
 1. 按登记表 `assets` 里的网址下载每个文件。需要时可以用上面的镜像，内容相同。
 2. 用登记表里的文件名存到 `<Baseline>/next-sources/`，`Baseline` 是[本机配置](../README.md#本机配置)里的源码基准目录。保存原始文件，不要解包或重新压缩。
 3. 标着 `gitiles-base64` 的三个文件（`aosp-build-x264.sh`、`x264-snapshot-20170103-2245.tar.bz2`、`x264-snapshot-20170103-2245-patches.tar.xz`），网址返回的是 Base64 文本，解码后再保存。其中 `x264-snapshot-20170103-2245-patches.tar.xz` 的内容其实是未压缩的 tar，也原样保存，不要重打包。
-4. 标着 `git-archive` 的 `tools-netsim-a8d57243d843.tar` 不是下载来的，用 Git 从登记的提交生成，在哪台电脑上做字节都一样（Baseline 不在当前目录时用绝对路径）：
+4. 标着 `git-archive` 的 `tools-netsim-a8d57243d843.tar` 不是下载来的，用 Git 从登记的提交生成，在哪台电脑上做字节都一样。`<Baseline>` 要写绝对路径：
 
    ```powershell
    git init netsim-src
    git -C netsim-src fetch --depth=1 https://android.googlesource.com/platform/tools/netsim a8d57243d8435528e7fa48a3ddab4f7b4e843db4
-   git -C netsim-src -c core.autocrlf=false -c core.eol=lf -c tar.umask=0002 archive --format=tar --prefix=tools-netsim-a8d57243d843/ --output=<Baseline>/next-sources/tools-netsim-a8d57243d843.tar FETCH_HEAD
+   git -C netsim-src -c core.autocrlf=false -c core.eol=lf -c core.attributesFile= -c tar.umask=0002 archive --format=tar --prefix=tools-netsim-a8d57243d843/ --output=<Baseline>/next-sources/tools-netsim-a8d57243d843.tar FETCH_HEAD
    ```
 
 5. 运行发版链。预检离线核对这些文件的大小和 SHA-256、引擎 ZIP 里的固件和键盘映射，以及构建清单 `thirdPartyInputs` 记录的依赖。有一项对不上就停。
@@ -70,19 +70,19 @@ The organization mirrors the same files: [ModAVDFFmpeg](https://github.com/ModAV
 
 x264 is linked from the Windows prebuilt library in AOSP. Google did not record its source revision, so the AOSP snapshot with the same API version (148) is provided, together with AOSP's patch and build script.
 
-`netsimd.exe` and `netsim.exe` are AOSP prebuilts without a recorded source commit, too. Their version number and log positions show that they were built from commit `a8d57243d843` of [platform/tools/netsim](https://android.googlesource.com/platform/tools/netsim), and that commit is provided here. The GLib linked statically into `netsimd.exe` is in the sources ZIP as well.
+`netsimd.exe` and `netsim.exe` are AOSP prebuilts without a recorded source commit, too. The version 1.0.34+17018400 and the log positions of `netsimd.exe` only fit commit `a8d57243d843` on the `emu-main-dev` branch of [platform/tools/netsim](https://android.googlesource.com/platform/tools/netsim); `netsim.exe` was added in [the same update](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/2ab013f91213b9c18462a5ffa87c226428facbf8). That commit is provided here, in releases after 0.59.0. The GLib linked statically into `netsimd.exe` is in the sources ZIP as well.
 
 ### Before a release
 
 1. Download every file from the URLs under `assets` in the lock. The mirrors above hold the same bytes and can be used instead.
 2. Save them under their names in the lock to `<Baseline>/next-sources/`, where `Baseline` is the source baseline directory in the [local configuration](../README.en.md#local-configuration). Keep the original files; do not unpack or recompress them.
 3. For the three files marked `gitiles-base64` (`aosp-build-x264.sh`, `x264-snapshot-20170103-2245.tar.bz2` and `x264-snapshot-20170103-2245-patches.tar.xz`), the URL returns Base64 text: decode it before saving. `x264-snapshot-20170103-2245-patches.tar.xz` is really an uncompressed tar; save it as it is and do not repack it.
-4. `tools-netsim-a8d57243d843.tar`, marked `git-archive`, is not a download. Make it with Git from the registered commit; the bytes are the same on every computer (use an absolute path if Baseline is not in the current directory):
+4. `tools-netsim-a8d57243d843.tar`, marked `git-archive`, is not a download. Make it with Git from the registered commit; the bytes are the same on every computer. Write `<Baseline>` as an absolute path:
 
    ```powershell
    git init netsim-src
    git -C netsim-src fetch --depth=1 https://android.googlesource.com/platform/tools/netsim a8d57243d8435528e7fa48a3ddab4f7b4e843db4
-   git -C netsim-src -c core.autocrlf=false -c core.eol=lf -c tar.umask=0002 archive --format=tar --prefix=tools-netsim-a8d57243d843/ --output=<Baseline>/next-sources/tools-netsim-a8d57243d843.tar FETCH_HEAD
+   git -C netsim-src -c core.autocrlf=false -c core.eol=lf -c core.attributesFile= -c tar.umask=0002 archive --format=tar --prefix=tools-netsim-a8d57243d843/ --output=<Baseline>/next-sources/tools-netsim-a8d57243d843.tar FETCH_HEAD
    ```
 
 5. Run the release chain. Preflight checks, offline, the sizes and SHA-256 values of these files, the firmware and keymaps in the engine ZIP, and the dependencies that the build manifest records under `thirdPartyInputs`. Any mismatch stops it.

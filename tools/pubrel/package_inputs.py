@@ -143,8 +143,8 @@ def archive_commit(name, record, dest):
         git(repo, "init", "-q")
         git(repo, "fetch", "-q", "--depth=1", "--no-tags", record["url"], commit)
         made = Path(folder) / name
-        git(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0002", "archive", "--format=tar",
-            f"--prefix={Path(name).stem}/", f"--output={made}", commit)
+        git(repo, "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "core.attributesFile=", "-c", "tar.umask=0002",
+            "archive", "--format=tar", f"--prefix={Path(name).stem}/", f"--output={made}", commit)
         if digest_of(made) != record["sha256"]:
             raise ValueError(f"{name}: git archive of {commit} gives SHA-256 {digest_of(made)}, "
                              f"next-source-lock.json has {record['sha256']}")

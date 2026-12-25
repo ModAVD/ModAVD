@@ -300,6 +300,17 @@ def check_firmware_zip(archive, lock):
                              "and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
 
 
+def check_prebuilt_programs_zip(archive, lock):
+    """The registered netsim source is the one of the programs in this engine ZIP, also when an older engine is reused."""
+    with zipfile.ZipFile(archive) as z:
+        names = set(z.namelist())
+        for rel, digest in lock["components"]["netsim"]["prebuilt_sha256"].items():
+            name = "emulator/" + rel
+            if name not in names or hashlib.sha256(z.read(name)).hexdigest() != digest:
+                raise ValueError(f"Next source offer: {rel} is not the build whose source is registered; find its source commit "
+                                 "and update next-source-lock.json; see tools/pubrel/NEXT-SOURCE-OFFER.md.")
+
+
 def describe(lock, info):
     lines = ["", SOURCES_BEGIN, "Windows Next: corresponding third-party sources / 新引擎第三方对应源码",
              f"  Engine ZIP SHA-256: {info['artifact']['sha256']} (build integrity; not the source-profile key).",

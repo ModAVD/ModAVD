@@ -148,7 +148,7 @@ def strings(data):
             yield line
 
 
-ARCHIVE_SUFFIXES = (".tar.xz", ".tar.gz", ".tar.bz2")
+ARCHIVE_SUFFIXES = (".tar", ".tar.xz", ".tar.gz", ".tar.bz2")
 MAX_TAR_MEMBERS = 250_000
 MAX_TAR_MEMBER_BYTES = 512 * 1024 * 1024
 MAX_TAR_TOTAL_BYTES = 16 * 1024 * 1024 * 1024

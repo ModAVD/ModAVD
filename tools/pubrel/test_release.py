@@ -2927,6 +2927,16 @@ class ReleaseChecks(unittest.TestCase):
         info = {"artifact": {"sha256": "1" * 64}, "base_commit": "2" * 40}
         self.assertIn(f"{asset['url']} (git archive of commit {netsim['aosp_commit']})\n", next_sources.describe(lock, info))
 
+        engine = self.folder() / "engine.zip"
+        programs = {"bin/netsim.exe": b"client", "bin/netsimd.exe": b"daemon"}
+        fixture = {"components": {"netsim": {"prebuilt_sha256": {n: hashlib.sha256(d).hexdigest() for n, d in programs.items()}}}}
+        for files, good in ((programs, True), ({**programs, "bin/netsimd.exe": b"other"}, False), ({"bin/netsimd.exe": b"daemon"}, False)):
+            with zipfile.ZipFile(engine, "w") as z:
+                for name, data in files.items():
+                    z.writestr("emulator/" + name, data)
+            with self.subTest(files=files), contextlib.nullcontext() if good else self.assertRaisesRegex(ValueError, "whose source is registered"):
+                next_sources.check_prebuilt_programs_zip(engine, fixture)
+
     def test_released_engine_is_packaged_again_without_a_license_check(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)

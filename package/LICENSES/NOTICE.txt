@@ -118,8 +118,8 @@ with the branches, tags or commits that were used:
   - new engine: the patched goldfish, QEMU, gfxstream and libslirp trees are
     the repositories ModAVDGoldfish, ModAVDQemu, ModAVDGfxstream and
     ModAVDLibslirp at https://github.com/ModAVD. The ZIP contains the sources
-    of FFmpeg, x264, GLib, 7-Zip, SeaBIOS and iPXE; next-source-lock.json
-    records their origin and SHA-256;
+    of FFmpeg, x264, GLib, 7-Zip, SeaBIOS, iPXE and netsim;
+    next-source-lock.json records their origin and SHA-256;
   - window program: window-source-lock.json lists every source repository and
     commit. The patched ones are ModAVDQemu, ModAVDGfxstream and
     ModAVDCrashpad at https://github.com/ModAVD. The ZIP contains the official

@@ -136,7 +136,7 @@
         "bin/netsim.exe": "5703df64bac31101e73d712891d021a5c8bbad1b728361d5173afb377b3d1938",
         "bin/netsimd.exe": "1ab9a919c3088aab83ee45dac7f122672ddfecf2566aaad80f895935a8e39356"
       },
-      "basis": "AOSP does not record the source commit of these files. The version, the source file and line of the log calls in the two programs, and the CellularProperties message that they do not have yet identify this commit on main."
+      "basis": "AOSP does not record the source commit of these files. netsimd.exe reports 1.0.34+17018400, and the source file and line of its log calls fit this commit on emu-main-dev, but neither the merge before it (892c4e12fb61) nor the one after it (e5b2ccc86028). netsim.exe was added together with it, by commit 2ab013f91213 of platform/prebuilts/android-emulator-build/common (Update netsim to 17018400)."
     }
   },
   "reviewed_build_inputs": {

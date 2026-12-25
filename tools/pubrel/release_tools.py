@@ -1475,6 +1475,7 @@ def preflight(args):
             _, lock = next_source_inputs(args.baseline, engine_info,
                                          shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
             next_source_support().check_firmware_zip(next_engine, lock)
+            next_source_support().check_prebuilt_programs_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
