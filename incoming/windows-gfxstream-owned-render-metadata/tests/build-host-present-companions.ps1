@@ -10,7 +10,8 @@ param(
     [string]$DismRoot,
     [string]$FsrSdk,
     [string]$XessSdk,
-    [int]$BuildJobs = 4
+    [int]$BuildJobs = 4,
+    [switch]$CaptureDiagnostics
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -103,7 +104,9 @@ try {
         $netsim=& (Join-Path $repo 'tools/build/next/stage-netsim.ps1') -SourceRoot $next -TempRoot $tempDir
     }
     $common=Get-NextCommonArguments $netsim $paths.dism $jobs
-    $common+=@($lock.next_qa_defines | ForEach-Object { "--define=${_}=1" })
+    if ($CaptureDiagnostics) {
+        $common+=@($lock.next_qa_defines | ForEach-Object { "--define=${_}=1" })
+    }
     Push-Location $next
     try {
         $actual=Get-NextBazelVersion @(& $bazelExe @startup version 2>&1 | ForEach-Object { "$_" })
@@ -145,6 +148,7 @@ $windowOut=Join-Path $dest 'window'
 Copy-Item -LiteralPath $install -Destination $windowOut -Recurse -Force
 $receipt=[ordered]@{
     schema='modavd-present-host-components-v1'
+    capture_diagnostics=[bool]$CaptureDiagnostics
     source_lock_sha256=(Get-FileHash $lockPath -Algorithm SHA256).Hash.ToLowerInvariant()
     window_source_lock_sha256=(Get-FileHash $windowLock -Algorithm SHA256).Hash.ToLowerInvariant()
     next_zip_sha256=(Get-FileHash $hostZip -Algorithm SHA256).Hash.ToLowerInvariant()

@@ -18,3 +18,7 @@
 ## 显式渲染输入
 
 `mesa-android17-production-render-input-command-v2.patch` 定义 renderer/frame submit、资源与队列身份、fence 生命周期和独立版本协商。已通过 1942 项 C++ 协议检查。当前 HAL 构建目标仍使用 V1；新命令须完成 Android HAL 编译及可信 SurfaceFlinger/host 资源绑定后启用生产 capability。
+
+## 宿主默认构建与诊断构建
+
+同一份锁可构建两种宿主。运行 `build-host-present-companions.ps1` 时不传附加开关，默认不设置七项采集诊断 Bazel define。只有显式传 `-CaptureDiagnostics` 才为专用 QA 构建开启。构建回执中的 `capture_diagnostics` 区分两者。普通模拟器启动参数不会打开这些编译期开关。
