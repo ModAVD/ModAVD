@@ -1,0 +1,289 @@
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index a1530db..f804ecd 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -28,14 +28,31 @@ struct DepthAttachmentMeta {
+     VkImageLayout initial=VK_IMAGE_LAYOUT_UNDEFINED,final=VK_IMAGE_LAYOUT_UNDEFINED;
+     VkAttachmentLoadOp stencilLoad=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+     VkAttachmentStoreOp stencilStore=VK_ATTACHMENT_STORE_OP_DONT_CARE;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++    bool offscreenUnsafe=false;
++#endif
+ };
+ 
+ struct DepthSubpassMeta {
+     std::vector<uint32_t> colors;
+     uint32_t depth=VK_ATTACHMENT_UNUSED;
+     bool hasResolve=false,hasInputs=false;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++    bool offscreenUnsafe=false;
++    VkImageLayout depthLayout=VK_IMAGE_LAYOUT_UNDEFINED;
++    uint64_t preserveMask=0;
++#endif
+ };
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++struct OffscreenDepthRecording {
++    explicit OffscreenDepthRecording(std::shared_ptr<std::atomic<uint64_t>> c):count(std::move(c)){
++        count->fetch_add(1,std::memory_order_acq_rel);
++    }
++    ~OffscreenDepthRecording(){count->fetch_sub(1,std::memory_order_acq_rel);}
++    OffscreenDepthRecording(const OffscreenDepthRecording&)=delete;
++    OffscreenDepthRecording& operator=(const OffscreenDepthRecording&)=delete;
++    std::shared_ptr<std::atomic<uint64_t>> count;
++};
+ struct OffscreenDepthPassMeta {
+     uint32_t depth=VK_ATTACHMENT_UNUSED,subpassCount=0;
+     uint64_t depthSubpassMask=0;
+@@ -629,6 +646,7 @@ struct DepthPassRecord {
+     uint64_t diagnosticGeneration=0,depthSubpassMask=0,renderPassGeneration=0;
+     uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0;
+     bool offscreen=false;
++    std::shared_ptr<OffscreenDepthRecording> subpassTracking;
+ #endif
+     VkExtent2D extent{};
+     std::shared_ptr<DepthCaptureRing::Slot> slot;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 5e114ef..a4cb8d5 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11908,59 +11908,42 @@ class VkDecoderGlobalState::Impl {
+ 
+ #ifdef _WIN32
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-    template<typename CreateInfo>
+-    static OffscreenDepthPassMeta describeOffscreenDepthPass(const CreateInfo* ci) {
++    static OffscreenDepthPassMeta describeOffscreenDepthPass(const RenderPassInfo& rp) {
+         OffscreenDepthPassMeta out;
+-        if(!ci||ci->pNext||ci->flags||!ci->pAttachments||!ci->pSubpasses||
+-           !ci->attachmentCount||ci->attachmentCount>64||!ci->subpassCount||ci->subpassCount>64)return out;
+-        if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>){
+-            if(ci->correlatedViewMaskCount)return out;
+-            for(uint32_t i=0;i<ci->dependencyCount;++i)if(!ci->pDependencies||ci->pDependencies[i].pNext)return out;
+-        }
++        if(!rp.depthCaptureOffscreenMetadataSafe||!rp.depthCaptureTopologyComplete||
++           rp.depthCaptureAttachments.empty()||rp.depthCaptureSubpasses.empty()||
++           rp.depthCaptureAttachments.size()>64||rp.depthCaptureSubpasses.size()>64)return out;
++        const auto& attachments=rp.depthCaptureAttachments;
++        const auto& subpasses=rp.depthCaptureSubpasses;
+         uint32_t depth=VK_ATTACHMENT_UNUSED;
+         bool multiColor=false;
+-        for(uint32_t i=0;i<ci->subpassCount;++i){
+-            const auto& sub=ci->pSubpasses[i];
+-            if(sub.flags||sub.pipelineBindPoint!=VK_PIPELINE_BIND_POINT_GRAPHICS||sub.pResolveAttachments||
+-               (sub.colorAttachmentCount&&!sub.pColorAttachments)||
+-               (sub.inputAttachmentCount&&!sub.pInputAttachments)||
+-               (sub.preserveAttachmentCount&&!sub.pPreserveAttachments))return out;
+-            if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>){
+-                if(sub.viewMask||sub.pNext||(sub.pDepthStencilAttachment&&sub.pDepthStencilAttachment->pNext))return out;
+-                for(uint32_t j=0;j<sub.colorAttachmentCount;++j)if(sub.pColorAttachments[j].pNext)return out;
+-                for(uint32_t j=0;j<sub.inputAttachmentCount;++j)if(sub.pInputAttachments[j].pNext)return out;
+-            }
+-            multiColor|=sub.colorAttachmentCount>1;
+-            if(!sub.pDepthStencilAttachment||sub.pDepthStencilAttachment->attachment==VK_ATTACHMENT_UNUSED)continue;
+-            const auto& d=*sub.pDepthStencilAttachment;
+-            if(d.attachment>=ci->attachmentCount||(depth!=VK_ATTACHMENT_UNUSED&&depth!=d.attachment)||
+-               (d.layout!=VK_IMAGE_LAYOUT_GENERAL&&d.layout!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL&&
+-                d.layout!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL))return out;
+-            depth=d.attachment;out.depthSubpassMask|=uint64_t{1}<<i;
++        for(size_t i=0;i<subpasses.size();++i){
++            const auto& sub=subpasses[i];
++            if(sub.offscreenUnsafe||sub.hasResolve)return out;
++            multiColor|=sub.colors.size()>1;
++            if(sub.depth==VK_ATTACHMENT_UNUSED)continue;
++            if(sub.depth>=attachments.size()||(depth!=VK_ATTACHMENT_UNUSED&&depth!=sub.depth)||
++               (sub.depthLayout!=VK_IMAGE_LAYOUT_GENERAL&&sub.depthLayout!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL&&
++                sub.depthLayout!=VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL))return out;
++            depth=sub.depth;out.depthSubpassMask|=uint64_t{1}<<i;
+         }
+         // Prioritize actual MRT/multi-pass geometry over simple shadow and
+         // post-processing passes; this is not a claim that it is the main scene.
+-        if(depth==VK_ATTACHMENT_UNUSED||(ci->subpassCount==1&&!multiColor))return out;
+-        const auto& a=ci->pAttachments[depth];
+-        if(a.flags||(a.format!=VK_FORMAT_D24_UNORM_S8_UINT&&a.format!=VK_FORMAT_D32_SFLOAT&&
++        if(depth==VK_ATTACHMENT_UNUSED||(subpasses.size()==1&&!multiColor))return out;
++        const auto& a=attachments[depth];
++        if(a.offscreenUnsafe||(a.format!=VK_FORMAT_D24_UNORM_S8_UINT&&a.format!=VK_FORMAT_D32_SFLOAT&&
+            a.format!=VK_FORMAT_D32_SFLOAT_S8_UINT)||a.samples!=VK_SAMPLE_COUNT_1_BIT||
+-           a.storeOp!=VK_ATTACHMENT_STORE_OP_STORE||
+-           (a.loadOp!=VK_ATTACHMENT_LOAD_OP_CLEAR&&a.loadOp!=VK_ATTACHMENT_LOAD_OP_LOAD))return out;
+-        if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>)if(a.pNext)return out;
+-        for(uint32_t i=0;i<ci->subpassCount;++i){
+-            const auto& sub=ci->pSubpasses[i];
+-            if(!(out.depthSubpassMask&(uint64_t{1}<<i))){
+-                bool preserved=false;
+-                for(uint32_t j=0;j<sub.preserveAttachmentCount;++j)preserved|=sub.pPreserveAttachments[j]==depth;
+-                if(!preserved)return out;
+-            }
+-            for(uint32_t j=0;j<sub.colorAttachmentCount;++j)
+-                if(sub.pColorAttachments[j].attachment==depth)return out;
++           a.store!=VK_ATTACHMENT_STORE_OP_STORE||
++           (a.load!=VK_ATTACHMENT_LOAD_OP_CLEAR&&a.load!=VK_ATTACHMENT_LOAD_OP_LOAD))return out;
++        for(size_t i=0;i<subpasses.size();++i){
++            const auto& sub=subpasses[i];
++            if(!(out.depthSubpassMask&(uint64_t{1}<<i))&&!(sub.preserveMask&(uint64_t{1}<<depth)))return out;
++            for(const auto color:sub.colors)if(color==depth)return out;
+         }
+-        out.depth=depth;out.subpassCount=ci->subpassCount;
+-        out.attachment={a.format,a.samples,a.loadOp,a.storeOp,a.initialLayout,a.finalLayout};
+-        out.valid=true;return out;
++        out.depth=depth;out.subpassCount=static_cast<uint32_t>(subpasses.size());
++        out.attachment=a;out.valid=true;return out;
+     }
++
+ #endif
+     template<typename CreateInfo>
+     void trackDepthRenderPassTopologyLocked(VkDevice device,const CreateInfo* ci,RenderPassInfo& info)
+@@ -11969,24 +11952,66 @@ class VkDecoderGlobalState::Impl {
+         if(!mDepthCaptureEnabled.load(std::memory_order_relaxed)||!d||!d->renderInputOwner||
+            d->renderInputProtected||!ci||ci->attachmentCount>64||ci->subpassCount>64||
+            (ci->attachmentCount&&!ci->pAttachments)||(ci->subpassCount&&!ci->pSubpasses))return;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        // Keep only immutable metadata needed by the deferred classifier;
++        // createInfo pointers belong to the decoder's temporary arena.
++        info.depthCaptureOffscreenMetadataSafe=!ci->pNext&&!ci->flags;
++        if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>){
++            if(ci->correlatedViewMaskCount||ci->dependencyCount>4096||
++               (ci->dependencyCount&&!ci->pDependencies))info.depthCaptureOffscreenMetadataSafe=false;
++            if(info.depthCaptureOffscreenMetadataSafe)
++                for(uint32_t i=0;i<ci->dependencyCount;++i)
++                    if(ci->pDependencies[i].pNext){info.depthCaptureOffscreenMetadataSafe=false;break;}
++        }
++#endif
+         for(uint32_t i=0;i<ci->attachmentCount;++i){
+             const auto& a=ci->pAttachments[i];
+             info.depthCaptureAttachments.push_back({a.format,a.samples,a.loadOp,a.storeOp,
+                 a.initialLayout,a.finalLayout,a.stencilLoadOp,a.stencilStoreOp});
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            auto& meta=info.depthCaptureAttachments.back();
++            meta.offscreenUnsafe=a.flags!=0;
++            if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>)meta.offscreenUnsafe|=a.pNext!=nullptr;
++#endif
+         }
+         for(uint32_t i=0;i<ci->subpassCount;++i){
+             const auto& sub=ci->pSubpasses[i];
+             if(sub.colorAttachmentCount>64||(sub.colorAttachmentCount&&!sub.pColorAttachments))return;
+             DepthSubpassMeta meta;
+-            for(uint32_t j=0;j<sub.colorAttachmentCount;++j)meta.colors.push_back(sub.pColorAttachments[j].attachment);
+-            if(sub.pDepthStencilAttachment)meta.depth=sub.pDepthStencilAttachment->attachment;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            meta.offscreenUnsafe=sub.flags||sub.pipelineBindPoint!=VK_PIPELINE_BIND_POINT_GRAPHICS||
++                sub.inputAttachmentCount>64||sub.preserveAttachmentCount>64||
++                (sub.inputAttachmentCount&&!sub.pInputAttachments)||
++                (sub.preserveAttachmentCount&&!sub.pPreserveAttachments);
++            if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>){
++                meta.offscreenUnsafe|=sub.viewMask||sub.pNext||(sub.pDepthStencilAttachment&&sub.pDepthStencilAttachment->pNext);
++                if(!meta.offscreenUnsafe)
++                    for(uint32_t j=0;j<sub.inputAttachmentCount;++j)
++                        if(sub.pInputAttachments[j].pNext){meta.offscreenUnsafe=true;break;}
++            }
++            if(!meta.offscreenUnsafe)for(uint32_t j=0;j<sub.preserveAttachmentCount;++j){
++                const auto attachment=sub.pPreserveAttachments[j];
++                if(attachment>=64){meta.offscreenUnsafe=true;break;}
++                meta.preserveMask|=uint64_t{1}<<attachment;
++            }
++#endif
++            for(uint32_t j=0;j<sub.colorAttachmentCount;++j){
++                meta.colors.push_back(sub.pColorAttachments[j].attachment);
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++                if constexpr(std::is_same_v<CreateInfo,VkRenderPassCreateInfo2>)
++                    meta.offscreenUnsafe|=sub.pColorAttachments[j].pNext!=nullptr;
++#endif
++            }
++            if(sub.pDepthStencilAttachment){
++                meta.depth=sub.pDepthStencilAttachment->attachment;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++                meta.depthLayout=sub.pDepthStencilAttachment->layout;
++#endif
++            }
+             meta.hasResolve=sub.pResolveAttachments!=nullptr;meta.hasInputs=sub.inputAttachmentCount!=0;
+             info.depthCaptureSubpasses.push_back(std::move(meta));
+         }
+         info.depthCaptureTopologyComplete=true;
+-#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-        info.depthCaptureOffscreen=describeOffscreenDepthPass(ci);
+-#endif
+     }
+ 
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+@@ -11995,7 +12020,7 @@ class VkDecoderGlobalState::Impl {
+         auto* d=gfxstream::base::find(mDeviceInfo,cmd.device);
+         if(!d||!refreshDepthDiagnosticLocked(*d)||d->depthDiagnosticTopologyCount>=256)return;
+         const auto* pass=rp?&rp->depthCapturePass:nullptr;
+-        const auto* offscreen=rp?&rp->depthCaptureOffscreen:nullptr;
++        const auto* offscreen=rp&&rp->depthCaptureOffscreen?&*rp->depthCaptureOffscreen:nullptr;
+         const char* reason=eligible?"eligible":cmd.depthCaptureReason;
+         std::string shape="rp:"+std::to_string(rp?rp->boxed.toRaw():0)+":"+
+             std::to_string(begin->renderArea.extent.width)+":"+std::to_string(begin->renderArea.extent.height)+":"+reason;
+@@ -12234,15 +12259,19 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     VkRenderPass recordTraditionalDepthCaptureLocked(CommandBufferInfo& cmd,VulkanDispatch* vk,
+-        const RenderPassInfo* rp,const FramebufferInfo& fb,const VkRenderPassBeginInfo* begin)
++        RenderPassInfo* rp,const FramebufferInfo& fb,const VkRenderPassBeginInfo* begin)
+         REQUIRES(mMutex) {
+         cmd.depthCaptureActive={};
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        cmd.depthCaptureReason="request_inactive";
++        auto* device=gfxstream::base::find(mDeviceInfo,cmd.device);
++        if(!device||!refreshDepthDiagnosticLocked(*device))return VK_NULL_HANDLE;
+         cmd.depthCaptureReason="offscreen_renderpass_shape_or_store";
+-        if(!rp||!rp->depthCaptureOffscreen.valid||fb.depthCaptureLayers!=1||
+-           fb.depthCaptureWidth!=begin->renderArea.extent.width||
++        if(!rp||fb.depthCaptureLayers!=1||fb.depthCaptureWidth!=begin->renderArea.extent.width||
+            fb.depthCaptureHeight!=begin->renderArea.extent.height||begin->pNext)return VK_NULL_HANDLE;
+-        const auto& offscreen=rp->depthCaptureOffscreen;
++        if(!rp->depthCaptureOffscreen)rp->depthCaptureOffscreen=describeOffscreenDepthPass(*rp);
++        const auto& offscreen=*rp->depthCaptureOffscreen;
++        if(!offscreen.valid)return VK_NULL_HANDLE;
+         if(offscreen.depth>=fb.depthCaptureViews.size()){
+             cmd.depthCaptureReason="offscreen_depth_view_missing";return VK_NULL_HANDLE;
+         }
+@@ -12257,6 +12286,7 @@ class VkDecoderGlobalState::Impl {
+         auto& record=cmd.depthCaptureActive;
+         record.depthSubpassMask=offscreen.depthSubpassMask;record.subpassCount=offscreen.subpassCount;
+         record.renderPassGeneration=rp->boxed.toRaw();
++        record.subpassTracking=std::make_shared<OffscreenDepthRecording>(mDepthOffscreenActiveCount);
+         if(offscreen.attachment.load==VK_ATTACHMENT_LOAD_OP_CLEAR&&begin->pClearValues&&offscreen.depth<begin->clearValueCount){
+             record.depthClearKnown=true;record.depthClear=begin->pClearValues[offscreen.depth].depthStencil.depth;
+         }
+@@ -12385,7 +12415,7 @@ class VkDecoderGlobalState::Impl {
+ 
+     void trackDepthNextSubpass(VkCommandBuffer cmd,bool inlineKnown) {
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+-        if(!mDepthCaptureEnabled.load(std::memory_order_relaxed))return;
++        if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire))return;
+         std::lock_guard<std::mutex> lock(mMutex);
+         auto* info=gfxstream::base::find(mCommandBufferInfo,cmd);
+         if(!info||!info->depthCaptureActive.slot||!info->depthCaptureActive.offscreen)return;
+@@ -12403,6 +12433,9 @@ class VkDecoderGlobalState::Impl {
+         if(!info)return;
+         DepthPassRecord active=std::move(info->depthCaptureActive);
+         info->depthCaptureActive={};
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        active.subpassTracking.reset();
++#endif
+         if(!active.slot||active.dynamic!=dynamic||!active.drawCalls||info->depthCaptureRecorded)return;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         auto* d=gfxstream::base::find(mDeviceInfo,info->device);
+@@ -15607,6 +15640,7 @@ class VkDecoderGlobalState::Impl {
+     SnapshotState mSnapshotState = SnapshotState::Normal;
+     std::atomic<bool> mDepthCaptureEnabled{false};
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++    const std::shared_ptr<std::atomic<uint64_t>> mDepthOffscreenActiveCount=std::make_shared<std::atomic<uint64_t>>(0);
+     uint64_t mNextDepthDiagnosticCapture=1;
+     uint32_t mDepthDiagnosticTotalAttempts=0;
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index de101a0..967f520 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -840,7 +840,8 @@ struct RenderPassInfo {
+     std::vector<VkImageLayout> attachmentFinalLayouts;
+     SingleDepthPassMeta depthCapturePass;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-    OffscreenDepthPassMeta depthCaptureOffscreen;
++    std::optional<OffscreenDepthPassMeta> depthCaptureOffscreen;
++    bool depthCaptureOffscreenMetadataSafe=false;
+ #endif
+     std::vector<DepthAttachmentMeta> depthCaptureAttachments;
+     std::vector<DepthSubpassMeta> depthCaptureSubpasses;

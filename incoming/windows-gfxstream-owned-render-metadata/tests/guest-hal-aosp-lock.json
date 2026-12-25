@@ -1,0 +1,575 @@
+{
+  "android17_superproject": {
+    "url": "https://android.googlesource.com/platform/superproject",
+    "branch": "android17-release",
+    "commit": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892"
+  },
+  "mesa_exact": "875160ed32cc5bc32777fa04870a0a57ed38c987",
+  "projects": [
+    {
+      "path": "art",
+      "patterns": [
+        "/openjdkjvmti/include/",
+        "!Android.bp",
+        "!Android.mk",
+        "!*.go"
+      ],
+      "name": "platform/art",
+      "url": "https://android.googlesource.com/platform/art",
+      "commit": "b753cf97923c3695338d21466fa14c57b480a59a"
+    },
+    {
+      "path": "bionic",
+      "name": "platform/bionic",
+      "url": "https://android.googlesource.com/platform/bionic",
+      "commit": "06356e41c5ed7b12220b24c05ba4fdb873b126a7",
+      "exclude": [
+        "apex/Android.bp"
+      ]
+    },
+    {
+      "path": "build/blueprint",
+      "name": "platform/build/blueprint",
+      "url": "https://android.googlesource.com/platform/build/blueprint",
+      "commit": "7f2058de8155b05ea3c3f8317d33bfe732cacf8b"
+    },
+    {
+      "path": "build/make",
+      "name": "platform/build",
+      "url": "https://android.googlesource.com/platform/build",
+      "commit": "5ce6f787337d0223710bf7d4a16dbe6d2a35f777",
+      "linkfiles": [
+        {
+          "src": "CleanSpec.mk",
+          "dest": "build/CleanSpec.mk"
+        },
+        {
+          "src": "buildspec.mk.default",
+          "dest": "build/buildspec.mk.default"
+        },
+        {
+          "src": "core",
+          "dest": "build/core"
+        },
+        {
+          "src": "envsetup.sh",
+          "dest": "build/envsetup.sh"
+        },
+        {
+          "src": "target",
+          "dest": "build/target"
+        },
+        {
+          "src": "tools",
+          "dest": "build/tools"
+        }
+      ]
+    },
+    {
+      "path": "build/release",
+      "name": "platform/build/release",
+      "url": "https://android.googlesource.com/platform/build/release",
+      "commit": "c85f4aebe46714235599a9bd6430a0fe30c6e8d5"
+    },
+    {
+      "path": "build/soong",
+      "name": "platform/build/soong",
+      "url": "https://android.googlesource.com/platform/build/soong",
+      "commit": "6722dd8833db7482df1a2543ca3fcf67ddf0f7b1",
+      "linkfiles": [
+        {
+          "src": "root.bp",
+          "dest": "Android.bp"
+        },
+        {
+          "src": "bootstrap.bash",
+          "dest": "bootstrap.bash"
+        }
+      ]
+    },
+    {
+      "path": "external/arm-optimized-routines",
+      "name": "platform/external/arm-optimized-routines",
+      "url": "https://android.googlesource.com/platform/external/arm-optimized-routines",
+      "commit": "498b3de1a06e8cd87b2f9d49d1d8a23ebba5cc5a"
+    },
+    {
+      "path": "external/compiler-rt",
+      "cone": [
+        "lib/builtins",
+        "lib/cfi"
+      ],
+      "name": "platform/external/compiler-rt",
+      "url": "https://android.googlesource.com/platform/external/compiler-rt",
+      "commit": "a36a1bcac7ec7ac9be29d8b0b5e669d53f7886f7"
+    },
+    {
+      "path": "external/expat",
+      "url": "https://android.googlesource.com/platform/external/expat",
+      "commit": "9cc7a1ca765061a58e196f101fc601d23845c89a"
+    },
+    {
+      "path": "external/fmtlib",
+      "name": "platform/external/fmtlib",
+      "url": "https://android.googlesource.com/platform/external/fmtlib",
+      "commit": "e3bef0ad2e9d4ea38ba3b4b2b59e0514f7025fed"
+    },
+    {
+      "path": "external/go-cmp",
+      "name": "platform/external/go-cmp",
+      "url": "https://android.googlesource.com/platform/external/go-cmp",
+      "commit": "2f92873cfcd27cbe5efa168d8399038980aef6be"
+    },
+    {
+      "path": "external/golang-protobuf",
+      "name": "platform/external/golang-protobuf",
+      "url": "https://android.googlesource.com/platform/external/golang-protobuf",
+      "commit": "fcb969a6e0df55f1460721e1b9c4f2c4d2b5a47f"
+    },
+    {
+      "path": "external/googletest",
+      "name": "platform/external/googletest",
+      "url": "https://android.googlesource.com/platform/external/googletest",
+      "commit": "9bcfc87429e9a9e02ccf2b8424b748f05c4842a5"
+    },
+    {
+      "path": "external/gwp_asan",
+      "name": "platform/external/gwp_asan",
+      "url": "https://android.googlesource.com/platform/external/gwp_asan",
+      "commit": "54826e96fc883088ac6cfc80240c094e671d6e24"
+    },
+    {
+      "path": "external/jemalloc_new",
+      "name": "platform/external/jemalloc_new",
+      "url": "https://android.googlesource.com/platform/external/jemalloc_new",
+      "commit": "ea1b5aa6741805a9464a2ee9b5716bcd1516b56e"
+    },
+    {
+      "path": "external/jsoncpp",
+      "name": "platform/external/jsoncpp",
+      "url": "https://android.googlesource.com/platform/external/jsoncpp",
+      "commit": "97cca484243e0dadc1da054e63823a5ce7478e54"
+    },
+    {
+      "path": "external/libcxx",
+      "name": "platform/external/libcxx",
+      "url": "https://android.googlesource.com/platform/external/libcxx",
+      "commit": "88894a62bb97313ed9bf79a546f1486de4b2e723"
+    },
+    {
+      "path": "external/libcxxabi",
+      "name": "platform/external/libcxxabi",
+      "url": "https://android.googlesource.com/platform/external/libcxxabi",
+      "commit": "84450eba5a24fe5b7df77ed1307bfada05b14dc7"
+    },
+    {
+      "path": "external/libdrm",
+      "url": "https://android.googlesource.com/platform/external/libdrm",
+      "commit": "12b44e2c3b5186a7e84a5f21830b077cb8587861"
+    },
+    {
+      "path": "external/libxml2",
+      "url": "https://android.googlesource.com/platform/external/libxml2",
+      "commit": "e57cff8da55134774646a521a797bb03d46babd8"
+    },
+    {
+      "path": "external/llvm-libc",
+      "name": "platform/external/llvm-libc",
+      "url": "https://android.googlesource.com/platform/external/llvm-libc",
+      "commit": "95e08d1d4ccefa41921bc00a369008f7618b7101"
+    },
+    {
+      "path": "external/minigbm",
+      "url": "https://android.googlesource.com/platform/external/minigbm",
+      "commit": "ce79bbee67b3e2ea7abb110e1415e9ceceaa6471"
+    },
+    {
+      "path": "external/ply",
+      "url": "https://android.googlesource.com/platform/external/ply",
+      "commit": "a7a2535527a6e0effc114ecc41a15b6a23df6ce4"
+    },
+    {
+      "path": "external/pogreb",
+      "name": "platform/external/pogreb",
+      "url": "https://android.googlesource.com/platform/external/pogreb",
+      "commit": "46b62444a3e31bf834331a78234deedee386ad88"
+    },
+    {
+      "path": "external/protobuf",
+      "url": "https://android.googlesource.com/platform/external/protobuf",
+      "commit": "db06feae31e2a10ffc7ddaccd9e285ff7c13c0ab"
+    },
+    {
+      "path": "external/python/mako",
+      "url": "https://android.googlesource.com/platform/external/python/mako",
+      "commit": "b0e8e2239f9f6b4cee9cf42cab82391dc24f600e"
+    },
+    {
+      "path": "external/python/markupsafe",
+      "url": "https://android.googlesource.com/platform/external/python/markupsafe",
+      "commit": "eda387a01ffc563c29997d3021330e0d5586194c"
+    },
+    {
+      "path": "external/python/pyyaml",
+      "url": "https://android.googlesource.com/platform/external/python/pyyaml",
+      "commit": "8fe78f37a81c964bdafb69ecf1af9f0e47c9606b"
+    },
+    {
+      "path": "external/rust/android-crates-io",
+      "cone": [
+        "crates/displaydoc",
+        "crates/icu_casemap",
+        "crates/icu_casemap_data",
+        "crates/icu_collections",
+        "crates/icu_locale_core",
+        "crates/icu_properties",
+        "crates/icu_properties_data",
+        "crates/icu_provider",
+        "crates/litemap",
+        "crates/potential_utf",
+        "crates/proc-macro2",
+        "crates/quote",
+        "crates/serde",
+        "crates/serde_core",
+        "crates/serde_derive",
+        "crates/stable_deref_trait",
+        "crates/syn",
+        "crates/synstructure",
+        "crates/tinystr",
+        "crates/unicode-bidi",
+        "crates/unicode-ident",
+        "crates/writeable",
+        "crates/yoke",
+        "crates/yoke-derive",
+        "crates/zerofrom",
+        "crates/zerofrom-derive",
+        "crates/zerotrie",
+        "crates/zerovec",
+        "crates/zerovec-derive",
+        "crates/bitflags",
+        "crates/cfg-if",
+        "crates/errno",
+        "crates/libc",
+        "crates/log",
+        "crates/once_cell",
+        "crates/rustix",
+        "crates/remain",
+        "crates/zerocopy",
+        "crates/zerocopy-derive",
+        "crates/thiserror",
+        "crates/thiserror-impl",
+        "crates/equivalent",
+        "crates/hashbrown",
+        "crates/indexmap",
+        "crates/paste",
+        "crates/bindgen",
+        "crates/clang-sys",
+        "crates/libloading",
+        "crates/cexpr",
+        "crates/nom",
+        "crates/regex",
+        "crates/regex-automata",
+        "crates/regex-syntax",
+        "crates/aho-corasick",
+        "crates/memchr",
+        "crates/itertools",
+        "crates/either",
+        "crates/glob",
+        "crates/shlex",
+        "crates/prettyplease",
+        "crates/rustc-hash",
+        "crates/lazy_static",
+        "crates/lazycell"
+      ],
+      "name": "platform/external/rust/android-crates-io",
+      "url": "https://android.googlesource.com/platform/external/rust/android-crates-io",
+      "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e"
+    },
+    {
+      "path": "external/scudo",
+      "name": "platform/external/scudo",
+      "url": "https://android.googlesource.com/platform/external/scudo",
+      "commit": "15715589eebe155c799ce6fe27005bc8775b86ad"
+    },
+    {
+      "path": "external/starlark-go",
+      "name": "platform/external/starlark-go",
+      "url": "https://android.googlesource.com/platform/external/starlark-go",
+      "commit": "4947cdc739c985f6d86941e22894f5cefe7c9e9a"
+    },
+    {
+      "path": "external/vulkan-headers",
+      "name": "platform/external/vulkan-headers",
+      "url": "https://android.googlesource.com/platform/external/vulkan-headers",
+      "commit": "ee4343a1f27d9faca189b9ac2c064254e23ba2e2"
+    },
+    {
+      "path": "external/zlib",
+      "name": "platform/external/zlib",
+      "url": "https://android.googlesource.com/platform/external/zlib",
+      "commit": "8731e6760935ad5289fd64c37d28155a0fa289e3"
+    },
+    {
+      "path": "external/zstd",
+      "url": "https://android.googlesource.com/platform/external/zstd",
+      "commit": "3c0442c12d0f0b612a8869754a3fdf22bf16ef33"
+    },
+    {
+      "path": "frameworks/av",
+      "patterns": [
+        "/camera/ndk/include/",
+        "/media/ndk/include/",
+        "/media/libaaudio/include/",
+        "!Android.bp",
+        "!Android.mk",
+        "!*.go"
+      ],
+      "name": "platform/frameworks/av",
+      "url": "https://android.googlesource.com/platform/frameworks/av",
+      "commit": "475269ec44acec82792be6b01fb8e16357d4d2c8"
+    },
+    {
+      "path": "frameworks/base",
+      "patterns": [
+        "/core/jni/include/",
+        "/media/native/midi/include/",
+        "!Android.bp",
+        "!Android.mk",
+        "!*.go"
+      ],
+      "name": "platform/frameworks/base",
+      "url": "https://android.googlesource.com/platform/frameworks/base",
+      "commit": "94b4c163b7dfe5ce3607f7bb8456f9573f7de57d"
+    },
+    {
+      "path": "frameworks/native",
+      "name": "platform/frameworks/native",
+      "url": "https://android.googlesource.com/platform/frameworks/native",
+      "commit": "ae266dcb706d083868578cfedce381ef44488a07"
+    },
+    {
+      "path": "frameworks/wilhelm",
+      "patterns": [
+        "/include/",
+        "!Android.bp",
+        "!Android.mk",
+        "!*.go"
+      ],
+      "name": "platform/frameworks/wilhelm",
+      "url": "https://android.googlesource.com/platform/frameworks/wilhelm",
+      "commit": "cbc8f246cd0c18d3c286ab39620846badd0676fb"
+    },
+    {
+      "path": "hardware/google/gfxstream",
+      "url": "https://android.googlesource.com/platform/hardware/google/gfxstream",
+      "commit": "b46f0d4b4545def09bdf30651d4bf848b2ba0c34"
+    },
+    {
+      "path": "hardware/interfaces",
+      "url": "https://android.googlesource.com/platform/hardware/interfaces",
+      "commit": "0162af698935100a590b7359581ac8b1b80693e5",
+      "cone": [
+        "graphics",
+        "common"
+      ]
+    },
+    {
+      "path": "hardware/libhardware",
+      "name": "platform/hardware/libhardware",
+      "url": "https://android.googlesource.com/platform/hardware/libhardware",
+      "commit": "97ee3e33ec5ba48c0eca8341ed377ac4497a0678"
+    },
+    {
+      "path": "libnativehelper",
+      "name": "platform/libnativehelper",
+      "url": "https://android.googlesource.com/platform/libnativehelper",
+      "commit": "5b63a7e308ca88c5c4a2a74dfda9c73ed17cfebb"
+    },
+    {
+      "path": "packages/modules/common",
+      "cone": [
+        "sdk"
+      ],
+      "name": "platform/packages/modules/common",
+      "url": "https://android.googlesource.com/platform/packages/modules/common",
+      "commit": "2c5d816b30e439bdfaf3a52a94e4ee8fbf6d739c"
+    },
+    {
+      "path": "prebuilts/build-tools",
+      "cone": [
+        "common",
+        "linux-x86",
+        "path",
+        "sysroots"
+      ],
+      "name": "platform/prebuilts/build-tools",
+      "url": "https://android.googlesource.com/platform/prebuilts/build-tools",
+      "commit": "9b6c8c6a2f582a9d7817fd8275c8014959c60cc4"
+    },
+    {
+      "path": "prebuilts/clang/host/linux-x86",
+      "cone": [
+        "soong",
+        "{clang}",
+        "clang-stable",
+        "llvm-binutils-stable"
+      ],
+      "name": "platform/prebuilts/clang/host/linux-x86",
+      "url": "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86",
+      "commit": "29182889399818f97baa65ea238c80e8117981eb"
+    },
+    {
+      "path": "prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8",
+      "name": "platform/prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8",
+      "url": "https://android.googlesource.com/platform/prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.17-4.8",
+      "commit": "ae37c9849d97a20b97ff5ce93a5b171c6d5d02ab"
+    },
+    {
+      "path": "prebuilts/go/linux-x86",
+      "name": "platform/prebuilts/go/linux-x86",
+      "url": "https://android.googlesource.com/platform/prebuilts/go/linux-x86",
+      "commit": "05bc4bad6bdd9e5615c147c54e6f1a53bf04c375"
+    },
+    {
+      "path": "prebuilts/jdk/jdk21",
+      "cone": [
+        "linux-x86"
+      ],
+      "name": "platform/prebuilts/jdk/jdk21",
+      "url": "https://android.googlesource.com/platform/prebuilts/jdk/jdk21",
+      "commit": "ef5bcc92586b839ae3dbacc154127092fa4002ec"
+    },
+    {
+      "path": "prebuilts/rust-toolchain/linux-x86",
+      "cone": [
+        "{rust}"
+      ],
+      "name": "platform/prebuilts/rust-toolchain/linux-x86",
+      "url": "https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86",
+      "commit": "fa2b1777b1f5c0471bb54ad4026feb1f6e94ea70"
+    },
+    {
+      "path": "system/apex",
+      "patterns": [
+        "/Android.bp"
+      ],
+      "name": "platform/system/apex",
+      "url": "https://android.googlesource.com/platform/system/apex",
+      "commit": "ce2bb9f710183c864040401d859874b5723e44d8"
+    },
+    {
+      "path": "system/core",
+      "name": "platform/system/core",
+      "url": "https://android.googlesource.com/platform/system/core",
+      "commit": "545d2487e38192a2ce25040897ced877cf6b4f53"
+    },
+    {
+      "path": "system/hardware/interfaces",
+      "url": "https://android.googlesource.com/platform/system/hardware/interfaces",
+      "commit": "9c3469aa3d4aeec5b2bc8e8ae8fdb4437dab4edb"
+    },
+    {
+      "path": "system/libbase",
+      "name": "platform/system/libbase",
+      "url": "https://android.googlesource.com/platform/system/libbase",
+      "commit": "fef4173e19d97cd4b4fc09a06bccbf800d0d3937"
+    },
+    {
+      "path": "system/libfmq",
+      "url": "https://android.googlesource.com/platform/system/libfmq",
+      "commit": "d525961b46fbebd138018a102e4ab983c9582045"
+    },
+    {
+      "path": "system/libhidl",
+      "url": "https://android.googlesource.com/platform/system/libhidl",
+      "commit": "061055fc4dad78e5d25a77d9217001794656f16b"
+    },
+    {
+      "path": "system/libprocinfo",
+      "name": "platform/system/libprocinfo",
+      "url": "https://android.googlesource.com/platform/system/libprocinfo",
+      "commit": "b58259e79c58deb1132e11d74ea90a2dc441d84f"
+    },
+    {
+      "path": "system/librustutils",
+      "cone": [
+        "no_std"
+      ],
+      "name": "platform/system/librustutils",
+      "url": "https://android.googlesource.com/platform/system/librustutils",
+      "commit": "7fbb3e4aaf608e51eaa210cf6ba94df5cb782bbc"
+    },
+    {
+      "path": "system/libsysprop",
+      "url": "https://android.googlesource.com/platform/system/libsysprop",
+      "commit": "feca0b466b9fa68a8e86a6e0b31579669e645f41"
+    },
+    {
+      "path": "system/libvintf",
+      "url": "https://android.googlesource.com/platform/system/libvintf",
+      "commit": "df89ad736e14ac375f61d50fa543ae7cd746a140"
+    },
+    {
+      "path": "system/libziparchive",
+      "name": "platform/system/libziparchive",
+      "url": "https://android.googlesource.com/platform/system/libziparchive",
+      "commit": "bdd41f9c99400f241363b035eb64ad3d5f063c82"
+    },
+    {
+      "path": "system/logging",
+      "name": "platform/system/logging",
+      "url": "https://android.googlesource.com/platform/system/logging",
+      "commit": "d35ba620451b28512f46ebb5421f783fd77968d5"
+    },
+    {
+      "path": "system/media",
+      "cone": [
+        "audio"
+      ],
+      "name": "platform/system/media",
+      "url": "https://android.googlesource.com/platform/system/media",
+      "commit": "440eb272fd3da0ca7bdae932e61e7fd9be1fd324"
+    },
+    {
+      "path": "system/timezone",
+      "cone": [
+        "output_data"
+      ],
+      "name": "platform/system/timezone",
+      "url": "https://android.googlesource.com/platform/system/timezone",
+      "commit": "cbd571efcf6b551ba83a31147ec7a06182f8ec31"
+    },
+    {
+      "path": "system/tools/aidl",
+      "name": "platform/system/tools/aidl",
+      "url": "https://android.googlesource.com/platform/system/tools/aidl",
+      "commit": "9a94664f74536bf28010207fd1804b04c6435e2c"
+    },
+    {
+      "path": "system/tools/hidl",
+      "name": "platform/system/tools/hidl",
+      "url": "https://android.googlesource.com/platform/system/tools/hidl",
+      "commit": "5d0e05e6535fea94a674a359102bdd42944714f4"
+    },
+    {
+      "path": "system/tools/xsdc",
+      "name": "platform/system/tools/xsdc",
+      "url": "https://android.googlesource.com/platform/system/tools/xsdc",
+      "commit": "f1f0c793dc404e716ac73beb1a8bef9cef97a40d"
+    },
+    {
+      "path": "toolchain/pgo-profiles",
+      "cone": [
+        "sampling"
+      ],
+      "name": "toolchain/pgo-profiles",
+      "url": "https://android.googlesource.com/toolchain/pgo-profiles",
+      "commit": "44bae3346df2d8657cde54a5ee069067d607e689"
+    }
+  ],
+  "mesa_url": "https://android.googlesource.com/platform/external/mesa3d",
+  "pinned_build_tools": {
+    "url": "https://github.com/DigitalisX64/digitalis_prebuilts",
+    "commit": "631dc9b3fae1a55bff2aa9f67bc546a09c3365fc"
+  }
+}

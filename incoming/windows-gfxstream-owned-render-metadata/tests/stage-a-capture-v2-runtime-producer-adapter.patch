@@ -1,0 +1,65 @@
+diff --git a/host/capture_v2_test_runtime.h b/host/capture_v2_test_runtime.h
+index 032d34b..906d5ec 100644
+--- a/host/capture_v2_test_runtime.h
++++ b/host/capture_v2_test_runtime.h
+@@ -8,6 +8,7 @@
+ #include <algorithm>
+ #include <mutex>
+ #include "capture_v2_transport.h"
++#include "gfxstream/host/depth-capture-diagnostic.h"
+ 
+ namespace gfxstream::host {
+ // Test-only dedicated inherited pair; never installs the MFP1/MPR2 broker.
+@@ -33,6 +34,7 @@ public:
+     bool stop() noexcept {
+         std::lock_guard<std::mutex> stopLock(stopMutex_);
+         stopping_.store(true,std::memory_order_release);ready_.store(false,std::memory_order_release);
++        captureV2ProducerAuthenticated().store(false,std::memory_order_release);
+         if(!worker_.joinable())return true;
+         const auto deadline=GetTickCount64()+3000;
+         while(!exited_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
+@@ -114,6 +116,7 @@ private:
+     void run() noexcept {
+         struct Exit {CaptureV2TestRuntime* s;~Exit(){
+             s->ready_.store(false,std::memory_order_release);
++            captureV2ProducerAuthenticated().store(false,std::memory_order_release);
+             while(auto p=s->takePending())CaptureV2TestRuntime::cancel(p);
+             for(auto& f:s->flights_)f.reset();
+             if(s->read_){CloseHandle(s->read_);s->read_=nullptr;}
+@@ -125,6 +128,7 @@ private:
+             const auto session=randomSession();
+             if(!session||!handshake(session))return;
+             ready_.store(true,std::memory_order_release);
++            captureV2ProducerAuthenticated().store(true,std::memory_order_release);
+             std::fprintf(stderr,"HOST_CAPTURE_V2 test_transport_ready=1 sdk=off\n");
+             uint64_t last=0;
+             std::array<uint8_t,capture_v2::kAckBytes> bytes{};size_t at=0;
+@@ -191,6 +195,7 @@ inline bool captureV2ExplicitTestMode() noexcept {
+     wchar_t value[2]{};
+     return GetEnvironmentVariableW(L"MODAVD_CAPTURE_V2_TEST",value,2)==1&&value[0]==L'1';
+ }
++inline bool offerCaptureV2TestLease(std::shared_ptr<const HostDepthExportLease> lease) noexcept;
+ inline int startCaptureV2Test(uint64_t read,uint64_t write) noexcept {
+     std::lock_guard<std::mutex> lock(captureV2RuntimeMutex());
+     if(!captureV2ExplicitTestMode()||captureV2RuntimeConsumed()||captureV2Runtime()||
+@@ -201,7 +206,10 @@ inline int startCaptureV2Test(uint64_t read,uint64_t write) noexcept {
+         auto value=std::make_shared<CaptureV2TestRuntime>(r,w);
+         if(!value->start())return 0;
+         captureV2RuntimeConsumed()=true;
+-        captureV2Runtime()=std::move(value);return 1;
++        captureV2Runtime()=std::move(value);
++        static const CaptureV2TestProducerService service{offerCaptureV2TestLease};
++        captureV2ProducerService().store(&service,std::memory_order_release);
++        return 1;
+     }catch(...){return 0;}
+ }
+ inline bool captureV2TestReady() noexcept {
+@@ -213,6 +221,8 @@ inline bool offerCaptureV2TestLease(std::shared_ptr<const HostDepthExportLease>
+     return captureV2Runtime()&&captureV2Runtime()->offer(std::move(lease));
+ }
+ inline int stopCaptureV2Test() noexcept {
++    captureV2ProducerAuthenticated().store(false,std::memory_order_release);
++    captureV2ProducerService().store(nullptr,std::memory_order_release);
+     // Multiple renderer/QEMU teardown callers share ownership until the
+     // serialized join completes. Unresolved workers retain the holder.
+     std::shared_ptr<CaptureV2TestRuntime> runtime;

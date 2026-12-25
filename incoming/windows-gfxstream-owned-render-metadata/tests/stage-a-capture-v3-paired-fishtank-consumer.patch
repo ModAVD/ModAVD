@@ -1,0 +1,245 @@
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h b/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h
+new file mode 100644
+index 00000000..3f7a01ba
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h
+@@ -0,0 +1,239 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d12.h>
++#include <wrl/client.h>
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <memory>
++#include <new>
++#include <optional>
++#include "capture-v3-wire.h"
++
++namespace android::fishtank {
++namespace capture_v3 = ::modavd::capture_v3;
++
++// Single owning authenticated QA receiver thread; off the display path.
++// The transport validates session/capture sequence with its V3 Ledger. A
++// MotionCandidatePixelsXY copy proves movement of bytes, not MV semantics.
++class CaptureV3Consumer {
++    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
++    using Bundle = capture_v3::Bundle;
++    using Ack = capture_v3::Ack;
++    using Disposition = capture_v3::Disposition;
++    static constexpr size_t kSlots = 3;
++
++    // Reserve an actual slot BEFORE allocating source/destination resources.
++    // A slot (and its permit) cannot be reassigned while quarantined.
++    enum class Owner : unsigned char { Free, Live, Quarantined };
++    struct Work {
++        Bundle packet{};
++        bool issued = false, signalledLocal = false, signalledRetired = false;
++        Ptr<ID3D12Device> device;
++        Ptr<ID3D12Fence> ready, retired, local;
++        std::array<Ptr<ID3D12Resource>, 2> src, dst;
++        Ptr<ID3D12CommandQueue> queue;
++        Ptr<ID3D12CommandAllocator> allocator;
++        Ptr<ID3D12GraphicsCommandList> cmd;
++        bool complete() const noexcept {
++            if (!issued || !signalledLocal || !signalledRetired || !device ||
++                !ready || !retired || !local) return false;
++            const auto a = ready->GetCompletedValue(), b = local->GetCompletedValue(),
++                       c = retired->GetCompletedValue();
++            return a != UINT64_MAX && b != UINT64_MAX && c != UINT64_MAX &&
++                   a >= packet.ready.value && b >= 1 && c >= packet.retired.value &&
++                   device->GetDeviceRemovedReason() == S_OK;
++        }
++    };
++    struct Slot {
++        std::atomic<Owner> owner{Owner::Free};
++        // Raw on purpose: never statically Release in-flight GPU resources
++        // during shutdown. Only the Live owner touches ptr. Process teardown
++        // ultimately cleans an indeterminate submission, never a timeout.
++        Work* ptr = nullptr;
++    };
++    static Slot* slots() noexcept { static Slot pool[kSlots]; return pool; }
++    static void clear(Slot* slot) noexcept {
++        delete slot->ptr; slot->ptr = nullptr;
++        slot->owner.store(Owner::Free, std::memory_order_release);
++    }
++    static Slot* acquire() noexcept {
++        for (size_t i = 0; i < kSlots; ++i) {
++            Slot& s = slots()[i]; Owner expected = Owner::Quarantined;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) {
++                if (s.ptr->complete()) { delete s.ptr; s.ptr = nullptr; return &s; }
++                s.owner.store(Owner::Quarantined, std::memory_order_release);
++                continue;
++            }
++            expected = Owner::Free;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) return &s;
++        }
++        return nullptr;
++    }
++    struct Handles {
++        std::array<HANDLE, 4> h;
++        explicit Handles(const Bundle& p) noexcept : h{
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[0].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[1].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.ready.receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.retired.receiverHandle))} {}
++        Handles(const Handles&) = delete;
++        Handles& operator=(const Handles&) = delete;
++        bool close() noexcept {
++            bool ok = true;
++            for (auto& v : h) if (v) {
++                if (CloseHandle(v)) v = nullptr;
++                else ok = false;
++            }
++            return ok;
++        }
++        ~Handles() { close(); }
++        bool distinct() const noexcept {
++            using Compare = BOOL (WINAPI*)(HANDLE,HANDLE);
++            const auto lib = GetModuleHandleW(L"kernelbase.dll");
++            const auto cmp = lib ? reinterpret_cast<Compare>(GetProcAddress(lib, "CompareObjectHandles")) : nullptr;
++            if (!cmp) return false;
++            for (size_t i = 0; i < h.size(); ++i) {
++                DWORD flags = 0;
++                if (!GetHandleInformation(h[i], &flags) || (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE)) return false;
++                for (size_t j = 0; j < i; ++j) if (h[i] == h[j] || cmp(h[i], h[j])) return false;
++            }
++            return true;
++        }
++    };
++    static uint64_t luid(LUID value) noexcept {
++        uint64_t bits; static_assert(sizeof(bits) == sizeof(value));
++        std::memcpy(&bits, &value, sizeof(bits)); return bits;
++    }
++    static bool identities(IUnknown* a, IUnknown* b, bool equal) noexcept {
++        Ptr<IUnknown> ia, ib;
++        return a && b && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ia))) &&
++               SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ib))) && ((ia.Get() == ib.Get()) == equal);
++    }
++    static bool onDevice(ID3D12DeviceChild* child, ID3D12Device* device) noexcept {
++        Ptr<ID3D12Device> owner;
++        return child && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner))) && identities(owner.Get(), device, true);
++    }
++    static bool texture(Work& w, size_t i) noexcept {
++        auto* device = w.device.Get();
++        auto desc = w.src[i]->GetDesc();
++        const DXGI_FORMAT fmt = i == 0 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
++        // Only the two known interchangeable copy-compatible source flag
++        // profiles. Do not accept arbitrary cross-adapter, typed-depth, UAV
++        // or multisampled surfaces in this diagnostic contract.
++        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != fmt ||
++            desc.Width != w.packet.width || desc.Height != w.packet.height ||
++            desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
++            desc.SampleDesc.Quality || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
++            (desc.Flags != D3D12_RESOURCE_FLAG_NONE && desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return false;
++        D3D12_FEATURE_DATA_FORMAT_SUPPORT cap{}; cap.Format = fmt;
++        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &cap, sizeof(cap))) ||
++            !(cap.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) return false;
++        D3D12_HEAP_PROPERTIES heap{}; D3D12_HEAP_FLAGS flags{};
++        if (FAILED(w.src[i]->GetHeapProperties(&heap, &flags)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT ||
++            heap.CreationNodeMask != 1 || heap.VisibleNodeMask != 1 || !(flags & D3D12_HEAP_FLAG_SHARED) ||
++            (flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) return false;
++        const auto allocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!allocation.Alignment || !allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX ||
++            allocation.SizeInBytes != w.packet.resources[i].allocationBytes) return false;
++        // Distinct committed allocations are part of the trusted exporter
++        // contract; GetResourceAllocationInfo verifies required bytes, not a
++        // physical allocation ID for arbitrary third-party placed resources.
++        D3D12_HEAP_PROPERTIES priv{}; priv.Type = D3D12_HEAP_TYPE_DEFAULT;
++        priv.CreationNodeMask = priv.VisibleNodeMask = 1;
++        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++        // Avoid assuming flag removal preserves size or accepts old explicit
++        // placement alignment. Bound private memory separately from imports.
++        desc.Alignment = 0;
++        const auto localAllocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!localAllocation.SizeInBytes || localAllocation.SizeInBytes > allocation.SizeInBytes) return false;
++        return SUCCEEDED(device->CreateCommittedResource(&priv, D3D12_HEAP_FLAG_NONE, &desc,
++                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&w.dst[i])));
++    }
++    static bool prepare(Work& w, Handles& h, ID3D12Device* device) noexcept {
++        if (!device || device->GetDeviceRemovedReason() != S_OK || device->GetNodeCount() != 1 ||
++            luid(device->GetAdapterLuid()) != w.packet.adapter || !h.distinct()) return false;
++        w.device = device;
++        if (FAILED(device->OpenSharedHandle(h.h[0], IID_PPV_ARGS(&w.src[0]))) ||
++            FAILED(device->OpenSharedHandle(h.h[1], IID_PPV_ARGS(&w.src[1]))) ||
++            FAILED(device->OpenSharedHandle(h.h[2], IID_PPV_ARGS(&w.ready))) ||
++            FAILED(device->OpenSharedHandle(h.h[3], IID_PPV_ARGS(&w.retired))) || !h.close()) return false;
++        if (!identities(w.src[0].Get(), w.src[1].Get(), false) || !identities(w.ready.Get(), w.retired.Get(), false) ||
++            !onDevice(w.ready.Get(), device) || !onDevice(w.retired.Get(), device)) return false;
++        for (size_t i = 0; i < 2; ++i)
++            if (!onDevice(w.src[i].Get(), device) || !texture(w, i)) return false;
++        const auto ready = w.ready->GetCompletedValue(), retired = w.retired->GetCompletedValue();
++        if (ready == UINT64_MAX || retired == UINT64_MAX ||
++            ready < w.packet.ready.value || retired >= w.packet.retired.value) return false;
++        D3D12_COMMAND_QUEUE_DESC q{}; q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++        if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&w.queue))) ||
++            FAILED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&w.allocator))) ||
++            FAILED(device->CreateCommandList(0, q.Type, w.allocator.Get(), nullptr, IID_PPV_ARGS(&w.cmd))) ||
++            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&w.local)))) return false;
++        D3D12_RESOURCE_BARRIER bars[2]{};
++        for (size_t i = 0; i < 2; ++i) {
++            bars[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            bars[i].Transition = {w.src[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
++        }
++        w.cmd->ResourceBarrier(2, bars);
++        w.cmd->CopyResource(w.dst[0].Get(), w.src[0].Get());
++        w.cmd->CopyResource(w.dst[1].Get(), w.src[1].Get());
++        for (auto& b : bars) {
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
++        }
++        w.cmd->ResourceBarrier(2, bars);
++        return SUCCEEDED(w.cmd->Close());
++    }
++    static Ack ack(const Bundle& p, Disposition d) noexcept { return {p.token, p.retired.object, p.retired.value, d}; }
++    Slot* live_ = nullptr;
++    std::optional<Ack> result_;
++public:
++    CaptureV3Consumer() = default;
++    CaptureV3Consumer(const CaptureV3Consumer&) = delete;
++    CaptureV3Consumer& operator=(const CaptureV3Consumer&) = delete;
++    ~CaptureV3Consumer() {
++        if (!live_) return;
++        if (!live_->ptr->issued || live_->ptr->complete()) clear(live_);
++        else live_->owner.store(Owner::Quarantined, std::memory_order_release);
++    }
++    // false: NO transfer of handles. true: ALL four transferred here. Call
++    // only after complete same-session offer on an authenticated private pipe.
++    // Every failure before possible GPU submission releases imported COM refs
++    // and attempts to close all four handles before issuing NeitherConsumed.
++    bool start(bool explicitlyEnabled, bool authenticatedCaptureV3, const Bundle& p, ID3D12Device* device) noexcept {
++        if (!explicitlyEnabled || !authenticatedCaptureV3 || live_ || result_ || !capture_v3::valid(p)) return false;
++        Handles h(p);
++        live_ = acquire();
++        if (live_) live_->ptr = new(std::nothrow) Work{};
++        if (live_ && live_->ptr) live_->ptr->packet = p;
++        if (!live_ || !live_->ptr || !prepare(*live_->ptr, h, device)) {
++            if (live_) { clear(live_); live_ = nullptr; }
++            if (h.close()) result_ = ack(p, Disposition::NeitherConsumed);
++            return true;
++        }
++        Work& w = *live_->ptr;
++        w.issued = true;  // ANY queue API can leave an indeterminate submission
++        if (FAILED(w.queue->Wait(w.ready.Get(), p.ready.value))) return true;
++        ID3D12CommandList* lists[] = {w.cmd.Get()};
++        w.queue->ExecuteCommandLists(1, lists);
++        w.signalledLocal = SUCCEEDED(w.queue->Signal(w.local.Get(), 1));
++        if (w.signalledLocal) w.signalledRetired = SUCCEEDED(w.queue->Signal(w.retired.Get(), p.retired.value));
++        return true;
++    }
++    std::optional<Ack> takeAck() noexcept {
++        if (result_) { const auto a = result_; result_.reset(); return a; }
++        if (!live_ || !live_->ptr->complete()) return {};
++        const auto a = ack(live_->ptr->packet, Disposition::BothGpuCopied);
++        clear(live_); live_ = nullptr;
++        return a;
++    }
++};
++} // namespace android::fishtank
++#endif // _WIN32

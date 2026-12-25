@@ -1,0 +1,236 @@
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 0dab574..6e78db8 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -6230,6 +6230,7 @@ cc_library(
+         "@goldfish_build//platforms:is_windows_x64": [
+             "hw/char/modavd-present-port.c",
+             "hw/char/modavd-present-wire.h",
++            "system/modavd-capture-v2-test.c",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -6240,6 +6241,7 @@ cc_library(
+         "@goldfish_build//platforms:is_windows_aarch64": [
+             "hw/char/modavd-present-port.c",
+             "hw/char/modavd-present-wire.h",
++            "system/modavd-capture-v2-test.c",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -9895,6 +9897,7 @@ cc_library(
+         "@goldfish_build//platforms:is_windows_x64": [
+             "hw/char/modavd-present-port.c",
+             "hw/char/modavd-present-wire.h",
++            "system/modavd-capture-v2-test.c",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -9905,6 +9908,7 @@ cc_library(
+         "@goldfish_build//platforms:is_windows_aarch64": [
+             "hw/char/modavd-present-port.c",
+             "hw/char/modavd-present-wire.h",
++            "system/modavd-capture-v2-test.c",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+diff --git a/system/meson.build b/system/meson.build
+index 9935334..9f4c8c2 100644
+--- a/system/meson.build
++++ b/system/meson.build
+@@ -37,6 +37,9 @@ system_ss.add(when: seccomp, if_true: files('qemu-seccomp.c'))
+ system_ss.add(when: 'CONFIG_DEVICE_TREE',
+               if_true: [fdt, files('device_tree.c')],
+               if_false: files('device_tree-stub.c'))
++if host_os == 'windows'
++  system_ss.add(files('modavd-capture-v2-test.c'))
++endif
+ if host_os == 'linux'
+   system_ss.add(files('async-teardown.c'))
+ endif
+diff --git a/system/vl.c b/system/vl.c
+index 861af3b..3dd0b36 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "system/modavd-capture-v2-test.h"
+ #include "qemu/help-texts.h"
+ #include "qemu/datadir.h"
+ #include "qemu/units.h"
+@@ -2973,6 +2974,10 @@ void qemu_init(int argc, char **argv)
+     bool userconfig = true;
+     FILE *vmstate_dump_file = NULL;
+ 
++#ifdef _WIN32
++    modavd_capture_v2_test_take();
++#endif
++
+     qemu_add_opts(&qemu_drive_opts);
+     qemu_add_drive_opts(&qemu_legacy_drive_opts);
+     qemu_add_drive_opts(&qemu_common_drive_opts);
+@@ -3984,6 +3989,9 @@ void qemu_init(int argc, char **argv)
+         qmp_x_exit_preconfig(&error_fatal);
+     }
+     qemu_init_displays();
++#ifdef _WIN32
++    modavd_capture_v2_test_start();
++#endif
+     accel_setup_post(current_machine);
+     if (migrate_mode() != MIG_MODE_CPR_EXEC) {
+         os_setup_post();
+diff --git a/system/modavd-capture-v2-test.c b/system/modavd-capture-v2-test.c
+new file mode 100644
+index 0000000..806c726
+--- /dev/null
++++ b/system/modavd-capture-v2-test.c
+@@ -0,0 +1,133 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/* Host-only QA capture transport. No guest device, port, MPR2 or guest
++ * request participates in its authorization or lifecycle. */
++#include "qemu/osdep.h"
++#include "qemu/timer.h"
++#include "qemu/notify.h"
++#include "system/system.h"
++#include "system/modavd-capture-v2-test.h"
++#include <windows.h>
++#include <io.h>
++
++typedef int (*CaptureStart)(uint64_t read_handle, uint64_t write_handle);
++typedef int (*CaptureStop)(void);
++static HANDLE test_read, test_write;
++static HMODULE test_module;
++static CaptureStop test_stop;
++static QEMUTimer *test_timer;
++static int64_t test_deadline;
++static bool test_enabled;
++
++static void close_test_pipes(void)
++{
++    if (test_read) { CloseHandle(test_read); test_read = NULL; }
++    if (test_write) { CloseHandle(test_write); test_write = NULL; }
++}
++
++static void stop_capture_test(Notifier *notifier, void *unused)
++{
++    (void)notifier;
++    (void)unused;
++    if (test_timer) {
++        timer_del(test_timer);
++        timer_free(test_timer);
++        test_timer = NULL;
++    }
++    close_test_pipes();
++    if (test_module && test_stop) {
++        /* On incomplete shutdown keep the module loaded for the outstanding
++         * worker. Never unload executable code beneath a running thread. */
++        if (test_stop() == 1) {
++            FreeLibrary(test_module);
++        }
++        test_module = NULL;
++        test_stop = NULL;
++    }
++}
++static Notifier test_exit = { .notify = stop_capture_test };
++
++void modavd_capture_v2_test_take(void)
++{
++    const char *flag = getenv("MODAVD_CAPTURE_V2_TEST");
++    const char *value = getenv("MODAVD_CAPTURE_V2_PIPE_FDS");
++    bool selected = flag && !strcmp(flag, "1") && value && !strcmp(value, "3,4");
++    /* Never claim the existing MFP1 private descriptors. */
++    if (getenv("MODAVD_PRESENT_PIPE_FDS")) {
++        selected = false;
++    }
++    g_unsetenv("MODAVD_CAPTURE_V2_PIPE_FDS");
++    if (!selected) {
++        g_unsetenv("MODAVD_CAPTURE_V2_TEST");
++        return;
++    }
++    intptr_t r = _get_osfhandle(3), w = _get_osfhandle(4);
++    if (r == -1 || w == -1 || !r || !w || r == w ||
++        GetFileType((HANDLE)r) != FILE_TYPE_PIPE ||
++        GetFileType((HANDLE)w) != FILE_TYPE_PIPE) {
++        g_unsetenv("MODAVD_CAPTURE_V2_TEST");
++        return;
++    }
++    HANDLE self = GetCurrentProcess();
++    bool ok = DuplicateHandle(self, (HANDLE)r, self, &test_read, 0, FALSE,
++                              DUPLICATE_SAME_ACCESS) &&
++              DuplicateHandle(self, (HANDLE)w, self, &test_write, 0, FALSE,
++                              DUPLICATE_SAME_ACCESS);
++    _close(3);
++    _close(4);
++    if (!ok) {
++        close_test_pipes();
++        g_unsetenv("MODAVD_CAPTURE_V2_TEST");
++        return;
++    }
++    test_enabled = true;
++}
++
++static void capture_test_try_start(void *unused)
++{
++    (void)unused;
++    if (!test_enabled || !test_read || !test_write) {
++        return;
++    }
++    HMODULE module = NULL;
++    if (!GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++        if (qemu_clock_get_ms(QEMU_CLOCK_REALTIME) < test_deadline) {
++            timer_mod(test_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 50);
++        } else {
++            close_test_pipes();
++            test_enabled = false;
++        }
++        return;
++    }
++    CaptureStart start;
++    CaptureStop stop;
++    FARPROC proc;
++    QEMU_BUILD_BUG_ON(sizeof(start) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(stop) != sizeof(proc));
++    proc = GetProcAddress(module, "stream_renderer_modavd_capture_v2_test_start");
++    memcpy(&start, &proc, sizeof(start));
++    proc = GetProcAddress(module, "stream_renderer_modavd_capture_v2_test_stop");
++    memcpy(&stop, &proc, sizeof(stop));
++    if (!start || !stop ||
++        start((uint64_t)(uintptr_t)test_read, (uint64_t)(uintptr_t)test_write) != 1) {
++        FreeLibrary(module);
++        close_test_pipes();
++        test_enabled = false;
++        return;
++    }
++    /* Ownership transferred exactly once. An older renderer lacking the test
++     * export never sees any v2 wire bytes. No fallback on the same pipe. */
++    test_read = test_write = NULL;
++    test_module = module;
++    test_stop = stop;
++}
++
++void modavd_capture_v2_test_start(void)
++{
++    if (!test_enabled || test_timer) {
++        return;
++    }
++    qemu_add_exit_notifier(&test_exit);
++    test_deadline = qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 10000;
++    test_timer = timer_new_ms(QEMU_CLOCK_REALTIME, capture_test_try_start, NULL);
++    capture_test_try_start(NULL);
++}
+diff --git a/include/system/modavd-capture-v2-test.h b/include/system/modavd-capture-v2-test.h
+new file mode 100644
+index 0000000..2317e6a
+--- /dev/null
++++ b/include/system/modavd-capture-v2-test.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef SYSTEM_MODAVD_CAPTURE_V2_TEST_H
++#define SYSTEM_MODAVD_CAPTURE_V2_TEST_H
++#ifdef _WIN32
++void modavd_capture_v2_test_take(void);
++void modavd_capture_v2_test_start(void);
++#endif
++#endif

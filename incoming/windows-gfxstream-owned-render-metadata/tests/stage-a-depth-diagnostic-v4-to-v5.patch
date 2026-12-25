@@ -1,0 +1,246 @@
+diff --git a/host/common/include/gfxstream/host/depth-capture-diagnostic.h b/host/common/include/gfxstream/host/depth-capture-diagnostic.h
+index b068584..7b1373b 100644
+--- a/host/common/include/gfxstream/host/depth-capture-diagnostic.h
++++ b/host/common/include/gfxstream/host/depth-capture-diagnostic.h
+@@ -9,11 +9,45 @@ namespace gfxstream::host {
+ 
+ // Independent test-only same-generation present association. This carries no
+ // GPU handles, data, or SDK authorization and never calls Vulkan.
++enum class DepthDiagnosticFailure : uint32_t {
++    None, NextSubmitBeforeRelease, ReleaseReplaced, ReleaseInvalid, PendingConflict,
++    ComposeShape, ComposeMultipleLayers, ComposeMissingResources, ComposeNotFullscreen,
++    ComposeAlreadyStarted, ComposeDifferentSource, ComposeSerialExhausted, ComposeGpuFailure,
++    PostWithoutCompose, PostWrongSerial, PostBeforeComplete, PostFailed, PostDifferentTarget, Cancelled
++};
++inline const char* depthDiagnosticFailureName(DepthDiagnosticFailure reason) {
++    switch(reason){
++        case DepthDiagnosticFailure::None:return "none";
++        case DepthDiagnosticFailure::NextSubmitBeforeRelease:return "next_submit_before_matching_release";
++        case DepthDiagnosticFailure::ReleaseReplaced:return "same_source_released_again";
++        case DepthDiagnosticFailure::ReleaseInvalid:return "release_identity_invalid";
++        case DepthDiagnosticFailure::PendingConflict:return "another_release_pending";
++        case DepthDiagnosticFailure::ComposeShape:return "unsupported_compose_shape";
++        case DepthDiagnosticFailure::ComposeMultipleLayers:return "compose_multiple_layers";
++        case DepthDiagnosticFailure::ComposeMissingResources:return "compose_missing_resources";
++        case DepthDiagnosticFailure::ComposeNotFullscreen:return "compose_not_exact_fullscreen";
++        case DepthDiagnosticFailure::ComposeAlreadyStarted:return "compose_already_started";
++        case DepthDiagnosticFailure::ComposeDifferentSource:return "compose_different_source";
++        case DepthDiagnosticFailure::ComposeSerialExhausted:return "compose_serial_exhausted";
++        case DepthDiagnosticFailure::ComposeGpuFailure:return "compose_gpu_completion_failed";
++        case DepthDiagnosticFailure::PostWithoutCompose:return "post_without_matching_compose";
++        case DepthDiagnosticFailure::PostWrongSerial:return "post_wrong_compose_serial";
++        case DepthDiagnosticFailure::PostBeforeComplete:return "post_before_compose_complete";
++        case DepthDiagnosticFailure::PostFailed:return "post_failed";
++        case DepthDiagnosticFailure::PostDifferentTarget:return "post_different_target";
++        case DepthDiagnosticFailure::Cancelled:return "cancelled";
++    }
++    return "unknown";
++}
+ struct DepthDiagnosticTicket {
+     IColorBufferRef source;
+     uint64_t captureSerial=0;
+     std::atomic<uint64_t> presentSerial{0};
+-    std::atomic<bool> invalid{false};
++    std::atomic<DepthDiagnosticFailure> failure{DepthDiagnosticFailure::None};
++    void fail(DepthDiagnosticFailure reason) {
++        auto expected=DepthDiagnosticFailure::None;
++        failure.compare_exchange_strong(expected,reason,std::memory_order_release,std::memory_order_relaxed);
++    }
+ };
+ class DepthDiagnosticPresent {
+ public:
+@@ -21,41 +55,51 @@ public:
+ 
+     void release(const IColorBufferRef& source,std::shared_ptr<DepthDiagnosticTicket> ticket={}) {
+         std::lock_guard<std::mutex> lock(mutex);
+-        if(pending&&pending->source==source)invalidate();
+-        if(!ticket||!source||ticket->source!=source||!ticket->captureSerial)return;
+-        if(pending){ticket->invalid.store(true,std::memory_order_release);return;}
++        if(pending&&pending->source==source)invalidate(DepthDiagnosticFailure::ReleaseReplaced);
++        if(!ticket)return;
++        if(!source||ticket->source!=source||!ticket->captureSerial){
++            ticket->fail(DepthDiagnosticFailure::ReleaseInvalid);return;
++        }
++        if(pending){ticket->fail(DepthDiagnosticFailure::PendingConflict);return;}
+         pending=std::move(ticket);
+     }
+ 
+-    uint64_t begin(const IColorBufferRef& source,const IColorBufferRef& destination) {
++    uint64_t begin(const IColorBufferRef& source,const IColorBufferRef& destination,
++                   DepthDiagnosticFailure rejected=DepthDiagnosticFailure::ComposeShape) {
+         std::lock_guard<std::mutex> lock(mutex);
+         if(!pending)return 0;
+-        if(serial||!source||!destination||source==destination||pending->source!=source||
+-           next==UINT64_MAX){invalidate();return 0;}
++        if(serial){invalidate(DepthDiagnosticFailure::ComposeAlreadyStarted);return 0;}
++        if(!source||!destination||source==destination){invalidate(rejected);return 0;}
++        if(pending->source!=source){invalidate(DepthDiagnosticFailure::ComposeDifferentSource);return 0;}
++        if(next==UINT64_MAX){invalidate(DepthDiagnosticFailure::ComposeSerialExhausted);return 0;}
+         target=destination;serial=next++;return serial;
+     }
+ 
+     void complete(uint64_t s,bool success) {
+         std::lock_guard<std::mutex> lock(mutex);
+         if(!pending||!s||serial!=s)return;
+-        if(!success){invalidate();return;}
++        if(!success){invalidate(DepthDiagnosticFailure::ComposeGpuFailure);return;}
+         composed=true;
+     }
+ 
+     void post(uint64_t s,const IColorBufferRef& actual,bool success) {
+         std::lock_guard<std::mutex> lock(mutex);
+         if(!pending)return;
+-        if(!s||serial!=s||!composed||!success||actual!=target){invalidate();return;}
++        if(!s){invalidate(DepthDiagnosticFailure::PostWithoutCompose);return;}
++        if(serial!=s){invalidate(DepthDiagnosticFailure::PostWrongSerial);return;}
++        if(!composed){invalidate(DepthDiagnosticFailure::PostBeforeComplete);return;}
++        if(!success){invalidate(DepthDiagnosticFailure::PostFailed);return;}
++        if(actual!=target){invalidate(DepthDiagnosticFailure::PostDifferentTarget);return;}
+         pending->presentSerial.store(s,std::memory_order_release);
+         pending.reset();target.reset();serial=0;composed=false;
+     }
+     void cancel(const std::shared_ptr<DepthDiagnosticTicket>& ticket) {
+         std::lock_guard<std::mutex> lock(mutex);
+-        if(pending==ticket)invalidate();
++        if(pending==ticket)invalidate(DepthDiagnosticFailure::Cancelled);
+     }
+ private:
+-    void invalidate(){
+-        if(pending)pending->invalid.store(true,std::memory_order_release);
++    void invalidate(DepthDiagnosticFailure reason){
++        if(pending)pending->fail(reason);
+         pending.reset();target.reset();serial=0;composed=false;
+     }
+     std::mutex mutex;
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 0ed0f68..c6bc5e2 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -3740,6 +3740,12 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+     bool observeDepth=false;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     observeDepth=true;
++    auto depthComposeReject=DepthDiagnosticFailure::ComposeShape;
++    if(buffer&&bufferSize>=sizeof(ComposeDevice_v2)){
++        const auto* p=static_cast<const ComposeDevice_v2*>(buffer);
++        if(p->version==2&&p->displayId==0&&p->numLayers>1)
++            depthComposeReject=DepthDiagnosticFailure::ComposeMultipleLayers;
++    }
+ #endif
+     if ((inputObserver||observeDepth) && buffer && bufferSize == sizeof(ComposeDevice_v2) + sizeof(ComposeLayer)) {
+         const auto* p = static_cast<const ComposeDevice_v2*>(buffer);
+@@ -3747,6 +3753,10 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+             const auto& l = p->layer[0];
+             auto source = findColorBuffer(l.cbHandle);
+             auto target = findColorBuffer(p->targetHandle);
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            depthComposeReject=source&&target&&source!=target?DepthDiagnosticFailure::ComposeNotFullscreen:
++                DepthDiagnosticFailure::ComposeMissingResources;
++#endif
+             if (source && target && source != target &&
+                 source->getWidth() == target->getWidth() &&
+                 source->getHeight() == target->getHeight() &&
+@@ -3772,7 +3782,7 @@ bool FrameBuffer::Impl::compose(uint32_t bufferSize, void* buffer, bool needPost
+     }
+     uint64_t depthDiagnosticSerial=0;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-    depthDiagnosticSerial=DepthDiagnosticPresent::get().begin(inputCompose.source,inputCompose.target);
++    depthDiagnosticSerial=DepthDiagnosticPresent::get().begin(inputCompose.source,inputCompose.target,depthComposeReject);
+ #endif
+     std::promise<void> promise;
+     std::future<void> completeFuture = promise.get_future();
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 697d25b..ec5b18c 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -10616,7 +10616,7 @@ class VkDecoderGlobalState::Impl {
+             pollDepthDiagnosticLocked(*deviceInfo);
+             if(deviceInfo->depthDiagnosticPending&&!deviceInfo->depthDiagnosticPending->released){
+                 auto ticket=deviceInfo->depthDiagnosticPending->ticket;
+-                ticket->invalid.store(true,std::memory_order_release);
++                ticket->fail(DepthDiagnosticFailure::NextSubmitBeforeRelease);
+                 DepthDiagnosticPresent::get().cancel(ticket);
+             }
+             if(deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
+@@ -11797,19 +11797,23 @@ class VkDecoderGlobalState::Impl {
+             device.depthDiagnosticPending.reset();return;
+         }
+         auto& pending=*device.depthDiagnosticPending;
+-        const auto serial=pending.ticket->presentSerial.load(std::memory_order_acquire);
++        const auto failure=pending.ticket->failure.load(std::memory_order_acquire);
++        const auto serial=failure==DepthDiagnosticFailure::None?
++            pending.ticket->presentSerial.load(std::memory_order_acquire):0;
+         const bool expired=std::chrono::steady_clock::now()-pending.created>std::chrono::seconds(5);
+-        const bool invalid=pending.ticket->invalid.load(std::memory_order_acquire);
+-        if(!serial&&!expired&&!invalid)return;
+-        if(!serial){
+-            DepthDiagnosticPresent::get().cancel(pending.ticket);
+-            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=%s attempt=%u",
+-                invalid?"presentation_mismatch":"present_timeout",device.depthDiagnosticAttempts);
+-            device.depthDiagnosticPending.reset();
+-            return;
+-        }
++        if(!serial&&!expired&&failure==DepthDiagnosticFailure::None)return;
++        const char* presentationReason=serial?"matched":(failure==DepthDiagnosticFailure::None?
++            "present_timeout":depthDiagnosticFailureName(failure));
+         if(!pending.record.slot->sampleReady()){
+-            if(expired||invalid){DepthDiagnosticPresent::get().cancel(pending.ticket);device.depthDiagnosticPending.reset();}
++            // Presentation mismatch can happen while GPU conversion is still
++            // running. Keep this pin and wait for the real private fence.
++            if(expired){
++                DepthDiagnosticPresent::get().cancel(pending.ticket);
++                GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped device_generation=%llu capture_serial=%llu reason=gpu_fence_timeout presentation_reason=%s attempt=%u",
++                    static_cast<unsigned long long>(device.boxed.toRaw()),
++                    static_cast<unsigned long long>(pending.ticket->captureSerial),presentationReason,device.depthDiagnosticAttempts);
++                device.depthDiagnosticPending.reset();
++            }
+             return;
+         }
+         // Recheck before any Map/readback, independent of the topology poll interval.
+@@ -11828,14 +11832,20 @@ class VkDecoderGlobalState::Impl {
+         std::error_code rawError,jsonError;
+         const bool rawExists=std::filesystem::exists(rawPath,rawError);
+         const bool jsonExists=std::filesystem::exists(jsonPath,jsonError);
+-        if(safeName&&!rawError&&!jsonError&&!rawExists&&!jsonExists&&
+-           pending.record.slot->writeSample(rawPath.c_str(),gpuNs)){
++        const bool outputAvailable=safeName&&!rawError&&!jsonError&&!rawExists&&!jsonExists;
++        if(outputAvailable&&pending.record.slot->writeSample(rawPath.c_str(),gpuNs)){
+             const auto& p=pending.record;
+             std::ofstream json(jsonPath,std::ios::binary);
+-            json<<"{\"schema\":1,\"scope\":\"pass_snapshot\",\"final_color_proven\":false,\"raw_file\":\""<<basename<<"\",\"raw_layout\":\"r32f_le_then_rgba8\","
++            json<<"{\"schema\":1,\"scope\":\""<<(serial?"pass_snapshot":"unmatched_pass_snapshot")
++                <<"\",\"final_color_proven\":false,\"raw_file\":\""<<basename<<"\",\"raw_layout\":\"r32f_le_then_rgba8\","
++                <<"\"gpu_fence_observed\":true,\"color_available\":true,\"presentation_reason\":\""<<presentationReason<<"\","
+                 <<"\"width\":"<<p.extent.width<<",\"height\":"<<p.extent.height
+                 <<",\"device_generation\":"<<device.boxed.toRaw()
+                 <<",\"capture_serial\":"<<pending.ticket->captureSerial
++                <<",\"depth_image_generation\":"<<p.depthGeneration
++                <<",\"color_image_generation\":"<<p.colorGeneration
++                <<",\"depth_capture_serial\":"<<pending.ticket->captureSerial
++                <<",\"color_capture_serial\":"<<pending.ticket->captureSerial
+                 <<",\"present_serial\":"<<serial<<",\"epoch\":"<<(serial?1:0)
+                 <<",\"frame\":"<<serial<<",\"depth_frame\":"<<serial<<",\"color_frame\":"<<serial
+                 <<",\"rect\":{\"x\":0,\"y\":0,\"width\":"<<p.extent.width<<",\"height\":"<<p.extent.height<<"}"
+@@ -11846,11 +11856,18 @@ class VkDecoderGlobalState::Impl {
+                 <<",\"compare_op\":"<<uint32_t(p.compare)
+                 <<",\"depth_direction\":"<<p.depthDirection()<<",\"gpu_ns\":"<<gpuNs<<"}\n";
+             json.close();
+-            device.depthDiagnosticFinished=serial&&bool(json);
++            device.depthDiagnosticFinished=bool(json);
+             if(device.depthDiagnosticFinished)mDepthDiagnosticFinished=true;
+-            else {std::error_code ec;std::filesystem::remove(rawPath,ec);}
+-            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample=%u present_matched=%u gpu_timestamp=%u",
+-                unsigned(device.depthDiagnosticFinished),unsigned(serial!=0),unsigned(gpuNs!=0));
++            else {std::error_code ec;std::filesystem::remove(rawPath,ec);std::filesystem::remove(jsonPath,ec);}
++            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST device_generation=%llu capture_serial=%llu sample=%u present_matched=%u presentation_reason=%s gpu_timestamp=%u",
++                static_cast<unsigned long long>(device.boxed.toRaw()),
++                static_cast<unsigned long long>(pending.ticket->captureSerial),unsigned(device.depthDiagnosticFinished),
++                unsigned(serial!=0),presentationReason,unsigned(gpuNs!=0));
++        }else{
++            if(outputAvailable){std::error_code ec;std::filesystem::remove(rawPath,ec);}
++            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped device_generation=%llu capture_serial=%llu reason=sample_write_failed presentation_reason=%s attempt=%u",
++                static_cast<unsigned long long>(device.boxed.toRaw()),
++                static_cast<unsigned long long>(pending.ticket->captureSerial),presentationReason,device.depthDiagnosticAttempts);
+         }
+         device.depthDiagnosticPending.reset();
+     }

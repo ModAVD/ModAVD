@@ -1,0 +1,463 @@
+diff --git a/host/common/include/gfxstream/host/capture-v3-wire.h b/host/common/include/gfxstream/host/capture-v3-wire.h
+new file mode 100644
+index 0000000..51839f9
+--- /dev/null
++++ b/host/common/include/gfxstream/host/capture-v3-wire.h
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "capture-v2-wire.h"
++
++namespace modavd::capture_v3 {
++namespace v2 = ::modavd::capture_v2;
++using Id=v2::Id;
++using Token=v2::Token;
++using Fence=v2::Fence;
++// Host QA protocol ONLY. Engine's first bytes are the unchanged V2 Engine Hello.
++// Request has the size of a V2 reply but a distinct magic/version, and NO handle.
++// A rejected V3 request ends the connection: never try interpreting it as V2.
++// OS identities/handle ownership, actual resource descriptions and both GPU
++// fence completions still require independent checks by the transport.
++constexpr uint32_t kVersion=3, kHelloMagic=0x3348434d, kBundleMagic=0x3344434d, kAckMagic=0x3341434d;
++constexpr uint32_t kPairedCopy=2;
++constexpr size_t kRequestBytes=48,kControlBytes=64,kResourceBytes=72,kBundleBytes=264,kAckBytes=64;
++enum class Kind:uint32_t { Request=1,Challenge=2,Proof=3,Ready=4,ReadyAck=5 };
++struct Peer {
++    uint32_t enginePid=0, receiverPid=0;
++    uint64_t session=0;
++    constexpr bool valid()const noexcept{return enginePid&&receiverPid&&enginePid!=receiverPid&&session;}
++    constexpr bool operator==(const Peer& p)const noexcept{
++        return enginePid==p.enginePid&&receiverPid==p.receiverPid&&session==p.session;
++    }
++};
++struct Request {Peer peer{};};
++struct Control {Kind kind=Kind::Challenge;Peer peer{};uint64_t nonce=0,receiverProcessHandle=0;};
++enum class Role:uint32_t {Depth=1,MotionCandidatePixelsXY=2};
++enum class Format:uint32_t {R32Float=1,RG32Float=2}; // canonical wire values, NOT API enums
++struct Resource {
++    Role role{};Format format{};
++    Id object{},allocation{};
++    uint64_t allocationBytes=0,payloadBytes=0,receiverHandle=0;
++};
++struct Bundle {
++    Token token{};uint64_t adapter=0;uint32_t width=0,height=0;
++    std::array<Resource,2> resources{};Fence ready{},retired{};
++};
++enum class Disposition:uint32_t {BothGpuCopied=1,NeitherConsumed=2};
++struct Ack {
++    Token token{};Id retiredObject{};uint64_t retiredValue=0;
++    Disposition disposition=Disposition::NeitherConsumed;
++};
++constexpr bool valid(const Request& r) noexcept{return r.peer.valid();}
++constexpr bool valid(const Control& c) noexcept{
++    if(!c.peer.valid()||!c.nonce||c.nonce==c.peer.session)return false;
++    switch(c.kind){
++        case Kind::Proof:return v2::validHandle(c.receiverProcessHandle);
++        case Kind::Challenge:case Kind::Ready:case Kind::ReadyAck:return !c.receiverProcessHandle;
++        default:return false;
++    }
++}
++constexpr bool fenceValid(const Fence& f) noexcept{
++    return f.object.valid()&&f.value&&f.value!=UINT64_MAX&&v2::validHandle(f.receiverHandle);
++}
++constexpr bool valid(const Bundle& b) noexcept{
++    if(!b.token.valid()||!b.adapter||!b.width||!b.height||b.width>4096||b.height>4096)return false;
++    const uint64_t pixels=uint64_t(b.width)*b.height;
++    if(pixels>uint64_t(3840)*2160||!fenceValid(b.ready)||!fenceValid(b.retired))return false;
++    constexpr uint64_t cap=128ull*1024*1024;
++    uint64_t remaining=cap;
++    for(size_t i=0;i<2;++i){
++        const auto& x=b.resources[i];
++        if(x.role!=(i?Role::MotionCandidatePixelsXY:Role::Depth)||
++           x.format!=(i?Format::RG32Float:Format::R32Float)||!x.object.valid()||
++           !x.allocation.valid()||x.payloadBytes!=pixels*(i?8:4)||
++           x.allocationBytes<x.payloadBytes||x.allocationBytes>remaining||
++           !v2::validHandle(x.receiverHandle))return false;
++        remaining-=x.allocationBytes;
++    }
++    // One bundle cannot refer to two generations of the same live object;
++    // handles must be distinct in the receiver's process. Real OS-object
++    // aliasing remains a runtime check, never inferred solely from numbers.
++    const uint64_t ids[]={b.resources[0].object.id,b.resources[0].allocation.id,
++        b.resources[1].object.id,b.resources[1].allocation.id,b.ready.object.id,b.retired.object.id};
++    const uint64_t handles[]={b.resources[0].receiverHandle,b.resources[1].receiverHandle,
++        b.ready.receiverHandle,b.retired.receiverHandle};
++    for(size_t i=0;i<6;++i)for(size_t j=0;j<i;++j)if(ids[i]==ids[j])return false;
++    for(size_t i=0;i<4;++i)for(size_t j=0;j<i;++j)if(handles[i]==handles[j])return false;
++    return true;
++}
++constexpr bool valid(const Ack& a) noexcept{
++    return a.token.valid()&&a.retiredObject.valid()&&a.retiredValue&&a.retiredValue!=UINT64_MAX&&
++        (a.disposition==Disposition::BothGpuCopied||a.disposition==Disposition::NeitherConsumed);
++}
++constexpr bool matches(const Bundle& b,const Ack& a) noexcept{
++    return valid(b)&&valid(a)&&a.token==b.token&&a.retiredObject==b.retired.object&&a.retiredValue==b.retired.value;
++}
++namespace detail {
++template<size_t N> using Writer=v2::detail::Writer<N>;
++using Reader=v2::detail::Reader;
++template<size_t N> constexpr void prefix(Writer<N>& w,uint32_t magic,uint32_t tag)noexcept{
++    w.u32(magic);w.u32(kVersion);w.u32(uint32_t(N));w.u32(tag);
++}
++constexpr bool prefix(Reader& r,uint32_t magic,size_t n)noexcept{
++    return r.u32()==magic&&r.u32()==kVersion&&r.u32()==n;
++}
++template<size_t N> constexpr void peer(Writer<N>& w,const Peer& p)noexcept{
++    w.u32(p.enginePid);w.u32(p.receiverPid);w.u32(kPairedCopy);w.u32(0);w.u64(p.session);
++}
++constexpr bool peer(Reader& r,Peer& p)noexcept{
++    p.enginePid=r.u32();p.receiverPid=r.u32();
++    if(r.u32()!=kPairedCopy||r.u32())return false;
++    p.session=r.u64();return p.valid();
++}
++}
++constexpr auto encode(const Request& x)noexcept{
++    detail::Writer<kRequestBytes>w;detail::prefix(w,kHelloMagic,uint32_t(Kind::Request));
++    detail::peer(w,x.peer);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Request& out)noexcept{
++    if(!data||n!=kRequestBytes)return false;
++    detail::Reader r{data};Request x;
++    if(!detail::prefix(r,kHelloMagic,n)||r.u32()!=uint32_t(Kind::Request)||
++       !detail::peer(r,x.peer)||r.u64()!=0)return false;
++    out=x;return true;
++}
++constexpr auto encode(const Control& x)noexcept{
++    detail::Writer<kControlBytes>w;detail::prefix(w,kHelloMagic,uint32_t(x.kind));
++    detail::peer(w,x.peer);w.u64(x.nonce);w.u64(x.receiverProcessHandle);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Control& out)noexcept{
++    if(!data||n!=kControlBytes)return false;
++    detail::Reader r{data};Control x;
++    if(!detail::prefix(r,kHelloMagic,n))return false;
++    x.kind=Kind(r.u32());if(!detail::peer(r,x.peer))return false;
++    x.nonce=r.u64();x.receiverProcessHandle=r.u64();
++    if(r.u64()||!valid(x))return false;
++    out=x;return true;
++}
++constexpr auto encode(const Bundle& x)noexcept{
++    detail::Writer<kBundleBytes>w;detail::prefix(w,kBundleMagic,kPairedCopy);
++    w.token(x.token);w.u64(x.adapter);w.u32(x.width);w.u32(x.height);w.u32(2);w.u32(0);
++    for(const auto& s:x.resources){
++        w.u32(uint32_t(s.role));w.u32(uint32_t(s.format));w.id(s.object);w.id(s.allocation);
++        w.u64(s.allocationBytes);w.u64(s.payloadBytes);w.u64(s.receiverHandle);w.u64(0);
++    }
++    w.fence(x.ready);w.fence(x.retired);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Bundle& out)noexcept{
++    if(!data||n!=kBundleBytes)return false;
++    detail::Reader r{data};Bundle x;
++    if(!detail::prefix(r,kBundleMagic,n)||r.u32()!=kPairedCopy)return false;
++    x.token=r.token();x.adapter=r.u64();x.width=r.u32();x.height=r.u32();
++    if(r.u32()!=2||r.u32())return false;
++    for(auto& s:x.resources){
++        s.role=Role(r.u32());s.format=Format(r.u32());s.object=r.id();s.allocation=r.id();
++        s.allocationBytes=r.u64();s.payloadBytes=r.u64();s.receiverHandle=r.u64();if(r.u64())return false;
++    }
++    x.ready=r.fence();x.retired=r.fence();if(!valid(x))return false;
++    out=x;return true;
++}
++constexpr auto encode(const Ack& x)noexcept{
++    detail::Writer<kAckBytes>w;detail::prefix(w,kAckMagic,uint32_t(x.disposition));w.token(x.token);
++    w.id(x.retiredObject);w.u64(x.retiredValue);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Ack& out)noexcept{
++    if(!data||n!=kAckBytes)return false;
++    detail::Reader r{data};Ack x;
++    if(!detail::prefix(r,kAckMagic,n))return false;
++    x.disposition=Disposition(r.u32());x.token=r.token();x.retiredObject=r.id();x.retiredValue=r.u64();
++    if(r.u64()||!valid(x))return false;
++    out=x;return true;
++}
++static_assert(kRequestBytes==v2::kHelloBytes && kRequestBytes==16+24+8);
++static_assert(kControlBytes==16+24+8*3);
++static_assert(kResourceBytes==8+16*2+8*4);
++static_assert(kBundleBytes==16+16+8+8+8+2*kResourceBytes+2*32);
++static_assert(kAckBytes==16+16+16+8+8);
++
++// Single connection, single owning thread. Any invalid transition is terminal.
++// Before handling a request, caller pins its loaded engine + authenticated
++// private pipe peer. Nonces are fresh nonzero OS-generated random values;
++// this class checks echoes but is not an OS identity or randomness provider.
++class EngineHandshake {
++    enum class Stage{Request,Proof,ReadyAck,Complete,Failed};
++    Peer p_;uint64_t nonce_=0;Stage stage_=Stage::Failed;
++    bool fail()noexcept{stage_=Stage::Failed;return false;}
++public:
++    EngineHandshake(const v2::Hello& sent,uint32_t pinnedReceiverPid,bool candidateMode)noexcept:
++        p_{sent.enginePid,pinnedReceiverPid,sent.session}{
++        if(candidateMode&&v2::valid(sent)&&sent.kind==v2::HelloKind::Engine&&p_.valid())stage_=Stage::Request;
++    }
++    EngineHandshake(const EngineHandshake&)=delete;EngineHandshake& operator=(const EngineHandshake&)=delete;
++    bool challenge(const Request& req,uint64_t freshNonce,Control& out)noexcept{
++        if(stage_!=Stage::Request||!valid(req)||!(req.peer==p_)||!freshNonce||freshNonce==p_.session)return fail();
++        nonce_=freshNonce;out={Kind::Challenge,p_,nonce_,0};stage_=Stage::Proof;return true;
++    }
++    // Verifier must pin/check the actual OS process named by the duplicated
++    // handle against the independently pinned live receiver, not trust its PID.
++    template<class Verify>bool acceptProof(const Control& c,Verify&& verify,Control& out){
++        if(stage_!=Stage::Proof||!valid(c)||c.kind!=Kind::Proof||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        // Poison the transcript before invoking caller code (exceptions/reentry).
++        stage_=Stage::Failed;
++        if(!verify(c.receiverProcessHandle,p_.receiverPid))return false;
++        out={Kind::Ready,p_,nonce_,0};stage_=Stage::ReadyAck;return true;
++    }
++    bool acceptReadyAck(const Control& c)noexcept{
++        if(stage_!=Stage::ReadyAck||!valid(c)||c.kind!=Kind::ReadyAck||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        stage_=Stage::Complete;return true;
++    }
++    uint64_t admittedSession()const noexcept{return stage_==Stage::Complete?p_.session:0;}
++};
++class ReceiverHandshake {
++    enum class Stage{Request,Challenge,Proof,Ready,AckWrite,Complete,Failed};
++    Peer p_;uint64_t nonce_=0;Stage stage_=Stage::Failed;
++    bool fail()noexcept{stage_=Stage::Failed;return false;}
++public:
++    ReceiverHandshake(const v2::Hello& got,uint32_t pinnedEnginePid,uint32_t selfPid,bool candidateMode)noexcept:
++        p_{pinnedEnginePid,selfPid,got.session}{
++        if(candidateMode&&v2::valid(got)&&got.kind==v2::HelloKind::Engine&&got.enginePid==pinnedEnginePid&&p_.valid())
++            stage_=Stage::Request;
++    }
++    ReceiverHandshake(const ReceiverHandshake&)=delete;ReceiverHandshake& operator=(const ReceiverHandshake&)=delete;
++    bool request(Request& out)noexcept{
++        if(stage_!=Stage::Request)return fail();
++        out={p_};stage_=Stage::Challenge;return true;
++    }
++    bool acceptChallenge(const Control& c)noexcept{
++        if(stage_!=Stage::Challenge||!valid(c)||c.kind!=Kind::Challenge||!(c.peer==p_))return fail();
++        nonce_=c.nonce;stage_=Stage::Proof;return true;
++    }
++    // Duplicate into the already pinned engine ONLY after acceptChallenge.
++    bool proof(uint64_t duplicateIntoEngine,Control& out)noexcept{
++        if(stage_!=Stage::Proof||!v2::validHandle(duplicateIntoEngine))return fail();
++        out={Kind::Proof,p_,nonce_,duplicateIntoEngine};stage_=Stage::Ready;return true;
++    }
++    bool acceptReady(const Control& c,Control& out)noexcept{
++        if(stage_!=Stage::Ready||!valid(c)||c.kind!=Kind::Ready||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        out={Kind::ReadyAck,p_,nonce_,0};stage_=Stage::AckWrite;return true;
++    }
++    bool ackWritten(bool completeWrite)noexcept{
++        if(stage_!=Stage::AckWrite||!completeWrite)return fail();
++        stage_=Stage::Complete;return true;
++    }
++    uint64_t admittedSession()const noexcept{return stage_==Stage::Complete?p_.session:0;}
++};
++// Independent per-connection one-flight ledger. Matching an ACK is protocol
++// acknowledgement only: BothGpuCopied still requires actual GPU retired fence;
++// NeitherConsumed is legal only if receiver never submitted either resource.
++class Ledger {
++    uint64_t session_=0,last_=0;Bundle pending_{};bool flight_=false;
++public:
++    explicit Ledger(const EngineHandshake& h)noexcept:session_(h.admittedSession()){}
++    explicit Ledger(const ReceiverHandshake& h)noexcept:session_(h.admittedSession()){}
++    Ledger(const Ledger&)=delete;Ledger& operator=(const Ledger&)=delete;
++    bool offer(const Bundle& b)noexcept{
++        if(!session_||flight_||!valid(b)||b.token.session!=session_||b.token.capture<=last_)return false;
++        pending_=b;last_=b.token.capture;flight_=true;return true;
++    }
++    bool confirm(const Ack& a)noexcept{
++        if(!flight_||!matches(pending_,a))return false;
++        flight_=false;pending_={};return true;
++    }
++};
++} // namespace modavd::capture_v3
+diff --git a/host/tests/capture-v3-wire-tests.cpp b/host/tests/capture-v3-wire-tests.cpp
+new file mode 100644
+index 0000000..b27e858
+--- /dev/null
++++ b/host/tests/capture-v3-wire-tests.cpp
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: Apache-2.0
++// Synthetic protocol tests only. No image content, GPU commands, SDK or OS handles.
++#include "gfxstream/host/capture-v3-wire.h"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++namespace v2=modavd::capture_v2;
++namespace v3=modavd::capture_v3;
++static size_t checks=0;
++#define CHECK(x) do {++checks;if(!(x)){std::fprintf(stderr,"wire test failed line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
++constexpr v2::Hello start{v2::HelloKind::Engine,7,0,v2::kCapabilityDepthCopy,0,17};
++constexpr v3::Peer peer{7,9,17};
++constexpr uint64_t nonce=19;
++constexpr v3::Bundle fixture(){
++    return {{17,1},31,32,16,{{
++        {v3::Role::Depth,v3::Format::R32Float,{1,2},{2,2},4096,2048,100},
++        {v3::Role::MotionCandidatePixelsXY,v3::Format::RG32Float,{3,2},{4,2},8192,4096,200}
++    }},{{5,2},4,300},{{6,2},5,400}};
++}
++constexpr v3::Ack acknowledgement(const v3::Bundle& b){
++    return {b.token,b.retired.object,b.retired.value,v3::Disposition::BothGpuCopied};
++}
++static_assert(v3::valid(fixture()));
++static_assert(v3::matches(fixture(),acknowledgement(fixture())));
++static_assert(v3::encode(fixture()).size()==v3::kBundleBytes);
++
++template<class T>void roundtrip(const T& x){
++    auto wire=v3::encode(x);T y{};
++    CHECK(v3::decode(wire.data(),wire.size(),y));CHECK(v3::encode(y)==wire);
++    const auto sentinel=v3::encode(y);
++    CHECK(!v3::decode(nullptr,wire.size(),y));CHECK(v3::encode(y)==sentinel);
++    for(size_t n=0;n<wire.size();++n){CHECK(!v3::decode(wire.data(),n,y));CHECK(v3::encode(y)==sentinel);}
++    auto padded=std::vector<uint8_t>(wire.begin(),wire.end());padded.push_back(0);
++    CHECK(!v3::decode(padded.data(),padded.size(),y));CHECK(v3::encode(y)==sentinel);
++    for(size_t j=0;j<12;++j){
++        auto bad=wire;bad[j]^=0x80;CHECK(!v3::decode(bad.data(),bad.size(),y));CHECK(v3::encode(y)==sentinel);
++    }
++}
++template<class T>void rejected(const T& x){
++    auto wire=v3::encode(x);T y{};const auto sentinel=v3::encode(y);CHECK(!v3::valid(x));
++    CHECK(!v3::decode(wire.data(),wire.size(),y));CHECK(v3::encode(y)==sentinel);
++}
++template<class T>void corrupt(const T& x,size_t i){
++    auto wire=v3::encode(x);wire[i]^=0x80;T y{};const auto sentinel=v3::encode(y);
++    CHECK(!v3::decode(wire.data(),wire.size(),y));CHECK(v3::encode(y)==sentinel);
++}
++static void handshakeAndFlight(){
++    v3::EngineHandshake engine(start,peer.receiverPid,true);
++    v3::ReceiverHandshake receiver(start,peer.enginePid,peer.receiverPid,true);
++    v3::Ledger early(engine);const auto b=fixture();CHECK(!early.offer(b));
++    CHECK(!engine.admittedSession()&&!receiver.admittedSession());
++    v3::Request req;v3::Control c,p,r,a;
++    CHECK(receiver.request(req));roundtrip(req);
++    CHECK(engine.challenge(req,nonce,c));roundtrip(c);
++    CHECK(receiver.acceptChallenge(c));CHECK(receiver.proof(4321,p));roundtrip(p);
++    size_t verifies=0;
++    CHECK(engine.acceptProof(p,[&](uint64_t h,uint32_t pid){++verifies;return h==4321&&pid==9;},r));CHECK(verifies==1);
++    roundtrip(r);CHECK(receiver.acceptReady(r,a));roundtrip(a);
++    CHECK(!engine.admittedSession()&&!receiver.admittedSession());
++    CHECK(receiver.ackWritten(true));CHECK(receiver.admittedSession()==peer.session);
++    CHECK(engine.acceptReadyAck(a));CHECK(engine.admittedSession()==peer.session);
++    v3::Ledger sender(engine),dest(receiver);
++    CHECK(sender.offer(b)&&dest.offer(b));CHECK(!dest.offer(b));
++    auto wrong=acknowledgement(b);++wrong.retiredValue;CHECK(!sender.confirm(wrong));
++    auto ack=acknowledgement(b);CHECK(sender.confirm(ack)&&dest.confirm(ack));CHECK(!sender.confirm(ack));CHECK(!sender.offer(b));
++    auto next=b;++next.token.capture;auto old=next;--old.token.session;CHECK(!sender.offer(old));CHECK(sender.offer(next));
++    auto unused=acknowledgement(next);unused.disposition=v3::Disposition::NeitherConsumed;CHECK(sender.confirm(unused));
++    CHECK(!engine.acceptReadyAck(a)&&!engine.admittedSession());
++    CHECK(!receiver.ackWritten(true)&&!receiver.admittedSession());
++}
++static void transcriptRejections(){
++    v3::Request req{peer},badReq;v3::Control out,c{v3::Kind::Challenge,peer,nonce,0};
++    for(unsigned i=0;i<6;++i){
++        v3::EngineHandshake e(start,peer.receiverPid,i!=0);
++        badReq=req;uint64_t n=nonce;
++        if(i==1)++badReq.peer.enginePid;
++        if(i==2)++badReq.peer.receiverPid;
++        if(i==3)++badReq.peer.session;
++        if(i==4)n=0;
++        if(i==5)n=peer.session;
++        CHECK(!e.challenge(badReq,n,out));CHECK(!e.challenge(req,nonce,out));CHECK(!e.admittedSession());
++    }
++    for(unsigned i=0;i<7;++i){
++        v3::EngineHandshake e(start,peer.receiverPid,true);CHECK(e.challenge(req,nonce,out));
++        v3::Control p{v3::Kind::Proof,peer,nonce,500};
++        if(i==0)p.kind=v3::Kind::ReadyAck;
++        if(i==1)++p.peer.enginePid;
++        if(i==2)++p.peer.receiverPid;
++        if(i==3)++p.peer.session;
++        if(i==4)++p.nonce;
++        if(i==5)p.receiverProcessHandle=0;
++        size_t calls=0;
++        CHECK(!e.acceptProof(p,[&](uint64_t,uint32_t){++calls;return false;},out));
++        CHECK(calls==size_t(i==6));CHECK(!e.admittedSession());CHECK(!e.challenge(req,nonce,out));
++    }
++    for(unsigned i=0;i<7;++i){
++        v3::ReceiverHandshake rec(start,peer.enginePid,peer.receiverPid,true);CHECK(rec.request(req));
++        auto x=c;
++        if(i==0)x.nonce=0;
++        if(i==1)++x.peer.session;
++        if(i==2)++x.peer.enginePid;
++        if(i==3)++x.peer.receiverPid;
++        if(i==4)x.receiverProcessHandle=100;
++        if(i==5)x.kind=v3::Kind::Ready;
++        if(i==6)x.nonce=peer.session;
++        CHECK(!rec.acceptChallenge(x));CHECK(!rec.proof(80,out));CHECK(!rec.admittedSession());
++    }
++    v3::ReceiverHandshake off(start,7,9,false);CHECK(!off.request(req));
++    v3::ReceiverHandshake wrongPid(start,8,9,true);CHECK(!wrongPid.request(req));
++    v3::ReceiverHandshake wrongOrder(start,7,9,true);CHECK(!wrongOrder.proof(123,out));CHECK(!wrongOrder.request(req));
++    for(unsigned i=0;i<5;++i){
++        v3::EngineHandshake e(start,9,true);v3::ReceiverHandshake r(start,7,9,true);
++        v3::Control ch,proof,ready,ack;
++        CHECK(r.request(req)&&e.challenge(req,nonce,ch)&&r.acceptChallenge(ch)&&r.proof(123,proof));
++        CHECK(e.acceptProof(proof,[](uint64_t,uint32_t){return true;},ready));
++        if(i==0){++ready.nonce;CHECK(!r.acceptReady(ready,ack));CHECK(!r.ackWritten(true));}
++        else if(i==1){ready.kind=v3::Kind::ReadyAck;CHECK(!r.acceptReady(ready,ack));}
++        else{
++            CHECK(r.acceptReady(ready,ack));
++            if(i==2)CHECK(!r.ackWritten(false));
++            if(i==3){++ack.peer.receiverPid;CHECK(!e.acceptReadyAck(ack));}
++            if(i==4){++ack.nonce;CHECK(!e.acceptReadyAck(ack));}
++        }
++        CHECK(!e.admittedSession()&&!r.admittedSession());
++    }
++}
++static void badFields(){
++    const auto orig=fixture();roundtrip(orig);
++    auto ack=acknowledgement(orig);roundtrip(ack);
++    const v3::Request req{peer};const v3::Control proof{v3::Kind::Proof,peer,nonce,1234};
++    for(size_t off=24;off<32;++off){corrupt(req,off);corrupt(proof,off);}
++    for(size_t off=40;off<48;++off)corrupt(req,off);
++    for(size_t off=56;off<64;++off){corrupt(proof,off);corrupt(ack,off);}
++    for(size_t off=48;off<56;++off)corrupt(orig,off); // two roles only; reserved zero
++    for(size_t i=0;i<2;++i)for(size_t off=0;off<8;++off)corrupt(orig,56+i*v3::kResourceBytes+64+off);
++    for(unsigned i=0;i<26;++i){
++        auto b=orig;
++        switch(i){
++            case 0:b.resources[0].role=v3::Role::MotionCandidatePixelsXY;break;
++            case 1:b.resources[1].role=v3::Role::Depth;break;
++            case 2:b.resources[1].format=v3::Format::R32Float;break;
++            case 3:b.resources[0].format=v3::Format::RG32Float;break;
++            case 4:b.resources[1].payloadBytes--;break;
++            case 5:b.resources[0].allocationBytes=1024;break;
++            case 6:b.resources[0].allocationBytes=UINT64_MAX;break;
++            case 7:b.resources[1].allocationBytes=128ull*1024*1024;break;
++            case 8:b.width=0;break;
++            case 9:b.height=4097;break;
++            case 10:b.width=b.height=4096;break;
++            case 11:b.resources[1].object.id=b.resources[0].object.id;++b.resources[1].object.generation;break;
++            case 12:b.resources[1].allocation=b.resources[0].allocation;break;
++            case 13:b.resources[0].allocation=b.ready.object;break;
++            case 14:b.ready.object=b.retired.object;break;
++            case 15:b.resources[1].receiverHandle=b.resources[0].receiverHandle;break;
++            case 16:b.ready.receiverHandle=b.resources[1].receiverHandle;break;
++            case 17:b.retired.receiverHandle=b.ready.receiverHandle;break;
++            case 18:b.ready.value=UINT64_MAX;break;
++            case 19:b.retired.value=0;break;
++            case 20:b.adapter=0;break;
++            case 21:b.token.capture=0;break;
++            case 22:b.token.session=0;break;
++            case 23:b.resources[1].receiverHandle=UINT64_MAX;break;
++            case 24:b.resources[1].object.generation=0;break;
++            case 25:std::swap(b.resources[0],b.resources[1]);break;
++        }
++        rejected(b);
++    }
++    for(unsigned i=0;i<6;++i){
++        auto a=ack;
++        if(i==0)++a.token.session;
++        if(i==1)++a.token.capture;
++        if(i==2)++a.retiredObject.id;
++        if(i==3)++a.retiredObject.generation;
++        if(i==4)++a.retiredValue;
++        if(i==5)a.disposition=v3::Disposition(3);
++        CHECK(!v3::matches(orig,a));if(i==5)rejected(a);
++    }
++    // 2 independent same-sized messages must never be reinterpreted.
++    auto old=v2::encode(start);auto n=v3::encode(req);v2::Hello h;v3::Request q;
++    CHECK(!v2::decode(n.data(),n.size(),h));CHECK(!v3::decode(old.data(),old.size(),q));
++    auto aa=v3::encode(ack);v2::Ack va;CHECK(!v2::decode(aa.data(),aa.size(),va));
++    v2::Ack av2{orig.token,orig.retired.object,orig.retired.value,v2::Disposition::GpuCopied};auto a2=v2::encode(av2);
++    v3::Ack av3;CHECK(!v3::decode(a2.data(),a2.size(),av3));
++    auto payload=v3::encode(orig);v2::Capture v;CHECK(!v2::decode(payload.data(),payload.size(),v));
++    CHECK(!v2::decode(payload.data(),v2::kCaptureBytes,v));
++    // Large-but-valid boundaries: packed payload bounds and two allocations combined.
++    auto max=orig;max.width=3840;max.height=2160;
++    for(size_t i=0;i<2;++i)max.resources[i].allocationBytes=max.resources[i].payloadBytes=uint64_t(max.width)*max.height*(i?8:4);
++    CHECK(v3::valid(max));roundtrip(max);
++}
++int main(){handshakeAndFlight();transcriptRejections();badFields();
++    std::printf("CaptureV3 candidate-only wire checks PASS: %zu assertions; no GPU/SDK test performed\n",checks);
++}

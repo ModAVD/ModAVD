@@ -1,0 +1,528 @@
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index 725a50e..712bde4 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -101,6 +101,14 @@ public:
+         VkImage diagnosticColorImage=VK_NULL_HANDLE;
+         VkDeviceMemory diagnosticColorMemory=VK_NULL_HANDLE;
+         uint32_t colorCapacity=0,colorPlanes=0;
++        uint64_t diagnosticAllocatedBytes=0;
++        bool diagnosticTest=false;
++        bool reserveDiagnosticMemory(VkDeviceSize bytes) {
++            constexpr uint64_t cap=64ull*1024*1024;
++            if(!diagnosticTest)return true;
++            if(bytes>cap-diagnosticAllocatedBytes)return false;
++            diagnosticAllocatedBytes+=bytes;return true;
++        }
+         VkDeviceSize colorOffset() const {return (uint64_t(extent.width)*extent.height*4+7)&~uint64_t{7};}
+         VkDeviceSize colorBytes() const {return uint64_t(extent.width)*extent.height*8;}
+         uint32_t depthQueryCount() const {return packedD24?4:2;}
+@@ -161,7 +169,7 @@ public:
+                   bool d24=false,uint32_t family=UINT32_MAX,uint32_t colors=0) {
+             vk=dispatch;device=d;extent=e;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-            packedD24=d24;colorCapacity=colors;
++            packedD24=d24;colorCapacity=colors;diagnosticTest=test;
+             if(colors>2||(!test&&colors))return false;
+ #else
+             if(d24||colors)return false;
+@@ -181,6 +189,9 @@ public:
+             auto type=memoryType(memory,req.memoryTypeBits);if(!type)return false;
+             VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+             alloc.allocationSize=req.size;alloc.memoryTypeIndex=*type;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            if(!reserveDiagnosticMemory(req.size))return false;
++#endif
+             if(vk->vkAllocateMemory(d,&alloc,nullptr,&imageMemory)!=VK_SUCCESS||
+                vk->vkBindImageMemory(d,image,imageMemory,0)!=VK_SUCCESS)return false;
+             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+@@ -198,6 +209,9 @@ public:
+             vk->vkGetBufferMemoryRequirements(d,buffer,&req);
+             type=memoryType(memory,req.memoryTypeBits);if(!type)return false;
+             alloc.allocationSize=req.size;alloc.memoryTypeIndex=*type;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            if(!reserveDiagnosticMemory(req.size))return false;
++#endif
+             if(vk->vkAllocateMemory(d,&alloc,nullptr,&bufferMemory)!=VK_SUCCESS||
+                vk->vkBindBufferMemory(d,buffer,bufferMemory,0)!=VK_SUCCESS)return false;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+@@ -228,6 +242,7 @@ public:
+             if(type==UINT32_MAX)return false;
+             VkMemoryAllocateInfo ma{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+             ma.allocationSize=req.size;ma.memoryTypeIndex=type;sampleAllocation=req.size;
++            if(!reserveDiagnosticMemory(req.size))return false;
+             if(vk->vkAllocateMemory(device,&ma,nullptr,&sampleMemory)!=VK_SUCCESS||
+                vk->vkBindBufferMemory(device,sampleBuffer,sampleMemory,0)!=VK_SUCCESS)return false;
+             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+@@ -256,6 +271,7 @@ public:
+             auto type=memoryType(props,req.memoryTypeBits);if(!type)return false;
+             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+             ai.allocationSize=req.size;ai.memoryTypeIndex=*type;
++            if(!reserveDiagnosticMemory(req.size))return false;
+             if(vk->vkAllocateMemory(device,&ai,nullptr,&diagnosticColorMemory)!=VK_SUCCESS)return false;
+             return vk->vkBindImageMemory(device,diagnosticColorImage,diagnosticColorMemory,0)==VK_SUCCESS;
+         }
+@@ -709,13 +725,14 @@ public:
+            slots[0]->extent.width!=extent.width||slots[0]->extent.height!=extent.height) {
+             for(auto& slot:slots)if(!safe(slot))return {};
+             std::array<std::shared_ptr<Slot>,3> next;
+-            for(auto& slot:next){
+-                slot=std::make_shared<Slot>();
++            const size_t n=test?2:next.size();
++            for(size_t i=0;i<n;++i){
++                auto& slot=next[i];slot=std::make_shared<Slot>();
+                 if(!slot->init(vk,device,extent,memory,test,timestampBits,timestampPeriod,d24,family,colors))return {};
+             }
+             slots=std::move(next);queueFamily=family;isTestRing=test;isD24Ring=d24;colorRingCapacity=colors;
+         }
+-        for(auto& slot:slots)if(safe(slot)){
++        for(auto& slot:slots)if(slot&&safe(slot)){
+             slot->latestUse.reset();
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+             slot->sampleFencePending=false;slot->sampleEncoded=false;slot->depthOnlySample=false;slot->colorPlanes=0;
+@@ -744,7 +761,7 @@ struct DepthPassRecord {
+     uint64_t depthGeneration=0,colorGeneration=0;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     uint64_t diagnosticGeneration=0,depthSubpassMask=0,renderPassGeneration=0,depthDrawMask=0,captureSubmitSerial=0;
+-    uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0,colorCandidateCount=0;
++    uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0,colorCandidateCount=0,captureOrdinal=1;
+     std::array<DiagnosticColorCandidate,2> colorCandidates{};
+     uint32_t viewportDynamicOrientation=0,viewportOrientation=0,viewportObservedDraws=0,viewportUnknownDraws=0;
+     bool viewportDynamicWithCount=false;
+@@ -763,6 +780,17 @@ struct DepthPassRecord {
+     // 0 is unknown, 1 is standard, 2 is reversed. Never infer from format.
+     uint32_t depthDirection() const {
+         if(!depthClearKnown||!compareKnown||compareAmbiguous)return 0;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        if(offscreen){
++            uint64_t known=0;
++            for(const auto n:depthCompareHistogram)known+=n;
++            const bool forward=depthCompareHistogram[VK_COMPARE_OP_LESS]||depthCompareHistogram[VK_COMPARE_OP_LESS_OR_EQUAL];
++            const bool reversed=depthCompareHistogram[VK_COMPARE_OP_GREATER]||depthCompareHistogram[VK_COMPARE_OP_GREATER_OR_EQUAL];
++            if(unknownDepthStateDraws||known!=depthWriteDraws||forward==reversed||
++               depthCompareHistogram[VK_COMPARE_OP_NEVER]||depthCompareHistogram[VK_COMPARE_OP_NOT_EQUAL]||
++               depthCompareHistogram[VK_COMPARE_OP_ALWAYS])return 0;
++        }
++#endif
+         if(depthClear==0.f&&(compare==VK_COMPARE_OP_GREATER||compare==VK_COMPARE_OP_GREATER_OR_EQUAL))return 2;
+         if(depthClear==1.f&&(compare==VK_COMPARE_OP_LESS||compare==VK_COMPARE_OP_LESS_OR_EQUAL))return 1;
+         return 0;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 67b8d68..b99c9fd 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -10544,8 +10544,8 @@ class VkDecoderGlobalState::Impl {
+         bool sharedQueue = false;
+         DeviceOpTrackerPtr deviceOpTracker;
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+-        DepthPassRecord diagnosticRecord;
+-        bool diagnosticSubmitted=false;
++        DepthPassRecord diagnosticRecord,diagnosticLater;
++        bool diagnosticSubmitted=false,diagnosticLaterSubmitted=false;
+ #endif
+ 
+         {
+@@ -10639,7 +10639,8 @@ class VkDecoderGlobalState::Impl {
+                 DepthDiagnosticPresent::get().cancel(ticket);
+             }
+             if(deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
+-               !deviceInfo->depthDiagnosticPending&&!mDepthDiagnosticFinished&&mDepthDiagnosticTotalAttempts<32&&!sharedQueue&&pSubmits){
++               !deviceInfo->depthDiagnosticPending&&!mDepthDiagnosticFinished&&!mDepthDiagnosticSetDeviceGeneration&&
++               mDepthDiagnosticTotalAttempts<32&&!sharedQueue&&pSubmits){
+                 for(uint32_t i=0;i<submitCount&&!diagnosticRecord.slot;++i)
+                     for(uint32_t j=0;j<getCommandBufferCount(pSubmits[i]);++j){
+                         auto* cb=gfxstream::base::find(mCommandBufferInfo,getCommandBuffer(pSubmits[i],j));
+@@ -10647,6 +10648,12 @@ class VkDecoderGlobalState::Impl {
+                            cb->depthCaptureRecordedInfo.offscreen&&cb->depthCaptureRecordedInfo.slot->sampleEncoded&&
+                            cb->depthCaptureRecordedInfo.diagnosticGeneration==deviceInfo->depthDiagnosticGeneration){
+                             diagnosticRecord=cb->depthCaptureRecordedInfo;
++                            if(mDepthDiagnosticTotalAttempts<31&&cb->depthCaptureRecordedLater&&cb->depthCaptureRecordedLater->slot&&
++                               cb->depthCaptureRecordedLater->offscreen&&
++                               cb->depthCaptureRecordedLater->depthGeneration==diagnosticRecord.depthGeneration&&
++                               cb->depthCaptureRecordedLater->diagnosticGeneration==diagnosticRecord.diagnosticGeneration&&
++                               cb->depthCaptureRecordedLater->slot->sampleEncoded)
++                                diagnosticLater=*cb->depthCaptureRecordedLater;
+                             break;
+                         }
+                     }
+@@ -10734,6 +10741,11 @@ class VkDecoderGlobalState::Impl {
+                     diagnosticSubmitted=diagnosticRecord.slot->queueSampleFence(queue);
+                     if(!diagnosticSubmitted)GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=sample_submit_failed format=%u",
+                         uint32_t(diagnosticRecord.depthFormat));
++                    else if(diagnosticLater.slot){
++                        diagnosticLaterSubmitted=diagnosticLater.slot->queueSampleFence(queue);
++                        if(!diagnosticLaterSubmitted)GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=later_sample_submit_failed format=%u",
++                            uint32_t(diagnosticLater.depthFormat));
++                    }
+                 }
+ #endif
+             } else {
+@@ -10788,14 +10800,25 @@ class VkDecoderGlobalState::Impl {
+                 ++diagnosticDevice->depthDiagnosticSubmitOrdinal;
+             if(diagnosticSubmitted){
+                 auto* d=diagnosticDevice;
+-                if(d&&refreshDepthDiagnosticLocked(*d)&&!d->depthDiagnosticPending&&
++                if(d&&refreshDepthDiagnosticLocked(*d)&&!d->depthDiagnosticPending&&!mDepthDiagnosticSetDeviceGeneration&&
+                    diagnosticRecord.diagnosticGeneration==d->depthDiagnosticGeneration&&
+-                   mNextDepthDiagnosticCapture!=UINT64_MAX){
+-                    auto ticket=std::make_shared<DepthDiagnosticTicket>();
+-                    ticket->source=diagnosticRecord.colorBuffer;ticket->captureSerial=mNextDepthDiagnosticCapture++;
+-                    diagnosticRecord.captureSubmitSerial=d->depthDiagnosticSubmitOrdinal;
+-                    d->depthDiagnosticPending.emplace(DeviceInfo::DepthDiagnosticPending{std::move(diagnosticRecord),queue,std::move(ticket)});
+-                    ++d->depthDiagnosticAttempts;++mDepthDiagnosticTotalAttempts;
++                   mNextDepthDiagnosticCapture<UINT64_MAX-1){
++                    const auto publish=[&](DepthPassRecord& record,std::optional<DeviceInfo::DepthDiagnosticPending>& pending){
++                        auto ticket=std::make_shared<DepthDiagnosticTicket>();
++                        ticket->source=record.colorBuffer;ticket->captureSerial=mNextDepthDiagnosticCapture++;
++                        record.captureSubmitSerial=d->depthDiagnosticSubmitOrdinal;
++                        pending.emplace(DeviceInfo::DepthDiagnosticPending{std::move(record),queue,std::move(ticket)});
++                        ++d->depthDiagnosticAttempts;++mDepthDiagnosticTotalAttempts;
++                    };
++                    mDepthDiagnosticSetDeviceGeneration=d->boxed.toRaw();
++                    d->depthDiagnosticSetExpected=diagnosticLaterSubmitted?2:1;
++                    d->depthDiagnosticSetWritten=0;
++                    d->depthDiagnosticSetLaterStatus=diagnosticLaterSubmitted?"submitted":diagnosticLater.slot?"submit_failed":"no_qualifying_later_record";
++                    publish(diagnosticRecord,d->depthDiagnosticPending);
++                    if(diagnosticLaterSubmitted)publish(diagnosticLater,d->depthDiagnosticPendingLater);
++                    GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_started device_generation=%llu capture_submit_serial=%llu expected=%u later_status=%s",
++                        static_cast<unsigned long long>(d->boxed.toRaw()),static_cast<unsigned long long>(d->depthDiagnosticSubmitOrdinal),
++                        d->depthDiagnosticSetExpected,d->depthDiagnosticSetLaterStatus);
+                 }
+             }
+ #endif
+@@ -10811,6 +10834,10 @@ class VkDecoderGlobalState::Impl {
+ #ifdef _WIN32
+                     if(cmdBufferInfo->depthCaptureRecorded)
+                         cmdBufferInfo->depthCaptureRecorded->latestUse=queueCompletedWaitable;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++                    if(cmdBufferInfo->depthCaptureRecordedLater&&cmdBufferInfo->depthCaptureRecordedLater->slot)
++                        cmdBufferInfo->depthCaptureRecordedLater->slot->latestUse=queueCompletedWaitable;
++#endif
+ #endif
+                     for (const auto& ite : cmdBufferInfo->imageLayouts) {
+                         auto imageIte = mImageInfo.find(ite.first);
+@@ -11809,20 +11836,56 @@ class VkDecoderGlobalState::Impl {
+             if(armed)++device.depthDiagnosticGeneration;
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST request=%s generation=%llu",
+                 armed?"armed":"removed",static_cast<unsigned long long>(device.depthDiagnosticGeneration));
+-            if(!armed&&device.depthDiagnosticPending){
+-                DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPending->ticket);
+-                device.depthDiagnosticPending.reset();
++            if(!armed){
++                if(device.depthDiagnosticPending){
++                    DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPending->ticket);
++                    device.depthDiagnosticPending.reset();
++                }
++                if(device.depthDiagnosticPendingLater){
++                    DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPendingLater->ticket);
++                    device.depthDiagnosticPendingLater.reset();
++                }
++                if(device.depthDiagnosticSetExpected){
++                    GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_complete device_generation=%llu expected=%u written=%u reason=request_removed later_status=%s",
++                        static_cast<unsigned long long>(device.boxed.toRaw()),device.depthDiagnosticSetExpected,device.depthDiagnosticSetWritten,device.depthDiagnosticSetLaterStatus);
++                    if(device.depthDiagnosticSetWritten){device.depthDiagnosticFinished=true;mDepthDiagnosticFinished=true;}
++                    device.depthDiagnosticSetExpected=device.depthDiagnosticSetWritten=0;
++                    if(mDepthDiagnosticSetDeviceGeneration==device.boxed.toRaw())mDepthDiagnosticSetDeviceGeneration=0;
++                }
+             }
+         }
+         return armed;
+     }
+ 
++    void advanceDepthDiagnosticSetLocked(DeviceInfo& device,bool written,const char* reason) REQUIRES(mMutex) {
++        if(written)++device.depthDiagnosticSetWritten;
++        device.depthDiagnosticPending.reset();
++        if(device.depthDiagnosticPendingLater){
++            device.depthDiagnosticPending=std::move(device.depthDiagnosticPendingLater);
++            device.depthDiagnosticPendingLater.reset();
++            return;
++        }
++        if(device.depthDiagnosticSetExpected){
++            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_complete device_generation=%llu expected=%u written=%u reason=%s later_status=%s",
++                static_cast<unsigned long long>(device.boxed.toRaw()),device.depthDiagnosticSetExpected,
++                device.depthDiagnosticSetWritten,reason,device.depthDiagnosticSetLaterStatus);
++            if(device.depthDiagnosticSetWritten){device.depthDiagnosticFinished=true;mDepthDiagnosticFinished=true;}
++            device.depthDiagnosticSetExpected=device.depthDiagnosticSetWritten=0;
++            if(mDepthDiagnosticSetDeviceGeneration==device.boxed.toRaw())mDepthDiagnosticSetDeviceGeneration=0;
++        }
++    }
++
+     void pollDepthDiagnosticLocked(DeviceInfo& device) REQUIRES(mMutex) {
+         const bool armed=refreshDepthDiagnosticLocked(device);
+         if(!device.depthDiagnosticPending)return;
+         if(!armed||mDepthDiagnosticFinished){
+             DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPending->ticket);
+-            device.depthDiagnosticPending.reset();return;
++            device.depthDiagnosticPending.reset();
++            if(device.depthDiagnosticPendingLater){
++                DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPendingLater->ticket);
++                device.depthDiagnosticPendingLater.reset();
++            }
++            return;
+         }
+         auto& pending=*device.depthDiagnosticPending;
+         const bool offscreen=pending.record.offscreen;
+@@ -11841,7 +11904,7 @@ class VkDecoderGlobalState::Impl {
+                 GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped device_generation=%llu capture_serial=%llu reason=gpu_fence_timeout presentation_reason=%s attempt=%u",
+                     static_cast<unsigned long long>(device.boxed.toRaw()),
+                     static_cast<unsigned long long>(pending.ticket->captureSerial),presentationReason,device.depthDiagnosticAttempts);
+-                device.depthDiagnosticPending.reset();
++                advanceDepthDiagnosticSetLocked(device,false,"gpu_fence_timeout");
+             }
+             return;
+         }
+@@ -11849,12 +11912,12 @@ class VkDecoderGlobalState::Impl {
+         if(!refreshDepthDiagnosticLocked(device,true))return;
+         if(pending.record.diagnosticGeneration!=device.depthDiagnosticGeneration){
+             DepthDiagnosticPresent::get().cancel(pending.ticket);
+-            device.depthDiagnosticPending.reset();return;
++            advanceDepthDiagnosticSetLocked(device,false,"generation_changed");return;
+         }
+         DepthDiagnosticPresent::get().cancel(pending.ticket);
+         if(offscreen&&pending.record.colorCandidateCount!=pending.record.slot->colorPlanes){
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=color_plane_identity_mismatch");
+-            device.depthDiagnosticPending.reset();return;
++            advanceDepthDiagnosticSetLocked(device,false,"color_plane_identity_mismatch");return;
+         }
+         const auto rawPath=device.depthDiagnosticPrefix+"-"+std::to_string(pending.ticket->captureSerial)+".raw";
+         const auto jsonPath=device.depthDiagnosticPrefix+"-"+std::to_string(pending.ticket->captureSerial)+".json";
+@@ -11878,6 +11941,8 @@ class VkDecoderGlobalState::Impl {
+                 <<",\"device_generation\":"<<device.boxed.toRaw()
+                 <<",\"capture_serial\":"<<pending.ticket->captureSerial
+                 <<",\"capture_submit_serial\":"<<p.captureSubmitSerial
++                <<",\"capture_ordinal\":"<<p.captureOrdinal
++                <<",\"capture_set_expected\":"<<device.depthDiagnosticSetExpected
+                 <<",\"depth_image_generation\":"<<p.depthGeneration
+                 <<",\"color_image_generation\":"<<p.colorGeneration
+                 <<",\"depth_capture_serial\":"<<pending.ticket->captureSerial
+@@ -11915,20 +11980,20 @@ class VkDecoderGlobalState::Impl {
+             }
+             json<<"]}\n";
+             json.close();
+-            device.depthDiagnosticFinished=bool(json);
+-            if(device.depthDiagnosticFinished)mDepthDiagnosticFinished=true;
+-            else {std::error_code ec;std::filesystem::remove(rawPath,ec);std::filesystem::remove(jsonPath,ec);}
+-            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST device_generation=%llu capture_serial=%llu sample=%u present_matched=%u presentation_reason=%s gpu_timestamp=%u",
++            const bool written=bool(json);
++            if(!written){std::error_code ec;std::filesystem::remove(rawPath,ec);std::filesystem::remove(jsonPath,ec);}
++            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST device_generation=%llu capture_serial=%llu capture_ordinal=%u sample=%u present_matched=%u presentation_reason=%s gpu_timestamp=%u",
+                 static_cast<unsigned long long>(device.boxed.toRaw()),
+-                static_cast<unsigned long long>(pending.ticket->captureSerial),unsigned(device.depthDiagnosticFinished),
++                static_cast<unsigned long long>(pending.ticket->captureSerial),p.captureOrdinal,unsigned(written),
+                 unsigned(serial!=0),presentationReason,unsigned(gpuNs!=0));
++            advanceDepthDiagnosticSetLocked(device,written,written?"completed":"sample_write_failed");return;
+         }else{
+             if(outputAvailable){std::error_code ec;std::filesystem::remove(rawPath,ec);}
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped device_generation=%llu capture_serial=%llu reason=sample_write_failed presentation_reason=%s attempt=%u",
+                 static_cast<unsigned long long>(device.boxed.toRaw()),
+                 static_cast<unsigned long long>(pending.ticket->captureSerial),presentationReason,device.depthDiagnosticAttempts);
+         }
+-        device.depthDiagnosticPending.reset();
++        advanceDepthDiagnosticSetLocked(device,false,"sample_write_failed");
+     }
+ #endif
+ 
+@@ -12199,9 +12264,15 @@ class VkDecoderGlobalState::Impl {
+         const auto* color=cv?gfxstream::base::find(mImageInfo,cv->image):nullptr;
+         const auto* depth=gfxstream::base::find(mImageInfo,dv->image);
+         if(cmd.depthCaptureRecorded){
+-            if(color&&cmd.depthCaptureRecordedInfo.colorGeneration==color->boxed.toRaw())
+-                cmd.depthCaptureRecordedInfo.ambiguous=true;
+-            return reject("previous_capture_in_command");
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            if(!offscreen||!cmd.depthCaptureRecordedInfo.offscreen||cmd.depthCaptureRecordedLater||
++               !depth||cmd.depthCaptureRecordedInfo.depthGeneration!=depth->boxed.toRaw())
++#endif
++            {
++                if(color&&cmd.depthCaptureRecordedInfo.colorGeneration==color->boxed.toRaw())
++                    cmd.depthCaptureRecordedInfo.ambiguous=true;
++                return reject("previous_capture_in_command");
++            }
+         }
+         if(!depth||depth->device!=cmd.device||(!offscreen&&(!color||color->device!=cmd.device)))return reject("image_registry");
+         if(!offscreen&&(!color->anbInfo||!color->anbInfo->isUsingNativeImage()))return reject("offscreen_color");
+@@ -12308,7 +12379,8 @@ class VkDecoderGlobalState::Impl {
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     uint32_t collectOffscreenColorCandidatesLocked(const CommandBufferInfo& cmd,const RenderPassInfo& rp,
+         const FramebufferInfo& fb,const OffscreenDepthPassMeta& depth,VkExtent2D extent,
+-        std::array<DiagnosticColorCandidate,2>& candidates) REQUIRES(mMutex) {
++        std::array<DiagnosticColorCandidate,2>& candidates,uint32_t& colorCapacity) REQUIRES(mMutex) {
++        colorCapacity=0;
+         auto* dev=gfxstream::base::find(mDeviceInfo,cmd.device);
+         if(!dev||!m_vk||!m_vkEmulation||!m_vk->vkGetPhysicalDeviceFormatProperties||
+            !m_vk->vkGetPhysicalDeviceImageFormatProperties||!m_vk->vkGetPhysicalDeviceMemoryProperties||
+@@ -12347,6 +12419,10 @@ class VkDecoderGlobalState::Impl {
+         };
+         uint32_t count=0;
+         const uint64_t pixels=uint64_t(extent.width)*extent.height;
++        // Depth image + transfer buffer + color scratch + depth/color readback.
++        // Actual memory requirements are also capped in Slot::init.
++        for(uint32_t n=1;n<=candidates.size();++n)
++            if(pixels*(20+8*n)<=64ull*1024*1024)colorCapacity=n;
+         for(uint32_t i=0;i<rp.depthCaptureAttachments.size()&&i<fb.depthCaptureViews.size();++i){
+             const auto& a=rp.depthCaptureAttachments[i];
+             if(i==depth.depth||a.store!=VK_ATTACHMENT_STORE_OP_STORE)continue;
+@@ -12364,7 +12440,7 @@ class VkDecoderGlobalState::Impl {
+                         static_cast<unsigned long long>(dev->boxed.toRaw()),static_cast<unsigned long long>(rp.boxed.toRaw()),
+                         i,uint32_t(a.format),uint32_t(a.load),uint32_t(a.store),reason);
+             };
+-            if(count==candidates.size()||pixels*(4+8*(count+1))>64ull*1024*1024){reject("color_budget");continue;}
++            if(count>=colorCapacity){reject("color_budget");continue;}
+             if(a.offscreenUnsafe||a.samples!=VK_SAMPLE_COUNT_1_BIT||!supportedFormat(a.format)){reject("format_or_attachment");continue;}
+             if(a.load!=VK_ATTACHMENT_LOAD_OP_CLEAR&&a.load!=VK_ATTACHMENT_LOAD_OP_LOAD){reject("color_load_undefined");continue;}
+             const auto* v=gfxstream::base::find(mImageViewInfo,fb.depthCaptureViews[i]);
+@@ -12431,16 +12507,28 @@ class VkDecoderGlobalState::Impl {
+         if(!fb.attachedColorBuffers.empty()){
+             cmd.depthCaptureReason="native_color_attachment";return VK_NULL_HANDLE;
+         }
+-        if(!cmd.depthCaptureOneShot||cmd.depthCaptureLevel!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||cmd.depthCaptureRecorded||
+-           begin->renderArea.offset.x||begin->renderArea.offset.y){
++        if(!cmd.depthCaptureOneShot||cmd.depthCaptureLevel!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
++           cmd.depthCaptureRecordedLater||begin->renderArea.offset.x||begin->renderArea.offset.y){
+             cmd.depthCaptureReason="command_or_render_area";return VK_NULL_HANDLE;
+         }
++        const auto* view=gfxstream::base::find(mImageViewInfo,fb.depthCaptureViews[offscreen.depth]);
++        const auto* image=view?gfxstream::base::find(mImageInfo,view->image):nullptr;
++        if(cmd.depthCaptureRecorded&&(!image||!cmd.depthCaptureRecordedInfo.offscreen||
++           cmd.depthCaptureRecordedInfo.depthGeneration!=image->boxed.toRaw()||
++           cmd.depthCaptureRecordedInfo.renderPassGeneration==rp->boxed.toRaw())){
++            cmd.depthCaptureReason="later_depth_or_renderpass_not_distinct";return VK_NULL_HANDLE;
++        }
+         std::array<DiagnosticColorCandidate,2> candidates{};
+-        const uint32_t colors=collectOffscreenColorCandidatesLocked(cmd,*rp,fb,offscreen,begin->renderArea.extent,candidates);
++        uint32_t capacity=0;
++        uint32_t colors=collectOffscreenColorCandidatesLocked(cmd,*rp,fb,offscreen,begin->renderArea.extent,candidates,capacity);
++        if(cmd.depthCaptureRecorded){
++            capacity=cmd.depthCaptureRecorded->colorCapacity;colors=std::min(colors,capacity);
++        }
+         if(!prepareDepthCaptureLocked(cmd,vk,VK_NULL_HANDLE,fb.depthCaptureViews[offscreen.depth],
+              begin->renderArea,offscreen.attachment.final,VK_IMAGE_LAYOUT_UNDEFINED,
+-             offscreen.attachment.store,false,true,colors))return VK_NULL_HANDLE;
++             offscreen.attachment.store,false,true,capacity))return VK_NULL_HANDLE;
+         auto& record=cmd.depthCaptureActive;
++        record.captureOrdinal=cmd.depthCaptureRecorded?2:1;
+         record.colorCandidateCount=colors;record.colorCandidates=candidates;
+         record.depthSubpassMask=offscreen.depthSubpassMask;record.subpassCount=offscreen.subpassCount;
+         record.renderPassGeneration=rp->boxed.toRaw();
+@@ -12595,6 +12683,9 @@ class VkDecoderGlobalState::Impl {
+         if(compareIndex<capture.depthCompareHistogram.size()&&capture.depthCompareHistogram[compareIndex]!=UINT32_MAX)
+             ++capture.depthCompareHistogram[compareIndex];
+ #endif
++        // EQUAL writes preserve the existing equal-depth ordering. They
++        // provide no evidence of direction; require a directional writer.
++        if(*compare==VK_COMPARE_OP_EQUAL)return;
+         const auto direction=[](VkCompareOp c) {
+             if(c==VK_COMPARE_OP_GREATER||c==VK_COMPARE_OP_GREATER_OR_EQUAL)return 2;
+             if(c==VK_COMPARE_OP_LESS||c==VK_COMPARE_OP_LESS_OR_EQUAL)return 1;
+@@ -12642,14 +12733,21 @@ class VkDecoderGlobalState::Impl {
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         active.subpassTracking.reset();
+ #endif
+-        if(!active.slot||active.dynamic!=dynamic||!active.drawCalls||info->depthCaptureRecorded)return;
++        if(!active.slot||active.dynamic!=dynamic||!active.drawCalls)return;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        if(info->depthCaptureRecorded&&(!active.offscreen||info->depthCaptureRecordedLater||
++           active.depthGeneration!=info->depthCaptureRecordedInfo.depthGeneration||
++           active.renderPassGeneration==info->depthCaptureRecordedInfo.renderPassGeneration))return;
++#else
++        if(info->depthCaptureRecorded)return;
++#endif
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         auto* d=gfxstream::base::find(mDeviceInfo,info->device);
+         if(!d||!refreshDepthDiagnosticLocked(*d)||active.diagnosticGeneration!=d->depthDiagnosticGeneration)return;
+         if(active.offscreen&&active.currentSubpass+1!=active.subpassCount)return;
+-        if(active.offscreen&&!active.depthWriteDraws&&!active.compareAmbiguous){
+-            if(d->depthDiagnosticShapes.insert("offscreen_no_depth_writes").second)
+-                GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=offscreen_no_depth_write_draws");
++        if(active.offscreen&&!active.depthWriteDraws&&(active.captureOrdinal==2||!active.compareAmbiguous)){
++            if(d->depthDiagnosticShapes.insert("offscreen_no_depth_writes:"+std::to_string(active.captureOrdinal)).second)
++                GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=offscreen_no_depth_write_draws capture_ordinal=%u",active.captureOrdinal);
+             return;
+         }
+ #endif
+@@ -12674,16 +12772,22 @@ class VkDecoderGlobalState::Impl {
+                 active.slot->encodeSample(cmd,active.colorImage,active.colorLayout,active.colorFormat);
+         }
+ #endif
+-        info->depthCaptureRecorded=active.slot;
+-        info->depthCaptureRecordedInfo=std::move(active);
+-        // Gate A only: GPU commands recorded, NOT yet execution or geometric alignment evidence.
+-        const auto& recorded=info->depthCaptureRecordedInfo;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-        if(d->depthDiagnosticShapes.insert("recorded:"+std::to_string(recorded.depthFormat)).second)
++        if(info->depthCaptureRecorded)info->depthCaptureRecordedLater=std::move(active);
++        else {
++            info->depthCaptureRecorded=active.slot;
++            info->depthCaptureRecordedInfo=std::move(active);
++        }
++        // Gate A only: GPU commands recorded, NOT yet execution or geometric alignment evidence.
++        const auto& recorded=info->depthCaptureRecordedLater?*info->depthCaptureRecordedLater:info->depthCaptureRecordedInfo;
++        if(d->depthDiagnosticShapes.insert("recorded:"+std::to_string(recorded.depthFormat)+":"+std::to_string(recorded.captureOrdinal)).second)
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE recorded R32 device_generation=%llu depth_generation=%llu offscreen=%u extent=%ux%u draws=%u depth_write_draws=%u depth_direction=%u",
+                 static_cast<unsigned long long>(d->boxed.toRaw()),static_cast<unsigned long long>(recorded.depthGeneration),
+                 unsigned(recorded.offscreen),recorded.extent.width,recorded.extent.height,recorded.drawCalls,
+                 recorded.depthWriteDraws,recorded.depthDirection());
++#else
++        info->depthCaptureRecorded=active.slot;
++        info->depthCaptureRecordedInfo=std::move(active);
+ #endif
+ #endif
+     }
+@@ -15409,6 +15513,16 @@ class VkDecoderGlobalState::Impl {
+                 DepthDiagnosticPresent::get().cancel(deviceInfo.depthDiagnosticPending->ticket);
+                 deviceInfo.depthDiagnosticPending.reset();
+             }
++            if(deviceInfo.depthDiagnosticPendingLater){
++                DepthDiagnosticPresent::get().cancel(deviceInfo.depthDiagnosticPendingLater->ticket);
++                deviceInfo.depthDiagnosticPendingLater.reset();
++            }
++            if(deviceInfo.depthDiagnosticSetExpected){
++                GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_complete device_generation=%llu expected=%u written=%u reason=device_destroyed later_status=%s",
++                    static_cast<unsigned long long>(deviceInfo.boxed.toRaw()),deviceInfo.depthDiagnosticSetExpected,deviceInfo.depthDiagnosticSetWritten,deviceInfo.depthDiagnosticSetLaterStatus);
++                if(deviceInfo.depthDiagnosticSetWritten)mDepthDiagnosticFinished=true;
++                if(mDepthDiagnosticSetDeviceGeneration==deviceInfo.boxed.toRaw())mDepthDiagnosticSetDeviceGeneration=0;
++            }
+ #endif
+             deviceInfo.depthCaptureRing.destroyAfterIdle();
+             deviceInfo.renderInputCopy.reset();
+@@ -15859,6 +15973,7 @@ class VkDecoderGlobalState::Impl {
+     const std::shared_ptr<std::atomic<uint64_t>> mDepthOffscreenActiveCount=std::make_shared<std::atomic<uint64_t>>(0);
+     uint64_t mNextDepthDiagnosticCapture=1;
+     uint32_t mDepthDiagnosticTotalAttempts=0;
++    uint64_t mDepthDiagnosticSetDeviceGeneration=0;
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+ #endif
+     std::atomic<bool> mSnapshotLoadHasError = false;
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index bd921eb..eb409dd 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -293,7 +293,9 @@ struct DeviceInfo {
+         std::chrono::steady_clock::time_point created=std::chrono::steady_clock::now();
+         bool released=false;
+     };
+-    std::optional<DepthDiagnosticPending> depthDiagnosticPending;
++    std::optional<DepthDiagnosticPending> depthDiagnosticPending,depthDiagnosticPendingLater;
++    uint32_t depthDiagnosticSetExpected=0,depthDiagnosticSetWritten=0;
++    const char* depthDiagnosticSetLaterStatus="none";
+     std::string depthDiagnosticPrefix;
+     bool depthDiagnosticFinished=false,depthDiagnosticArmed=false;
+     uint32_t depthDiagnosticAttempts=0,depthDiagnosticTopologyCount=0;
+@@ -874,6 +876,7 @@ struct CommandBufferInfo {
+     DepthPassRecord depthCaptureActive,depthCaptureRecordedInfo;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     const char* depthCaptureReason="not_evaluated";
++    std::optional<DepthPassRecord> depthCaptureRecordedLater;
+ #endif
+     std::shared_ptr<DepthCaptureRing::Slot> depthCaptureRecorded;
+     VkPipeline depthCaptureGraphics=VK_NULL_HANDLE;
+@@ -908,6 +911,9 @@ struct CommandBufferInfo {
+         depthCaptureActive={};
+         depthCaptureRecorded.reset();
+         depthCaptureRecordedInfo={};
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        depthCaptureRecordedLater.reset();
++#endif
+         depthCaptureGraphics=VK_NULL_HANDLE;
+         depthDynamicTest.reset();depthDynamicWrite.reset();depthDynamicCompare.reset();
+         computePipeline = VK_NULL_HANDLE;

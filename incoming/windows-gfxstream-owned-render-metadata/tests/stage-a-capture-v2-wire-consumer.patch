@@ -1,0 +1,362 @@
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v2-wire.h b/android/android-ui/apps/fishtank/agents/capture-v2-wire.h
+new file mode 100644
+index 00000000..d331e62e
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v2-wire.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace modavd::capture_v2 {
++// Independent host-only, depth-copy diagnostic protocol. No present ID,
++// renderer metadata, motion vectors or SDK authorization can be represented.
++// Never send this to an MFP1 receiver. A future paired launcher must explicitly
++// enable both endpoints and authenticate the private inherited pipe first.
++constexpr uint32_t kVersion=2;
++constexpr uint32_t kHelloMagic=0x3248434d; // MCH2
++constexpr uint32_t kCaptureMagic=0x3244434d; // MCD2
++constexpr uint32_t kAckMagic=0x3241434d; // MCA2
++constexpr uint32_t kDepthR32Copy=1;
++constexpr uint32_t kCapabilityDepthCopy=1;
++constexpr size_t kHelloBytes=48,kCaptureBytes=160,kAckBytes=64;
++
++struct Id {
++    uint64_t id=0,generation=0;
++    constexpr bool valid()const noexcept{return id&&generation;}
++    constexpr bool operator==(const Id& x)const noexcept{return id==x.id&&generation==x.generation;}
++};
++struct Token {
++    uint64_t session=0,capture=0;
++    constexpr bool valid()const noexcept{return session&&capture;}
++    constexpr bool operator==(const Token& x)const noexcept{return session==x.session&&capture==x.capture;}
++};
++enum class HelloKind:uint32_t { Engine=1,Receiver=2 };
++struct Hello {
++    HelloKind kind=HelloKind::Engine;
++    uint32_t enginePid=0,receiverPid=0,capabilities=kCapabilityDepthCopy;
++    uint64_t receiverProcessHandle=0,session=0; // exact receiver echoes the engine-created session
++};
++struct Fence { Id object{};uint64_t value=0,receiverHandle=0; };
++struct Capture {
++    Token token{};
++    uint64_t adapter=0;
++    Id object{},allocation{};
++    uint64_t allocationBytes=0;
++    uint32_t width=0,height=0;
++    uint64_t receiverHandle=0;
++    Fence ready{},retired{};
++};
++enum class Disposition:uint32_t { GpuCopied=1,NeverConsumed=2 };
++struct Ack {
++    Token token{};
++    Id retiredObject{};
++    uint64_t retiredValue=0;
++    Disposition disposition=Disposition::NeverConsumed;
++};
++inline constexpr bool validHandle(uint64_t h) noexcept {
++    return h&&h<=uint64_t((std::numeric_limits<uintptr_t>::max)())&&
++           h!=uint64_t((std::numeric_limits<uintptr_t>::max)());
++}
++inline constexpr bool valid(const Hello& h) noexcept {
++    if(!h.enginePid||!h.session||h.capabilities!=kCapabilityDepthCopy)return false;
++    if(h.kind==HelloKind::Engine)return !h.receiverPid&&!h.receiverProcessHandle;
++    return h.kind==HelloKind::Receiver&&h.receiverPid&&h.receiverPid!=h.enginePid&&validHandle(h.receiverProcessHandle);
++}
++inline constexpr bool valid(const Capture& p) noexcept {
++    const auto pixels=uint64_t(p.width)*p.height;
++    return p.token.valid()&&p.adapter&&p.object.valid()&&p.allocation.valid()&&
++           !(p.object==p.allocation)&&p.width&&p.height&&p.width<=4096&&p.height<=4096&&
++           pixels<=uint64_t(3840)*2160&&p.allocationBytes>=pixels*4&&
++           p.allocationBytes<=uint64_t(128)*1024*1024&&
++           p.ready.object.valid()&&p.retired.object.valid()&&
++           !(p.ready.object==p.retired.object)&&!(p.object==p.ready.object)&&
++           !(p.object==p.retired.object)&&!(p.allocation==p.ready.object)&&!(p.allocation==p.retired.object)&&
++           p.ready.value&&p.retired.value&&p.ready.value!=UINT64_MAX&&p.retired.value!=UINT64_MAX&&
++           validHandle(p.receiverHandle)&&validHandle(p.ready.receiverHandle)&&validHandle(p.retired.receiverHandle)&&
++           p.receiverHandle!=p.ready.receiverHandle&&p.receiverHandle!=p.retired.receiverHandle&&
++           p.ready.receiverHandle!=p.retired.receiverHandle;
++}
++inline constexpr bool valid(const Ack& a) noexcept {
++    return a.token.valid()&&a.retiredObject.valid()&&a.retiredValue&&a.retiredValue!=UINT64_MAX&&
++        (a.disposition==Disposition::GpuCopied||a.disposition==Disposition::NeverConsumed);
++}
++inline constexpr bool matches(const Capture& p,const Ack& a) noexcept {
++    return valid(p)&&valid(a)&&p.token==a.token&&p.retired.object==a.retiredObject&&p.retired.value==a.retiredValue;
++}
++// Owned by one authenticated connection, not shared across reconnects.
++// The caller supplies a fresh host-generated session after negotiation.
++// Captures need not be consecutive: they are not temporal renderer frames.
++class CaptureOrder {
++public:
++    constexpr explicit CaptureOrder(uint64_t session) noexcept:session_(session){}
++    constexpr bool accept(const Capture& p) noexcept {
++        if(!valid(p)||!session_||p.token.session!=session_||p.token.capture<=last_)return false;
++        last_=p.token.capture;return true;
++    }
++private:
++    uint64_t session_=0,last_=0;
++};
++namespace detail {
++template<size_t N> struct Writer {
++    std::array<uint8_t,N> bytes{};size_t offset=0;
++    constexpr void u32(uint32_t x){for(unsigned i=0;i<4;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void u64(uint64_t x){for(unsigned i=0;i<8;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void id(const Id& x){u64(x.id);u64(x.generation);}
++    constexpr void token(const Token& x){u64(x.session);u64(x.capture);}
++    constexpr void fence(const Fence& f){id(f.object);u64(f.value);u64(f.receiverHandle);}
++    constexpr void header(uint32_t magic,uint32_t tag){u32(magic);u32(kVersion);u32(uint32_t(N));u32(tag);}
++};
++struct Reader {
++    const uint8_t* bytes;size_t offset=0;
++    constexpr uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(bytes[offset++])<<(8*i);return x;}
++    constexpr uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(bytes[offset++])<<(8*i);return x;}
++    constexpr Id id(){return {u64(),u64()};}
++    constexpr Token token(){return {u64(),u64()};}
++    constexpr Fence fence(){return {id(),u64(),u64()};}
++    constexpr bool header(uint32_t magic,size_t size){return u32()==magic&&u32()==kVersion&&u32()==size;}
++};
++}
++inline constexpr std::array<uint8_t,kHelloBytes> encode(const Hello& h) noexcept {
++    detail::Writer<kHelloBytes> w;w.header(kHelloMagic,uint32_t(h.kind));
++    w.u32(h.enginePid);w.u32(h.receiverPid);w.u32(h.capabilities);w.u32(0);w.u64(h.receiverProcessHandle);w.u64(h.session);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kCaptureBytes> encode(const Capture& p) noexcept {
++    detail::Writer<kCaptureBytes> w;w.header(kCaptureMagic,kDepthR32Copy);
++    w.token(p.token);w.u64(p.adapter);w.id(p.object);w.id(p.allocation);w.u64(p.allocationBytes);
++    w.u32(p.width);w.u32(p.height);w.u64(p.receiverHandle);w.fence(p.ready);w.fence(p.retired);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kAckBytes> encode(const Ack& a) noexcept {
++    detail::Writer<kAckBytes> w;w.header(kAckMagic,uint32_t(a.disposition));w.token(a.token);
++    w.id(a.retiredObject);w.u64(a.retiredValue);w.u64(0);return w.bytes;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Hello& output) noexcept {
++    if(!data||size!=kHelloBytes)return false;
++    detail::Reader r{data};if(!r.header(kHelloMagic,size))return false;
++    Hello h;h.kind=HelloKind(r.u32());h.enginePid=r.u32();h.receiverPid=r.u32();h.capabilities=r.u32();
++    if(r.u32()!=0)return false;
++    h.receiverProcessHandle=r.u64();h.session=r.u64();if(!valid(h))return false;
++    output=h;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Capture& output) noexcept {
++    if(!data||size!=kCaptureBytes)return false;
++    detail::Reader r{data};if(!r.header(kCaptureMagic,size)||r.u32()!=kDepthR32Copy)return false;
++    Capture p;p.token=r.token();p.adapter=r.u64();p.object=r.id();p.allocation=r.id();p.allocationBytes=r.u64();
++    p.width=r.u32();p.height=r.u32();p.receiverHandle=r.u64();p.ready=r.fence();p.retired=r.fence();
++    if(!valid(p))return false;
++    output=p;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Ack& output) noexcept {
++    if(!data||size!=kAckBytes)return false;
++    detail::Reader r{data};if(!r.header(kAckMagic,size))return false;
++    Ack a;a.disposition=Disposition(r.u32());a.token=r.token();a.retiredObject=r.id();a.retiredValue=r.u64();
++    if(r.u64()!=0||!valid(a))return false;
++    output=a;return true;
++}
++static_assert(kHelloBytes==16+4*4+2*8);
++static_assert(kCaptureBytes==16+16+8+16+16+8+8+8+2*32);
++static_assert(kAckBytes==16+16+16+8+8);
++} // namespace modavd::capture_v2
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v2-consumer.h b/android/android-ui/apps/fishtank/agents/capture-v2-consumer.h
+new file mode 100644
+index 00000000..c15a7833
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v2-consumer.h
+@@ -0,0 +1,194 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d12.h>
++#include <wrl/client.h>
++#include <array>
++#include <atomic>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <cstdio>
++#include <cstring>
++#include "capture-v2-wire.h"
++
++namespace android::fishtank {
++namespace capture_v2 = modavd::capture_v2;
++// Independent, inert diagnostic consumer building block. No caller installed,
++// no MFP1/Streamline dependency, no access to ordinary RGB or game buffers.
++// Actual opt-in and authenticated CaptureV2 private pipe are required before
++// this object receives any receiver-local HANDLEs.
++class CaptureV2Consumer {
++    using MicrosoftComPtrResource=Microsoft::WRL::ComPtr<ID3D12Resource>;
++    template<class T> using ComPtr=Microsoft::WRL::ComPtr<T>;
++    struct State {
++        static inline std::atomic<unsigned> active{0};
++        bool budget=false,gpuPossible=false,retireSubmitted=false,localSubmitted=false;
++        capture_v2::Capture packet{};
++        ComPtr<ID3D12Device> device;
++        ComPtr<ID3D12Fence> ready,retired,local;
++        MicrosoftComPtrResource source,destination;
++        ComPtr<ID3D12CommandQueue> queue;
++        ComPtr<ID3D12CommandAllocator> allocator;
++        ComPtr<ID3D12GraphicsCommandList> commands;
++        std::array<HANDLE,3> handles{};
++        ~State(){
++            closeHandles();
++            // Member COM refs are explicit to return the budget last.
++            commands.Reset();allocator.Reset();queue.Reset();destination.Reset();source.Reset();
++            local.Reset();retired.Reset();ready.Reset();device.Reset();
++            if(budget)active.fetch_sub(1,std::memory_order_release);
++        }
++        bool reserve() noexcept {
++            auto n=active.load(std::memory_order_relaxed);
++            do {if(n>=3)return false;}while(!active.compare_exchange_weak(n,n+1,
++                std::memory_order_acq_rel,std::memory_order_relaxed));
++            budget=true;return true;
++        }
++        bool closeHandles() noexcept {
++            bool closed=true;
++            for(auto& h:handles)if(h){
++                if(CloseHandle(h))h=nullptr;
++                else closed=false;
++            }
++            return closed;
++        }
++        bool complete() const noexcept {
++            if(!gpuPossible||!retireSubmitted||!localSubmitted||!ready||!retired||!local)return false;
++            const auto a=ready->GetCompletedValue(),b=retired->GetCompletedValue(),c=local->GetCompletedValue();
++            return a!=UINT64_MAX&&b!=UINT64_MAX&&c!=UINT64_MAX&&
++                a>=packet.ready.value&&b>=packet.retired.value&&c>=1;
++        }
++    };
++    static uint64_t luidWord(LUID id) noexcept {
++        uint64_t n=0;static_assert(sizeof(n)==sizeof(id));std::memcpy(&n,&id,sizeof(n));return n;
++    }
++    static bool sameDevice(ID3D12DeviceChild* child,ID3D12Device* expected) noexcept {
++        ComPtr<ID3D12Device> owner;ComPtr<IUnknown> a,b;
++        return child&&expected&&SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner)))&&
++            SUCCEEDED(owner.As(&a))&&SUCCEEDED(expected->QueryInterface(IID_PPV_ARGS(&b)))&&a.Get()==b.Get();
++    }
++    static capture_v2::Ack ackFor(const capture_v2::Capture& p,capture_v2::Disposition d) noexcept {
++        return {p.token,p.retired.object,p.retired.value,d};
++    }
++    static bool materialize(State& s,ID3D12Device* device) noexcept {
++        if(!device||device->GetNodeCount()!=1||luidWord(device->GetAdapterLuid())!=s.packet.adapter)return false;
++        using CompareFn=BOOL(WINAPI*)(HANDLE,HANDLE);
++        const auto compare=reinterpret_cast<CompareFn>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles"));
++        if(!compare)return false;
++        for(size_t i=0;i<s.handles.size();++i)for(size_t j=0;j<i;++j)
++            if(s.handles[i]==s.handles[j]||compare(s.handles[i],s.handles[j]))return false;
++        s.device=device;
++        if(FAILED(device->OpenSharedHandle(s.handles[0],IID_PPV_ARGS(&s.source)))||
++           FAILED(device->OpenSharedHandle(s.handles[1],IID_PPV_ARGS(&s.ready)))||
++           FAILED(device->OpenSharedHandle(s.handles[2],IID_PPV_ARGS(&s.retired))))return false;
++        if(!s.closeHandles())return false;
++        if(!sameDevice(s.source.Get(),device)||!sameDevice(s.ready.Get(),device)||!sameDevice(s.retired.Get(),device))return false;
++        const auto desc=s.source->GetDesc();
++        if(desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc.Format!=DXGI_FORMAT_R32_FLOAT||
++           desc.Width!=s.packet.width||desc.Height!=s.packet.height||desc.DepthOrArraySize!=1||
++           desc.MipLevels!=1||desc.SampleDesc.Count!=1||desc.SampleDesc.Quality!=0||
++           desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)return false;
++        D3D12_HEAP_PROPERTIES heap{};D3D12_HEAP_FLAGS flags{};
++        if(FAILED(s.source->GetHeapProperties(&heap,&flags))||heap.Type!=D3D12_HEAP_TYPE_DEFAULT||
++           !(flags&D3D12_HEAP_FLAG_SHARED)||(flags&D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER))return false;
++        const auto alloc=device->GetResourceAllocationInfo(1,1,&desc);
++        if(!alloc.SizeInBytes||alloc.SizeInBytes==UINT64_MAX||alloc.SizeInBytes!=s.packet.allocationBytes)return false;
++        const auto produced=s.ready->GetCompletedValue(),consumed=s.retired->GetCompletedValue();
++        // Initial sender implementation publishes only after true readiness.
++        // Do not accept arbitrary future values or an already retired lease.
++        if(produced==UINT64_MAX||produced<s.packet.ready.value||consumed==UINT64_MAX||consumed>=s.packet.retired.value)return false;
++        D3D12_HEAP_PROPERTIES localHeap{};localHeap.Type=D3D12_HEAP_TYPE_DEFAULT;
++        localHeap.CreationNodeMask=localHeap.VisibleNodeMask=1;
++        auto dest=desc;dest.Flags=D3D12_RESOURCE_FLAG_NONE;
++        if(FAILED(device->CreateCommittedResource(&localHeap,D3D12_HEAP_FLAG_NONE,&dest,
++               D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&s.destination))))return false;
++        D3D12_COMMAND_QUEUE_DESC queueDesc{};queueDesc.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
++        if(FAILED(device->CreateCommandQueue(&queueDesc,IID_PPV_ARGS(&s.queue)))||
++           FAILED(device->CreateCommandAllocator(queueDesc.Type,IID_PPV_ARGS(&s.allocator)))||
++           FAILED(device->CreateCommandList(0,queueDesc.Type,s.allocator.Get(),nullptr,IID_PPV_ARGS(&s.commands)))||
++           FAILED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&s.local))))return false;
++        D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b.Transition={s.source.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE};
++        s.commands->ResourceBarrier(1,&b);
++        // Real GPU texture access into a private default-heap texture. Neither
++        // the private texture nor the incoming texture is mapped/read back.
++        s.commands->CopyResource(s.destination.Get(),s.source.Get());
++        b.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COMMON;
++        s.commands->ResourceBarrier(1,&b);
++        return SUCCEEDED(s.commands->Close());
++    }
++    static void retainUnresolved(std::unique_ptr<State>& state) noexcept {
++        // No early Release of GPU resources after a failed/stalled queue.
++        // The separate budget of 3 bounds retained resources. No waits under
++        // global/native presenter locks and no effect on ordinary playback.
++        static std::mutex m;
++        // Raw retained states are never implicitly torn down during static
++        // destruction while their GPU completion is unknown. OS/process
++        // teardown owns this exceptional, budget-bounded quarantine.
++        static std::array<State*,3> lost{};
++        std::lock_guard<std::mutex> lock(m);
++        for(auto& slot:lost)if(!slot){slot=state.release();return;}
++        // Invariant: each State in lost owns one of the 3 shared permits.
++        std::fprintf(stderr,"CaptureV2 consumer retention invariant violated\n");
++    }
++public:
++    CaptureV2Consumer()=default;
++    CaptureV2Consumer(const CaptureV2Consumer&)=delete;
++    CaptureV2Consumer& operator=(const CaptureV2Consumer&)=delete;
++    ~CaptureV2Consumer(){
++        if(state_&&state_->gpuPossible&&!state_->complete())retainUnresolved(state_);
++    }
++    // Only called by an authenticated, negotiated receiver; ownership of
++    // all three receiver-local handles transfers on true. A structurally
++    // invalid/untrusted packet does NOT authorize closing arbitrary handles.
++    // A future receiver must select a D3D12 device matching packet.adapter.
++    bool start(bool explicitlyEnabled,bool authenticatedCaptureV2,const capture_v2::Capture& p,
++               ID3D12Device* device) noexcept {
++        if(!explicitlyEnabled||!authenticatedCaptureV2||state_||pendingAck_||!capture_v2::valid(p))return false;
++        try{
++            state_=std::make_unique<State>();
++            auto& s=*state_;s.packet=p;
++            s.handles={reinterpret_cast<HANDLE>(uintptr_t(p.receiverHandle)),
++                       reinterpret_cast<HANDLE>(uintptr_t(p.ready.receiverHandle)),
++                       reinterpret_cast<HANDLE>(uintptr_t(p.retired.receiverHandle))};
++            if(!s.reserve()||!materialize(s,device)){
++                const bool closed=s.closeHandles();
++                state_.reset(); // all imported COM refs gone; did not submit
++                if(closed)pendingAck_=ackFor(p,capture_v2::Disposition::NeverConsumed);
++                return true;
++            }
++            // From this moment, error is not proof of non-use. Even a failed
++            // Wait or Signal is fail-closed until device/transport teardown.
++            s.gpuPossible=true;
++            if(FAILED(s.queue->Wait(s.ready.Get(),p.ready.value)))return true;
++            ID3D12CommandList* lists[]={s.commands.Get()};s.queue->ExecuteCommandLists(1,lists);
++            s.localSubmitted=SUCCEEDED(s.queue->Signal(s.local.Get(),1));
++            if(s.localSubmitted)s.retireSubmitted=SUCCEEDED(s.queue->Signal(s.retired.Get(),p.retired.value));
++            return true;
++        }catch(...){
++            if(state_&&!state_->gpuPossible){
++                const bool closed=state_->closeHandles();state_.reset();
++                if(closed)pendingAck_=ackFor(p,capture_v2::Disposition::NeverConsumed);
++                return true;
++            }
++            return bool(state_); // no ACK for any potentially submitted work
++        }
++    }
++    std::optional<capture_v2::Ack> takeAck() noexcept {
++        if(pendingAck_){auto result=std::move(pendingAck_);pendingAck_.reset();return result;}
++        if(!state_||!state_->complete())return {};
++        auto result=ackFor(state_->packet,capture_v2::Disposition::GpuCopied);
++        state_.reset(); // actual GPU completion observed and native refs closed
++        return result;
++    }
++private:
++    std::unique_ptr<State> state_;
++    std::optional<capture_v2::Ack> pendingAck_;
++};
++}
++#endif

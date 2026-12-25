@@ -1,0 +1,489 @@
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index 712bde4..d803d51 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -761,6 +761,9 @@ struct DepthPassRecord {
+     uint64_t depthGeneration=0,colorGeneration=0;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     uint64_t diagnosticGeneration=0,depthSubpassMask=0,renderPassGeneration=0,depthDrawMask=0,captureSubmitSerial=0;
++    uint64_t temporalExecutionSerial=0,temporalQueueGeneration=0;
++    uint32_t temporalOccurrenceIndex=UINT32_MAX;
++    bool temporal=false;
+     uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0,colorCandidateCount=0,captureOrdinal=1;
+     std::array<DiagnosticColorCandidate,2> colorCandidates{};
+     uint32_t viewportDynamicOrientation=0,viewportOrientation=0,viewportObservedDraws=0,viewportUnknownDraws=0;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index b99c9fd..12f8a09 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -10546,6 +10546,12 @@ class VkDecoderGlobalState::Impl {
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+         DepthPassRecord diagnosticRecord,diagnosticLater;
+         bool diagnosticSubmitted=false,diagnosticLaterSubmitted=false;
++        std::vector<CommandBufferInfo::TemporalOccurrence> temporalTokens;
++        std::shared_ptr<std::atomic<uint64_t>> temporalQueueSerial,temporalOccurrenceCounter,temporalActualQueue;
++        std::shared_ptr<OffscreenDepthRecording> temporalInFlight;
++        uint64_t temporalGeneration=0,temporalActualSubmit=0,temporalFirstExecution=0;
++        uint32_t temporalSelected=UINT32_MAX,temporalOverflow=0;
++        bool temporalOtherQueue=false,temporalDeferred=false;
+ #endif
+ 
+         {
+@@ -10638,7 +10644,43 @@ class VkDecoderGlobalState::Impl {
+                 ticket->fail(DepthDiagnosticFailure::NextSubmitBeforeRelease);
+                 DepthDiagnosticPresent::get().cancel(ticket);
+             }
+-            if(deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
++            if(deviceInfo->depthTemporal&&deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
++               !deviceInfo->depthTemporalStop&&mDepthTemporalOwner==deviceInfo->boxed.toRaw()&&pSubmits){
++                temporalGeneration=deviceInfo->depthDiagnosticGeneration;
++                temporalOccurrenceCounter=deviceInfo->depthTemporalOccurrences;
++                temporalActualQueue=deviceInfo->depthTemporalActualQueue;
++                temporalInFlight=std::make_shared<OffscreenDepthRecording>(deviceInfo->depthTemporalInFlight);
++                if(!queueInfo->depthTemporalSubmitSerial)queueInfo->depthTemporalSubmitSerial=std::make_shared<std::atomic<uint64_t>>(0);
++                temporalQueueSerial=queueInfo->depthTemporalSubmitSerial;
++                const bool canSelect=!sharedQueue&&!deviceInfo->depthDiagnosticPendingLater&&
++                    deviceInfo->depthTemporalAccepted<deviceInfo->depthTemporalLimit;
++                for(uint32_t i=0;i<submitCount;++i)for(uint32_t j=0;j<getCommandBufferCount(pSubmits[i]);++j){
++                    auto* cb=gfxstream::base::find(mCommandBufferInfo,getCommandBuffer(pSubmits[i],j));
++                    if(!cb)continue;
++                    if(cb->depthTemporalOverflowGeneration==temporalGeneration)temporalOverflow+=cb->depthTemporalOverflow;
++                    for(size_t k=0;k<cb->depthTemporalOccurrences.size();++k){
++                        const auto& token=cb->depthTemporalOccurrences[k];
++                        if(token.generation!=temporalGeneration||token.depth!=deviceInfo->depthTemporalDepth||
++                           token.renderPass!=deviceInfo->depthTemporalRenderPass)continue;
++                        if(temporalTokens.size()>=64){++temporalOverflow;continue;}
++                        const auto index=static_cast<uint32_t>(temporalTokens.size());
++                        temporalTokens.push_back(token);
++                        const auto selectedQueue=temporalActualQueue->load(std::memory_order_acquire);
++                        temporalOtherQueue=selectedQueue&&selectedQueue!=queueInfo->boxed.toRaw();
++                        if(temporalOtherQueue)temporalTokens.back().status="other_queue";
++                        else if(sharedQueue)temporalTokens.back().status="unsupported_shared_queue";
++                        else if(std::strcmp(token.status,"recorded")==0){
++                            if(canSelect&&!diagnosticRecord.slot&&cb->depthCaptureRecordedInfo.temporal&&
++                               cb->depthCaptureRecordedInfo.temporalOccurrenceIndex==k&&cb->depthCaptureRecordedInfo.slot&&
++                               cb->depthCaptureRecordedInfo.slot->sampleEncoded&&cb->depthCaptureRecordedInfo.colorCandidateCount==1){
++                                diagnosticRecord=cb->depthCaptureRecordedInfo;temporalSelected=index;
++                                temporalTokens.back().status="selected";
++                            }else temporalTokens.back().status=canSelect?"same_submit_extra":"pending_slots_busy";
++                        }
++                    }
++                }
++            }
++            if(!deviceInfo->depthTemporal&&deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
+                !deviceInfo->depthDiagnosticPending&&!mDepthDiagnosticFinished&&!mDepthDiagnosticSetDeviceGeneration&&
+                mDepthDiagnosticTotalAttempts<32&&!sharedQueue&&pSubmits){
+                 for(uint32_t i=0;i<submitCount&&!diagnosticRecord.slot;++i)
+@@ -10737,6 +10779,27 @@ class VkDecoderGlobalState::Impl {
+                     return result;
+                 }
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++                if(temporalQueueSerial){
++                    temporalActualSubmit=temporalQueueSerial->fetch_add(1,std::memory_order_acq_rel)+1;
++                    if(temporalOccurrenceCounter&&(!temporalTokens.empty()||temporalOverflow)){
++                        uint64_t expectedQueue=0;
++                        temporalActualQueue->compare_exchange_strong(expectedQueue,boxed_queue.toRaw(),
++                            std::memory_order_acq_rel,std::memory_order_acquire);
++                        temporalOtherQueue=temporalActualQueue->load(std::memory_order_acquire)!=boxed_queue.toRaw();
++                        temporalFirstExecution=temporalOccurrenceCounter->fetch_add(temporalTokens.size()+temporalOverflow,
++                            std::memory_order_acq_rel)+1;
++                        if(temporalOtherQueue){
++                            for(auto& token:temporalTokens)token.status="other_queue";
++                            temporalSelected=UINT32_MAX;
++                            diagnosticRecord={};
++                        }
++                        if(temporalSelected<temporalTokens.size()){
++                            diagnosticRecord.captureSubmitSerial=temporalActualSubmit;
++                            diagnosticRecord.temporalExecutionSerial=temporalFirstExecution+temporalSelected;
++                            diagnosticRecord.temporalQueueGeneration=boxed_queue.toRaw();
++                        }
++                    }
++                }
+                 if(diagnosticRecord.slot){
+                     diagnosticSubmitted=diagnosticRecord.slot->queueSampleFence(queue);
+                     if(!diagnosticSubmitted)GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST dropped reason=sample_submit_failed format=%u",
+@@ -10749,6 +10812,9 @@ class VkDecoderGlobalState::Impl {
+                 }
+ #endif
+             } else {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++                temporalDeferred=temporalQueueSerial&&(!temporalTokens.empty()||temporalOverflow);
++#endif
+                 // Special handling of submissions where the signalling will be done later.
+                 // (E.g. dEQP-VK.synchronization2.timeline_semaphore.wait_before_signal.*)
+                 // When a single physical queue is shared with VulkanVirtualQueue, signal
+@@ -10798,7 +10864,59 @@ class VkDecoderGlobalState::Impl {
+             if(diagnosticDevice&&diagnosticDevice->depthDiagnosticArmed&&!sharedQueue&&
+                diagnosticDevice->depthDiagnosticSubmitOrdinal!=UINT64_MAX)
+                 ++diagnosticDevice->depthDiagnosticSubmitOrdinal;
+-            if(diagnosticSubmitted){
++            if(temporalQueueSerial&&diagnosticDevice&&diagnosticDevice->depthTemporal&&
++               temporalGeneration==diagnosticDevice->depthDiagnosticGeneration){
++                auto& d=*diagnosticDevice;
++                if(temporalActualQueue)d.depthTemporalQueue=temporalActualQueue->load(std::memory_order_acquire);
++                const bool armed=refreshDepthDiagnosticLocked(d);
++                const uint64_t rawBytes=uint64_t(diagnosticRecord.extent.width)*diagnosticRecord.extent.height*
++                    (4+uint64_t(diagnosticRecord.colorCandidateCount)*8);
++                bool published=false;
++                const char* selectedStatus="sample_submit_failed";
++                if(temporalDeferred){
++                    GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_coverage_gap device_generation=%llu session_generation=%llu reason=deferred_queue_not_observed count=%zu",
++                        static_cast<unsigned long long>(d.boxed.toRaw()),static_cast<unsigned long long>(temporalGeneration),temporalTokens.size()+temporalOverflow);
++                    stopDepthTemporalLocked(d,"deferred_queue_not_observed");
++                }else if(temporalSelected<temporalTokens.size()&&diagnosticSubmitted){
++                    if(!armed||d.depthDiagnosticFinished)selectedStatus="marker_disarmed";
++                    else if(d.depthTemporalAccepted>=d.depthTemporalLimit)selectedStatus="sample_limit";
++                    else if(rawBytes>96ull*1024*1024-d.depthTemporalBytes){
++                        selectedStatus="disk_budget";stopDepthTemporalLocked(d,"disk_budget");
++                    }else if(d.depthDiagnosticPendingLater||mNextDepthDiagnosticCapture==UINT64_MAX)
++                        selectedStatus="publication_busy";
++                    else if(temporalOtherQueue)selectedStatus="other_queue";
++                    else {
++                        auto ticket=std::make_shared<DepthDiagnosticTicket>();
++                        ticket->captureSerial=mNextDepthDiagnosticCapture++;
++                        diagnosticRecord.captureOrdinal=++d.depthTemporalAccepted;
++                        d.depthTemporalBytes+=rawBytes;
++                        auto& pending=d.depthDiagnosticPending?d.depthDiagnosticPendingLater:d.depthDiagnosticPending;
++                        pending.emplace(DeviceInfo::DepthDiagnosticPending{std::move(diagnosticRecord),queue,std::move(ticket)});
++                        published=true;selectedStatus="captured";
++                    }
++                }
++                if(temporalActualSubmit&&temporalFirstExecution){
++                    for(size_t i=0;i<temporalTokens.size();++i){
++                        const char* reason=i==temporalSelected?selectedStatus:temporalTokens[i].status;
++                        const bool captured=i==temporalSelected&&published;
++                        if(!captured)++d.depthTemporalDropped;
++                        GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_occurrence device_generation=%llu session_generation=%llu queue_generation=%llu submit_serial=%llu execution_serial=%llu status=%s reason=%s",
++                            static_cast<unsigned long long>(d.boxed.toRaw()),static_cast<unsigned long long>(temporalGeneration),
++                            static_cast<unsigned long long>(boxed_queue.toRaw()),static_cast<unsigned long long>(temporalActualSubmit),
++                            static_cast<unsigned long long>(temporalFirstExecution+i),captured?"captured":"skipped",reason);
++                    }
++                    if(temporalOtherQueue)stopDepthTemporalLocked(d,"target_executed_on_other_queue");
++                    if(temporalOverflow){
++                        d.depthTemporalDropped+=temporalOverflow;
++                        GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_coverage_gap device_generation=%llu session_generation=%llu queue_generation=%llu first_execution=%llu count=%u reason=occurrence_overflow",
++                            static_cast<unsigned long long>(d.boxed.toRaw()),static_cast<unsigned long long>(temporalGeneration),
++                            static_cast<unsigned long long>(boxed_queue.toRaw()),static_cast<unsigned long long>(temporalFirstExecution+temporalTokens.size()),temporalOverflow);
++                        stopDepthTemporalLocked(d,"occurrence_overflow");
++                    }
++                }
++                temporalInFlight.reset();
++                checkDepthTemporalLimitsLocked(d);
++            }else if(diagnosticSubmitted&&!diagnosticRecord.temporal){
+                 auto* d=diagnosticDevice;
+                 if(d&&refreshDepthDiagnosticLocked(*d)&&!d->depthDiagnosticPending&&!mDepthDiagnosticSetDeviceGeneration&&
+                    diagnosticRecord.diagnosticGeneration==d->depthDiagnosticGeneration&&
+@@ -11822,21 +11940,76 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++    void stopDepthTemporalLocked(DeviceInfo& device,const char* reason) REQUIRES(mMutex) {
++        if(device.depthTemporalStop)return;
++        device.depthTemporalStop=true;device.depthTemporalStopReason=reason;
++    }
++    void finishDepthTemporalIfDrainedLocked(DeviceInfo& device) REQUIRES(mMutex) {
++        if(!device.depthTemporal||device.depthDiagnosticFinished||!device.depthTemporalStop||
++           device.depthDiagnosticPending||device.depthDiagnosticPendingLater||
++           (device.depthTemporalInFlight&&device.depthTemporalInFlight->load(std::memory_order_acquire)))return;
++        device.depthDiagnosticFinished=true;
++        const auto count=device.depthTemporalOccurrences?device.depthTemporalOccurrences->load(std::memory_order_acquire):0;
++        GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_session_complete device_generation=%llu session_generation=%llu queue_generation=%llu occurrences=%llu accepted=%u written=%u dropped=%u bytes=%llu reason=%s",
++            static_cast<unsigned long long>(device.boxed.toRaw()),static_cast<unsigned long long>(device.depthDiagnosticGeneration),
++            static_cast<unsigned long long>(device.depthTemporalQueue),static_cast<unsigned long long>(count),
++            device.depthTemporalAccepted,device.depthTemporalWritten,device.depthTemporalDropped,
++            static_cast<unsigned long long>(device.depthTemporalBytes),device.depthTemporalStopReason);
++    }
++    void checkDepthTemporalLimitsLocked(DeviceInfo& device) REQUIRES(mMutex) {
++        if(!device.depthTemporal)return;
++        if(device.depthTemporalAccepted>=device.depthTemporalLimit)stopDepthTemporalLocked(device,"sample_limit");
++        if(device.depthTemporalOccurrences&&device.depthTemporalOccurrences->load(std::memory_order_acquire)>=64)
++            stopDepthTemporalLocked(device,"occurrence_limit");
++        if(std::chrono::steady_clock::now()-device.depthTemporalStart>std::chrono::seconds(15))
++            stopDepthTemporalLocked(device,"session_timeout");
++        finishDepthTemporalIfDrainedLocked(device);
++    }
++
+     bool refreshDepthDiagnosticLocked(DeviceInfo& device,bool force=false) REQUIRES(mMutex) {
+-        if(device.depthDiagnosticPrefix.empty()||device.depthDiagnosticFinished||mDepthDiagnosticFinished)
+-            return false;
++        if(device.depthDiagnosticPrefix.empty()||mDepthDiagnosticFinished||device.depthTemporalRearmBlocked||
++           (device.depthDiagnosticFinished&&!device.depthTemporal))return false;
+         const auto now=std::chrono::steady_clock::now();
+         if(!force&&now-device.depthDiagnosticLastCheck<std::chrono::milliseconds(250))
+-            return device.depthDiagnosticArmed;
++            return device.depthDiagnosticArmed&&!device.depthDiagnosticFinished;
+         device.depthDiagnosticLastCheck=now;
+         std::error_code ec;
+         const bool armed=std::filesystem::is_regular_file(device.depthDiagnosticPrefix+".request",ec)&&!ec;
+         if(armed!=device.depthDiagnosticArmed){
+             device.depthDiagnosticArmed=armed;
+-            if(armed)++device.depthDiagnosticGeneration;
++            if(armed){
++                ++device.depthDiagnosticGeneration;
++                std::ifstream request(device.depthDiagnosticPrefix+".request",std::ios::binary);
++                char text[64]{};
++                request.read(text,sizeof(text)-1);
++                std::string mode(text,static_cast<size_t>(request.gcount()));
++                while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
++                if(mode=="temporal"||(mode.size()==10&&mode.compare(0,9,"temporal ")==0&&mode[9]>='1'&&mode[9]<='8')){
++                    device.depthTemporal=true;device.depthTemporalLimit=mode=="temporal"?6:static_cast<uint32_t>(mode[9]-'0');
++                    device.depthTemporalStop=false;device.depthTemporalStopReason="none";
++                    device.depthTemporalAccepted=device.depthTemporalWritten=device.depthTemporalDropped=0;
++                    device.depthTemporalDepth=device.depthTemporalRenderPass=device.depthTemporalColor=device.depthTemporalQueue=0;
++                    device.depthTemporalColorFormat=VK_FORMAT_UNDEFINED;device.depthTemporalBytes=0;
++                    device.depthTemporalStart=now;device.depthTemporalOccurrences=std::make_shared<std::atomic<uint64_t>>(0);
++                    device.depthTemporalInFlight=std::make_shared<std::atomic<uint64_t>>(0);
++                    device.depthTemporalActualQueue=std::make_shared<std::atomic<uint64_t>>(0);
++                    device.depthDiagnosticFinished=false;
++                }else if(mode.compare(0,8,"temporal")==0){
++                    device.depthTemporal=true;device.depthTemporalStop=true;device.depthDiagnosticFinished=true;
++                    GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST request rejected reason=invalid_temporal_marker");
++                }
++            }
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST request=%s generation=%llu",
+                 armed?"armed":"removed",static_cast<unsigned long long>(device.depthDiagnosticGeneration));
+             if(!armed){
++                if(device.depthTemporal&&(device.depthDiagnosticPending||device.depthDiagnosticPendingLater||
++                    (device.depthTemporalInFlight&&device.depthTemporalInFlight->load(std::memory_order_acquire)))){
++                    // Marker removal cancels readback. Do not permit another
++                    // temporal session in this process if the old set was aborted
++                    // while GPU/submit work was still in flight.
++                    device.depthTemporalRearmBlocked=true;
++                    device.depthTemporalDropped+=unsigned(bool(device.depthDiagnosticPending))+unsigned(bool(device.depthDiagnosticPendingLater));
++                }
+                 if(device.depthDiagnosticPending){
+                     DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPending->ticket);
+                     device.depthDiagnosticPending.reset();
+@@ -11845,6 +12018,18 @@ class VkDecoderGlobalState::Impl {
+                     DepthDiagnosticPresent::get().cancel(device.depthDiagnosticPendingLater->ticket);
+                     device.depthDiagnosticPendingLater.reset();
+                 }
++                if(device.depthTemporal){
++                    stopDepthTemporalLocked(device,device.depthTemporalRearmBlocked?"request_removed_in_flight_rearm_blocked":"request_removed");
++                    if(device.depthTemporalRearmBlocked){
++                        GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_session_aborted device_generation=%llu session_generation=%llu reason=request_removed_in_flight_rearm_blocked",
++                            static_cast<unsigned long long>(device.boxed.toRaw()),static_cast<unsigned long long>(device.depthDiagnosticGeneration));
++                    }else{
++                        finishDepthTemporalIfDrainedLocked(device);
++                        if(mDepthTemporalOwner==device.boxed.toRaw())mDepthTemporalOwner=0;
++                        device.depthTemporal=false;device.depthDiagnosticFinished=false;
++                        device.depthTemporalOccurrences.reset();device.depthTemporalInFlight.reset();device.depthTemporalActualQueue.reset();
++                    }
++                }
+                 if(device.depthDiagnosticSetExpected){
+                     GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_complete device_generation=%llu expected=%u written=%u reason=request_removed later_status=%s",
+                         static_cast<unsigned long long>(device.boxed.toRaw()),device.depthDiagnosticSetExpected,device.depthDiagnosticSetWritten,device.depthDiagnosticSetLaterStatus);
+@@ -11854,10 +12039,22 @@ class VkDecoderGlobalState::Impl {
+                 }
+             }
+         }
+-        return armed;
++        if(armed&&device.depthTemporal)checkDepthTemporalLimitsLocked(device);
++        return armed&&!device.depthDiagnosticFinished;
+     }
+ 
+     void advanceDepthDiagnosticSetLocked(DeviceInfo& device,bool written,const char* reason) REQUIRES(mMutex) {
++        if(device.depthTemporal){
++            if(written)++device.depthTemporalWritten;
++            else ++device.depthTemporalDropped;
++            device.depthDiagnosticPending.reset();
++            if(device.depthDiagnosticPendingLater){
++                device.depthDiagnosticPending=std::move(device.depthDiagnosticPendingLater);
++                device.depthDiagnosticPendingLater.reset();
++            }
++            checkDepthTemporalLimitsLocked(device);
++            return;
++        }
+         if(written)++device.depthDiagnosticSetWritten;
+         device.depthDiagnosticPending.reset();
+         if(device.depthDiagnosticPendingLater){
+@@ -11941,8 +12138,12 @@ class VkDecoderGlobalState::Impl {
+                 <<",\"device_generation\":"<<device.boxed.toRaw()
+                 <<",\"capture_serial\":"<<pending.ticket->captureSerial
+                 <<",\"capture_submit_serial\":"<<p.captureSubmitSerial
++                <<",\"temporal_mode\":"<<(p.temporal?"true":"false")
++                <<",\"temporal_session_generation\":"<<(p.temporal?p.diagnosticGeneration:0)
++                <<",\"capture_execution_serial\":"<<p.temporalExecutionSerial
++                <<",\"queue_generation\":"<<p.temporalQueueGeneration
+                 <<",\"capture_ordinal\":"<<p.captureOrdinal
+-                <<",\"capture_set_expected\":"<<device.depthDiagnosticSetExpected
++                <<",\"capture_set_expected\":"<<(p.temporal?device.depthTemporalLimit:device.depthDiagnosticSetExpected)
+                 <<",\"depth_image_generation\":"<<p.depthGeneration
+                 <<",\"color_image_generation\":"<<p.colorGeneration
+                 <<",\"depth_capture_serial\":"<<pending.ticket->captureSerial
+@@ -12228,11 +12429,12 @@ class VkDecoderGlobalState::Impl {
+         pollDepthDiagnosticLocked(*device);
+         if(!device->depthDiagnosticPrefix.empty()){
+             if(device->depthDiagnosticFinished||mDepthDiagnosticFinished||
+-               mDepthDiagnosticTotalAttempts>=32)return reject("attempt_limit");
++               (device->depthTemporal?device->depthTemporalStop:mDepthDiagnosticTotalAttempts>=32))return reject("attempt_limit");
+             if(!refreshDepthDiagnosticLocked(*device))return reject("request_inactive");
+             test=true;
+         }
+-        if(test&&device->depthDiagnosticPending)return reject("sample_pending");
++        if(test&&device->depthDiagnosticPending&&(!device->depthTemporal||device->depthDiagnosticPendingLater))
++            return reject("sample_pending");
+         if(test){
+             if(m_vk->vkGetPhysicalDeviceQueueFamilyProperties&&m_vk->vkGetPhysicalDeviceProperties){
+                 uint32_t count=0;
+@@ -12507,12 +12709,38 @@ class VkDecoderGlobalState::Impl {
+         if(!fb.attachedColorBuffers.empty()){
+             cmd.depthCaptureReason="native_color_attachment";return VK_NULL_HANDLE;
+         }
++        const auto* view=gfxstream::base::find(mImageViewInfo,fb.depthCaptureViews[offscreen.depth]);
++        const auto* image=view?gfxstream::base::find(mImageInfo,view->image):nullptr;
++        const bool temporal=device->depthTemporal;
++        uint32_t occurrenceIndex=UINT32_MAX;
++        const auto markOccurrence=[&](const char* status){
++            cmd.depthCaptureReason=status;
++            if(occurrenceIndex<cmd.depthTemporalOccurrences.size())cmd.depthTemporalOccurrences[occurrenceIndex].status=status;
++        };
++        const auto addOccurrence=[&](){
++            if(cmd.depthTemporalOccurrences.size()>=64){
++                cmd.depthTemporalOverflowGeneration=device->depthDiagnosticGeneration;
++                if(cmd.depthTemporalOverflow!=UINT32_MAX)++cmd.depthTemporalOverflow;
++                return false;
++            }
++            occurrenceIndex=static_cast<uint32_t>(cmd.depthTemporalOccurrences.size());
++            cmd.depthTemporalOccurrences.push_back({device->depthDiagnosticGeneration,device->depthTemporalDepth,
++                device->depthTemporalRenderPass,"candidate_not_completed"});
++            return true;
++        };
++        if(temporal){
++            if((mDepthTemporalOwner&&mDepthTemporalOwner!=device->boxed.toRaw())||device->depthTemporalStop)return VK_NULL_HANDLE;
++            if(device->depthTemporalDepth){
++                if(!image||device->depthTemporalDepth!=image->boxed.toRaw()||
++                   device->depthTemporalRenderPass!=rp->boxed.toRaw())return VK_NULL_HANDLE;
++                if(!addOccurrence()){markOccurrence("occurrence_overflow");return VK_NULL_HANDLE;}
++            }
++            if(cmd.depthCaptureRecorded){markOccurrence("same_command_extra");return VK_NULL_HANDLE;}
++        }
+         if(!cmd.depthCaptureOneShot||cmd.depthCaptureLevel!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
+            cmd.depthCaptureRecordedLater||begin->renderArea.offset.x||begin->renderArea.offset.y){
+-            cmd.depthCaptureReason="command_or_render_area";return VK_NULL_HANDLE;
++            markOccurrence("command_or_render_area");return VK_NULL_HANDLE;
+         }
+-        const auto* view=gfxstream::base::find(mImageViewInfo,fb.depthCaptureViews[offscreen.depth]);
+-        const auto* image=view?gfxstream::base::find(mImageInfo,view->image):nullptr;
+         if(cmd.depthCaptureRecorded&&(!image||!cmd.depthCaptureRecordedInfo.offscreen||
+            cmd.depthCaptureRecordedInfo.depthGeneration!=image->boxed.toRaw()||
+            cmd.depthCaptureRecordedInfo.renderPassGeneration==rp->boxed.toRaw())){
+@@ -12521,13 +12749,36 @@ class VkDecoderGlobalState::Impl {
+         std::array<DiagnosticColorCandidate,2> candidates{};
+         uint32_t capacity=0;
+         uint32_t colors=collectOffscreenColorCandidatesLocked(cmd,*rp,fb,offscreen,begin->renderArea.extent,candidates,capacity);
++        if(temporal){
++            if(device->depthTemporalColor){
++                uint32_t selected=0;
++                for(uint32_t i=0;i<colors;++i)if(candidates[i].generation==device->depthTemporalColor&&
++                   candidates[i].format==device->depthTemporalColorFormat){candidates[0]=candidates[i];selected=1;break;}
++                colors=selected;
++            }
++            if(!colors||!image){markOccurrence("target_color_unavailable");return VK_NULL_HANDLE;}
++            colors=1;capacity=1;
++        }
+         if(cmd.depthCaptureRecorded){
+             capacity=cmd.depthCaptureRecorded->colorCapacity;colors=std::min(colors,capacity);
+         }
+         if(!prepareDepthCaptureLocked(cmd,vk,VK_NULL_HANDLE,fb.depthCaptureViews[offscreen.depth],
+              begin->renderArea,offscreen.attachment.final,VK_IMAGE_LAYOUT_UNDEFINED,
+-             offscreen.attachment.store,false,true,capacity))return VK_NULL_HANDLE;
++             offscreen.attachment.store,false,true,capacity)){
++            markOccurrence(cmd.depthCaptureReason);return VK_NULL_HANDLE;
++        }
++        if(temporal&&!device->depthTemporalDepth){
++            mDepthTemporalOwner=device->boxed.toRaw();
++            device->depthTemporalDepth=image->boxed.toRaw();device->depthTemporalRenderPass=rp->boxed.toRaw();
++            device->depthTemporalColor=candidates[0].generation;device->depthTemporalColorFormat=candidates[0].format;
++            GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST temporal_session_started device_generation=%llu session_generation=%llu depth_generation=%llu render_pass_generation=%llu color_generation=%llu format=%u limit=%u",
++                static_cast<unsigned long long>(device->boxed.toRaw()),static_cast<unsigned long long>(device->depthDiagnosticGeneration),
++                static_cast<unsigned long long>(device->depthTemporalDepth),static_cast<unsigned long long>(device->depthTemporalRenderPass),
++                static_cast<unsigned long long>(device->depthTemporalColor),uint32_t(device->depthTemporalColorFormat),device->depthTemporalLimit);
++            if(!addOccurrence()){cmd.depthCaptureActive={};return VK_NULL_HANDLE;}
++        }
+         auto& record=cmd.depthCaptureActive;
++        record.temporal=temporal;record.temporalOccurrenceIndex=occurrenceIndex;
+         record.captureOrdinal=cmd.depthCaptureRecorded?2:1;
+         record.colorCandidateCount=colors;record.colorCandidates=candidates;
+         record.depthSubpassMask=offscreen.depthSubpassMask;record.subpassCount=offscreen.subpassCount;
+@@ -12766,6 +13017,8 @@ class VkDecoderGlobalState::Impl {
+             }
+             active.colorCandidateCount=written;
+             active.slot->finishColorCandidates(cmd);
++            if(active.temporal&&active.temporalOccurrenceIndex<info->depthTemporalOccurrences.size())
++                info->depthTemporalOccurrences[active.temporalOccurrenceIndex].status=written?"recorded":"no_valid_color_plane";
+         }else if(active.colorTransferReadable){
+             const auto* color=gfxstream::base::find(mImageInfo,active.colorImage);
+             if(color&&color->boxed.toRaw()==active.colorGeneration)
+@@ -15517,6 +15770,11 @@ class VkDecoderGlobalState::Impl {
+                 DepthDiagnosticPresent::get().cancel(deviceInfo.depthDiagnosticPendingLater->ticket);
+                 deviceInfo.depthDiagnosticPendingLater.reset();
+             }
++            if(deviceInfo.depthTemporal){
++                stopDepthTemporalLocked(deviceInfo,"device_destroyed");
++                finishDepthTemporalIfDrainedLocked(deviceInfo);
++                if(mDepthTemporalOwner==deviceInfo.boxed.toRaw())mDepthTemporalOwner=0;
++            }
+             if(deviceInfo.depthDiagnosticSetExpected){
+                 GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST sample_set_complete device_generation=%llu expected=%u written=%u reason=device_destroyed later_status=%s",
+                     static_cast<unsigned long long>(deviceInfo.boxed.toRaw()),deviceInfo.depthDiagnosticSetExpected,deviceInfo.depthDiagnosticSetWritten,deviceInfo.depthDiagnosticSetLaterStatus);
+@@ -15973,7 +16231,7 @@ class VkDecoderGlobalState::Impl {
+     const std::shared_ptr<std::atomic<uint64_t>> mDepthOffscreenActiveCount=std::make_shared<std::atomic<uint64_t>>(0);
+     uint64_t mNextDepthDiagnosticCapture=1;
+     uint32_t mDepthDiagnosticTotalAttempts=0;
+-    uint64_t mDepthDiagnosticSetDeviceGeneration=0;
++    uint64_t mDepthDiagnosticSetDeviceGeneration=0,mDepthTemporalOwner=0;
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+ #endif
+     std::atomic<bool> mSnapshotLoadHasError = false;
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index eb409dd..318c100 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -302,6 +302,14 @@ struct DeviceInfo {
+     uint64_t depthDiagnosticGeneration=0,depthDiagnosticSubmitOrdinal=0;
+     std::unordered_set<std::string> depthDiagnosticShapes;
+     std::chrono::steady_clock::time_point depthDiagnosticLastCheck{};
++    bool depthTemporal=false,depthTemporalStop=false,depthTemporalRearmBlocked=false;
++    uint32_t depthTemporalLimit=6,depthTemporalAccepted=0,depthTemporalWritten=0,depthTemporalDropped=0;
++    uint64_t depthTemporalDepth=0,depthTemporalRenderPass=0,depthTemporalColor=0,depthTemporalQueue=0;
++    VkFormat depthTemporalColorFormat=VK_FORMAT_UNDEFINED;
++    uint64_t depthTemporalBytes=0;
++    const char* depthTemporalStopReason="none";
++    std::chrono::steady_clock::time_point depthTemporalStart{};
++    std::shared_ptr<std::atomic<uint64_t>> depthTemporalOccurrences,depthTemporalInFlight,depthTemporalActualQueue;
+ #endif
+     std::shared_ptr<RenderInputSourcePin> renderInputPin;
+     std::unique_ptr<RenderInputCopy> renderInputCopy;
+@@ -407,6 +415,9 @@ struct QueueInfo {
+     uint32_t queueFamilyIndex;
+     Boxed<VkQueue> boxed;
+     bool usingSharedPhysicalQueue = false;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++    std::shared_ptr<std::atomic<uint64_t>> depthTemporalSubmitSerial;
++#endif
+ 
+     // In order to create a virtual queue handle, we use an offset to the physical
+     // queue handle value. This assumes the new generated virtual handle value will
+@@ -877,6 +888,13 @@ struct CommandBufferInfo {
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+     const char* depthCaptureReason="not_evaluated";
+     std::optional<DepthPassRecord> depthCaptureRecordedLater;
++    struct TemporalOccurrence {
++        uint64_t generation=0,depth=0,renderPass=0;
++        const char* status="candidate_not_completed";
++    };
++    std::vector<TemporalOccurrence> depthTemporalOccurrences;
++    uint32_t depthTemporalOverflow=0;
++    uint64_t depthTemporalOverflowGeneration=0;
+ #endif
+     std::shared_ptr<DepthCaptureRing::Slot> depthCaptureRecorded;
+     VkPipeline depthCaptureGraphics=VK_NULL_HANDLE;
+@@ -913,6 +931,7 @@ struct CommandBufferInfo {
+         depthCaptureRecordedInfo={};
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         depthCaptureRecordedLater.reset();
++        depthTemporalOccurrences.clear();depthTemporalOverflow=0;depthTemporalOverflowGeneration=0;
+ #endif
+         depthCaptureGraphics=VK_NULL_HANDLE;
+         depthDynamicTest.reset();depthDynamicWrite.reset();depthDynamicCompare.reset();

@@ -1,0 +1,207 @@
+diff --git a/host/vulkan/shader-potential-dependency-test.h b/host/vulkan/shader-potential-dependency-test.h
+new file mode 100644
+index 0000000..378c033
+--- /dev/null
++++ b/host/vulkan/shader-potential-dependency-test.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef MODAVD_GFXSTREAM_IMAGE_PROVENANCE_TEST
++#include <cstddef>
++#include <cstdint>
++#include <vector>
++namespace gfxstream::host::shader_potential {
++// A bounded, conservative metadata scanner, NOT a SPIR-V validator, a dynamic
++// execution trace, a content provenance edge or a game/engine fingerprint.
++// The caller may only supply the already available legitimate module bytes at
++// successful vkCreateShaderModule. No bytecode, names or hashes are returned.
++// Core instruction/operand numbers from Khronos SPIR-V unified specification.
++enum Op : uint16_t { EntryPoint=15, TypeImage=25, TypeSampledImage=27,
++    TypePointer=32, Function=54, FunctionEnd=56, FunctionCall=57,
++    Variable=59, Load=61, Store=62, AccessChain=65, InBoundsAccessChain=66,
++    PtrAccessChain=67, Decorate=71, MemberDecorate=72, GroupDecorate=74,
++    GroupMemberDecorate=75, SampledImage=86, ImageSampleImplicitLod=87,
++    ImageSampleExplicitLod=88, ImageWrite=99, Phi=245, LoopMerge=246,
++    SelectionMerge=247, Label=248, Branch=249, BranchConditional=250,
++    Switch=251, Kill=252, Return=253, ReturnValue=254, Unreachable=255 };
++constexpr uint32_t kInvalid=UINT32_MAX;
++struct PotentialSample {
++    uint32_t descriptorSet=kInvalid, binding=kInvalid, outputLocation=kInvalid;
++    bool directStore=false;
++};
++struct Result {
++    bool metadataKnown=false;
++    bool actualConsumptionVerified=false; // no static input can set true
++    bool coverageVerified=false;
++    std::vector<PotentialSample> potential;
++};
++struct Id {
++    uint32_t ds=kInvalid,binding=kInvalid,location=kInvalid;
++    uint32_t kind=0,storage=kInvalid,type=0,origin=0,sampleIndex=kInvalid;
++};
++inline bool setUnique(uint32_t& dst,uint32_t value){
++    if(dst!=kInvalid&&dst!=value)return false;
++    dst=value;return true;
++}
++inline Result inspect(const uint32_t* words,size_t count){
++    Result out;
++    if(!words||count<5||count>65536||words[0]!=0x07230203u||
++       words[1]<0x00010000u||words[1]>0x00010600u||words[4]!=0||
++       words[3]<2||words[3]>8192)return out;
++    std::vector<Id> ids(words[3]);
++    const auto valid=[&](uint32_t id){return id>0&&id<ids.size();};
++    bool fragment=false,inside=false,returned=false,inBlock=false;
++    uint32_t entry=0;unsigned functions=0;
++    for(size_t pos=5;pos<count;){
++        const uint32_t header=words[pos],n=header>>16,op=header&65535;
++        if(!n||n>count-pos)return {};
++        const uint32_t* x=words+pos;pos+=n;
++        switch(op){
++        case EntryPoint:
++            // One actual Fragment entry point, not a string/name fingerprint.
++            if(n<4||fragment||x[1]!=4||!valid(x[2]))return {};
++            fragment=true;entry=x[2];break;
++        case Decorate:
++            if(n<3||!valid(x[1]))return {};
++            if(x[2]==34||x[2]==33||x[2]==30){
++                if(n!=4)return {};
++                auto& id=ids[x[1]];
++                auto& dst=x[2]==34?id.ds:x[2]==33?id.binding:id.location;
++                if(!setUnique(dst,x[3]))return {};
++            }
++            // NonUniform decoration is incompatible with this scalar trace.
++            if(x[2]==5300)return {};
++            break;
++        case MemberDecorate: case GroupDecorate: case GroupMemberDecorate:
++            return {};
++        case TypeImage:
++            // Strict single-sampled 2D, no array, sampled image class only.
++            if(n<9||!valid(x[1]))return {};
++            if(x[3]==1&&x[5]==0&&x[6]==0&&x[7]==1)ids[x[1]].kind=TypeImage;
++            break;
++        case TypeSampledImage:
++            if(n!=3||!valid(x[1])||!valid(x[2]))return {};
++            if(ids[x[2]].kind==TypeImage){ids[x[1]].kind=TypeSampledImage;ids[x[1]].type=x[2];}
++            break;
++        case TypePointer:
++            if(n!=4||!valid(x[1])||!valid(x[3]))return {};
++            ids[x[1]].kind=TypePointer;ids[x[1]].storage=x[2];ids[x[1]].type=x[3];break;
++        case Variable:
++            if(n<4||!valid(x[1])||!valid(x[2]))return {};
++            ids[x[2]].kind=Variable;ids[x[2]].storage=x[3];ids[x[2]].type=x[1];break;
++        case Function:
++            if(n!=5||inside||!fragment||x[2]!=entry||++functions!=1)return {};
++            inside=true;break;
++        case Label:
++            if(!inside||inBlock||n!=2)return {};
++            inBlock=true;break;
++        case Return:
++            if(!inside||!inBlock||returned||n!=1)return {};
++            returned=true;break;
++        case FunctionEnd:
++            if(!inside||!returned||n!=1)return {};
++            inside=false;break;
++        case FunctionCall: case AccessChain: case InBoundsAccessChain:
++        case PtrAccessChain: case ImageWrite: case Phi: case LoopMerge:
++        case SelectionMerge: case Branch: case BranchConditional: case Switch:
++        case Kill: case ReturnValue: case Unreachable:
++            // Unknown dynamic resource addresses, control flow and writes
++            // deliberately preclude even this restricted metadata result.
++            return {};
++        case Load: {
++            if(!inside||!inBlock||returned||n<4||!valid(x[1])||!valid(x[2])||!valid(x[3]))return {};
++            const auto& var=ids[x[3]];
++            if(var.kind==Variable&&var.storage==0&&valid(var.type)){
++                const auto& pt=ids[var.type];
++                if(pt.kind==TypePointer&&pt.storage==0&&valid(pt.type)&&
++                   (ids[pt.type].kind==TypeImage||ids[pt.type].kind==TypeSampledImage)&&
++                   var.ds!=kInvalid&&var.binding!=kInvalid&&pt.type==x[1]){
++                    ids[x[2]].origin=x[3];
++                }
++            }
++            break;
++        }
++        case SampledImage:
++            // Separate samplers, image combinations and arrays are out of
++            // this first restricted combined-image-sampler metadata subset.
++            return {};
++        case ImageSampleImplicitLod:case ImageSampleExplicitLod: {
++            if(!inside||!inBlock||returned||n<5||!valid(x[2])||!valid(x[3]))return {};
++            const auto origin=ids[x[3]].origin;
++            if(!valid(origin)||out.potential.size()>=16)return {};
++            const auto& var=ids[origin];
++            if(!valid(var.type)||!valid(ids[var.type].type)||
++               ids[ids[var.type].type].kind!=TypeSampledImage)return {};
++            ids[x[2]].sampleIndex=static_cast<uint32_t>(out.potential.size());
++            out.potential.push_back({var.ds,var.binding,kInvalid,false});
++            break;
++        }
++        case Store:
++            if(!inside||!inBlock||returned||n<3||!valid(x[1])||!valid(x[2]))return {};
++            // Only direct sample result stored to a declared output location.
++            // Other stores are not reported as verified causal output.
++            if(ids[x[1]].kind==Variable&&ids[x[1]].storage==3&&
++               ids[x[1]].location!=kInvalid&&ids[x[2]].sampleIndex<out.potential.size()){
++                auto& item=out.potential[ids[x[2]].sampleIndex];
++                if(item.directStore)return {};
++                item.outputLocation=ids[x[1]].location;item.directStore=true;
++            }
++            break;
++        default:
++            // Unknown instructions inside the function are fail-closed.
++            // Non-semantic declarations outside the body remain metadata only.
++            if(inside)return {};
++            break;
++        }
++    }
++    if(!fragment||functions!=1||inside||!returned||out.potential.empty())return {};
++    out.metadataKnown=true;
++    return out;
++}
++}
++#endif
+diff --git a/host/vulkan/shader-potential-dependency-tests.cpp b/host/vulkan/shader-potential-dependency-tests.cpp
+new file mode 100644
+index 0000000..da28661
+--- /dev/null
++++ b/host/vulkan/shader-potential-dependency-tests.cpp
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: Apache-2.0
++// Parser-only tests with minimal fixture instruction words. These fixtures
++// do not claim to be GPU-compiled shader modules or actual renderer evidence.
++#define MODAVD_GFXSTREAM_IMAGE_PROVENANCE_TEST 1
++#include "shader-potential-dependency-test.h"
++#include <cassert>
++#include <cstdio>
++using namespace gfxstream::host::shader_potential;
++int main(){
++    const uint32_t fixture[]={0x07230203,0x00010000,0,32,0,
++        (4u<<16)|EntryPoint,4,1,0,
++        (4u<<16)|Decorate,6,34,2,(4u<<16)|Decorate,6,33,7,
++        (4u<<16)|Decorate,8,30,0,
++        (9u<<16)|TypeImage,2,3,1,0,0,0,1,0,
++        (3u<<16)|TypeSampledImage,4,2,
++        (4u<<16)|TypePointer,5,0,4,
++        (4u<<16)|TypePointer,7,3,3,
++        (4u<<16)|Variable,5,6,0,
++        (4u<<16)|Variable,7,8,3,
++        (5u<<16)|Function,9,1,0,10,(2u<<16)|Label,11,
++        (4u<<16)|Load,4,12,6,
++        (5u<<16)|ImageSampleImplicitLod,3,13,12,14,
++        (3u<<16)|Store,8,13,(1u<<16)|Return,(1u<<16)|FunctionEnd};
++    auto r=inspect(fixture,sizeof(fixture)/sizeof(*fixture));
++    assert(r.metadataKnown&&r.potential.size()==1&&!r.actualConsumptionVerified&&!r.coverageVerified);
++    assert(r.potential[0].descriptorSet==2&&r.potential[0].binding==7&&
++           r.potential[0].directStore&&r.potential[0].outputLocation==0);
++    std::vector<uint32_t> words(std::begin(fixture),std::end(fixture));
++    words[0]=0;assert(!inspect(words.data(),words.size()).metadataKnown);
++    words.assign(std::begin(fixture),std::end(fixture));words.back()=(3u<<16)|FunctionEnd;
++    assert(!inspect(words.data(),words.size()).metadataKnown);
++    words.assign(std::begin(fixture),std::end(fixture));
++    for(auto& w:words)if(w==((1u<<16)|Return)){w=(1u<<16)|Kill;break;}
++    assert(!inspect(words.data(),words.size()).metadataKnown);
++    words.assign(std::begin(fixture),std::end(fixture));
++    for(auto& w:words)if(w==((4u<<16)|Load)){w=(4u<<16)|AccessChain;break;}
++    assert(!inspect(words.data(),words.size()).metadataKnown);
++    std::puts("bounded static potential metadata tests PASS (not real GPU coverage/consumption)");
++}

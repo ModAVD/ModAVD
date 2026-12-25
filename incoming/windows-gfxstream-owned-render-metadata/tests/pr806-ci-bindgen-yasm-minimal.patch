@@ -1,0 +1,69 @@
+diff --git a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
+--- a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
++++ b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
+@@ -465,11 +465,13 @@
+       "url": "https://android.googlesource.com/platform/external/rust/android-crates-io",
+       "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e",
+       "modules": [
+-        "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$"
++        "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
++        "^bindgen$"
+       ],
+       "initial": true,
+       "cone": [
+-        "crates/font-types",
++        "crates/bindgen-cli",
++        "crates/font-types",
+         "crates/read-fonts",
+         "crates/skrifa",
+         "crates/foldhash",
+diff --git a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json
+--- a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json
++++ b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json
+@@ -1,6 +1,17 @@
+ {
+   "android17_superproject": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892",
+   "projects": [
++    {
++      "id": "native-yasm",
++      "path": "prebuilts/misc",
++      "url": "https://android.googlesource.com/platform/prebuilts/misc",
++      "commit": "be7c3a630b5dc5eb3260035d77a81b2f322754f8",
++      "modules": [],
++      "initial": true,
++      "patterns": [
++        "/linux-x86/yasm/"
++      ]
++    },
+     {
+       "id": "highway",
+       "path": "external/google-highway",
+diff --git a/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh b/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
+--- a/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
++++ b/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
+@@ -81,12 +81,15 @@
+ sf="$product_out/system/bin/surfaceflinger"
+ hwc="$product_out/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
+ hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
+-targets=("$sf" "$hwc" "$hal" selinux_policy precompiled_sepolicy)
++host_bindgen="$(get_build_var HOST_OUT)/bin/bindgen"
++# Soong resolves the host bindgen executable as a selected module, not a
++# source-tree leaf. Include its real build rule in the native graph.
++targets=("$sf" "$hwc" "$hal" "$host_bindgen" selinux_policy precompiled_sepolicy)
+ missing="$root/out/guest-companion-missing-modules.txt"
+ resolved=false
+ for pass in 1 2 3 4 5 6 7 8; do
+     graph_log="$root/out/guest-companion-graph-$pass.log"
+-    if ! m -j4 --skip-ninja surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
++    if ! m -j4 --skip-ninja bindgen surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
+         # Resolve only explicit missing-module errors; preserve other graph failures.
+         missing_bp="$root/out/guest-companion-missing-blueprints.txt"
+         python3 - "$graph_log" "$missing" "$missing_bp" <<'PYGRAPH'
+@@ -156,6 +159,7 @@
+ test "$leaf_complete" = true
+ m -j4 "${targets[@]}"
+ test -s "$sf" && test -s "$hwc" && test -s "$hal"
++test -x "$host_bindgen"
+ test -s "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
+ test -s "$product_out/vendor/etc/selinux/vendor_file_contexts"
+ grep -Fq vendor_modavd_sf_present_device "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"

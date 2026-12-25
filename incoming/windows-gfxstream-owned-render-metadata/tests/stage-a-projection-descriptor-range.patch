@@ -1,0 +1,466 @@
+diff --git a/host/vulkan/projection-descriptor-range-test.h b/host/vulkan/projection-descriptor-range-test.h
+new file mode 100644
+index 0000000..73ec17a
+--- /dev/null
++++ b/host/vulkan/projection-descriptor-range-test.h
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++#include <optional>
++#include <vector>
++#include "projection-candidate-metadata-test.h"
++
++namespace gfxstream::host::projection_descriptor {
++// Diagnostic metadata only. These structures carry *generations*, not native
++// handles, host pointers, descriptor contents or matrix values. Callers must
++// independently establish successful Vulkan operations, ownership, complete
++// observation, and thread synchronization. No shader execution/Jitter proof.
++constexpr uint64_t wholeSize=UINT64_MAX; // VkDeviceSize / VK_WHOLE_SIZE
++constexpr size_t maxSets=64,maxBindings=256,maxDynamicOffsets=256;
++// Other is only a positively identified non-dynamic descriptor type.
++enum class Kind { Unknown, Uniform, UniformDynamic, StorageDynamic, Other };
++enum class Unsupported {
++    Template, Copy, UnknownUpdate, Push, BindSets2, DescriptorBuffer,
++    Secondary, UnknownBind, UnknownRecord
++};
++struct SetIdentity {
++    uint64_t device=0,allocation=0,writeEpoch=0,layout=0;
++    bool ordinary=false;
++};
++inline bool same(const SetIdentity& a,const SetIdentity& b) {
++    return a.device==b.device&&a.allocation==b.allocation&&a.writeEpoch==b.writeEpoch&&
++           a.layout==b.layout&&a.ordinary&&b.ordinary;
++}
++inline bool valid(const SetIdentity& a) {
++    return a.device&&a.allocation&&a.writeEpoch&&a.layout&&a.ordinary;
++}
++// Allocation epoch must originate at successful *fresh* allocation, not a
++// pre-minted guest pool slot or native handle. Updates are whole-set epochs.
++// Once poisoned, never revive except at a new allocation generation.
++inline SetIdentity allocated(uint64_t device,uint64_t allocation,uint64_t layout,bool ordinary) {
++    return {device,allocation,1,layout,ordinary&&device&&allocation&&layout};
++}
++inline bool ordinaryWrite(SetIdentity& a) {
++    if(!valid(a)||a.writeEpoch==UINT64_MAX){a.ordinary=false;return false;}
++    ++a.writeEpoch;return true;
++}
++inline void invalidate(SetIdentity& a,Unsupported) { a.ordinary=false; }
++
++struct Binding {uint32_t number=0,count=0;Kind kind=Kind::Unknown;bool vertexVisible=false;uint32_t flags=0;};
++struct SetLayout {uint64_t generation=0;bool ordinary=false;std::vector<Binding> bindings;};
++struct Layout {
++    uint64_t device=0,generation=0;
++    bool ordinary=false;
++    std::vector<SetLayout> sets; // indexed by numerical set, not creation order
++};
++struct Dynamic {uint32_t set=0,binding=0,element=0,offset=0;};
++struct Bound {
++    uint64_t recording=0,device=0,layout=0;
++    bool poisoned=false,known=false;
++    size_t setCount=0,dynamicCount=0;
++    std::array<SetIdentity,maxSets> sets{};
++    std::array<Dynamic,maxDynamicOffsets> dynamics{};
++};
++// Caller supplies a strictly monotonic recording generation per successful
++// begin/reset. This function is deliberately unable to resurrect a tainted
++// recording by being called again with the same generation.
++inline bool begin(Bound& b,uint64_t recording) {
++    if(!recording||recording<=b.recording)return false;
++    b={};b.recording=recording;return true;
++}
++inline void invalidate(Bound& b,Unsupported) { b.poisoned=true;b.known=false; }
++inline bool dynamic(Kind k){return k==Kind::UniformDynamic||k==Kind::StorageDynamic;}
++
++// Strict ordinary subset: exact layout, full bind only, no partial updates or
++// layout-compatibility inference. Offsets consumed by numeric binding order
++// (not layout input order), ascending array element, ascending set. Every
++// dynamic descriptor matters even if it is unrelated to the matrix candidate.
++inline bool bind(Bound& b,const Layout& l,uint32_t firstSet,
++                 const std::vector<SetIdentity>& sets,
++                 const std::vector<uint32_t>& dynamicOffsets) {
++    b.known=false;
++    auto reject=[&](){invalidate(b,Unsupported::UnknownBind);return false;};
++    if(!b.recording||b.poisoned||!l.ordinary||!l.generation||!l.device||firstSet||
++       l.sets.empty()||l.sets.size()>maxSets||sets.size()!=l.sets.size()||
++       dynamicOffsets.size()>maxDynamicOffsets)return reject();
++    size_t cursor=0;std::array<const Binding*,maxBindings> sorted{};
++    for(size_t i=0;i<l.sets.size();++i){
++        const auto& sl=l.sets[i];const auto& id=sets[i];
++        if(!sl.generation||!sl.ordinary||!valid(id)||id.device!=l.device||
++           id.layout!=sl.generation||sl.bindings.size()>maxBindings)return reject();
++        size_t n=0;
++        for(const auto& d:sl.bindings){
++            if(d.flags||!d.count||
++               (d.kind!=Kind::Uniform&&d.kind!=Kind::UniformDynamic&&
++                d.kind!=Kind::StorageDynamic&&d.kind!=Kind::Other))return reject();
++            sorted[n++]=&d;
++        }
++        std::sort(sorted.begin(),sorted.begin()+n,[](const Binding* a,const Binding* z){
++            return a->number<z->number;});
++        for(size_t j=0;j<n;++j){
++            const Binding& d=*sorted[j];
++            if(j&&sorted[j-1]->number==d.number)return reject();
++            if(!dynamic(d.kind))continue;
++            if(d.count>dynamicOffsets.size()-cursor)return reject();
++            for(uint32_t e=0;e<d.count;++e){
++                b.dynamics[cursor]={static_cast<uint32_t>(i),d.number,e,dynamicOffsets[cursor]};
++                ++cursor;
++            }
++        }
++        b.sets[i]=id;
++    }
++    if(cursor!=dynamicOffsets.size())return reject();
++    b.device=l.device;b.layout=l.generation;b.setCount=sets.size();
++    b.dynamicCount=cursor;b.known=true;return true;
++}
++
++struct Buffer {
++    uint64_t device=0,generation=0,bindingEpoch=0,memoryGeneration=0;
++    uint64_t size=0,memoryOffset=0;
++    bool ordinaryUniform=false;
++};
++struct Memory {
++    uint64_t device=0,generation=0,size=0;
++    bool ordinaryPrivate=false;
++};
++// Describe a known successful scalar write, including resource identities at
++// write time. No exposed UBO values. Caller marks untracked writes unknown.
++struct Write {
++    SetIdentity set;
++    uint32_t binding=0,arrayElement=0;
++    Kind kind=Kind::Unknown;
++    uint64_t rawOffset=0,range=0,bufferGeneration=0,
++             bufferBindingEpoch=0,memoryGeneration=0;
++    bool ordinary=false;
++};
++struct Limits {
++    uint64_t minUniformBufferOffsetAlignment=0,maxUniformBufferRange=0;
++};
++struct Range {
++    uint64_t effectiveBase=0,effectiveRange=0;
++    uint64_t bufferBegin=0,bufferEnd=0,memoryBegin=0,memoryEnd=0;
++    uint64_t footprint=0;
++};
++inline bool same(const Range& a,const Range& b) {
++    return a.effectiveBase==b.effectiveBase&&a.effectiveRange==b.effectiveRange&&
++           a.bufferBegin==b.bufferBegin&&a.bufferEnd==b.bufferEnd&&
++           a.memoryBegin==b.memoryBegin&&a.memoryEnd==b.memoryEnd&&a.footprint==b.footprint;
++}
++inline bool add(uint64_t a,uint64_t b,uint64_t& result) {
++    if(b>UINT64_MAX-a)return false;
++    result=a+b;return true;
++}
++inline bool contained(uint64_t start,uint64_t span,uint64_t size) {
++    return start<=size&&span<=size-start;
++}
++inline std::optional<Range> checkedRange(const Write& w,const Buffer& b,const Memory& m,
++                                        const Limits& limits,uint32_t dynamicOffset,
++                                        uint32_t memberOffset,uint32_t matrixStride) {
++    if(!w.ordinary||!valid(w.set)||w.arrayElement||!w.bufferGeneration||
++       !w.bufferBindingEpoch||!w.memoryGeneration||
++       (w.kind!=Kind::Uniform&&w.kind!=Kind::UniformDynamic)||
++       (w.kind==Kind::Uniform&&dynamicOffset)||
++       b.device!=w.set.device||m.device!=w.set.device||!b.ordinaryUniform||!m.ordinaryPrivate||
++       b.generation!=w.bufferGeneration||b.bindingEpoch!=w.bufferBindingEpoch||
++       b.memoryGeneration!=w.memoryGeneration||m.generation!=w.memoryGeneration||
++       !limits.minUniformBufferOffsetAlignment||!limits.maxUniformBufferRange||
++       (limits.minUniformBufferOffsetAlignment&(limits.minUniformBufferOffsetAlignment-1))||
++       w.rawOffset%limits.minUniformBufferOffsetAlignment||
++       dynamicOffset%limits.minUniformBufferOffsetAlignment||
++       matrixStride<16||matrixStride%4||memberOffset%4||
++       !contained(b.memoryOffset,b.size,m.size))return {};
++    Range r{};
++    if(!add(w.rawOffset,dynamicOffset,r.effectiveBase)||r.effectiveBase>b.size)return {};
++    if(w.range==wholeSize){
++        if(dynamicOffset)return {};
++        r.effectiveRange=b.size-r.effectiveBase;
++    }else r.effectiveRange=w.range;
++    if(!r.effectiveRange||r.effectiveRange>limits.maxUniformBufferRange||
++       !contained(r.effectiveBase,r.effectiveRange,b.size))return {};
++    r.footprint=3ULL*matrixStride+16ULL;
++    if(!contained(memberOffset,r.footprint,r.effectiveRange)||
++       !add(r.effectiveBase,memberOffset,r.bufferBegin)||
++       !add(r.bufferBegin,r.footprint,r.bufferEnd)||
++       !add(b.memoryOffset,r.bufferBegin,r.memoryBegin)||
++       !add(b.memoryOffset,r.bufferEnd,r.memoryEnd)||r.memoryEnd>m.size)return {};
++    return r;
++}
++
++struct Draw {
++    uint64_t device=0,recording=0,commandBuffer=0,pipeline=0,
++             pipelineLayout=0,renderPass=0;
++    uint32_t subpass=0;
++    bool ordinaryPrimaryDepthWriter=false;
++};
++inline bool same(const Draw& a,const Draw& b) {
++    return a.device==b.device&&a.recording==b.recording&&a.commandBuffer==b.commandBuffer&&
++           a.pipeline==b.pipeline&&a.pipelineLayout==b.pipelineLayout&&a.renderPass==b.renderPass&&
++           a.subpass==b.subpass&&a.ordinaryPrimaryDepthWriter&&b.ordinaryPrimaryDepthWriter;
++}
++struct Proof {
++    Draw draw;SetIdentity set;
++    projection_candidate::Candidate candidate;
++    uint32_t dynamicOffset=0;
++    uint64_t buffer=0,bindingEpoch=0,memory=0;
++    Range range;
++    // A known tuple only establishes a possible descriptor reference range.
++    // Never infer actual shader consumption, projection, or Jitter.
++    bool bytesUnread=true,projectionOrJitterProven=false;
++};
++inline bool same(const projection_candidate::Candidate& a,
++                 const projection_candidate::Candidate& b) {
++    return a.uniqueStaticPositionProduct&&b.uniqueStaticPositionProduct&&
++           !a.projectionOrJitterProven&&!b.projectionOrJitterProven&&
++           a.descriptorSet==b.descriptorSet&&a.binding==b.binding&&a.member==b.member&&
++           a.offset==b.offset&&a.stride==b.stride&&a.layout==b.layout&&a.order==b.order;
++}
++inline std::optional<Proof> atDraw(const Bound& bound,const Layout& l,
++        const std::vector<SetIdentity>& liveSets,const Draw& d,
++        const projection_candidate::Candidate& c,const Write& w,const Buffer& b,
++        const Memory& m,const Limits& limits) {
++    if(!bound.known||bound.poisoned||!d.ordinaryPrimaryDepthWriter||!d.device||
++       !d.commandBuffer||!d.recording||!d.pipeline||!d.renderPass||
++       d.recording!=bound.recording||d.device!=bound.device||
++       d.pipelineLayout!=bound.layout||l.generation!=bound.layout||
++       l.device!=d.device||!l.ordinary||!c.uniqueStaticPositionProduct||c.projectionOrJitterProven||
++       bound.setCount>maxSets||bound.dynamicCount>maxDynamicOffsets||
++       liveSets.size()!=bound.setCount||l.sets.size()!=bound.setCount||
++       c.descriptorSet>=bound.setCount||!same(w.set,bound.sets[c.descriptorSet])||
++       w.binding!=c.binding)return {};
++    for(size_t i=0;i<liveSets.size();++i)
++        if(!same(liveSets[i],bound.sets[i])||!l.sets[i].ordinary||
++           l.sets[i].generation!=liveSets[i].layout)return {};
++    const auto& sl=l.sets[c.descriptorSet];
++    if(sl.bindings.size()>maxBindings)return {};
++    size_t matching=0;
++    for(const auto& desc:sl.bindings)if(desc.number==c.binding){
++        if(desc.flags||desc.count!=1||!desc.vertexVisible||desc.kind!=w.kind||
++           (desc.kind!=Kind::Uniform&&desc.kind!=Kind::UniformDynamic))return {};
++        ++matching;
++    }
++    if(matching!=1)return {};
++    uint32_t offset=0;size_t count=0;
++    for(size_t i=0;i<bound.dynamicCount;++i){
++        const auto& x=bound.dynamics[i];
++        if(x.set!=c.descriptorSet||x.binding!=c.binding)continue;
++        if(x.element)return {};
++        offset=x.offset;++count;
++    }
++    if(count!=(w.kind==Kind::UniformDynamic?1u:0u))return {};
++    auto range=checkedRange(w,b,m,limits,offset,c.offset,c.stride);
++    if(!range)return {};
++    return Proof{d,w.set,c,offset,b.generation,b.bindingEpoch,m.generation,*range,true,false};
++}
++// Post-success revalidation: caller must recompute live Proof from the original
++// draw's bound snapshot plus currently live set/layout/resource metadata; never
++// use the final recorded descriptor bindings in place of that draw snapshot.
++struct Submit {
++    uint64_t device=0,queueGeneration=0,submissionGeneration=0;
++    bool successfulDirectNonShared=false,knownUnprotected=false;
++};
++inline bool verifiedAfterSubmit(const Proof& recorded,const Proof& current,const Submit& s) {
++    return s.successfulDirectNonShared&&s.knownUnprotected&&s.device&&s.queueGeneration&&s.submissionGeneration&&
++           recorded.draw.device&&recorded.draw.recording&&recorded.draw.commandBuffer&&
++           recorded.draw.pipeline&&recorded.draw.pipelineLayout&&recorded.draw.renderPass&&
++           recorded.buffer&&recorded.bindingEpoch&&recorded.memory&&valid(recorded.set)&&valid(current.set)&&
++           s.device==recorded.draw.device&&same(recorded.draw,current.draw)&&
++           same(recorded.set,current.set)&&same(recorded.candidate,current.candidate)&&
++           recorded.dynamicOffset==current.dynamicOffset&&recorded.buffer==current.buffer&&
++           recorded.bindingEpoch==current.bindingEpoch&&recorded.memory==current.memory&&
++           same(recorded.range,current.range)&&recorded.bytesUnread&&current.bytesUnread&&
++           !recorded.projectionOrJitterProven&&!current.projectionOrJitterProven;
++}
++} // namespace gfxstream::host::projection_descriptor
+diff --git a/host/vulkan/projection-descriptor-range-tests.cpp b/host/vulkan/projection-descriptor-range-tests.cpp
+new file mode 100644
+index 0000000..bfa8d95
+--- /dev/null
++++ b/host/vulkan/projection-descriptor-range-tests.cpp
+@@ -0,0 +1,182 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "projection-descriptor-range-test.h"
++#include <cstdlib>
++#include <cstdio>
++namespace pd=gfxstream::host::projection_descriptor;
++namespace pc=gfxstream::host::projection_candidate;
++static unsigned assertions=0;
++static void require(bool ok,const char* name){
++    ++assertions;
++    if(!ok){std::fprintf(stderr,"FAIL %s\n",name);std::exit(1);}
++}
++struct Fixture {
++    // Intentionally non-numerical declaration order; offsets must be consumed
++    // as set=0,binding=2,array=0,1; binding=9; then set=1,binding=3.
++    pd::Layout layout{1,100,true,{
++        {101,true,{{9,1,pd::Kind::UniformDynamic,true,0},
++                   {2,2,pd::Kind::StorageDynamic,false,0},
++                   {7,1,pd::Kind::Other,false,0}}},
++        {102,true,{{3,1,pd::Kind::UniformDynamic,true,0}}}}};
++    std::vector<pd::SetIdentity> sets{pd::allocated(1,201,101,true),pd::allocated(1,202,102,true)};
++    std::vector<uint32_t> offsets{16,32,64,128};
++    pd::Bound bound;
++    pd::Draw draw{1,301,302,303,100,304,0,true};
++    pc::Candidate candidate{true,false,0,9,1,16,16,pc::Layout::ColumnMajor,pc::Order::MatrixTimesVector};
++    pd::Write write{sets[0],9,0,pd::Kind::UniformDynamic,256,128,401,402,501,true};
++    pd::Buffer buffer{1,401,402,501,4096,128,true};
++    pd::Memory memory{1,501,8192,true};
++    pd::Limits limits{16,4096};
++    pd::Submit submit{1,601,602,true,true};
++    bool bind(){return pd::begin(bound,301)&&pd::bind(bound,layout,0,sets,offsets);}
++    std::optional<pd::Proof> proof(){
++        return pd::atDraw(bound,layout,sets,draw,candidate,write,buffer,memory,limits);
++    }
++};
++int main(){
++    Fixture f;
++    require(f.bind(),"ordinary binding");
++    auto p=f.proof();
++    require(p&&p->dynamicOffset==64&&p->range.effectiveBase==320&&p->range.effectiveRange==128&&
++        p->range.bufferBegin==336&&p->range.bufferEnd==400&&p->range.memoryBegin==464&&
++        p->range.memoryEnd==528&&p->range.footprint==64&&p->bytesUnread&&
++        !p->projectionOrJitterProven,"numeric order/effective range");
++    require(f.bound.dynamics[0].binding==2&&f.bound.dynamics[0].element==0&&
++        f.bound.dynamics[1].binding==2&&f.bound.dynamics[1].element==1&&
++        f.bound.dynamics[3].set==1&&f.bound.dynamics[3].binding==3,"all dynamic descriptors");
++    require(pd::verifiedAfterSubmit(*p,*p,f.submit),"successful direct metadata submit");
++    auto failed=f.submit;failed.successfulDirectNonShared=false;
++    require(!pd::verifiedAfterSubmit(*p,*p,failed),"deferred/error submit");
++    failed=f.submit;failed.knownUnprotected=false;
++    require(!pd::verifiedAfterSubmit(*p,*p,failed),"unproved protection status");
++    failed=f.submit;failed.queueGeneration=0;
++    require(!pd::verifiedAfterSubmit(*p,*p,failed),"unknown queue");
++    auto mutated=*p;mutated.set.allocation++;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"reused descriptor native handle");
++    mutated=*p;mutated.set.writeEpoch++;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"updated descriptor");
++    mutated=*p;mutated.bindingEpoch++;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"rebound memory");
++    mutated=*p;mutated.candidate.order=pc::Order::VectorTimesMatrix;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"different shader expression");
++    mutated=*p;mutated.draw.recording++;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"re-recorded commandBuffer");
++    mutated=*p;mutated.range.memoryEnd--;
++    require(!pd::verifiedAfterSubmit(*p,mutated,f.submit),"range mismatch");
++
++    // Changing allocation identities and writes while native handles might be
++    // reused must never let old binding snapshots prove current state.
++    auto negativeDraw=[](auto change,const char* label){
++        Fixture x;require(x.bind(),"fixture bind");change(x);
++        require(!x.proof(),label);
++    };
++    negativeDraw([](auto& x){x.sets[0].allocation++;},"allocation generation stale");
++    negativeDraw([](auto& x){pd::ordinaryWrite(x.sets[0]);},"write epoch stale");
++    negativeDraw([](auto& x){pd::ordinaryWrite(x.sets[1]);},"unrelated bound set epoch stale");
++    negativeDraw([](auto& x){x.layout.generation++;},"pipeline layout generation stale");
++    negativeDraw([](auto& x){x.layout.sets[0].generation++;},"set layout generation stale");
++    negativeDraw([](auto& x){x.buffer.generation++;},"buffer identity stale");
++    negativeDraw([](auto& x){x.buffer.memoryGeneration++;},"memory binding identity stale");
++    negativeDraw([](auto& x){x.memory.generation++;},"memory identity stale");
++    negativeDraw([](auto& x){x.buffer.bindingEpoch++;},"buffer rebind stale");
++    negativeDraw([](auto& x){x.write.set=x.sets[1];},"wrong descriptor allocation");
++    negativeDraw([](auto& x){x.write.arrayElement=1;},"non-scalar candidate");
++    negativeDraw([](auto& x){x.write.rawOffset++;},"base misalignment");
++    negativeDraw([](auto& x){x.bound.dynamics[2].offset++;},"dynamic misalignment");
++    negativeDraw([](auto& x){x.limits.minUniformBufferOffsetAlignment=15;},"invalid alignment limit");
++    negativeDraw([](auto& x){x.limits.minUniformBufferOffsetAlignment=0;},"unknown alignment");
++    negativeDraw([](auto& x){x.limits.maxUniformBufferRange=127;},"uniform max range");
++    negativeDraw([](auto& x){x.write.range=79;},"partial matrix intersection");
++    negativeDraw([](auto& x){x.write.range=4096;},"descriptor extends buffer");
++    negativeDraw([](auto& x){x.memory.size=4223;},"bound buffer extends allocation");
++    negativeDraw([](auto& x){x.memory.ordinaryPrivate=false;},"unproved private allocation");
++    negativeDraw([](auto& x){x.buffer.ordinaryUniform=false;},"unproved ordinary UBO");
++    negativeDraw([](auto& x){x.draw.ordinaryPrimaryDepthWriter=false;},"no depth writer");
++    negativeDraw([](auto& x){x.candidate.projectionOrJitterProven=true;},"overclaim static semantics");
++    negativeDraw([](auto& x){x.candidate.offset=1;},"member alignment");
++    negativeDraw([](auto& x){x.candidate.stride=15;},"matrix stride under 16");
++    negativeDraw([](auto& x){x.candidate.stride=17;},"matrix stride alignment");
++    negativeDraw([](auto& x){x.candidate.stride=32;x.write.range=127;},
++                 "strided matrix footprint exceeds descriptor");
++    // 3 * stride + 16, not simply 64 bytes and not 4 * stride.
++    f.candidate.stride=32;
++    p=f.proof();
++    require(p&&p->range.footprint==112&&p->range.bufferEnd==448,"padded matrix footprint");
++
++    auto negativeBind=[](auto change,const char* label){
++        Fixture x;change(x);require(!x.bind()&&x.bound.poisoned,label);
++        // A later ordinary full bind may not unpoison this same recording.
++        Fixture good;
++        require(!pd::bind(x.bound,good.layout,0,good.sets,good.offsets),"sticky CB poison");
++        require(!pd::begin(x.bound,301),"no same generation revive");
++        require(pd::begin(x.bound,305)&&pd::bind(x.bound,good.layout,0,good.sets,good.offsets),
++                "fresh recording revive");
++    };
++    negativeBind([](auto& x){x.layout.sets[0].bindings[0].flags=1;},"UAB flags");
++    negativeBind([](auto& x){x.layout.sets[0].bindings[0].kind=pd::Kind::Unknown;},"unknown descriptor type");
++    negativeBind([](auto& x){x.layout.sets[0].ordinary=false;},"unsupported layout");
++    negativeBind([](auto& x){x.layout.sets[0].bindings[0].count=0;},"empty binding");
++    negativeBind([](auto& x){x.layout.sets[0].bindings.push_back(x.layout.sets[0].bindings[0]);},
++                 "duplicate numeric binding");
++    negativeBind([](auto& x){x.layout.sets[0].bindings[0].count=UINT32_MAX;},"dynamic count overflow");
++    negativeBind([](auto& x){x.offsets.push_back(0);},"dynamic count excess");
++    negativeBind([](auto& x){x.offsets.pop_back();},"dynamic count missing");
++    negativeBind([](auto& x){x.sets[0].layout=999;},"layout generation mismatch");
++    negativeBind([](auto& x){x.sets[1].device=2;},"other device");
++    negativeBind([](auto& x){x.sets.pop_back();},"partial full bind rejected");
++    Fixture partial;
++    require(pd::begin(partial.bound,301)&&
++        !pd::bind(partial.bound,partial.layout,1,partial.sets,partial.offsets),"firstSet not zero");
++
++    for(auto reason:{pd::Unsupported::Template,pd::Unsupported::Copy,pd::Unsupported::UnknownUpdate,
++                     pd::Unsupported::Push,pd::Unsupported::BindSets2,pd::Unsupported::DescriptorBuffer,
++                     pd::Unsupported::Secondary,pd::Unsupported::UnknownBind,pd::Unsupported::UnknownRecord}){
++        Fixture x;require(x.bind(),"fixture bind");
++        pd::invalidate(x.bound,reason);require(!x.proof(),"unsupported CB state");
++        pd::invalidate(x.sets[0],reason);require(!pd::ordinaryWrite(x.sets[0]),"unsupported update sticky");
++        require(!pd::valid(x.sets[0]),"poisoned allocation");
++    }
++    auto epoch=pd::allocated(1,9,10,true);
++    epoch.writeEpoch=UINT64_MAX;
++    require(!pd::ordinaryWrite(epoch)&&!pd::valid(epoch),"epoch overflow poison");
++    auto fresh=pd::allocated(1,11,10,true);
++    require(pd::ordinaryWrite(fresh)&&fresh.writeEpoch==2,"fresh allocation new epoch");
++
++    // Ordinary non-dynamic binding and WHOLE_SIZE; dynamic+whole is rejected
++    // even when the numerical range would fit.
++    Fixture w;
++    w.layout.sets[0].bindings[0].kind=pd::Kind::Uniform;
++    w.write.kind=pd::Kind::Uniform;w.write.range=pd::wholeSize;w.offsets.erase(w.offsets.begin()+2);
++    require(w.bind(),"ordinary non-dynamic binding");
++    auto wh=w.proof();
++    require(wh&&wh->dynamicOffset==0&&wh->range.effectiveRange==3840,"WHOLE_SIZE static");
++    Fixture dw;dw.write.range=pd::wholeSize;require(dw.bind()&&!dw.proof(),"WHOLE_SIZE dynamic nonzero");
++    dw.offsets[2]=0;require(pd::bind(dw.bound,dw.layout,0,dw.sets,dw.offsets)&&dw.proof().has_value(),
++                            "WHOLE_SIZE dynamic zero");
++    Fixture overflow;overflow.limits.minUniformBufferOffsetAlignment=1;
++    overflow.buffer.size=UINT64_MAX;overflow.buffer.memoryOffset=0;overflow.memory.size=UINT64_MAX;
++    overflow.write.rawOffset=UINT64_MAX-16;
++    require(overflow.bind()&&!overflow.proof(),"base+dynamic overflow");
++    overflow.write.rawOffset=UINT64_MAX-128;overflow.write.range=UINT64_MAX-1;
++    require(!overflow.proof(),"effective range overflow");
++    overflow.buffer.memoryOffset=32;
++    require(!overflow.proof(),"allocation offset overflow");
++
++    // Exhaustive small-range arithmetic comparison with mathematical reference,
++    // no buffer contents and no runtime driver involved.
++    unsigned trials=0;
++    for(uint64_t base=0;base<256;++base)
++    for(uint64_t span=1;span<=128;span+=7)
++    for(uint32_t stride:{16,20,32}) {
++        constexpr uint64_t total=512,bind=128,mem=640;
++        Fixture x;x.buffer.size=total;x.buffer.memoryOffset=bind;x.memory.size=mem;
++        x.limits.minUniformBufferOffsetAlignment=1;x.write.rawOffset=base;x.write.range=span;
++        const auto actual=pd::checkedRange(x.write,x.buffer,x.memory,x.limits,4,16,stride);
++        const uint64_t start=base+4,foot=3ULL*stride+16;
++        bool expected=(start+span<=total&&16+foot<=span);
++        require(actual.has_value()==expected,"small range oracle");
++        if(actual)require(actual->memoryBegin==bind+start+16&&
++                           actual->memoryEnd==bind+start+16+foot,"small range endpoints");
++        ++trials;
++    }
++    std::printf("PASS %u assertions; %u range cases; metadata only, no runtime proof\n",assertions,trials);
++}

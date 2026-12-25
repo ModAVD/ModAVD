@@ -1,0 +1,630 @@
+{
+  "android17_superproject": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892",
+  "product": "sdk_phone64_x86_64-cp2a-userdebug",
+  "projects": [
+    {
+      "id": "goldfish",
+      "path": "device/generic/goldfish",
+      "url": "https://android.googlesource.com/device/generic/goldfish",
+      "commit": "296e55aa0244e8929e393e00e34471fef2a5d662",
+      "modules": [
+        "^android\\.hardware\\.graphics\\.composer3-service\\.ranchu$",
+        "^device_generic_goldfish"
+      ],
+      "initial": true
+    },
+    {
+      "id": "device-common",
+      "path": "device/generic/common",
+      "url": "https://android.googlesource.com/device/generic/common",
+      "commit": "813bf45a942bec76a77ecace0410179606d720aa",
+      "modules": [
+        "^device_generic_common"
+      ],
+      "initial": true
+    },
+    {
+      "id": "qemu-kernel",
+      "path": "prebuilts/qemu-kernel",
+      "url": "https://android.googlesource.com/platform/prebuilts/qemu-kernel",
+      "commit": "7fe7e19e1bdb1850d637ce32b206db0b61fc937e",
+      "modules": [
+        "^kernel-ranchu$"
+      ],
+      "initial": true,
+      "cone": [
+        "x86_64/6.12"
+      ]
+    },
+    {
+      "id": "policy",
+      "path": "system/sepolicy",
+      "url": "https://android.googlesource.com/platform/system/sepolicy",
+      "commit": "e066568e98d86db31a9346d30977f3632fa7073c",
+      "modules": [
+        "^selinux_policy",
+        "^sepolicy_",
+        "^precompiled_sepolicy",
+        "^vendor_(file_contexts|sepolicy)",
+        "^plat_(pub|sepolicy)"
+      ],
+      "initial": true
+    },
+    {
+      "id": "selinux-tools",
+      "path": "external/selinux",
+      "url": "https://android.googlesource.com/platform/external/selinux",
+      "commit": "a8c5e74f85f869bf236a01ba24181b78f5e39a52",
+      "modules": [
+        "^(libselinux|libsepol|secilc|checkpolicy|checkmodule|sefcontext_compile|semanage)"
+      ],
+      "initial": true
+    },
+    {
+      "id": "pcre",
+      "path": "external/pcre",
+      "url": "https://android.googlesource.com/platform/external/pcre",
+      "commit": "0198d28487954eb6dff5e2d086b3a635a4aa6e26",
+      "modules": [
+        "^libpcre"
+      ],
+      "initial": true
+    },
+    {
+      "id": "cap",
+      "path": "external/libcap",
+      "url": "https://android.googlesource.com/platform/external/libcap",
+      "commit": "9a2ead0b5a377a75849cb0656aa553b5452a7080",
+      "modules": [
+        "^libcap"
+      ],
+      "initial": true
+    },
+    {
+      "id": "framework-native-flags",
+      "path": "frameworks/base",
+      "url": "https://android.googlesource.com/platform/frameworks/base",
+      "commit": "94b4c163b7dfe5ce3607f7bb8456f9573f7de57d",
+      "modules": [
+        "^aconfig_hardware_flags_c_lib$",
+        "^android\\.companion\\.virtualdevice\\.flags-aconfig-cc$",
+        "^android\\.os\\.flags-aconfig-cc$",
+        "^android\\.server\\.display\\.flags-aconfig-cc$",
+        "^com\\.android\\.window\\.flags\\.window-aconfig_flags_c_lib$",
+        "^android\\.os\\.hintmanager_aidl",
+        "^libpowermanager_aidl"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/AconfigFlags.bp",
+        "/METADATA",
+        "/NOTICE",
+        "/LICENSE",
+        "/api/",
+        "/core/api/",
+        "/core/java/Android.bp",
+        "/core/java/android/os/",
+        "/core/proto/",
+        "/proto/",
+        "/**/*.aconfig",
+        "/**/*.aidl"
+      ]
+    },
+    {
+      "id": "platform-sdk",
+      "path": "prebuilts/sdk",
+      "url": "https://android.googlesource.com/platform/prebuilts/sdk",
+      "commit": "0f07e8d60ab0aba46129e427101f96ba459a95c1",
+      "modules": [
+        "^sdk_",
+        "^framework-api-annotations",
+        "^unsupportedappusage",
+        "^android_stubs"
+      ],
+      "initial": true,
+      "patterns": [
+        "/Android.bp",
+        "/current/Android.bp",
+        "/current/*/api/",
+        "/*/*/api/",
+        "/current/*/android.jar",
+        "/37.0/*/android.jar",
+        "/37-prefinalized/*/android.jar",
+        "/36/*/android.jar",
+        "/36.1/*/android.jar",
+        "/tools/",
+        "/sdk-annotations/"
+      ]
+    },
+    {
+      "id": "graphics-power-aidl",
+      "path": "hardware/interfaces",
+      "url": "https://android.googlesource.com/platform/hardware/interfaces",
+      "commit": "0162af698935100a590b7359581ac8b1b80693e5",
+      "modules": [
+        "^android\\.hardware\\.(power|health|atrace|configstore|sensors|memtrack|graphics|common|drm)"
+      ],
+      "initial": true,
+      "cone": [
+        "graphics",
+        "common",
+        "drm",
+        "power",
+        "health",
+        "atrace",
+        "configstore",
+        "sensors",
+        "memtrack"
+      ]
+    },
+    {
+      "id": "hwbinder",
+      "path": "system/libhwbinder",
+      "url": "https://android.googlesource.com/platform/system/libhwbinder",
+      "commit": "2f5282448223b97c541181a5b94a05c2ac17ff17",
+      "modules": [
+        "^libhwbinder"
+      ],
+      "initial": true
+    },
+    {
+      "id": "unwinding",
+      "path": "system/unwinding",
+      "url": "https://android.googlesource.com/platform/system/unwinding",
+      "commit": "31327c70da147fdc069598c4a5fd075aea8d3312",
+      "modules": [
+        "^libunwindstack"
+      ],
+      "initial": true
+    },
+    {
+      "id": "lzma",
+      "path": "external/lzma",
+      "url": "https://android.googlesource.com/platform/external/lzma",
+      "commit": "ff4977aa409384e7622a53230323981a785e621d",
+      "modules": [
+        "^liblzma"
+      ],
+      "initial": true
+    },
+    {
+      "id": "art-native",
+      "path": "art",
+      "url": "https://android.googlesource.com/platform/art",
+      "commit": "b753cf97923c3695338d21466fa14c57b480a59a",
+      "modules": [
+        "^libnativebridge",
+        "^libnativeloader",
+        "^libdexfile_support",
+        "^art_defaults"
+      ],
+      "initial": true,
+      "cone": [
+        "build",
+        "libnativebridge",
+        "libnativeloader",
+        "libdexfile",
+        "libartbase",
+        "base",
+        "openjdkjvmti/include"
+      ]
+    },
+    {
+      "id": "abseil",
+      "path": "external/abseil-cpp",
+      "url": "https://android.googlesource.com/platform/external/abseil-cpp",
+      "commit": "474258796bcf112de75a1f89d022ba80b6d0b746",
+      "modules": [
+        "^absl_",
+        "^libabsl"
+      ],
+      "initial": true
+    },
+    {
+      "id": "skia",
+      "path": "external/skia",
+      "url": "https://android.googlesource.com/platform/external/skia",
+      "commit": "508606366e71a3daa933a4e08bc49b84e387ec18",
+      "modules": [
+        "^libskia",
+        "^skia_"
+      ],
+      "initial": true
+    },
+    {
+      "id": "perfetto",
+      "path": "external/perfetto",
+      "url": "https://android.googlesource.com/platform/external/perfetto",
+      "commit": "ece66975738007dd0978b911d8a2077e49b8f31e",
+      "modules": [
+        "^libperfetto",
+        "^perfetto_"
+      ],
+      "initial": true
+    },
+    {
+      "id": "statsd",
+      "path": "packages/modules/StatsD",
+      "url": "https://android.googlesource.com/platform/packages/modules/StatsD",
+      "commit": "8129a553528b0ef83e87e00c9f2604ed8afb2949",
+      "modules": [
+        "^libstats",
+        "^android\\.os\\.statsbootstrap_aidl"
+      ],
+      "initial": true
+    },
+    {
+      "id": "proto-logging",
+      "path": "frameworks/proto_logging",
+      "url": "https://android.googlesource.com/platform/frameworks/proto_logging",
+      "commit": "a07b791ea1e2a4dae1c535c8423235fdc22aaf02",
+      "modules": [
+        "^stats-log-api-gen",
+        "^libstatslog",
+        "^libexpresscatalog"
+      ],
+      "initial": true
+    },
+    {
+      "id": "bssl",
+      "path": "external/boringssl",
+      "url": "https://android.googlesource.com/platform/external/boringssl",
+      "commit": "0cd1f6a94b670e6b61af95a06e71e690ae8e3262",
+      "modules": [
+        "^libcrypto",
+        "^libssl"
+      ],
+      "initial": true
+    },
+    {
+      "id": "yuv",
+      "path": "external/libyuv",
+      "url": "https://android.googlesource.com/platform/external/libyuv",
+      "commit": "49130481509c59cdd486a05595fd809adafedf39",
+      "modules": [
+        "^libyuv"
+      ],
+      "initial": true
+    },
+    {
+      "id": "png",
+      "path": "external/libpng",
+      "url": "https://android.googlesource.com/platform/external/libpng",
+      "commit": "f3997b4b299d808f122ab1d999556d57abf5540d",
+      "modules": [
+        "^libpng"
+      ],
+      "initial": true
+    },
+    {
+      "id": "jpeg",
+      "path": "external/libjpeg-turbo",
+      "url": "https://android.googlesource.com/platform/external/libjpeg-turbo",
+      "commit": "a83d12ab3266dae9a9a0ab8f3c1799459d24ed96",
+      "modules": [
+        "^libjpeg"
+      ],
+      "initial": true
+    },
+    {
+      "id": "webp",
+      "path": "external/webp",
+      "url": "https://android.googlesource.com/platform/external/webp",
+      "commit": "e39d7f63945d02f6e2f8262f57e74a38172e72fd",
+      "modules": [
+        "^libwebp"
+      ],
+      "initial": true
+    },
+    {
+      "id": "dng",
+      "path": "external/dng_sdk",
+      "url": "https://android.googlesource.com/platform/external/dng_sdk",
+      "commit": "ec47c0df8cf593f6a4c1708bf87100e70d433daa",
+      "modules": [
+        "^libdng_sdk"
+      ],
+      "initial": true
+    },
+    {
+      "id": "piex",
+      "path": "external/piex",
+      "url": "https://android.googlesource.com/platform/external/piex",
+      "commit": "c7c1d44ab9b98e9e51baf1e5d02f65ba03fbed28",
+      "modules": [
+        "^libpiex"
+      ],
+      "initial": true
+    },
+    {
+      "id": "wuffs",
+      "path": "external/wuffs-mirror-release-c",
+      "url": "https://android.googlesource.com/platform/external/wuffs-mirror-release-c",
+      "commit": "11c7df296d76dc00991111c1aebd9dfb48b8812e",
+      "modules": [
+        "^libwuffs"
+      ],
+      "initial": true
+    },
+    {
+      "id": "freetype",
+      "path": "external/freetype",
+      "url": "https://android.googlesource.com/platform/external/freetype",
+      "commit": "358ad23f2a144ad0f43b0300a252f692a191de1b",
+      "modules": [
+        "^libft2"
+      ],
+      "initial": true
+    },
+    {
+      "id": "harfbuzz",
+      "path": "external/harfbuzz_ng",
+      "url": "https://android.googlesource.com/platform/external/harfbuzz_ng",
+      "commit": "31e11a7283dce4ffc573fc8d249b3483988f8bde",
+      "modules": [
+        "^libharfbuzz"
+      ],
+      "initial": true
+    },
+    {
+      "id": "brotli",
+      "path": "external/brotli",
+      "url": "https://android.googlesource.com/platform/external/brotli",
+      "commit": "a927860e79169483cd0ae4f8ad52937bd2c6d377",
+      "modules": [
+        "^libbrotli"
+      ],
+      "initial": true
+    },
+    {
+      "id": "crabbyavif",
+      "path": "external/rust/crabbyavif",
+      "url": "https://android.googlesource.com/platform/external/rust/crabbyavif",
+      "commit": "c718caf5bc658d3f806a442666800781c66a5274",
+      "modules": [
+        "^libcrabbyavif",
+        "^lib(ndk_sys|libyuv_sys)$"
+      ],
+      "initial": true
+    },
+    {
+      "id": "dav1d",
+      "path": "external/libdav1d",
+      "url": "https://android.googlesource.com/platform/external/libdav1d",
+      "commit": "6c7f95fe604762ee0ed15d53fbcbf34c7d670e26",
+      "modules": [
+        "^libdav1d"
+      ],
+      "initial": true
+    },
+    {
+      "id": "aom",
+      "path": "external/libaom",
+      "url": "https://android.googlesource.com/platform/external/libaom",
+      "commit": "6fee3c0be559ce785a5491d46e0b5eb3bd5f34b1",
+      "modules": [
+        "^libaom"
+      ],
+      "initial": true
+    },
+    {
+      "id": "cxx",
+      "path": "external/rust/cxx",
+      "url": "https://android.googlesource.com/platform/external/rust/cxx",
+      "commit": "41972f6ebbe9c21eeed3fdf5c1b0805f2c8b824c",
+      "modules": [
+        "^libcxx$",
+        "^libcxxbridge",
+        "^libcxx_gen$",
+        "^cxxbridge$",
+        "^cxx-bridge-header$"
+      ],
+      "initial": true
+    },
+    {
+      "id": "media-native",
+      "path": "frameworks/av",
+      "url": "https://android.googlesource.com/platform/frameworks/av",
+      "commit": "475269ec44acec82792be6b01fb8e16357d4d2c8",
+      "modules": [
+        "^libmediandk",
+        "^libmedia",
+        "^libstagefright",
+        "^libaudioclient",
+        "^libcamera_client",
+        "^libmediametrics",
+        "^libaudio"
+      ],
+      "initial": true
+    },
+    {
+      "id": "system-media",
+      "path": "system/media",
+      "url": "https://android.googlesource.com/platform/system/media",
+      "commit": "440eb272fd3da0ca7bdae932e61e7fd9be1fd324",
+      "modules": [
+        "^libaudio_utils",
+        "^libaudiosystem"
+      ],
+      "initial": true
+    },
+    {
+      "id": "sysprop-tool",
+      "path": "system/tools/sysprop",
+      "url": "https://android.googlesource.com/platform/system/tools/sysprop",
+      "commit": "deead2d06508faeca98c236feea7e59bb4c43c8c",
+      "modules": [
+        "^sysprop_cpp",
+        "^sysprop_",
+        "^sysprop-generator"
+      ],
+      "initial": true
+    },
+    {
+      "id": "rustutils-native",
+      "path": "system/librustutils",
+      "url": "https://android.googlesource.com/platform/system/librustutils",
+      "commit": "7fbb3e4aaf608e51eaa210cf6ba94df5cb782bbc",
+      "modules": [
+        "^librustutils(_defaults)?$",
+        "^lib(bionic_bindgen|cutils_bindgen|system_properties_bindgen(_sys)?)$"
+      ],
+      "initial": false,
+      "cone": [
+        "rustutils"
+      ]
+    },
+    {
+      "id": "rust-native",
+      "path": "external/rust/android-crates-io",
+      "url": "https://android.googlesource.com/platform/external/rust/android-crates-io",
+      "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e",
+      "modules": [
+        "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
+        "^bindgen$",
+        "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$",
+        "^lib(walkdir|same_file|annotate_snippets|unicode_width|clap_complete|minimal_lexical|env_filter(_max_level_info)?)$",
+        "^lib(codespan_reporting|termcolor|nix|memoffset(_nostd)?)$"
+      ],
+      "initial": true,
+      "cone": [
+        "crates/bindgen-cli",
+        "crates/serde_json",
+        "crates/tinytemplate",
+        "crates/itoa",
+        "crates/ryu",
+        "crates/walkdir",
+        "crates/same-file",
+        "crates/annotate-snippets",
+        "crates/unicode-width",
+        "crates/clap_complete",
+        "crates/minimal-lexical",
+        "crates/env_filter",
+        "crates/codespan-reporting",
+        "crates/termcolor",
+        "crates/nix",
+        "crates/memoffset",
+        "crates/font-types",
+        "crates/read-fonts",
+        "crates/skrifa",
+        "crates/foldhash",
+        "crates/memmap2",
+        "crates/clap",
+        "crates/clap_builder",
+        "crates/clap_derive",
+        "crates/clap_lex",
+        "crates/anstyle",
+        "crates/strsim",
+        "crates/heck",
+        "crates/bytemuck",
+        "crates/bytemuck_derive",
+        "crates/rustc-demangle",
+        "crates/rustc-demangle-capi",
+        "crates/rustversion",
+        "crates/anyhow",
+        "crates/env_logger",
+        "crates/android_logger",
+        "crates/android_log-sys",
+        "crates/bytes",
+        "crates/tempfile",
+        "crates/getrandom",
+        "crates/fastrand",
+        "crates/which"
+      ]
+    },
+    {
+      "id": "platform-abi",
+      "path": "prebuilts/abi-dumps/platform",
+      "url": "https://android.googlesource.com/platform/prebuilts/abi-dumps/platform",
+      "commit": "ef217c4b8e3b217fb32938a4ddb016afc2c53dc0",
+      "modules": [
+        "^platform_abi"
+      ],
+      "initial": true,
+      "cone": [
+        "current/64/x86_64",
+        "36/64/x86_64",
+        "35/64/x86_64",
+        "34/64/x86_64",
+        "33/64/x86_64"
+      ]
+    },
+    {
+      "id": "ndk-abi",
+      "path": "prebuilts/abi-dumps/ndk",
+      "url": "https://android.googlesource.com/platform/prebuilts/abi-dumps/ndk",
+      "commit": "4e094ebbfbc2824add9781a93247bdc07334ea22",
+      "modules": [
+        "^ndk_abi"
+      ],
+      "initial": true,
+      "patterns": [
+        "/*/64/x86_64/"
+      ]
+    },
+    {
+      "id": "wilhelm",
+      "path": "frameworks/wilhelm",
+      "url": "https://android.googlesource.com/platform/frameworks/wilhelm",
+      "commit": "cbc8f246cd0c18d3c286ab39620846badd0676fb",
+      "modules": [
+        "^libOpenSLES",
+        "^libOpenMAXAL"
+      ],
+      "initial": false
+    },
+    {
+      "id": "core-libs",
+      "path": "libcore",
+      "url": "https://android.googlesource.com/platform/libcore",
+      "commit": "4ebfb391ee0109d16abe6e2bc965724b940928c5",
+      "modules": [
+        "^libcore",
+        "^libjavacore",
+        "^libopenjdk"
+      ],
+      "initial": false
+    },
+    {
+      "id": "libffi",
+      "path": "external/libffi",
+      "url": "https://android.googlesource.com/platform/external/libffi",
+      "commit": "05b4080d903415b269d5145a4bbfa53d044fedd2",
+      "modules": [
+        "^libffi"
+      ],
+      "initial": false
+    },
+    {
+      "id": "libevent",
+      "path": "external/libevent",
+      "url": "https://android.googlesource.com/platform/external/libevent",
+      "commit": "44754c0dfee5dc81723013498398034176e6d81e",
+      "modules": [
+        "^libevent"
+      ],
+      "initial": false
+    },
+    {
+      "id": "liburing",
+      "path": "external/liburing",
+      "url": "https://android.googlesource.com/platform/external/liburing",
+      "commit": "92f1e7127f05803171ee50c757b7e262767a10eb",
+      "modules": [
+        "^liburing"
+      ],
+      "initial": false
+    },
+    {
+      "id": "xz-embedded",
+      "path": "external/xz-embedded",
+      "url": "https://android.googlesource.com/platform/external/xz-embedded",
+      "commit": "d2c16535d139cb185e89120452531bba6b36d3c6",
+      "modules": [
+        "^libxz"
+      ],
+      "initial": false
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index cf02755..5cf8b54 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -178,6 +178,8 @@ cc_library(
+         "virtio_gpu_gfxstream_renderer.cpp",
+         "explicit_render_present_transport.h",
+         "explicit_render_present_ipc.h",
++        "capture_v2_test_runtime.h",
++        "capture_v2_transport.h",
+     ],
+     copts = GFXSTREAM_HOST_COPTS + [
+         "-Wno-extern-c-compat",
+@@ -195,6 +197,7 @@ cc_library(
+         "//common/logging:gfxstream_common_logging",
+         "//common/utils:gfxstream_common_utils",
+         "//host/address_space:gfxstream_host_address_space",
++        "//host/common:gfxstream_host_common",
+         "//host/features:gfxstream_host_features",
+         "//host/tracing:gfxstream_host_tracing",
+         "//host/vulkan:gfxstream_vulkan_server",
+@@ -213,6 +216,8 @@ cc_binary(
+         "virtio_gpu_gfxstream_renderer.cpp",
+         "explicit_render_present_transport.h",
+         "explicit_render_present_ipc.h",
++        "capture_v2_test_runtime.h",
++        "capture_v2_transport.h",
+     ],
+     copts = GFXSTREAM_HOST_COPTS + select({
+         "@platforms//os:windows": ["/EHsc"],
+@@ -230,6 +235,7 @@ cc_binary(
+         "//common/logging:gfxstream_common_logging",
+         "//common/utils:gfxstream_common_utils",
+         "//host/address_space:gfxstream_host_address_space",
++        "//host/common:gfxstream_host_common",
+         "//host/features:gfxstream_host_features",
+         "//host/tracing:gfxstream_host_tracing",
+         "//host/vulkan:gfxstream_vulkan_server",

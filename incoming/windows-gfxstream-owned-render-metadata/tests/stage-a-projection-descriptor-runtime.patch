@@ -1,0 +1,1117 @@
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -4298,6 +4298,13 @@
+             bufInfo.device = device;
+             bufInfo.usage = pCreateInfo->usage;
+             bufInfo.size = pCreateInfo->size;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            auto* pd=gfxstream::base::find(mDeviceInfo,device);
++            bufInfo.projectionBindingEpoch=0;bufInfo.projectionMemoryGeneration=0;
++            bufInfo.projectionOrdinaryUniform=pd&&projectionMarkerLocked(*pd)&&
++                !pCreateInfo->flags&&!pCreateInfo->pNext&&
++                (pCreateInfo->usage&VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
++#endif
+             bufInfo.boxed = new_boxed_non_dispatchable_VkBuffer(*pBuffer);
+             *pBuffer = bufInfo.boxed.value();
+         }
+@@ -4343,12 +4350,19 @@
+     }
+ 
+     VkResult setBufferMemoryBindInfoLocked(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
+-                                       VkDeviceSize memoryOffset) REQUIRES(mMutex) {
++                                       VkDeviceSize memoryOffset
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                                       ,bool projectionOrdinary=true
++#endif
++                                       ) REQUIRES(mMutex) {
+         auto* bufferInfo = gfxstream::base::find(mBufferInfo, buffer);
+         if (!bufferInfo) {
+             GFXSTREAM_WARNING("%s: failed to find buffer info!", __func__);
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        if(bufferInfo->projectionBindingEpoch)bufferInfo->projectionOrdinaryUniform=false;
++#endif
+         bufferInfo->memory = memory;
+         bufferInfo->memoryOffset = memoryOffset;
+ 
+@@ -4357,6 +4371,9 @@
+             GFXSTREAM_WARNING("Failed to find VkDeviceMemory:%p", memory);
+             return VK_ERROR_OUT_OF_HOST_MEMORY;
+         }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionBufferBoundLocked(*bufferInfo,*memoryInfo,projectionOrdinary);
++#endif
+         if (m_vkEmulation->getFeatures().VulkanDisableCoherentMemoryAndEmulate.enabled()) {
+             bindToBufferLocked(memoryInfo, buffer, memoryOffset, bufferInfo->size);
+         }
+@@ -4403,7 +4420,11 @@
+         std::lock_guard<std::mutex> lock(mMutex);
+         for (uint32_t i = 0; i < bindInfoCount; ++i) {
+             result = setBufferMemoryBindInfoLocked(device, pBindInfos[i].buffer, pBindInfos[i].memory,
+-                                            pBindInfos[i].memoryOffset);
++                                            pBindInfos[i].memoryOffset
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                                            ,!pBindInfos[i].pNext
++#endif
++                                            );
+             if (result != VK_SUCCESS) {
+                 return result;
+             }
+@@ -4427,7 +4448,11 @@
+             std::lock_guard<std::mutex> lock(mMutex);
+             for (uint32_t i = 0; i < bindInfoCount; ++i) {
+                 setBufferMemoryBindInfoLocked(device, pBindInfos[i].buffer, pBindInfos[i].memory,
+-                                              pBindInfos[i].memoryOffset);
++                                              pBindInfos[i].memoryOffset
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                                            ,!pBindInfos[i].pNext
++#endif
++                                            );
+             }
+         }
+ 
+@@ -6418,6 +6443,22 @@
+                         : 0;
+                 info.bindingFlags.push_back(flags);
+             }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            auto* pd=gfxstream::base::find(mDeviceInfo,device);
++            if(pd&&projectionMarkerLocked(*pd)&&mProjectionSetLayouts<2048&&!pCreateInfo->flags&&
++               !pCreateInfo->pNext&&info.bindings.size()<=projection_descriptor::maxBindings){
++                ++mProjectionSetLayouts;
++                auto& l=info.projectionLayout;l.generation=info.boxed.toRaw();l.ordinary=true;
++                for(const auto& b:info.bindings){
++                    const auto k=projectionDescriptorKind(b.descriptorType);
++                    if(k==projection_descriptor::Kind::Unknown||!b.descriptorCount){
++                        l.ordinary=false;break;
++                    }
++                    l.bindings.push_back({b.binding,b.descriptorCount,k,
++                        bool(b.stageFlags&VK_SHADER_STAGE_VERTEX_BIT),0});
++                }
++            }
++#endif
+         }
+ 
+         return res;
+@@ -6472,6 +6513,10 @@
+             *pDescriptorPool = info.boxed.value();
+             info.createInfo = *pCreateInfo;
+             info.maxSets = pCreateInfo->maxSets;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            info.projectionOrdinary=!pCreateInfo->pNext&&
++                !(pCreateInfo->flags&~VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT);
++#endif
+             info.usedSets = 0;
+ 
+             for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+@@ -6614,7 +6659,11 @@
+                                      VkDescriptorSetLayout setLayout,
+                                      Boxed<VkDescriptorSet> boxedDescriptorSet,
+                                      VkDescriptorSet descriptorSet,
+-                                     const uint32_t* variableDescriptorCount = nullptr)
++                                     const uint32_t* variableDescriptorCount = nullptr
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                                     ,bool projectionOrdinary=true
++#endif
++                                     )
+         REQUIRES(mMutex) {
+         auto* poolInfo = gfxstream::base::find(mDescriptorPoolInfo, pool);
+         if (!poolInfo) {
+@@ -6633,6 +6682,18 @@
+         setInfo.pool = pool;
+         setInfo.unboxedLayout = setLayout;
+         setInfo.bindings = getEffectiveLayoutBindings(*setLayoutInfo, variableDescriptorCount);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        auto* pd=gfxstream::base::find(mDeviceInfo,device);
++        setInfo.projectionWrites.clear();
++        setInfo.projectionIdentity={};
++        if(pd&&projectionMarkerLocked(*pd)&&mProjectionSetAllocations<16384&&
++           projectionOrdinary&&!variableDescriptorCount&&poolInfo->projectionOrdinary&&
++           setLayoutInfo->projectionLayout.ordinary){
++            ++mProjectionSetAllocations;
++            setInfo.projectionIdentity=projection_descriptor::allocated(pd->boxed.toRaw(),
++                projectionEpochLocked(),setLayoutInfo->projectionLayout.generation,true);
++        }
++#endif
+         for (size_t i = 0; i < setInfo.bindings.size(); i++) {
+             VkDescriptorSetLayoutBinding dslBinding = setInfo.bindings[i];
+             int bindingIdx = dslBinding.binding;
+@@ -6688,7 +6749,11 @@
+                         : nullptr;
+                 initDescriptorSetInfoLocked(device, pAllocateInfo->descriptorPool,
+                                             pAllocateInfo->pSetLayouts[i], boxed, unboxed,
+-                                            varCount);
++                                            varCount
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                                            ,!pAllocateInfo->pNext
++#endif
++                                            );
+             }
+         }
+ 
+@@ -6800,6 +6865,10 @@
+                                        const VkWriteDescriptorSet* pDescriptorWrites,
+                                        uint32_t descriptorCopyCount,
+                                        const VkCopyDescriptorSet* pDescriptorCopies) REQUIRES(mMutex) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionTrackDescriptorWritesLocked(device,descriptorWriteCount,pDescriptorWrites,
++                                              descriptorCopyCount,pDescriptorCopies);
++#endif
+         for (uint32_t writeIdx = 0; writeIdx < descriptorWriteCount; writeIdx++) {
+             const VkWriteDescriptorSet& descriptorWrite = pDescriptorWrites[writeIdx];
+             auto ite = mDescriptorSetInfo.find(descriptorWrite.dstSet);
+@@ -7179,6 +7248,220 @@
+     }
+ #endif
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    uint64_t projectionEpochLocked() REQUIRES(mMutex) {
++        return mProjectionNextEpoch==UINT64_MAX?0:++mProjectionNextEpoch;
++    }
++
++    static projection_descriptor::Kind projectionDescriptorKind(VkDescriptorType kind) {
++        using K=projection_descriptor::Kind;
++        switch(kind){
++        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:return K::Uniform;
++        case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:return K::UniformDynamic;
++        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:return K::StorageDynamic;
++        case VK_DESCRIPTOR_TYPE_SAMPLER:case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
++        case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
++        case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
++        case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:return K::Other;
++        default:return K::Unknown;
++        }
++    }
++
++    void projectionPoisonSetLocked(VkDescriptorSet set) REQUIRES(mMutex) {
++        if(auto* info=gfxstream::base::find(mDescriptorSetInfo,set)){
++            projection_descriptor::invalidate(info->projectionIdentity,projection_descriptor::Unsupported::UnknownUpdate);
++            info->projectionWrites.clear();
++        }
++    }
++    void projectionPoisonCBLocked(CommandBufferInfo& cb) REQUIRES(mMutex) {
++        cb.projectionPoisoned=true;cb.projectionEnded=false;
++        cb.projectionBinding.reset();
++        cb.projectionDraws.clear();
++    }
++
++    // Metadata capture is restricted to ordinary private memory; no map,
++    // content read, pointer or byte dump at any stage.
++    bool projectionLiveBufferLocked(VkDevice device,VkBuffer buffer,
++                                    projection_descriptor::Buffer& b,
++                                    projection_descriptor::Memory& m) REQUIRES(mMutex) {
++        const auto* d=gfxstream::base::find(mDeviceInfo,device);
++        const auto* bi=gfxstream::base::find(mBufferInfo,buffer);
++        if(!d||d->renderInputProtected||!bi||bi->device!=device||
++           !bi->projectionOrdinaryUniform||!bi->projectionBindingEpoch||!bi->projectionMemoryGeneration)return false;
++        const auto* mi=gfxstream::base::find(mMemoryInfo,bi->memory);
++        if(!mi||mi->device!=device||!mi->projectionPrivate||mi->boundBuffer||mi->boundColorBuffer||
++           mi->blobId||mi->hostmemId||mi->sharedMemory||mi->heapMemory||mi->directMapped||mi->virtioGpuMapped||
++           mi->boxed.toRaw()!=bi->projectionMemoryGeneration)return false;
++        b={d->boxed.toRaw(),bi->boxed.toRaw(),bi->projectionBindingEpoch,mi->boxed.toRaw(),
++           bi->size,bi->memoryOffset,true};
++        m={d->boxed.toRaw(),mi->boxed.toRaw(),mi->size,true};
++        return b.device&&b.generation&&m.generation;
++    }
++    void projectionBufferBoundLocked(BufferInfo& b,const MemoryInfo& m,bool ordinary) REQUIRES(mMutex) {
++        // Any attempted rebind, unknown pNext or wrong resource class remains
++        // permanently ineligible (ordinary non-sparse Vulkan binds are one-shot).
++        if(b.projectionBindingEpoch||!ordinary||b.device!=m.device||
++           !b.projectionOrdinaryUniform||!m.projectionPrivate){
++            b.projectionOrdinaryUniform=false;return;
++        }
++        b.projectionBindingEpoch=projectionEpochLocked();
++        b.projectionMemoryGeneration=m.boxed.toRaw();
++    }
++
++    void projectionTrackDescriptorWritesLocked(VkDevice device,uint32_t writes,const VkWriteDescriptorSet* w,
++                                                 uint32_t copies,const VkCopyDescriptorSet* cp) REQUIRES(mMutex) {
++        // All mutations of eligible tracked sets consume an epoch, including
++        // unrelated bindings; unknown writes/copies permanently poison that allocation.
++        for(uint32_t i=0;i<copies;++i)projectionPoisonSetLocked(cp[i].dstSet);
++        for(uint32_t i=0;i<writes;++i){
++            const auto& x=w[i];
++            auto* s=gfxstream::base::find(mDescriptorSetInfo,x.dstSet);
++            if(!s||!projection_descriptor::valid(s->projectionIdentity))continue;
++            const auto* layout=gfxstream::base::find(mDescriptorSetLayoutInfo,s->unboxedLayout);
++            const auto kind=projectionDescriptorKind(x.descriptorType);
++            const auto poison=[&](){projectionPoisonSetLocked(x.dstSet);};
++            if(s->device!=device||x.pNext||!layout||!layout->projectionLayout.ordinary||
++               layout->projectionLayout.generation!=s->projectionIdentity.layout||
++               kind==projection_descriptor::Kind::Unknown||!x.descriptorCount){poison();continue;}
++            const auto& ls=layout->projectionLayout.bindings;
++            const auto it=std::find_if(ls.begin(),ls.end(),[&](const auto& a){return a.number==x.dstBinding;});
++            if(it==ls.end()||it->kind!=kind||x.dstBinding>=s->bindingDescriptorTypes.size()||
++               s->bindingDescriptorTypes[x.dstBinding]!=x.descriptorType||x.dstArrayElement>=it->count||
++               x.descriptorCount>it->count-x.dstArrayElement||
++               !projection_descriptor::ordinaryWrite(s->projectionIdentity)){poison();continue;}
++            if(kind!=projection_descriptor::Kind::Uniform&&kind!=projection_descriptor::Kind::UniformDynamic)continue;
++            s->projectionWrites.erase(x.dstBinding);
++            // Only scalar vertex UBO targets qualify; ordinary array writes
++            // remain epoch-tracked but cannot be claimed as the candidate.
++            if(it->count!=1||!it->vertexVisible||x.dstArrayElement||x.descriptorCount!=1||!x.pBufferInfo)continue;
++            projection_descriptor::Buffer b;projection_descriptor::Memory m;
++            const auto& v=x.pBufferInfo[0];
++            if(!projectionLiveBufferLocked(device,v.buffer,b,m))continue;
++            if(s->projectionWrites.size()>=projection_descriptor::maxBindings){poison();continue;}
++            s->projectionWrites[x.dstBinding]={v.buffer,{s->projectionIdentity,x.dstBinding,0,kind,
++                v.offset,v.range,b.generation,b.bindingEpoch,m.generation,true}};
++        }
++    }
++
++    void projectionTrackBindLocked(CommandBufferInfo& cb,VkPipelineLayout layout,uint32_t firstSet,
++                                   uint32_t count,const VkDescriptorSet* sets,
++                                   uint32_t dynCount,const uint32_t* dyn) REQUIRES(mMutex) {
++        if(cb.projectionPoisoned||!cb.projectionRecording)return;
++        const auto* l=gfxstream::base::find(mPipelineLayoutInfo,layout);
++        if(!l||l->device!=cb.device||!l->projectionLayout||!sets||!count||
++           count>projection_descriptor::maxSets||dynCount>projection_descriptor::maxDynamicOffsets||
++           (dynCount&&!dyn)){projectionPoisonCBLocked(cb);return;}
++        std::vector<projection_descriptor::SetIdentity> ids;
++        std::vector<uint32_t> offsets;
++        ids.reserve(count);if(dynCount)offsets.assign(dyn,dyn+dynCount);
++        for(uint32_t i=0;i<count;++i){
++            const auto* s=gfxstream::base::find(mDescriptorSetInfo,sets[i]);
++            if(!s||s->device!=cb.device){projectionPoisonCBLocked(cb);return;}
++            ids.push_back(s->projectionIdentity);
++        }
++        if(!cb.projectionBinding){
++            if(mProjectionBindings>=16384){projectionPoisonCBLocked(cb);return;}
++            ++mProjectionBindings;
++            cb.projectionBinding=std::make_unique<CommandBufferInfo::ProjectionBinding>();
++            if(!projection_descriptor::begin(cb.projectionBinding->bound,cb.projectionRecording)){
++                projectionPoisonCBLocked(cb);return;
++            }
++        }
++        auto& b=*cb.projectionBinding;
++        if(!projection_descriptor::bind(b.bound,*l->projectionLayout,firstSet,ids,offsets)){
++            projectionPoisonCBLocked(cb);return;
++        }
++        b.layout=layout;std::copy(sets,sets+count,b.sets.begin());
++    }
++
++    std::optional<projection_descriptor::Proof> projectionDrawProofLocked(
++        const CommandBufferInfo& cb,const CommandBufferInfo::ProjectionBinding& binding,
++        VkPipeline pipeline,const projection_descriptor::Draw& draw) REQUIRES(mMutex) {
++        if(cb.projectionPoisoned||!cb.projectionRecording||cb.projectionRecording!=draw.recording||
++           cb.boxed.toRaw()!=draw.commandBuffer||cb.depthCaptureLevel!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
++           !cb.subCmds.empty())return {};
++        const auto* p=gfxstream::base::find(mPipelineInfo,pipeline);
++        const auto* l=gfxstream::base::find(mPipelineLayoutInfo,binding.layout);
++        const auto* d=gfxstream::base::find(mDeviceInfo,cb.device);
++        if(!p||!l||!d||p->device!=cb.device||l->device!=cb.device||
++           !l->projectionLayout||p->boxed.toRaw()!=draw.pipeline||
++           p->projectionLayout!=binding.layout||p->projectionLayoutGeneration!=draw.pipelineLayout||
++           p->projectionLayoutGeneration!=l->boxed.toRaw()||
++           !p->positionMeta.uniqueStaticPositionProduct||d->boxed.toRaw()!=draw.device||
++           !d->renderInputOwner||d->renderInputProtected||snapshotsEnabled())return {};
++        const auto* rp=gfxstream::base::find(mRenderPassInfo,p->projectionRenderPass);
++        if(!rp||rp->device!=cb.device||rp->boxed.toRaw()!=draw.renderPass||
++           p->positionRenderPassGeneration!=draw.renderPass||p->positionSubpass!=draw.subpass)return {};
++        const auto& c=p->positionMeta;
++        const auto& bound=binding.bound;
++        if(!bound.known||bound.setCount>projection_descriptor::maxSets||c.descriptorSet>=bound.setCount)return {};
++        std::vector<projection_descriptor::SetIdentity> ids;
++        ids.reserve(bound.setCount);
++        for(size_t i=0;i<bound.setCount;++i){
++            const auto* s=gfxstream::base::find(mDescriptorSetInfo,binding.sets[i]);
++            if(!s||s->device!=cb.device)return {};
++            // Live exact layout identity, not compatibility or raw handle.
++            const auto* sl=gfxstream::base::find(mDescriptorSetLayoutInfo,s->unboxedLayout);
++            if(!sl||!sl->projectionLayout.ordinary||sl->boxed.toRaw()!=s->projectionIdentity.layout)return {};
++            ids.push_back(s->projectionIdentity);
++        }
++        const auto* target=gfxstream::base::find(mDescriptorSetInfo,binding.sets[c.descriptorSet]);
++        if(!target)return {};
++        const auto wi=target->projectionWrites.find(c.binding);
++        if(wi==target->projectionWrites.end()||c.binding>=target->allWrites.size())return {};
++        const auto& existing=target->allWrites[c.binding];
++        const auto ei=existing.find(0);
++        if(ei==existing.end()||ei->second.writeType!=DescriptorSetInfo::DescriptorWriteType::BufferInfo||
++           ei->second.bufferInfo.buffer!=wi->second.buffer||
++           ei->second.bufferInfo.offset!=wi->second.metadata.rawOffset||
++           ei->second.bufferInfo.range!=wi->second.metadata.range)return {};
++        auto w=wi->second.metadata;
++        // All ordinary writes are tracked; an unrelated successful write may
++        // change the whole set epoch without replacing this scalar entry.
++        if(w.set.device!=target->projectionIdentity.device||
++           w.set.allocation!=target->projectionIdentity.allocation||
++           w.set.layout!=target->projectionIdentity.layout)return {};
++        w.set=target->projectionIdentity;
++        projection_descriptor::Buffer b;projection_descriptor::Memory m;
++        if(!projectionLiveBufferLocked(cb.device,wi->second.buffer,b,m))return {};
++        const auto* phys=gfxstream::base::find(mPhysdevInfo,d->physicalDevice);
++        if(!phys)return {};
++        const auto& limits=phys->props.limits;
++        return projection_descriptor::atDraw(bound,*l->projectionLayout,ids,draw,c,w,b,m,
++            {limits.minUniformBufferOffsetAlignment,limits.maxUniformBufferRange});
++    }
++
++    void projectionRecordDrawLocked(CommandBufferInfo& cb,const PipelineInfo& p) REQUIRES(mMutex) {
++        if(cb.projectionPoisoned||!cb.projectionBinding||cb.projectionDraws.size()>=2||
++           mProjectionDrawRecords>=128||!p.positionMeta.uniqueStaticPositionProduct||
++           !p.projectionLayoutGeneration)return;
++        auto* d=gfxstream::base::find(mDeviceInfo,cb.device);
++        const auto& capture=cb.depthCaptureActive;
++        if(!d||!projectionMarkerLocked(*d)||!capture.renderPassGeneration||
++           p.positionRenderPassGeneration!=capture.renderPassGeneration||
++           p.positionSubpass!=capture.currentSubpass)return;
++        const projection_descriptor::Draw draw{d->boxed.toRaw(),cb.projectionRecording,cb.boxed.toRaw(),
++            p.boxed.toRaw(),p.projectionLayoutGeneration,capture.renderPassGeneration,capture.currentSubpass,true};
++        auto proof=projectionDrawProofLocked(cb,*cb.projectionBinding,cb.depthCaptureGraphics,draw);
++        if(proof){
++            ++mProjectionDrawRecords;
++            cb.projectionDraws.push_back({*cb.projectionBinding,cb.depthCaptureGraphics,*proof});
++        }
++    }
++
++public:
++    // Direct decoder paths do not update the ordinary descriptor tracker.
++    // Poison BEFORE dispatch, never infer or recover unknown state.
++    void invalidateProjectionDescriptorSet(VkDescriptorSet set) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        projectionPoisonSetLocked(set);
++    }
++    void invalidateProjectionCommandBuffer(VkCommandBuffer cb) {
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(auto* c=gfxstream::base::find(mCommandBufferInfo,cb))projectionPoisonCBLocked(*c);
++    }
++#endif
++
+     VkResult on_vkCreateShaderModule(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                      Boxed<VkDevice> boxed_device,
+                                      const VkShaderModuleCreateInfo* pCreateInfo,
+@@ -7310,6 +7593,23 @@
+         pipelineLayoutInfo.device = device;
+ 
+         pipelineLayoutInfo.boxed = new_boxed_non_dispatchable_VkPipelineLayout(*pPipelineLayout);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        auto* pd=gfxstream::base::find(mDeviceInfo,device);
++        if(pd&&projectionMarkerLocked(*pd)&&mProjectionPipelineLayouts<2048&&
++           !pCreateInfo->flags&&!pCreateInfo->pNext&&pCreateInfo->setLayoutCount&&
++           pCreateInfo->setLayoutCount<=projection_descriptor::maxSets&&pCreateInfo->pSetLayouts){
++            ++mProjectionPipelineLayouts;
++            auto layout=std::make_unique<projection_descriptor::Layout>();
++            layout->device=pd->boxed.toRaw();layout->generation=pipelineLayoutInfo.boxed.toRaw();
++            layout->ordinary=true;
++            for(uint32_t j=0;j<pCreateInfo->setLayoutCount;++j){
++                const auto* sl=gfxstream::base::find(mDescriptorSetLayoutInfo,pCreateInfo->pSetLayouts[j]);
++                if(!sl||sl->device!=device||!sl->projectionLayout.ordinary){layout->ordinary=false;break;}
++                layout->sets.push_back(sl->projectionLayout);
++            }
++            if(layout->ordinary)pipelineLayoutInfo.projectionLayout=std::move(layout);
++        }
++#endif
+         *pPipelineLayout = pipelineLayoutInfo.boxed.value();
+ 
+         return result;
+@@ -7488,6 +7788,27 @@
+                     pipelineInfo.positionMeta=selected->candidate;
+                     pipelineInfo.positionRenderPassGeneration=rp->boxed.toRaw();
+                     pipelineInfo.positionSubpass=ci.subpass;
++                    const auto* pl=gfxstream::base::find(mPipelineLayoutInfo,ci.layout);
++                    bool ordinaryDynamic=true;
++                    if(ci.pDynamicState){
++                        if(ci.pDynamicState->pNext||ci.pDynamicState->flags||
++                           (ci.pDynamicState->dynamicStateCount&&!ci.pDynamicState->pDynamicStates)||
++                           ci.pDynamicState->dynamicStateCount>32)ordinaryDynamic=false;
++                        else for(uint32_t j=0;j<ci.pDynamicState->dynamicStateCount;++j){
++                            switch(ci.pDynamicState->pDynamicStates[j]){
++                            case VK_DYNAMIC_STATE_VIEWPORT:case VK_DYNAMIC_STATE_SCISSOR:
++                            case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
++                            case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:
++                            case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:break;
++                            default:ordinaryDynamic=false;break;
++                            }
++                        }
++                    }
++                    if(ordinaryDynamic&&pl&&pl->device==device&&pl->projectionLayout){
++                        pipelineInfo.projectionLayout=ci.layout;
++                        pipelineInfo.projectionLayoutGeneration=pl->boxed.toRaw();
++                        pipelineInfo.projectionRenderPass=ci.renderPass;
++                    }
+                 }
+             }
+ #endif
+@@ -9703,6 +10024,12 @@
+             memoryInfo.size);
+         memoryInfo.device = device;
+         memoryInfo.memoryIndex = plan.hostMemoryInfo.index;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        auto* pd=gfxstream::base::find(mDeviceInfo,device);
++        memoryInfo.projectionPrivate=pd&&projectionMarkerLocked(*pd)&&!pAllocateInfo->pNext&&
++            plan.kind()==MemoryAllocationKind::kDriverAllocated&&!plan.hasChainedAllocateStructs()&&
++            !(plan.hostMemoryInfo.memoryType.propertyFlags&VK_MEMORY_PROPERTY_PROTECTED_BIT);
++#endif
+         memoryInfo.boundColorBuffer = plan.boundColorBuffer;
+         memoryInfo.boundBuffer = plan.boundBuffer;
+         memoryInfo.blobId = plan.blobId.value_or(0);
+@@ -10575,6 +10902,16 @@
+         if (result != VK_SUCCESS) {
+             return result;
+         }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            const auto* cp=gfxstream::base::find(mCommandPoolInfo,commandPool);
++            if(cp&&cp->device==device)for(auto handle:cp->cmdBuffers)
++                if(auto* cb=gfxstream::base::find(mCommandBufferInfo,handle)){
++                    projectionPoisonCBLocked(*cb);cb->projectionRecording=0;
++                }
++        }
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST)
+         if(mPostSceneEverArmed.load(std::memory_order_relaxed)){
+             std::lock_guard<std::mutex> lock(mMutex);
+@@ -10600,6 +10937,9 @@
+         CommandBufferInfo& cmdBuffer = mCommandBufferInfo[commandBuffer];
+         cmdBuffer.subCmds.insert(cmdBuffer.subCmds.end(), pCommandBuffers,
+                                  pCommandBuffers + commandBufferCount);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionPoisonCBLocked(cmdBuffer);
++#endif
+     }
+ 
+     // Check if all wait semaphores can be signalled
+@@ -10860,6 +11200,16 @@
+         std::shared_ptr<PhysicalQueuePendingOps> pendingOps;
+         bool sharedQueue = false;
+         DeviceOpTrackerPtr deviceOpTracker;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        struct ProjectionSubmitRow {
++            VkCommandBuffer cb=VK_NULL_HANDLE;
++            size_t index=0;
++            projection_descriptor::Proof before;
++        };
++        std::vector<ProjectionSubmitRow> projectionRows;
++        uint64_t projectionQueueGeneration=0;
++        bool projectionDirectSuccess=false;
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+         DepthPassRecord diagnosticRecord,diagnosticLater;
+         bool diagnosticSubmitted=false,diagnosticLaterSubmitted=false;
+@@ -10958,6 +11308,54 @@
+             }
+ 
+             deviceOpTracker = deviceInfo->deviceOpTracker;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            if(mProjectionBindingReports<128&&mProjectionDrawRecords&&!sharedQueue&&
++               pSubmits&&submitCount<=8&&projectionMarkerLocked(*deviceInfo)){
++                bool known=true;
++                for(uint32_t i=0;i<submitCount&&known;++i){
++                    const auto& sub=pSubmits[i];
++                    if constexpr(std::is_same_v<VkSubmitInfoType,VkSubmitInfo>){
++                        // Timeline semaphore metadata is ordinary; no device
++                        // group, protected submit or arbitrary extension chain.
++                        if(sub.commandBufferCount&&!sub.pCommandBuffers)known=false;
++                        if(sub.pNext){
++                            const auto* next=static_cast<const VkBaseInStructure*>(sub.pNext);
++                            if(next->sType!=VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO||next->pNext)
++                                known=false;
++                        }
++                    }else{
++                        if(sub.flags||sub.pNext||sub.commandBufferInfoCount>16||
++                           (sub.commandBufferInfoCount&&!sub.pCommandBufferInfos))known=false;
++                        else for(uint32_t j=0;j<sub.commandBufferInfoCount;++j){
++                            const auto& x=sub.pCommandBufferInfos[j];
++                            if(x.pNext||x.deviceMask>1){known=false;break;}
++                        }
++                    }
++                    const int n=getCommandBufferCount(sub);
++                    if(n<0||n>16)known=false;
++                }
++                if(known){
++                    projectionQueueGeneration=queueInfo->boxed.toRaw();
++                    for(uint32_t i=0;i<submitCount&&projectionRows.size()<16;++i){
++                        const int n=getCommandBufferCount(pSubmits[i]);
++                        for(int j=0;j<n&&projectionRows.size()<16;++j){
++                            const auto handle=getCommandBuffer(pSubmits[i],j);
++                            const auto* cb=gfxstream::base::find(mCommandBufferInfo,handle);
++                            if(!cb||cb->device!=device||!cb->depthCaptureOneShot||
++                               cb->projectionPoisoned||!cb->projectionEnded||!cb->subCmds.empty())continue;
++                            const auto* cp=gfxstream::base::find(mCommandPoolInfo,cb->cmdPool);
++                            if(!cp||cp->device!=device||cp->depthCaptureProtected||
++                               cp->depthCaptureQueueFamily!=queueInfo->queueFamilyIndex)continue;
++                            for(size_t k=0;k<cb->projectionDraws.size()&&projectionRows.size()<16;++k){
++                                const auto& rec=cb->projectionDraws[k];
++                                if(auto proof=projectionDrawProofLocked(*cb,rec.binding,rec.pipeline,rec.proof.draw))
++                                    projectionRows.push_back({handle,k,*proof});
++                            }
++                        }
++                    }
++                }
++            }
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+             pollDepthDiagnosticLocked(*deviceInfo);
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST
+@@ -11206,6 +11604,9 @@
+ #endif
+                     return result;
+                 }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                projectionDirectSuccess=!sharedQueue&&!projectionRows.empty();
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST
+                 if(!coverageRows.empty()){
+@@ -11315,6 +11716,41 @@
+ 
+         {
+             std::lock_guard<std::mutex> lock(mMutex);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            // Native direct submission did succeed. Revalidate after queueMutex
++            // is released; no inversion of the existing lock order.
++            if(projectionDirectSuccess&&mProjectionBindingReports<128){
++                auto* d=gfxstream::base::find(mDeviceInfo,device);
++                const auto* q=gfxstream::base::find(mQueueInfo,queue);
++                if(d&&q&&q->device==device&&q->boxed.toRaw()==projectionQueueGeneration&&
++                   !q->usingSharedPhysicalQueue&&projectionMarkerLocked(*d)){
++                    const projection_descriptor::Submit sig{d->boxed.toRaw(),projectionQueueGeneration,
++                        projectionEpochLocked(),true,true};
++                    for(const auto& row:projectionRows){
++                        if(mProjectionBindingReports>=128)break;
++                        const auto* cb=gfxstream::base::find(mCommandBufferInfo,row.cb);
++                        if(!cb||cb->device!=device||!cb->projectionEnded||
++                           row.index>=cb->projectionDraws.size())continue;
++                        const auto& rec=cb->projectionDraws[row.index];
++                        const auto now=projectionDrawProofLocked(*cb,rec.binding,rec.pipeline,rec.proof.draw);
++                        if(!now||!projection_descriptor::verifiedAfterSubmit(rec.proof,row.before,sig)||
++                           !projection_descriptor::verifiedAfterSubmit(row.before,*now,sig))continue;
++                        ++mProjectionBindingReports;
++                        const auto id=[](uint64_t n){return static_cast<unsigned long long>(n);};
++                        const auto& pr=*now;const auto& c=pr.candidate;const auto& r=pr.range;
++                        GFXSTREAM_WARNING("MODAVD_PROJECTION_TEST position_matrix_binding_candidate event=recorded_draw_direct_submit_succeeded device_generation=%llu cb_generation=%llu recording_generation=%llu pipeline_generation=%llu layout_generation=%llu render_pass_generation=%llu subpass=%u queue_generation=%llu submit_generation=%llu set=%u binding=%u member=%u member_offset=%u stride=%u major=%s multiply=%s descriptor_alloc_generation=%llu write_epoch=%llu set_layout_generation=%llu buffer_generation=%llu buffer_binding_epoch=%llu memory_generation=%llu dynamic_offset=%u effective_base=%llu effective_range=%llu buffer_begin=%llu buffer_end=%llu memory_begin=%llu memory_end=%llu footprint=%llu bytes_unread=true actual_shader_execution_proven=0 projection_or_jitter_proven=0",
++                            id(pr.draw.device),id(pr.draw.commandBuffer),id(pr.draw.recording),id(pr.draw.pipeline),
++                            id(pr.draw.pipelineLayout),id(pr.draw.renderPass),pr.draw.subpass,id(sig.queueGeneration),
++                            id(sig.submissionGeneration),c.descriptorSet,c.binding,c.member,c.offset,c.stride,
++                            c.layout==projection_candidate::Layout::RowMajor?"row":"column",
++                            c.order==projection_candidate::Order::MatrixTimesVector?"matrix_vector":"vector_matrix",
++                            id(pr.set.allocation),id(pr.set.writeEpoch),id(pr.set.layout),id(pr.buffer),
++                            id(pr.bindingEpoch),id(pr.memory),pr.dynamicOffset,id(r.effectiveBase),id(r.effectiveRange),
++                            id(r.bufferBegin),id(r.bufferEnd),id(r.memoryBegin),id(r.memoryEnd),id(r.footprint));
++                    }
++                }
++            }
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+             auto* diagnosticDevice=gfxstream::base::find(mDeviceInfo,device);
+             if(diagnosticDevice&&diagnosticDevice->depthDiagnosticArmed&&!sharedQueue&&
+@@ -11810,6 +12246,9 @@
+         std::memcpy(info.data.data() + info.bufferViewStart, pBufferViews,
+                     std::min(bufferViewCount, info.bufferViewCount) * sizeof(VkBufferView));
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionPoisonSetLocked(descriptorSet);
++#endif
+         vk->vkUpdateDescriptorSetWithTemplate(device, descriptorSet, descriptorUpdateTemplate,
+                                               info.data.data());
+     }
+@@ -11840,6 +12279,9 @@
+         std::memcpy(info.data.data() + info.inlineUniformBlockStart, pInlineUniformBlockData,
+                     std::min(inlineUniformBlockCount, info.inlineUniformBlockCount));
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionPoisonSetLocked(descriptorSet);
++#endif
+         vk->vkUpdateDescriptorSetWithTemplate(device, descriptorSet, descriptorUpdateTemplate,
+                                               info.data.data());
+     }
+@@ -11998,6 +12440,18 @@
+         commandBufferInfo->depthCaptureOneShot=pBeginInfo&&
+             (pBeginInfo->flags&VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)&&
+             !(pBeginInfo->flags&VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        auto* pd=gfxstream::base::find(mDeviceInfo,commandBufferInfo->device);
++        const auto* cp=gfxstream::base::find(mCommandPoolInfo,commandBufferInfo->cmdPool);
++        if(pd&&cp&&cp->device==commandBufferInfo->device&&!cp->depthCaptureProtected&&
++           projectionMarkerLocked(*pd)&&pBeginInfo&&!pBeginInfo->pNext&&
++           pBeginInfo->flags==VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT&&
++           commandBufferInfo->depthCaptureOneShot&&
++           commandBufferInfo->depthCaptureLevel==VK_COMMAND_BUFFER_LEVEL_PRIMARY){
++            commandBufferInfo->projectionRecording=projectionEpochLocked();
++            commandBufferInfo->projectionPoisoned=!commandBufferInfo->projectionRecording;
++        }
++#endif
+ 
+         if (context.processName) {
+             commandBufferInfo->debugUtilsHelper.cmdBeginDebugLabel(commandBuffer, "Process %s",
+@@ -12035,7 +12489,14 @@
+             commandBufferInfo->debugUtilsHelper.cmdEndDebugLabel(commandBuffer);
+         }
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        const auto result=vk->vkEndCommandBuffer(commandBuffer);
++        commandBufferInfo->projectionEnded=result==VK_SUCCESS&&!commandBufferInfo->projectionPoisoned;
++        if(result!=VK_SUCCESS)projectionPoisonCBLocked(*commandBufferInfo);
++        return result;
++#else
+         return vk->vkEndCommandBuffer(commandBuffer);
++#endif
+     }
+ 
+     void on_vkEndCommandBufferAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+@@ -12133,6 +12594,16 @@
+         vk->vkCmdBindDescriptorSets(commandBuffer, pipelineBindPoint, layout, firstSet,
+                                     descriptorSetCount, pDescriptorSets, dynamicOffsetCount,
+                                     pDynamicOffsets);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        if(pipelineBindPoint==VK_PIPELINE_BIND_POINT_GRAPHICS){
++            std::lock_guard<std::mutex> lock(mMutex);
++            if(auto* c=gfxstream::base::find(mCommandBufferInfo,commandBuffer))
++                projectionTrackBindLocked(*c,layout,firstSet,descriptorSetCount,pDescriptorSets,
++                                          dynamicOffsetCount,pDynamicOffsets);
++        }else if(pipelineBindPoint!=VK_PIPELINE_BIND_POINT_COMPUTE){
++            invalidateProjectionCommandBuffer(commandBuffer);
++        }
++#endif
+         if (!descriptorSetCount) {
+             return;
+         }
+@@ -13650,6 +14121,7 @@
+         }
+         if(!*test||!*write)return;
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        if(pipe->device==info->device)projectionRecordDrawLocked(*info,*pipe);
+         if(mProjectionReports<256&&pipe->device==info->device&&
+            pipe->positionMeta.uniqueStaticPositionProduct&&!pipe->positionReported&&
+            capture.renderPassGeneration&&pipe->positionRenderPassGeneration==capture.renderPassGeneration&&
+@@ -13659,7 +14131,7 @@
+                 ++mProjectionReports;
+                 pipe->positionReported=true;
+                 const auto& p=pipe->positionMeta;
+-                GFXSTREAM_WARNING("MODAVD_PROJECTION_TEST position_matrix_candidate device_generation=%llu pipeline_generation=%llu render_pass_generation=%llu subpass=%u descriptor_set=%u binding=%u member=%u offset=%u stride=%u major=%s multiply=%s projection_or_jitter_proven=0 event=recorded_depth_write_draw",
++                GFXSTREAM_WARNING("MODAVD_PROJECTION_TEST position_matrix_candidate device_generation=%llu pipeline_generation=%llu render_pass_generation=%llu subpass=%u descriptor_set=%u binding=%u member=%u offset=%u stride=%u major=%s multiply=%s projection_or_jitter_proven=0 descriptor_binding_proven=0 event=recorded_depth_write_draw",
+                     static_cast<unsigned long long>(d->boxed.toRaw()),
+                     static_cast<unsigned long long>(pipe->boxed.toRaw()),
+                     static_cast<unsigned long long>(capture.renderPassGeneration),capture.currentSubpass,
+@@ -17267,6 +17739,9 @@
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+     uint32_t mProjectionModules=0,mProjectionReports=0,mProjectionProgressReports=0;
+     uint64_t mProjectionBytes=0;
++    uint64_t mProjectionNextEpoch=0;
++    uint32_t mProjectionSetLayouts=0,mProjectionPipelineLayouts=0,mProjectionSetAllocations=0,
++             mProjectionBindings=0,mProjectionDrawRecords=0,mProjectionBindingReports=0;
+ #endif
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+ #endif
+@@ -18402,6 +18877,10 @@
+ void VkDecoderGlobalState::trackDepthDynamic(VkCommandBuffer cmd,uint32_t field,uint32_t value) {mImpl->trackDepthDynamic(cmd,field,value);}
+ void VkDecoderGlobalState::trackDepthClear(VkCommandBuffer cmd,uint32_t count,const VkClearAttachment* a) {mImpl->trackDepthClear(cmd,count,a);}
+ void VkDecoderGlobalState::trackDepthDraw(VkCommandBuffer cmd) {mImpl->trackDepthDraw(cmd);}
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++void VkDecoderGlobalState::invalidateProjectionDescriptorSet(VkDescriptorSet set) {mImpl->invalidateProjectionDescriptorSet(set);}
++void VkDecoderGlobalState::invalidateProjectionCommandBuffer(VkCommandBuffer cb) {mImpl->invalidateProjectionCommandBuffer(cb);}
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST)
+ void VkDecoderGlobalState::trackCoverageGuestClear(VkCommandBuffer c,uint32_t ac,const VkClearAttachment* a,uint32_t rc,const VkClearRect* r) {mImpl->trackCoverageGuestClear(c,ac,a,rc,r);}
+ void VkDecoderGlobalState::trackCoverageDirectDraw(VkCommandBuffer c,uint32_t v,uint32_t i,uint32_t fv,uint32_t fi) {mImpl->trackCoverageDirectDraw(c,v,i,fv,fi);}
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -88,6 +88,10 @@
+     void trackDepthDynamic(VkCommandBuffer,uint32_t field,uint32_t value);
+     void trackDepthClear(VkCommandBuffer,uint32_t,const VkClearAttachment*);
+     void trackDepthDraw(VkCommandBuffer);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    void invalidateProjectionDescriptorSet(VkDescriptorSet);
++    void invalidateProjectionCommandBuffer(VkCommandBuffer);
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST)
+     void trackCoverageGuestClear(VkCommandBuffer,uint32_t,const VkClearAttachment*,uint32_t,const VkClearRect*);
+     void trackCoverageDirectDraw(VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t);
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -17,6 +17,7 @@
+ #include "host-depth-capture.h"
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+ #include "projection-candidate-metadata-test.h"
++#include "projection-descriptor-range-test.h"
+ #include <array>
+ #endif
+ #include "gfxstream/host/explicit_render_present_observer.h"
+@@ -207,6 +208,10 @@
+     VkDevice device = VK_NULL_HANDLE;
+     Boxed<VkDeviceMemory> boxed;
+     uint32_t memoryIndex = 0;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    bool projectionPrivate=false;
++#endif
++
+     // Set if the memory is backed by shared memory.
+     std::optional<gfxstream::base::SharedMemory> sharedMemory;
+ 
+@@ -474,6 +479,10 @@
+     VkDeviceMemory memory = 0;
+     VkDeviceSize memoryOffset = 0;
+     VkDeviceSize size;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    bool projectionOrdinaryUniform=false;
++    uint64_t projectionBindingEpoch=0,projectionMemoryGeneration=0;
++#endif
+     std::shared_ptr<bool> alive{new bool(true)};
+ };
+ 
+@@ -757,6 +766,10 @@
+     VkDescriptorSetLayoutCreateInfo createInfo;
+     std::vector<VkDescriptorSetLayoutBinding> bindings;
+     std::vector<VkDescriptorBindingFlags> bindingFlags;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    projection_descriptor::SetLayout projectionLayout;
++#endif
++
+ };
+ 
+ struct DescriptorUpdateTemplateInfo {
+@@ -799,6 +812,9 @@
+     VkDescriptorPoolCreateInfo createInfo;
+     uint32_t maxSets;
+     uint32_t usedSets;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    bool projectionOrdinary=false;
++#endif
+     std::vector<PoolState> pools;
+ 
+     // Unboxed VkDescriptorSet -> boxed VkDescriptorSet for every set currently
+@@ -855,6 +871,11 @@
+     std::vector<uint32_t> bindingDescriptorCounts;
+     std::vector<VkDescriptorType> bindingDescriptorTypes;
+     std::vector<VkDescriptorSetLayoutBinding> bindings;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    projection_descriptor::SetIdentity projectionIdentity{};
++    struct ProjectionWrite {VkBuffer buffer=VK_NULL_HANDLE;projection_descriptor::Write metadata;};
++    std::unordered_map<uint32_t,ProjectionWrite> projectionWrites;
++#endif
+ };
+ 
+ struct ShaderModuleInfo {
+@@ -883,6 +904,10 @@
+ struct PipelineLayoutInfo {
+     VkDevice device;
+     Boxed<VkPipelineLayout> boxed;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    std::unique_ptr<projection_descriptor::Layout> projectionLayout;
++#endif
++
+ };
+ 
+ struct PipelineInfo {
+@@ -893,6 +918,9 @@
+     uint64_t positionRenderPassGeneration=0;
+     uint32_t positionSubpass=UINT32_MAX;
+     bool positionReported=false;
++    VkPipelineLayout projectionLayout=VK_NULL_HANDLE;
++    VkRenderPass projectionRenderPass=VK_NULL_HANDLE;
++    uint64_t projectionLayoutGeneration=0;
+ #endif
+     bool depthCaptureState=false,depthTestDynamic=false,depthWriteDynamic=false,depthCompareDynamic=false;
+     VkBool32 depthCaptureTest=VK_FALSE,depthCaptureWrite=VK_FALSE;
+@@ -969,6 +997,23 @@
+     uint64_t depthTemporalOverflowGeneration=0;
+ #endif
+     std::shared_ptr<DepthCaptureRing::Slot> depthCaptureRecorded;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    struct ProjectionBinding {
++        projection_descriptor::Bound bound;
++        std::array<VkDescriptorSet,projection_descriptor::maxSets> sets{};
++        VkPipelineLayout layout=VK_NULL_HANDLE;
++    };
++    struct ProjectionDraw {
++        ProjectionBinding binding;
++        VkPipeline pipeline=VK_NULL_HANDLE;
++        projection_descriptor::Proof proof;
++    };
++    std::unique_ptr<ProjectionBinding> projectionBinding;
++    std::vector<ProjectionDraw> projectionDraws;
++    uint64_t projectionRecording=0;
++    bool projectionPoisoned=true,projectionEnded=false; // only successful known primary begin enables
++
++#endif
+     VkPipeline depthCaptureGraphics=VK_NULL_HANDLE;
+     std::optional<VkBool32> depthDynamicTest,depthDynamicWrite;
+     std::optional<VkCompareOp> depthDynamicCompare;
+@@ -996,6 +1041,10 @@
+     std::unordered_set<VkEvent> eventsReset;
+ 
+     void reset() {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        projectionBinding.reset();projectionDraws.clear();
++        projectionRecording=0;projectionPoisoned=true;projectionEnded=false;
++#endif
+         subCmds.clear();
+         depthCaptureOneShot=false;
+         depthCaptureActive={};
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -8590,6 +8590,9 @@
+                         (unsigned long long)descriptorUpdateTemplate, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionDescriptorSet(descriptorSet);
++#endif
+                     vk->vkUpdateDescriptorSetWithTemplate(unboxed_device, descriptorSet,
+                                                           descriptorUpdateTemplate, pData);
+                 }
+@@ -11421,6 +11424,9 @@
+                         (unsigned long long)pDescriptorWrites);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSet(unboxed_commandBuffer, pipelineBindPoint, layout,
+                                                set, descriptorWriteCount, pDescriptorWrites);
+                 }
+@@ -11469,6 +11475,9 @@
+                         (unsigned long long)set, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate(
+                         unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
+                 }
+@@ -11509,6 +11518,9 @@
+                                    (unsigned long long)pBindDescriptorSetsInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdBindDescriptorSets2(unboxed_commandBuffer, pBindDescriptorSetsInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+@@ -11586,6 +11598,9 @@
+                                    (unsigned long long)pPushDescriptorSetInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSet2(unboxed_commandBuffer, pPushDescriptorSetInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+@@ -11628,6 +11643,9 @@
+                         (unsigned long long)pPushDescriptorSetWithTemplateInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate2(unboxed_commandBuffer,
+                                                             pPushDescriptorSetWithTemplateInfo);
+                 }
+@@ -13432,6 +13450,9 @@
+                         (unsigned long long)pDescriptorWrites);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSetKHR(unboxed_commandBuffer, pipelineBindPoint, layout,
+                                                   set, descriptorWriteCount, pDescriptorWrites);
+                 }
+@@ -13480,6 +13501,9 @@
+                         (unsigned long long)set, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplateKHR(
+                         unboxed_commandBuffer, descriptorUpdateTemplate, layout, set, pData);
+                 }
+@@ -13654,6 +13678,9 @@
+                         (unsigned long long)descriptorUpdateTemplate, (unsigned long long)pData);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionDescriptorSet(descriptorSet);
++#endif
+                     vk->vkUpdateDescriptorSetWithTemplateKHR(unboxed_device, descriptorSet,
+                                                              descriptorUpdateTemplate, pData);
+                 }
+@@ -16434,6 +16461,9 @@
+                                    (unsigned long long)pBindDescriptorSetsInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdBindDescriptorSets2KHR(unboxed_commandBuffer, pBindDescriptorSetsInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+@@ -16511,6 +16541,9 @@
+                                    (unsigned long long)pPushDescriptorSetInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSet2KHR(unboxed_commandBuffer, pPushDescriptorSetInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+@@ -16553,6 +16586,9 @@
+                         (unsigned long long)pPushDescriptorSetWithTemplateInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate2KHR(unboxed_commandBuffer,
+                                                                pPushDescriptorSetWithTemplateInfo);
+                 }
+@@ -16596,6 +16632,9 @@
+                         (unsigned long long)pSetDescriptorBufferOffsetsInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdSetDescriptorBufferOffsets2EXT(unboxed_commandBuffer,
+                                                             pSetDescriptorBufferOffsetsInfo);
+                 }
+@@ -16641,6 +16680,9 @@
+                         (unsigned long long)pBindDescriptorBufferEmbeddedSamplersInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    m_state->invalidateProjectionCommandBuffer(unboxed_commandBuffer);
++#endif
+                     vk->vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
+                         unboxed_commandBuffer, pBindDescriptorBufferEmbeddedSamplersInfo);
+                 }
+--- a/host/vulkan/vk_sub_decoder.cpp
++++ b/host/vulkan/vk_sub_decoder.cpp
+@@ -2446,6 +2446,9 @@
+                     }
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSet((VkCommandBuffer)dispatchHandle, pipelineBindPoint,
+                                                layout, set, descriptorWriteCount,
+                                                pDescriptorWrites);
+@@ -2478,6 +2481,9 @@
+                     readStreamBytes(readStreamPtrPtr, (void*)pData, sizeof(const uint8_t));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate((VkCommandBuffer)dispatchHandle,
+                                                            descriptorUpdateTemplate, layout, set,
+                                                            pData);
+@@ -2504,6 +2510,9 @@
+                         globalstate, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdBindDescriptorSets2((VkCommandBuffer)dispatchHandle,
+                                                  pBindDescriptorSetsInfo);
+                 }
+@@ -2551,6 +2560,9 @@
+                         globalstate, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSet2((VkCommandBuffer)dispatchHandle,
+                                                 pPushDescriptorSetInfo);
+                 }
+@@ -2578,6 +2590,9 @@
+                         (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate2((VkCommandBuffer)dispatchHandle,
+                                                             pPushDescriptorSetWithTemplateInfo);
+                 }
+@@ -2807,6 +2822,9 @@
+                     }
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSetKHR((VkCommandBuffer)dispatchHandle,
+                                                   pipelineBindPoint, layout, set,
+                                                   descriptorWriteCount, pDescriptorWrites);
+@@ -2839,6 +2857,9 @@
+                     readStreamBytes(readStreamPtrPtr, (void*)pData, sizeof(const uint8_t));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplateKHR((VkCommandBuffer)dispatchHandle,
+                                                               descriptorUpdateTemplate, layout, set,
+                                                               pData);
+@@ -3439,6 +3460,9 @@
+                         globalstate, (VkBindDescriptorSetsInfo*)(pBindDescriptorSetsInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdBindDescriptorSets2KHR((VkCommandBuffer)dispatchHandle,
+                                                     pBindDescriptorSetsInfo);
+                 }
+@@ -3486,6 +3510,9 @@
+                         globalstate, (VkPushDescriptorSetInfo*)(pPushDescriptorSetInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSet2KHR((VkCommandBuffer)dispatchHandle,
+                                                    pPushDescriptorSetInfo);
+                 }
+@@ -3513,6 +3540,9 @@
+                         (VkPushDescriptorSetWithTemplateInfo*)(pPushDescriptorSetWithTemplateInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdPushDescriptorSetWithTemplate2KHR((VkCommandBuffer)dispatchHandle,
+                                                                pPushDescriptorSetWithTemplateInfo);
+                 }
+@@ -3541,6 +3571,9 @@
+                         (VkSetDescriptorBufferOffsetsInfoEXT*)(pSetDescriptorBufferOffsetsInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdSetDescriptorBufferOffsets2EXT((VkCommandBuffer)dispatchHandle,
+                                                             pSetDescriptorBufferOffsetsInfo);
+                 }
+@@ -3571,6 +3604,9 @@
+                         (VkBindDescriptorBufferEmbeddedSamplersInfoEXT*)(pBindDescriptorBufferEmbeddedSamplersInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++                    this->invalidateProjectionCommandBuffer((VkCommandBuffer)dispatchHandle);
++#endif
+                     vk->vkCmdBindDescriptorBufferEmbeddedSamplers2EXT(
+                         (VkCommandBuffer)dispatchHandle, pBindDescriptorBufferEmbeddedSamplersInfo);
+                 }
+--- a/host/vulkan/BUILD.bazel
++++ b/host/vulkan/BUILD.bazel
+@@ -202,6 +202,7 @@
+         "explicit_render_input_export_vk.h",
+         "host-depth-capture.h",
+         "projection-candidate-metadata-test.h",
++        "projection-descriptor-range-test.h",
+         "post-scene-color-readback.h",
+         "explicit_capture_v3_vk.h",
+         "motion-candidate-decode-contract.h",

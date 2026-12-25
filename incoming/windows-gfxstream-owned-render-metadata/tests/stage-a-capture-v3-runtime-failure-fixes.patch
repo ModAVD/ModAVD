@@ -1,0 +1,23 @@
+--- a/host/capture_v2_test_runtime.h
++++ b/host/capture_v2_test_runtime.h
+@@ -137,7 +137,8 @@
+         auto module=GetModuleHandleW(L"kernelbase.dll");
+         auto compare=module?reinterpret_cast<CompareFn>(GetProcAddress(module,"CompareObjectHandles")):nullptr;
+         if(!compare)return false;
+-        auto machine=std::make_unique<capture_v3::EngineHandshake>(hello,GetProcessId(pin.h),true);
++        std::unique_ptr<capture_v3::EngineHandshake> machine(new(std::nothrow) capture_v3::EngineHandshake(hello,GetProcessId(pin.h),true));
++        if(!machine)return false;
+         capture_v3::Control challenge;
+         const auto nonce=randomSession();
+         if(!machine->challenge(req,nonce,challenge))return false;
+@@ -194,7 +195,9 @@
+                         // No published wire bytes. The flight owns any attempted
+                         // remote handle revocation; retain rather than certify
+                         // remotely unresolved resources from a failed prepare.
+-                        HostCaptureV3Flight::retainUnresolved(lease);return;
++                        flight.reset();
++                        if(!lease->retiredComplete||!lease->retiredComplete())HostCaptureV3Flight::retainUnresolved(lease);
++                        return;
+                     }
+                     if(!ledger.offer(flight->bundle()))return;
+                     auto wire=flight->wireBytes();if(!wire)return;

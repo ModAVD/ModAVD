@@ -1,0 +1,1168 @@
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -29,6 +29,7 @@
+ //
+ 
+ #include "vk_decoder.h"
++#include "stage-a-vkresult-qa-telemetry.h"
+ #include "gfxstream/host/explicit_render_input_wire.h"
+ 
+ #include <cstring>
+@@ -244,6 +245,7 @@
+                 VkResult vkCreateInstance_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 vkCreateInstance_VkResult_return = m_state->on_vkCreateInstance(
+                     &m_pool, snapshotApiCallHandle, pCreateInfo, pAllocator, pInstance);
++                MODAVD_QA_LOG_VK_RESULT("vkCreateInstance", vkCreateInstance_VkResult_return);
+                 if ((vkCreateInstance_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -337,6 +339,7 @@
+                                                                instance, pPhysicalDeviceCount,
+                                                                pPhysicalDevices);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEnumeratePhysicalDevices", vkEnumeratePhysicalDevices_VkResult_return);
+                 if ((vkEnumeratePhysicalDevices_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -489,6 +492,7 @@
+                             &m_pool, snapshotApiCallHandle, physicalDevice, format, type, tiling,
+                             usage, flags, pImageFormatProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDeviceImageFormatProperties", vkGetPhysicalDeviceImageFormatProperties_VkResult_return);
+                 if ((vkGetPhysicalDeviceImageFormatProperties_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -764,6 +768,7 @@
+                         m_state->on_vkCreateDevice(&m_pool, snapshotApiCallHandle, physicalDevice,
+                                                    pCreateInfo, pAllocator, pDevice);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDevice", vkCreateDevice_VkResult_return);
+                 if ((vkCreateDevice_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -867,6 +872,7 @@
+                 vkEnumerateInstanceExtensionProperties_VkResult_return =
+                     m_state->on_vkEnumerateInstanceExtensionProperties(
+                         &m_pool, snapshotApiCallHandle, pLayerName, pPropertyCount, pProperties);
++                MODAVD_QA_LOG_VK_RESULT("vkEnumerateInstanceExtensionProperties", vkEnumerateInstanceExtensionProperties_VkResult_return);
+                 if ((vkEnumerateInstanceExtensionProperties_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -958,6 +964,7 @@
+                             &m_pool, snapshotApiCallHandle, physicalDevice, pLayerName,
+                             pPropertyCount, pProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEnumerateDeviceExtensionProperties", vkEnumerateDeviceExtensionProperties_VkResult_return);
+                 if ((vkEnumerateDeviceExtensionProperties_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1025,6 +1032,7 @@
+                     VK_ERROR_OUT_OF_HOST_MEMORY;
+                 vkEnumerateInstanceLayerProperties_VkResult_return =
+                     m_vk->vkEnumerateInstanceLayerProperties(pPropertyCount, pProperties);
++                MODAVD_QA_LOG_VK_RESULT("vkEnumerateInstanceLayerProperties", vkEnumerateInstanceLayerProperties_VkResult_return);
+                 if ((vkEnumerateInstanceLayerProperties_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1101,6 +1109,7 @@
+                         vk->vkEnumerateDeviceLayerProperties(unboxed_physicalDevice, pPropertyCount,
+                                                              pProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEnumerateDeviceLayerProperties", vkEnumerateDeviceLayerProperties_VkResult_return);
+                 if ((vkEnumerateDeviceLayerProperties_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1209,6 +1218,7 @@
+                     vkQueueSubmit_VkResult_return = m_state->on_vkQueueSubmit(
+                         &m_pool, snapshotApiCallHandle, queue, submitCount, pSubmits, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueSubmit", vkQueueSubmit_VkResult_return);
+                 if ((vkQueueSubmit_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1242,6 +1252,7 @@
+                     vkQueueWaitIdle_VkResult_return =
+                         m_state->on_vkQueueWaitIdle(&m_pool, snapshotApiCallHandle, queue);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueWaitIdle", vkQueueWaitIdle_VkResult_return);
+                 if ((vkQueueWaitIdle_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1274,6 +1285,7 @@
+                 if (CC_LIKELY(vk)) {
+                     vkDeviceWaitIdle_VkResult_return = vk->vkDeviceWaitIdle(unboxed_device);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkDeviceWaitIdle", vkDeviceWaitIdle_VkResult_return);
+                 if ((vkDeviceWaitIdle_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1328,6 +1340,7 @@
+                     vkAllocateMemory_VkResult_return = m_state->on_vkAllocateMemory(
+                         &m_pool, snapshotApiCallHandle, device, pAllocateInfo, pAllocator, pMemory);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAllocateMemory", vkAllocateMemory_VkResult_return);
+                 if ((vkAllocateMemory_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1431,6 +1444,7 @@
+                         m_state->on_vkMapMemory(&m_pool, snapshotApiCallHandle, device, memory,
+                                                 offset, size, flags, ppData);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkMapMemory", vkMapMemory_VkResult_return);
+                 if ((vkMapMemory_VkResult_return) == VK_ERROR_DEVICE_LOST) m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+                 uint64_t cgen_var_0 = (uint64_t)(uintptr_t)ppData;
+@@ -1555,6 +1569,7 @@
+                     vkFlushMappedMemoryRanges_VkResult_return = vk->vkFlushMappedMemoryRanges(
+                         unboxed_device, memoryRangeCount, pMemoryRanges);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkFlushMappedMemoryRanges", vkFlushMappedMemoryRanges_VkResult_return);
+                 if ((vkFlushMappedMemoryRanges_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1609,6 +1624,7 @@
+                         vk->vkInvalidateMappedMemoryRanges(unboxed_device, memoryRangeCount,
+                                                            pMemoryRanges);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkInvalidateMappedMemoryRanges", vkInvalidateMappedMemoryRanges_VkResult_return);
+                 if ((vkInvalidateMappedMemoryRanges_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1723,6 +1739,7 @@
+                     vkBindBufferMemory_VkResult_return = m_state->on_vkBindBufferMemory(
+                         &m_pool, snapshotApiCallHandle, device, buffer, memory, memoryOffset);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindBufferMemory", vkBindBufferMemory_VkResult_return);
+                 if ((vkBindBufferMemory_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -1763,6 +1780,7 @@
+                     vkBindImageMemory_VkResult_return = m_state->on_vkBindImageMemory(
+                         &m_pool, snapshotApiCallHandle, device, image, memory, memoryOffset);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindImageMemory", vkBindImageMemory_VkResult_return);
+                 if ((vkBindImageMemory_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2071,6 +2089,7 @@
+                     vkQueueBindSparse_VkResult_return = m_state->on_vkQueueBindSparse(
+                         &m_pool, snapshotApiCallHandle, queue, bindInfoCount, pBindInfo, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueBindSparse", vkQueueBindSparse_VkResult_return);
+                 if ((vkQueueBindSparse_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2125,6 +2144,7 @@
+                     vkCreateFence_VkResult_return = m_state->on_vkCreateFence(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pFence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateFence", vkCreateFence_VkResult_return);
+                 if ((vkCreateFence_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2214,6 +2234,7 @@
+                     vkResetFences_VkResult_return = m_state->on_vkResetFences(
+                         &m_pool, snapshotApiCallHandle, device, fenceCount, pFences);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkResetFences", vkResetFences_VkResult_return);
+                 if ((vkResetFences_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2248,6 +2269,7 @@
+                     vkGetFenceStatus_VkResult_return =
+                         m_state->on_vkGetFenceStatus(&m_pool, snapshotApiCallHandle, device, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetFenceStatus", vkGetFenceStatus_VkResult_return);
+                 if ((vkGetFenceStatus_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2296,6 +2318,7 @@
+                         m_state->on_vkWaitForFences(&m_pool, snapshotApiCallHandle, device,
+                                                     fenceCount, pFences, waitAll, timeout);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkWaitForFences", vkWaitForFences_VkResult_return);
+                 if ((vkWaitForFences_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2352,6 +2375,7 @@
+                         m_state->on_vkCreateSemaphore(&m_pool, snapshotApiCallHandle, device,
+                                                       pCreateInfo, pAllocator, pSemaphore);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateSemaphore", vkCreateSemaphore_VkResult_return);
+                 if ((vkCreateSemaphore_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2463,6 +2487,7 @@
+                     vkCreateQueryPool_VkResult_return =
+                         vk->vkCreateQueryPool(unboxed_device, pCreateInfo, pAllocator, pQueryPool);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateQueryPool", vkCreateQueryPool_VkResult_return);
+                 if ((vkCreateQueryPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2577,6 +2602,7 @@
+                         vk->vkGetQueryPoolResults(unboxed_device, queryPool, firstQuery, queryCount,
+                                                   dataSize, pData, stride, flags);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetQueryPoolResults", vkGetQueryPoolResults_VkResult_return);
+                 if ((vkGetQueryPoolResults_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2634,6 +2660,7 @@
+                     vkCreateBuffer_VkResult_return = m_state->on_vkCreateBuffer(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pBuffer);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateBuffer", vkCreateBuffer_VkResult_return);
+                 if ((vkCreateBuffer_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2741,6 +2768,7 @@
+                     vkCreateImage_VkResult_return = m_state->on_vkCreateImage(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pImage);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateImage", vkCreateImage_VkResult_return);
+                 if ((vkCreateImage_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -2893,6 +2921,7 @@
+                     vkCreateImageView_VkResult_return = m_state->on_vkCreateImageView(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pView);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateImageView", vkCreateImageView_VkResult_return);
+                 if ((vkCreateImageView_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3002,6 +3031,7 @@
+                         m_state->on_vkCreateCommandPool(&m_pool, snapshotApiCallHandle, device,
+                                                         pCreateInfo, pAllocator, pCommandPool);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateCommandPool", vkCreateCommandPool_VkResult_return);
+                 if ((vkCreateCommandPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3093,6 +3123,7 @@
+                     vkResetCommandPool_VkResult_return = m_state->on_vkResetCommandPool(
+                         &m_pool, snapshotApiCallHandle, device, commandPool, flags);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkResetCommandPool", vkResetCommandPool_VkResult_return);
+                 if ((vkResetCommandPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3143,6 +3174,7 @@
+                     vkAllocateCommandBuffers_VkResult_return = m_state->on_vkAllocateCommandBuffers(
+                         &m_pool, snapshotApiCallHandle, device, pAllocateInfo, pCommandBuffers);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAllocateCommandBuffers", vkAllocateCommandBuffers_VkResult_return);
+                 if ((vkAllocateCommandBuffers_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3255,6 +3287,7 @@
+                     vkBeginCommandBuffer_VkResult_return = m_state->on_vkBeginCommandBuffer(
+                         &m_pool, snapshotApiCallHandle, commandBuffer, pBeginInfo, context);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBeginCommandBuffer", vkBeginCommandBuffer_VkResult_return);
+                 if ((vkBeginCommandBuffer_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3286,6 +3319,7 @@
+                     vkEndCommandBuffer_VkResult_return = m_state->on_vkEndCommandBuffer(
+                         &m_pool, snapshotApiCallHandle, commandBuffer, context);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEndCommandBuffer", vkEndCommandBuffer_VkResult_return);
+                 if ((vkEndCommandBuffer_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3319,6 +3353,7 @@
+                     vkResetCommandBuffer_VkResult_return = m_state->on_vkResetCommandBuffer(
+                         &m_pool, snapshotApiCallHandle, commandBuffer, flags);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkResetCommandBuffer", vkResetCommandBuffer_VkResult_return);
+                 if ((vkResetCommandBuffer_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -3990,6 +4025,7 @@
+                     vkCreateEvent_VkResult_return = m_state->on_vkCreateEvent(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pEvent);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateEvent", vkCreateEvent_VkResult_return);
+                 if ((vkCreateEvent_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4076,6 +4112,7 @@
+                 if (CC_LIKELY(vk)) {
+                     vkGetEventStatus_VkResult_return = vk->vkGetEventStatus(unboxed_device, event);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetEventStatus", vkGetEventStatus_VkResult_return);
+                 if ((vkGetEventStatus_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4109,6 +4146,7 @@
+                     vkSetEvent_VkResult_return =
+                         m_state->on_vkSetEvent(&m_pool, snapshotApiCallHandle, device, event);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSetEvent", vkSetEvent_VkResult_return);
+                 if ((vkSetEvent_VkResult_return) == VK_ERROR_DEVICE_LOST) m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+                 vkStream->write(&vkSetEvent_VkResult_return, sizeof(VkResult));
+@@ -4141,6 +4179,7 @@
+                     vkResetEvent_VkResult_return =
+                         m_state->on_vkResetEvent(&m_pool, snapshotApiCallHandle, device, event);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkResetEvent", vkResetEvent_VkResult_return);
+                 if ((vkResetEvent_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4197,6 +4236,7 @@
+                     vkCreateBufferView_VkResult_return = m_state->on_vkCreateBufferView(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pView);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateBufferView", vkCreateBufferView_VkResult_return);
+                 if ((vkCreateBufferView_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4306,6 +4346,7 @@
+                         m_state->on_vkCreateShaderModule(&m_pool, snapshotApiCallHandle, device,
+                                                          pCreateInfo, pAllocator, pShaderModule);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateShaderModule", vkCreateShaderModule_VkResult_return);
+                 if ((vkCreateShaderModule_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4421,6 +4462,7 @@
+                         m_state->on_vkCreatePipelineCache(&m_pool, snapshotApiCallHandle, device,
+                                                           pCreateInfo, pAllocator, pPipelineCache);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreatePipelineCache", vkCreatePipelineCache_VkResult_return);
+                 if ((vkCreatePipelineCache_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4535,6 +4577,7 @@
+                     vkGetPipelineCacheData_VkResult_return =
+                         vk->vkGetPipelineCacheData(unboxed_device, pipelineCache, pDataSize, pData);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPipelineCacheData", vkGetPipelineCacheData_VkResult_return);
+                 if ((vkGetPipelineCacheData_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4595,6 +4638,7 @@
+                     vkMergePipelineCaches_VkResult_return = vk->vkMergePipelineCaches(
+                         unboxed_device, dstCache, srcCacheCount, pSrcCaches);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkMergePipelineCaches", vkMergePipelineCaches_VkResult_return);
+                 if ((vkMergePipelineCaches_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4665,6 +4709,7 @@
+                         &m_pool, snapshotApiCallHandle, device, pipelineCache, createInfoCount,
+                         pCreateInfos, pAllocator, pPipelines);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateComputePipelines", vkCreateComputePipelines_VkResult_return);
+                 if ((vkCreateComputePipelines_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4779,6 +4824,7 @@
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                         pPipelineLayout);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreatePipelineLayout", vkCreatePipelineLayout_VkResult_return);
+                 if ((vkCreatePipelineLayout_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -4898,6 +4944,7 @@
+                     vkCreateSampler_VkResult_return = m_state->on_vkCreateSampler(
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pSampler);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateSampler", vkCreateSampler_VkResult_return);
+                 if ((vkCreateSampler_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5012,6 +5059,7 @@
+                                                                 device, pCreateInfo, pAllocator,
+                                                                 pSetLayout);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDescriptorSetLayout", vkCreateDescriptorSetLayout_VkResult_return);
+                 if ((vkCreateDescriptorSetLayout_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5130,6 +5178,7 @@
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                         pDescriptorPool);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDescriptorPool", vkCreateDescriptorPool_VkResult_return);
+                 if ((vkCreateDescriptorPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5223,6 +5272,7 @@
+                     vkResetDescriptorPool_VkResult_return = m_state->on_vkResetDescriptorPool(
+                         &m_pool, snapshotApiCallHandle, device, descriptorPool, flags);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkResetDescriptorPool", vkResetDescriptorPool_VkResult_return);
+                 if ((vkResetDescriptorPool_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5273,6 +5323,7 @@
+                     vkAllocateDescriptorSets_VkResult_return = m_state->on_vkAllocateDescriptorSets(
+                         &m_pool, snapshotApiCallHandle, device, pAllocateInfo, pDescriptorSets);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAllocateDescriptorSets", vkAllocateDescriptorSets_VkResult_return);
+                 if ((vkAllocateDescriptorSets_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5347,6 +5398,7 @@
+                         &m_pool, snapshotApiCallHandle, device, descriptorPool, descriptorSetCount,
+                         pDescriptorSets);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkFreeDescriptorSets", vkFreeDescriptorSets_VkResult_return);
+                 if ((vkFreeDescriptorSets_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5923,6 +5975,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pipelineCache, createInfoCount,
+                             pCreateInfos, pAllocator, pPipelines);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateGraphicsPipelines", vkCreateGraphicsPipelines_VkResult_return);
+                 if ((vkCreateGraphicsPipelines_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -5994,6 +6047,7 @@
+                         m_state->on_vkCreateFramebuffer(&m_pool, snapshotApiCallHandle, device,
+                                                         pCreateInfo, pAllocator, pFramebuffer);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateFramebuffer", vkCreateFramebuffer_VkResult_return);
+                 if ((vkCreateFramebuffer_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -6105,6 +6159,7 @@
+                         m_state->on_vkCreateRenderPass(&m_pool, snapshotApiCallHandle, device,
+                                                        pCreateInfo, pAllocator, pRenderPass);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateRenderPass", vkCreateRenderPass_VkResult_return);
+                 if ((vkCreateRenderPass_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -7147,6 +7202,7 @@
+                 VkResult vkEnumerateInstanceVersion_VkResult_return = VK_ERROR_OUT_OF_HOST_MEMORY;
+                 vkEnumerateInstanceVersion_VkResult_return = m_state->on_vkEnumerateInstanceVersion(
+                     &m_pool, snapshotApiCallHandle, pApiVersion);
++                MODAVD_QA_LOG_VK_RESULT("vkEnumerateInstanceVersion", vkEnumerateInstanceVersion_VkResult_return);
+                 if ((vkEnumerateInstanceVersion_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -7197,6 +7253,7 @@
+                     vkBindBufferMemory2_VkResult_return = m_state->on_vkBindBufferMemory2(
+                         &m_pool, snapshotApiCallHandle, device, bindInfoCount, pBindInfos);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindBufferMemory2", vkBindBufferMemory2_VkResult_return);
+                 if ((vkBindBufferMemory2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -7246,6 +7303,7 @@
+                     vkBindImageMemory2_VkResult_return = m_state->on_vkBindImageMemory2(
+                         &m_pool, snapshotApiCallHandle, device, bindInfoCount, pBindInfos);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindImageMemory2", vkBindImageMemory2_VkResult_return);
+                 if ((vkBindImageMemory2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -7396,6 +7454,7 @@
+                             &m_pool, snapshotApiCallHandle, instance, pPhysicalDeviceGroupCount,
+                             pPhysicalDeviceGroupProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEnumeratePhysicalDeviceGroups", vkEnumeratePhysicalDeviceGroups_VkResult_return);
+                 if ((vkEnumeratePhysicalDeviceGroups_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -7832,6 +7891,7 @@
+                             &m_pool, snapshotApiCallHandle, physicalDevice, pImageFormatInfo,
+                             pImageFormatProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDeviceImageFormatProperties2", vkGetPhysicalDeviceImageFormatProperties2_VkResult_return);
+                 if ((vkGetPhysicalDeviceImageFormatProperties2_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -8459,6 +8519,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                             pDescriptorUpdateTemplate);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDescriptorUpdateTemplate", vkCreateDescriptorUpdateTemplate_VkResult_return);
+                 if ((vkCreateDescriptorUpdateTemplate_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -8686,6 +8747,7 @@
+                                                                    device, pCreateInfo, pAllocator,
+                                                                    pYcbcrConversion);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateSamplerYcbcrConversion", vkCreateSamplerYcbcrConversion_VkResult_return);
+                 if ((vkCreateSamplerYcbcrConversion_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -8828,6 +8890,7 @@
+                     vkGetSemaphoreCounterValue_VkResult_return =
+                         vk->vkGetSemaphoreCounterValue(unboxed_device, semaphore, pValue);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSemaphoreCounterValue", vkGetSemaphoreCounterValue_VkResult_return);
+                 if ((vkGetSemaphoreCounterValue_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -8874,6 +8937,7 @@
+                     vkWaitSemaphores_VkResult_return = m_state->on_vkWaitSemaphores(
+                         &m_pool, snapshotApiCallHandle, device, pWaitInfo, timeout);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkWaitSemaphores", vkWaitSemaphores_VkResult_return);
+                 if ((vkWaitSemaphores_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -8912,6 +8976,7 @@
+                     vkSignalSemaphore_VkResult_return = m_state->on_vkSignalSemaphore(
+                         &m_pool, snapshotApiCallHandle, device, pSignalInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSignalSemaphore", vkSignalSemaphore_VkResult_return);
+                 if ((vkSignalSemaphore_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -9199,6 +9264,7 @@
+                         m_state->on_vkCreateRenderPass2(&m_pool, snapshotApiCallHandle, device,
+                                                         pCreateInfo, pAllocator, pRenderPass);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateRenderPass2", vkCreateRenderPass2_VkResult_return);
+                 if ((vkCreateRenderPass2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -9419,6 +9485,7 @@
+                         vk->vkGetPhysicalDeviceToolProperties(unboxed_physicalDevice, pToolCount,
+                                                               pToolProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDeviceToolProperties", vkGetPhysicalDeviceToolProperties_VkResult_return);
+                 if ((vkGetPhysicalDeviceToolProperties_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -9503,6 +9570,7 @@
+                         &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                         pPrivateDataSlot);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreatePrivateDataSlot", vkCreatePrivateDataSlot_VkResult_return);
+                 if ((vkCreatePrivateDataSlot_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -9603,6 +9671,7 @@
+                         &m_pool, snapshotApiCallHandle, device, objectType, objectHandle,
+                         privateDataSlot, data);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSetPrivateData", vkSetPrivateData_VkResult_return);
+                 if ((vkSetPrivateData_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -9769,6 +9838,7 @@
+                     vkQueueSubmit2_VkResult_return = m_state->on_vkQueueSubmit2(
+                         &m_pool, snapshotApiCallHandle, queue, submitCount, pSubmits, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueSubmit2", vkQueueSubmit2_VkResult_return);
+                 if ((vkQueueSubmit2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11002,6 +11072,7 @@
+                     vkMapMemory2_VkResult_return = m_state->on_vkMapMemory2(
+                         &m_pool, snapshotApiCallHandle, device, pMemoryMapInfo, ppData);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkMapMemory2", vkMapMemory2_VkResult_return);
+                 if ((vkMapMemory2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11047,6 +11118,7 @@
+                     vkUnmapMemory2_VkResult_return = m_state->on_vkUnmapMemory2(
+                         &m_pool, snapshotApiCallHandle, device, pMemoryUnmapInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkUnmapMemory2", vkUnmapMemory2_VkResult_return);
+                 if ((vkUnmapMemory2_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11200,6 +11272,7 @@
+                     vkCopyMemoryToImage_VkResult_return = m_state->on_vkCopyMemoryToImage(
+                         &m_pool, snapshotApiCallHandle, device, pCopyMemoryToImageInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyMemoryToImage", vkCopyMemoryToImage_VkResult_return);
+                 if ((vkCopyMemoryToImage_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11244,6 +11317,7 @@
+                     vkCopyImageToMemory_VkResult_return = m_state->on_vkCopyImageToMemory(
+                         &m_pool, snapshotApiCallHandle, device, pCopyImageToMemoryInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyImageToMemory", vkCopyImageToMemory_VkResult_return);
+                 if ((vkCopyImageToMemory_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11293,6 +11367,7 @@
+                     vkCopyImageToImage_VkResult_return = m_state->on_vkCopyImageToImage(
+                         &m_pool, snapshotApiCallHandle, device, pCopyImageToImageInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyImageToImage", vkCopyImageToImage_VkResult_return);
+                 if ((vkCopyImageToImage_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11343,6 +11418,7 @@
+                     vkTransitionImageLayout_VkResult_return = m_state->on_vkTransitionImageLayout(
+                         &m_pool, snapshotApiCallHandle, device, transitionCount, pTransitions);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkTransitionImageLayout", vkTransitionImageLayout_VkResult_return);
+                 if ((vkTransitionImageLayout_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -11893,6 +11969,7 @@
+                     vkCreateSwapchainKHR_VkResult_return = vk->vkCreateSwapchainKHR(
+                         unboxed_device, pCreateInfo, pAllocator, pSwapchain);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateSwapchainKHR", vkCreateSwapchainKHR_VkResult_return);
+                 if ((vkCreateSwapchainKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -12005,6 +12082,7 @@
+                     vkGetSwapchainImagesKHR_VkResult_return = vk->vkGetSwapchainImagesKHR(
+                         unboxed_device, swapchain, pSwapchainImageCount, pSwapchainImages);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSwapchainImagesKHR", vkGetSwapchainImagesKHR_VkResult_return);
+                 if ((vkGetSwapchainImagesKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -12075,6 +12153,7 @@
+                     vkAcquireNextImageKHR_VkResult_return = vk->vkAcquireNextImageKHR(
+                         unboxed_device, swapchain, timeout, semaphore, fence, pImageIndex);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAcquireNextImageKHR", vkAcquireNextImageKHR_VkResult_return);
+                 if ((vkAcquireNextImageKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -12116,6 +12195,7 @@
+                     vkQueuePresentKHR_VkResult_return = m_state->on_vkQueuePresentKHR(
+                         &m_pool, snapshotApiCallHandle, queue, pPresentInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueuePresentKHR", vkQueuePresentKHR_VkResult_return);
+                 if ((vkQueuePresentKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -12166,6 +12246,7 @@
+                         vk->vkGetDeviceGroupPresentCapabilitiesKHR(unboxed_device,
+                                                                    pDeviceGroupPresentCapabilities);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetDeviceGroupPresentCapabilitiesKHR", vkGetDeviceGroupPresentCapabilitiesKHR_VkResult_return);
+                 if ((vkGetDeviceGroupPresentCapabilitiesKHR_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -12227,6 +12308,7 @@
+                     vkGetDeviceGroupSurfacePresentModesKHR_VkResult_return =
+                         vk->vkGetDeviceGroupSurfacePresentModesKHR(unboxed_device, surface, pModes);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetDeviceGroupSurfacePresentModesKHR", vkGetDeviceGroupSurfacePresentModesKHR_VkResult_return);
+                 if ((vkGetDeviceGroupSurfacePresentModesKHR_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -12297,6 +12379,7 @@
+                         vk->vkGetPhysicalDevicePresentRectanglesKHR(unboxed_physicalDevice, surface,
+                                                                     pRectCount, pRects);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDevicePresentRectanglesKHR", vkGetPhysicalDevicePresentRectanglesKHR_VkResult_return);
+                 if ((vkGetPhysicalDevicePresentRectanglesKHR_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -12364,6 +12447,7 @@
+                     vkAcquireNextImage2KHR_VkResult_return =
+                         vk->vkAcquireNextImage2KHR(unboxed_device, pAcquireInfo, pImageIndex);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAcquireNextImage2KHR", vkAcquireNextImage2KHR_VkResult_return);
+                 if ((vkAcquireNextImage2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -12631,6 +12715,7 @@
+                             &m_pool, snapshotApiCallHandle, physicalDevice, pImageFormatInfo,
+                             pImageFormatProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDeviceImageFormatProperties2KHR", vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return);
+                 if ((vkGetPhysicalDeviceImageFormatProperties2KHR_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -13114,6 +13199,7 @@
+                             &m_pool, snapshotApiCallHandle, instance, pPhysicalDeviceGroupCount,
+                             pPhysicalDeviceGroupProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkEnumeratePhysicalDeviceGroupsKHR", vkEnumeratePhysicalDeviceGroupsKHR_VkResult_return);
+                 if ((vkEnumeratePhysicalDeviceGroupsKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -13323,6 +13409,7 @@
+                     vkImportSemaphoreFdKHR_VkResult_return = m_state->on_vkImportSemaphoreFdKHR(
+                         &m_pool, snapshotApiCallHandle, device, pImportSemaphoreFdInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkImportSemaphoreFdKHR", vkImportSemaphoreFdKHR_VkResult_return);
+                 if ((vkImportSemaphoreFdKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -13369,6 +13456,7 @@
+                     vkGetSemaphoreFdKHR_VkResult_return = m_state->on_vkGetSemaphoreFdKHR(
+                         &m_pool, snapshotApiCallHandle, device, pGetFdInfo, pFd);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSemaphoreFdKHR", vkGetSemaphoreFdKHR_VkResult_return);
+                 if ((vkGetSemaphoreFdKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -13549,6 +13637,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                             pDescriptorUpdateTemplate);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDescriptorUpdateTemplateKHR", vkCreateDescriptorUpdateTemplateKHR_VkResult_return);
+                 if ((vkCreateDescriptorUpdateTemplateKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -13719,6 +13808,7 @@
+                         m_state->on_vkCreateRenderPass2KHR(&m_pool, snapshotApiCallHandle, device,
+                                                            pCreateInfo, pAllocator, pRenderPass);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateRenderPass2KHR", vkCreateRenderPass2KHR_VkResult_return);
+                 if ((vkCreateRenderPass2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -13981,6 +14071,7 @@
+                     vkImportFenceFdKHR_VkResult_return =
+                         vk->vkImportFenceFdKHR(unboxed_device, pImportFenceFdInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkImportFenceFdKHR", vkImportFenceFdKHR_VkResult_return);
+                 if ((vkImportFenceFdKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14029,6 +14120,7 @@
+                     vkGetFenceFdKHR_VkResult_return =
+                         vk->vkGetFenceFdKHR(unboxed_device, pGetFdInfo, pFd);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetFenceFdKHR", vkGetFenceFdKHR_VkResult_return);
+                 if ((vkGetFenceFdKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14307,6 +14399,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                             pYcbcrConversion);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateSamplerYcbcrConversionKHR", vkCreateSamplerYcbcrConversionKHR_VkResult_return);
+                 if ((vkCreateSamplerYcbcrConversionKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14420,6 +14513,7 @@
+                     vkBindBufferMemory2KHR_VkResult_return = m_state->on_vkBindBufferMemory2KHR(
+                         &m_pool, snapshotApiCallHandle, device, bindInfoCount, pBindInfos);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindBufferMemory2KHR", vkBindBufferMemory2KHR_VkResult_return);
+                 if ((vkBindBufferMemory2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14469,6 +14563,7 @@
+                     vkBindImageMemory2KHR_VkResult_return = m_state->on_vkBindImageMemory2KHR(
+                         &m_pool, snapshotApiCallHandle, device, bindInfoCount, pBindInfos);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkBindImageMemory2KHR", vkBindImageMemory2KHR_VkResult_return);
+                 if ((vkBindImageMemory2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14679,6 +14774,7 @@
+                     vkGetSemaphoreCounterValueKHR_VkResult_return =
+                         vk->vkGetSemaphoreCounterValueKHR(unboxed_device, semaphore, pValue);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSemaphoreCounterValueKHR", vkGetSemaphoreCounterValueKHR_VkResult_return);
+                 if ((vkGetSemaphoreCounterValueKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14727,6 +14823,7 @@
+                     vkWaitSemaphoresKHR_VkResult_return =
+                         vk->vkWaitSemaphoresKHR(unboxed_device, pWaitInfo, timeout);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkWaitSemaphoresKHR", vkWaitSemaphoresKHR_VkResult_return);
+                 if ((vkWaitSemaphoresKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -14768,6 +14865,7 @@
+                     vkSignalSemaphoreKHR_VkResult_return =
+                         vk->vkSignalSemaphoreKHR(unboxed_device, pSignalInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSignalSemaphoreKHR", vkSignalSemaphoreKHR_VkResult_return);
+                 if ((vkSignalSemaphoreKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -15062,6 +15160,7 @@
+                         vk->vkGetPipelineExecutablePropertiesKHR(unboxed_device, pPipelineInfo,
+                                                                  pExecutableCount, pProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPipelineExecutablePropertiesKHR", vkGetPipelineExecutablePropertiesKHR_VkResult_return);
+                 if ((vkGetPipelineExecutablePropertiesKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -15167,6 +15266,7 @@
+                         vk->vkGetPipelineExecutableStatisticsKHR(unboxed_device, pExecutableInfo,
+                                                                  pStatisticCount, pStatistics);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPipelineExecutableStatisticsKHR", vkGetPipelineExecutableStatisticsKHR_VkResult_return);
+                 if ((vkGetPipelineExecutableStatisticsKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -15280,6 +15380,7 @@
+                             unboxed_device, pExecutableInfo, pInternalRepresentationCount,
+                             pInternalRepresentations);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPipelineExecutableInternalRepresentationsKHR", vkGetPipelineExecutableInternalRepresentationsKHR_VkResult_return);
+                 if ((vkGetPipelineExecutableInternalRepresentationsKHR_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -15360,6 +15461,7 @@
+                     vkMapMemory2KHR_VkResult_return = m_state->on_vkMapMemory2KHR(
+                         &m_pool, snapshotApiCallHandle, device, pMemoryMapInfo, ppData);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkMapMemory2KHR", vkMapMemory2KHR_VkResult_return);
+                 if ((vkMapMemory2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -15406,6 +15508,7 @@
+                     vkUnmapMemory2KHR_VkResult_return = m_state->on_vkUnmapMemory2KHR(
+                         &m_pool, snapshotApiCallHandle, device, pMemoryUnmapInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkUnmapMemory2KHR", vkUnmapMemory2KHR_VkResult_return);
+                 if ((vkUnmapMemory2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -15655,6 +15758,7 @@
+                     vkQueueSubmit2KHR_VkResult_return = m_state->on_vkQueueSubmit2KHR(
+                         &m_pool, snapshotApiCallHandle, queue, submitCount, pSubmits, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueSubmit2KHR", vkQueueSubmit2KHR_VkResult_return);
+                 if ((vkQueueSubmit2KHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16361,6 +16465,7 @@
+                     vkReleaseSwapchainImagesKHR_VkResult_return =
+                         vk->vkReleaseSwapchainImagesKHR(unboxed_device, pReleaseInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkReleaseSwapchainImagesKHR", vkReleaseSwapchainImagesKHR_VkResult_return);
+                 if ((vkReleaseSwapchainImagesKHR_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16710,6 +16815,7 @@
+                             &m_pool, snapshotApiCallHandle, device, format, imageUsage,
+                             grallocUsage);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSwapchainGrallocUsageANDROID", vkGetSwapchainGrallocUsageANDROID_VkResult_return);
+                 if ((vkGetSwapchainGrallocUsageANDROID_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16759,6 +16865,7 @@
+                         m_state->on_vkAcquireImageANDROID(&m_pool, snapshotApiCallHandle, device,
+                                                           image, nativeFenceFd, semaphore, fence);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkAcquireImageANDROID", vkAcquireImageANDROID_VkResult_return);
+                 if ((vkAcquireImageANDROID_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16819,6 +16926,7 @@
+                             &m_pool, snapshotApiCallHandle, queue, waitSemaphoreCount,
+                             pWaitSemaphores, image, pNativeFenceFd);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkQueueSignalReleaseImageANDROID", vkQueueSignalReleaseImageANDROID_VkResult_return);
+                 if ((vkQueueSignalReleaseImageANDROID_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16878,6 +16986,7 @@
+                             &m_pool, snapshotApiCallHandle, device, format, imageUsage,
+                             swapchainImageUsage, grallocConsumerUsage, grallocProducerUsage);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSwapchainGrallocUsage2ANDROID", vkGetSwapchainGrallocUsage2ANDROID_VkResult_return);
+                 if ((vkGetSwapchainGrallocUsage2ANDROID_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -16947,6 +17056,7 @@
+                         vk->vkCreateDebugReportCallbackEXT(unboxed_instance, pCreateInfo,
+                                                            pAllocator, pCallback);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDebugReportCallbackEXT", vkCreateDebugReportCallbackEXT_VkResult_return);
+                 if ((vkCreateDebugReportCallbackEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -17415,6 +17525,7 @@
+                         m_state->on_vkSetDebugUtilsObjectNameEXT(&m_pool, snapshotApiCallHandle,
+                                                                  device, pNameInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSetDebugUtilsObjectNameEXT", vkSetDebugUtilsObjectNameEXT_VkResult_return);
+                 if ((vkSetDebugUtilsObjectNameEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -17457,6 +17568,7 @@
+                         m_state->on_vkSetDebugUtilsObjectTagEXT(&m_pool, snapshotApiCallHandle,
+                                                                 device, pTagInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSetDebugUtilsObjectTagEXT", vkSetDebugUtilsObjectTagEXT_VkResult_return);
+                 if ((vkSetDebugUtilsObjectTagEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -17720,6 +17832,7 @@
+                         vk->vkCreateDebugUtilsMessengerEXT(unboxed_instance, pCreateInfo,
+                                                            pAllocator, pMessenger);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateDebugUtilsMessengerEXT", vkCreateDebugUtilsMessengerEXT_VkResult_return);
+                 if ((vkCreateDebugUtilsMessengerEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -17880,6 +17993,7 @@
+                         vk->vkGetImageDrmFormatModifierPropertiesEXT(unboxed_device, image,
+                                                                      pProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetImageDrmFormatModifierPropertiesEXT", vkGetImageDrmFormatModifierPropertiesEXT_VkResult_return);
+                 if ((vkGetImageDrmFormatModifierPropertiesEXT_VkResult_return) ==
+                     VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+@@ -17949,6 +18063,7 @@
+                         vk->vkGetMemoryHostPointerPropertiesEXT(
+                             unboxed_device, handleType, pHostPointer, pMemoryHostPointerProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetMemoryHostPointerPropertiesEXT", vkGetMemoryHostPointerPropertiesEXT_VkResult_return);
+                 if ((vkGetMemoryHostPointerPropertiesEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18029,6 +18144,7 @@
+                         vk->vkGetPhysicalDeviceToolPropertiesEXT(unboxed_physicalDevice, pToolCount,
+                                                                  pToolProperties);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetPhysicalDeviceToolPropertiesEXT", vkGetPhysicalDeviceToolPropertiesEXT_VkResult_return);
+                 if ((vkGetPhysicalDeviceToolPropertiesEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18632,6 +18748,7 @@
+                     vkCopyMemoryToImageEXT_VkResult_return = m_state->on_vkCopyMemoryToImageEXT(
+                         &m_pool, snapshotApiCallHandle, device, pCopyMemoryToImageInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyMemoryToImageEXT", vkCopyMemoryToImageEXT_VkResult_return);
+                 if ((vkCopyMemoryToImageEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18676,6 +18793,7 @@
+                     vkCopyImageToMemoryEXT_VkResult_return = m_state->on_vkCopyImageToMemoryEXT(
+                         &m_pool, snapshotApiCallHandle, device, pCopyImageToMemoryInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyImageToMemoryEXT", vkCopyImageToMemoryEXT_VkResult_return);
+                 if ((vkCopyImageToMemoryEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18725,6 +18843,7 @@
+                     vkCopyImageToImageEXT_VkResult_return = m_state->on_vkCopyImageToImageEXT(
+                         &m_pool, snapshotApiCallHandle, device, pCopyImageToImageInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCopyImageToImageEXT", vkCopyImageToImageEXT_VkResult_return);
+                 if ((vkCopyImageToImageEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18776,6 +18895,7 @@
+                         m_state->on_vkTransitionImageLayoutEXT(
+                             &m_pool, snapshotApiCallHandle, device, transitionCount, pTransitions);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkTransitionImageLayoutEXT", vkTransitionImageLayoutEXT_VkResult_return);
+                 if ((vkTransitionImageLayoutEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18881,6 +19001,7 @@
+                     vkReleaseSwapchainImagesEXT_VkResult_return =
+                         vk->vkReleaseSwapchainImagesEXT(unboxed_device, pReleaseInfo);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkReleaseSwapchainImagesEXT", vkReleaseSwapchainImagesEXT_VkResult_return);
+                 if ((vkReleaseSwapchainImagesEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -18942,6 +19063,7 @@
+                                                                device, pCreateInfo, pAllocator,
+                                                                pPrivateDataSlot);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreatePrivateDataSlotEXT", vkCreatePrivateDataSlotEXT_VkResult_return);
+                 if ((vkCreatePrivateDataSlotEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19042,6 +19164,7 @@
+                         &m_pool, snapshotApiCallHandle, device, objectType, objectHandle,
+                         privateDataSlot, data);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkSetPrivateDataEXT", vkSetPrivateDataEXT_VkResult_return);
+                 if ((vkSetPrivateDataEXT_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19337,6 +19460,7 @@
+                         m_state->on_vkMapMemoryIntoAddressSpaceGOOGLE(
+                             &m_pool, snapshotApiCallHandle, device, memory, pAddress);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkMapMemoryIntoAddressSpaceGOOGLE", vkMapMemoryIntoAddressSpaceGOOGLE_VkResult_return);
+                 if ((vkMapMemoryIntoAddressSpaceGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19660,6 +19784,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator, pImage,
+                             pMemoryRequirements);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateImageWithRequirementsGOOGLE", vkCreateImageWithRequirementsGOOGLE_VkResult_return);
+                 if ((vkCreateImageWithRequirementsGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19748,6 +19873,7 @@
+                             &m_pool, snapshotApiCallHandle, device, pCreateInfo, pAllocator,
+                             pBuffer, pMemoryRequirements);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkCreateBufferWithRequirementsGOOGLE", vkCreateBufferWithRequirementsGOOGLE_VkResult_return);
+                 if ((vkCreateBufferWithRequirementsGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19830,6 +19956,7 @@
+                                                                      device, memory, pAddress,
+                                                                      pSize, pHostmemId);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetMemoryHostAddressInfoGOOGLE", vkGetMemoryHostAddressInfoGOOGLE_VkResult_return);
+                 if ((vkGetMemoryHostAddressInfoGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -19894,6 +20021,7 @@
+                     vkFreeMemorySyncGOOGLE_VkResult_return = m_state->on_vkFreeMemorySyncGOOGLE(
+                         &m_pool, snapshotApiCallHandle, device, memory, pAllocator);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkFreeMemorySyncGOOGLE", vkFreeMemorySyncGOOGLE_VkResult_return);
+                 if ((vkFreeMemorySyncGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -20463,6 +20591,7 @@
+                     vkGetBlobGOOGLE_VkResult_return =
+                         m_state->on_vkGetBlobGOOGLE(&m_pool, snapshotApiCallHandle, device, memory);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetBlobGOOGLE", vkGetBlobGOOGLE_VkResult_return);
+                 if ((vkGetBlobGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+@@ -20685,6 +20814,7 @@
+                     vkGetSemaphoreGOOGLE_VkResult_return = m_state->on_vkGetSemaphoreGOOGLE(
+                         &m_pool, snapshotApiCallHandle, device, semaphore, syncId);
+                 }
++                MODAVD_QA_LOG_VK_RESULT("vkGetSemaphoreGOOGLE", vkGetSemaphoreGOOGLE_VkResult_return);
+                 if ((vkGetSemaphoreGOOGLE_VkResult_return) == VK_ERROR_DEVICE_LOST)
+                     m_state->on_DeviceLost();
+                 vkStream->unsetHandleMapping();
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ #include "vk_decoder_global_state.h"
++#include "stage-a-vkresult-qa-telemetry.h"
+ #include "gralloc_defs.h"
+ #include <type_traits>
+ #include <cmath>
+@@ -13018,14 +13019,16 @@
+                                           VkSnapshotApiCallHandle apiCallHandle,
+                                           Boxed<VkCommandBuffer> boxed_commandBuffer,
+                                           const VkDecoderContext& context) {
+-        on_vkEndCommandBuffer(pool, apiCallHandle, boxed_commandBuffer, context);
++        const VkResult qaResult = on_vkEndCommandBuffer(pool, apiCallHandle, boxed_commandBuffer, context);
++        MODAVD_QA_LOG_VK_RESULT("vkEndCommandBufferAsyncGOOGLE", qaResult);
+     }
+ 
+     void on_vkResetCommandBufferAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                             VkSnapshotApiCallHandle apiCallHandle,
+                                             Boxed<VkCommandBuffer> boxed_commandBuffer,
+                                             VkCommandBufferResetFlags flags) {
+-        on_vkResetCommandBuffer(pool, apiCallHandle, boxed_commandBuffer, flags);
++        const VkResult qaResult = on_vkResetCommandBuffer(pool, apiCallHandle, boxed_commandBuffer, flags);
++        MODAVD_QA_LOG_VK_RESULT("vkResetCommandBufferAsyncGOOGLE", qaResult);
+     }
+ 
+     void on_vkCmdSetEvent(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+@@ -19745,7 +19748,8 @@
+     gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
+     VkCommandBuffer commandBuffer, const VkCommandBufferBeginInfo* pBeginInfo,
+     const VkDecoderContext& context) {
+-    mImpl->on_vkBeginCommandBuffer(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer), pBeginInfo, context);
++    const VkResult qaResult = mImpl->on_vkBeginCommandBuffer(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer), pBeginInfo, context);
++    MODAVD_QA_LOG_VK_RESULT("vkBeginCommandBufferAsyncGOOGLE", qaResult);
+ }
+ 
+ VkResult VkDecoderGlobalState::on_vkEndCommandBuffer(gfxstream::base::BumpPool* pool,
+@@ -19966,7 +19970,8 @@
+                                                        VkQueue queue, uint32_t submitCount,
+                                                        const VkSubmitInfo* pSubmits,
+                                                        VkFence fence) {
+-    mImpl->on_vkQueueSubmit(pool, apiCallHandle, Boxed<VkQueue>(queue), submitCount, pSubmits, fence);
++    const VkResult qaResult = mImpl->on_vkQueueSubmit(pool, apiCallHandle, Boxed<VkQueue>(queue), submitCount, pSubmits, fence);
++    MODAVD_QA_LOG_VK_RESULT("vkQueueSubmitAsyncGOOGLE", qaResult);
+ }
+ 
+ void VkDecoderGlobalState::on_vkQueueSubmitAsync2GOOGLE(gfxstream::base::BumpPool* pool,
+@@ -19974,13 +19979,15 @@
+                                                         VkQueue queue, uint32_t submitCount,
+                                                         const VkSubmitInfo2* pSubmits,
+                                                         VkFence fence) {
+-    mImpl->on_vkQueueSubmit(pool, apiCallHandle, Boxed<VkQueue>(queue), submitCount, pSubmits, fence);
++    const VkResult qaResult = mImpl->on_vkQueueSubmit(pool, apiCallHandle, Boxed<VkQueue>(queue), submitCount, pSubmits, fence);
++    MODAVD_QA_LOG_VK_RESULT("vkQueueSubmitAsync2GOOGLE", qaResult);
+ }
+ 
+ void VkDecoderGlobalState::on_vkQueueWaitIdleAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+                                                          VkSnapshotApiCallHandle apiCallHandle,
+                                                          VkQueue queue) {
+-    mImpl->on_vkQueueWaitIdle(pool, apiCallHandle, Boxed<VkQueue>(queue));
++    const VkResult qaResult = mImpl->on_vkQueueWaitIdle(pool, apiCallHandle, Boxed<VkQueue>(queue));
++    MODAVD_QA_LOG_VK_RESULT("vkQueueWaitIdleAsyncGOOGLE", qaResult);
+ }
+ 
+ void VkDecoderGlobalState::on_vkQueueBindSparseAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+@@ -19990,6 +19997,7 @@
+                                                            VkFence fence) {
+     VkResult res =
+         mImpl->on_vkQueueBindSparse(pool, apiCallHandle, Boxed<VkQueue>(queue), bindInfoCount, pBindInfo, fence);
++    MODAVD_QA_LOG_VK_RESULT("vkQueueBindSparseAsyncGOOGLE", res);
+     if (res != VK_SUCCESS) {
+         // Report an error here as we don't use the result after this call
+         GFXSTREAM_ERROR("vkQueueBindSparse failed with: %s [%d], bindInfoCount=%d, fence=%p",
+@@ -20065,8 +20073,9 @@
+     gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle, VkQueue queue,
+     uint32_t waitSemaphoreCount, const VkSemaphore* pWaitSemaphores, VkImage image) {
+     int fenceFd;
+-    mImpl->on_vkQueueSignalReleaseImageANDROID(pool, apiCallHandle, Boxed<VkQueue>(queue), waitSemaphoreCount,
++    const VkResult qaResult = mImpl->on_vkQueueSignalReleaseImageANDROID(pool, apiCallHandle, Boxed<VkQueue>(queue), waitSemaphoreCount,
+                                                pWaitSemaphores, image, &fenceFd);
++    MODAVD_QA_LOG_VK_RESULT("vkQueueSignalReleaseImageANDROIDAsyncGOOGLE", qaResult);
+ }
+ 
+ void VkDecoderGlobalState::on_vkTraceAsyncGOOGLE(gfxstream::base::BumpPool* pool,
+--- /dev/null
++++ b/host/vulkan/stage-a-vkresult-qa-telemetry.h
+@@ -0,0 +1,37 @@
++// QA diagnostic only. Never modify or synthesize VkResult.
++#pragma once
++#include <atomic>
++#include <cstdint>
++#include <vulkan/vulkan.h>
++#include "gfxstream/common/logging.h"
++#if defined(_WIN32) && defined(MODAVD_QA_VK_RESULT_TELEMETRY)
++namespace modavd::qa_vkresult {
++inline bool take(std::atomic<uint32_t>& counter, uint32_t limit) noexcept {
++    uint32_t seen=counter.load(std::memory_order_relaxed);
++    while(seen<limit) {
++        if(counter.compare_exchange_weak(seen,seen+1,std::memory_order_relaxed)) return true;
++    }
++    return false;
++}
++inline void log(const char* api,VkResult result,std::atomic<uint32_t>& errors,
++                std::atomic<uint32_t>& statuses) noexcept {
++    static std::atomic<uint32_t> errorBudget{0}, statusBudget{0};
++    const int32_t value=static_cast<int32_t>(result);
++    if(value==VK_SUCCESS) return;
++    const bool negative=value<0;
++    if(!take(negative?errors:statuses,negative?8u:2u)) return;
++    if(!take(negative?errorBudget:statusBudget,negative?256u:96u)) return;
++    GFXSTREAM_WARNING("MODAVD_QA_VK_RESULT api=%s result=%d class=%s",
++                      api,value,negative?"negative_error":"positive_status");
++}
++}
++#define MODAVD_QA_LOG_VK_RESULT(api,result) do { \
++    const VkResult qaLoggedResult=(result); \
++    if(qaLoggedResult!=VK_SUCCESS) { \
++        static std::atomic<uint32_t> qaErrors{0}, qaStatuses{0}; \
++        ::modavd::qa_vkresult::log((api),qaLoggedResult,qaErrors,qaStatuses); \
++    } \
++} while(0)
++#else
++#define MODAVD_QA_LOG_VK_RESULT(api,result) do { } while(0)
++#endif

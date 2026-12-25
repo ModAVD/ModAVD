@@ -1,0 +1,131 @@
+--- a/launch-capture-v2-pair-auto-arm.py
++++ b/launch-capture-v2-pair-auto-arm.py
+@@ -13,6 +13,8 @@
+ import json
+ import os
+ import pathlib
++import re
++import tempfile
+ import subprocess
+ import sys
+ import time
+@@ -71,6 +73,9 @@
+     parser.add_argument("--timeout", type=int, default=90)
+     parser.add_argument("--candidate-v3", action="store_true",
+                         help="opt in the exact hash-pinned window to paired candidate transport")
++    parser.add_argument("--capture-profile", help="exact existing candidate V3 QA profile")
++    parser.add_argument("--capture-ready-log", action="append", default=[],
++                        help="existing redirected child stdout/stderr log; repeat if separate")
+     parser.add_argument("--execute-qa-only", action="store_true",
+                         help="explicitly authorize starting these exact QA executables")
+     args = parser.parse_args()
+@@ -92,6 +97,21 @@
+     if not discovery_dir.is_dir():
+         raise ValueError("discovery directory missing")
+     original_files = {p.name for p in discovery_dir.glob("pid_*.ini")}
++    auto_arm = args.candidate_v3 and os.environ.get("MODAVD_CAPTURE_V3_DLSS_QA") == "1"
++    profile = b""
++    ready_logs = {}
++    if auto_arm:
++        if not args.capture_profile or not args.capture_ready_log:
++            raise ValueError("automatic QA capture requires profile and redirected child log paths")
++        profile = pathlib.Path(args.capture_profile).read_bytes()
++        if (not profile or len(profile) > 512 or
++                not profile.startswith(b"MODAVD_CAPTURE_V3_CANDIDATE_PROFILE_1 ")):
++            raise ValueError("invalid candidate V3 profile")
++        for name in args.capture_ready_log:
++            path = pathlib.Path(name).resolve()
++            if not path.is_file():
++                raise ValueError("redirected capture log must exist before launch")
++            ready_logs[path] = path.stat().st_size
+ 
+     # Import native Windows APIs only after validating platform and targets.
+     import ctypes as c
+@@ -114,6 +134,8 @@
+     k.GetProcessId.argtypes, k.GetProcessId.restype = [HANDLE], DWORD
+     k.OpenProcess.argtypes, k.OpenProcess.restype = [DWORD, w.BOOL, DWORD], HANDLE
+     k.WaitForSingleObject.argtypes, k.WaitForSingleObject.restype = [HANDLE, DWORD], DWORD
++    k.GetProcessTimes.argtypes = [HANDLE] + [c.POINTER(w.FILETIME)] * 4
++    k.GetProcessTimes.restype = w.BOOL
+     k.QueryFullProcessImageNameW.argtypes = [HANDLE, DWORD, w.LPWSTR, c.POINTER(DWORD)]
+     k.QueryFullProcessImageNameW.restype = w.BOOL
+     k.CreateToolhelp32Snapshot.argtypes, k.CreateToolhelp32Snapshot.restype = [DWORD, DWORD], HANDLE
+@@ -178,6 +200,69 @@
+                 pass
+         close(h)
+         return None
++
++    def arm_candidate(pid: int, process: int, ui: subprocess.Popen) -> None:
++        # Only this launch's logs (starting offsets captured before spawn) and
++        # exact pinned QEMU PID/creation time can authorize the private prefix.
++        creation, exited, kernel, user = (w.FILETIME() for _ in range(4))
++        if not k.GetProcessTimes(process, c.byref(creation), c.byref(exited),
++                                 c.byref(kernel), c.byref(user)):
++            raise c.WinError(c.get_last_error())
++        stamp = (creation.dwHighDateTime << 32) | creation.dwLowDateTime
++        prefix = pathlib.Path(tempfile.gettempdir()).resolve() / f"modavd-depth-capture-{pid}-{stamp}"
++        request = pathlib.Path(str(prefix) + ".request")
++        profile_path = pathlib.Path(str(prefix) + ".profile")
++        pending = pathlib.Path(str(prefix) + ".request.auto")
++        mode = b"capture_v3_candidate"
++        buffers = {path: b"" for path in ready_logs}
++        ready = receiver = prefix_seen = retired = failed = False
++        owned = []
++        end = time.monotonic() + 270  # first V3 receive idle window is 300 s
++        try:
++            while time.monotonic() < end and ui.poll() is None and k.WaitForSingleObject(process, 0) == 0x102:
++                for path in ready_logs:
++                    with path.open("rb") as f:
++                        f.seek(ready_logs[path])
++                        chunk = f.read(256 * 1024)
++                        ready_logs[path] += len(chunk)
++                    data = buffers[path] + chunk
++                    lines = data.split(b"\n")
++                    buffers[path] = lines.pop()[-4096:]
++                    for line in lines:
++                        ready |= b"HOST_CAPTURE_V3 test_transport_ready=1" in line
++                        receiver |= b"HOST_CAPTURE_V3 receiver_ready=1" in line
++                        marker = re.search(rb"MODAVD_DEPTH_CAPTURE_TEST prefix=(.*?) trigger=\.request", line)
++                        if marker:
++                            seen = pathlib.Path(os.fsdecode(marker.group(1))).resolve()
++                            prefix_seen |= seen == prefix
++                        retired |= bool(re.search(rb"HOST_CAPTURE_V3 capture=\d+ pair_retired=1", line))
++                        failed |= b"HOST_CAPTURE_V3 receiver_read_ended=" in line
++                if failed or retired:
++                    break
++                if ready and receiver and prefix_seen and not owned:
++                    # Profile is visible before publishing request atomically.
++                    # Exclusive writes/rename never overwrite existing QA files.
++                    with profile_path.open("xb") as f:
++                        f.write(profile)
++                    owned.append((profile_path, profile))
++                    with pending.open("xb") as f:
++                        f.write(mode)
++                    owned.append((pending, mode))
++                    pending.rename(request)
++                    owned[-1] = (request, mode)
++                    print(f"QA V3 automatically armed: {prefix}", flush=True)
++                time.sleep(0.15)
++            print(f"QA V3 automatic arm result: armed={bool(owned)} retired={retired} "
++                  f"receiver_failed={failed}", flush=True)
++        finally:
++            # Never remove other captures or modified data. Keep the request
++            # live until receipt retirement or the bounded startup deadline.
++            for path, contents in reversed(owned):
++                try:
++                    if path.read_bytes() == contents:
++                        path.unlink()
++                except FileNotFoundError:
++                    pass
+ 
+     engine_read = engine_write = window_read = window_write = pinned = 0
+     try:
+@@ -212,6 +297,8 @@
+         ui = child(window, window_args, (window_read, window_write), args.candidate_v3)
+         close(window_read); close(window_write); window_read = window_write = 0
+         print(f"QA pair spawned: launcher_pid={engine.pid} qemu_pid={k.GetProcessId(pinned)} window_pid={ui.pid}")
++        if auto_arm:
++            arm_candidate(k.GetProcessId(pinned), pinned, ui)
+         print("No success claimed. Inspect the CaptureV2 GPU-copy/fence logs; parent closes only its own pipe ends.")
+         return 0
+     finally:

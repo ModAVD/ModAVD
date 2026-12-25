@@ -1,0 +1,107 @@
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -877,6 +877,7 @@
+     uint64_t candidateRenderPassGeneration=0,candidateRgWriteMask=0,candidateRgNoWriteMask=0;
+     uint32_t candidateSubpass=UINT32_MAX,candidateColorCount=0;
+     uint32_t candidateColorRejectMask=0,candidateUnknownDynamicState=UINT32_MAX;
++    std::array<VkPipelineColorBlendAttachmentState,64> candidateAttachmentStates{};
+     bool candidateColorStateKnown=false;
+ #endif
+ #endif
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -1224,7 +1224,12 @@
+     uint32_t candidateUnknownPipe=0,candidateUnknownPipelineState=0,candidatePassMismatch=0;
+     uint32_t candidateSubpassMismatch=0,candidateLocationMismatch=0,candidateNoRgDraws=0;
+     uint32_t candidatePartialOrBlend=0,candidateFullRgDraws=0;
++    uint32_t candidatePartialNoBlend=0,candidatePartialCopyBlend=0,candidateFullCopyBlend=0;
+     uint32_t candidatePipelineRejectMask=0,candidateUnknownDynamicState=UINT32_MAX;
++    // Prefer the first actual non-copy blend over any earlier safe special draw.
++    uint32_t candidateSpecialKind=0,candidateSpecialDraw=0,candidateSpecialSubpass=0,candidateSpecialLocation=0;
++    uint64_t candidateSpecialPipeline=0;
++    VkPipelineColorBlendAttachmentState candidateSpecialState{};
+ #endif
+     uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0,colorCandidateCount=0,captureOrdinal=1;
+     std::array<DiagnosticColorCandidate,2> colorCandidates{};
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -7385,6 +7385,7 @@
+                     constexpr auto rg=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT;
+                     for(uint32_t j=0;j<pipelineInfo.candidateColorCount;++j){
+                         const auto& a=ci.pColorBlendState->pAttachments[j];
++                        pipelineInfo.candidateAttachmentStates[j]=a;
+                         const auto bits=a.colorWriteMask&rg;
+                         if(!bits)pipelineInfo.candidateRgNoWriteMask|=uint64_t{1}<<j;
+                         else if(!a.blendEnable&&bits==rg)pipelineInfo.candidateRgWriteMask|=uint64_t{1}<<j;
+@@ -13481,7 +13482,27 @@
+             }else if(pipe->candidateRgNoWriteMask&(uint64_t{1}<<location)){
+                 bump(capture.candidateNoRgDraws);
+             }else{
+-                bump(capture.candidatePartialOrBlend);capture.candidateWriteUnknown=true;
++                const auto& a=pipe->candidateAttachmentStates[location];
++                constexpr auto rg=VK_COLOR_COMPONENT_R_BIT|VK_COLOR_COMPONENT_G_BIT;
++                const auto bits=a.colorWriteMask&rg;
++                const bool copyEquivalent=a.blendEnable&&a.srcColorBlendFactor==VK_BLEND_FACTOR_ONE&&
++                    a.dstColorBlendFactor==VK_BLEND_FACTOR_ZERO&&a.colorBlendOp==VK_BLEND_OP_ADD;
++                uint32_t special=0;
++                if(bits&&bits!=rg&&!a.blendEnable){
++                    bump(capture.candidatePartialNoBlend);special=1;
++                }else if(copyEquivalent&&bits==rg){
++                    bump(capture.candidateFullCopyBlend);bump(capture.candidateFullRgDraws);special=2;
++                    capture.candidateWriteMask|=uint64_t{1}<<capture.currentSubpass;
++                }else if(copyEquivalent&&bits&&bits!=rg){
++                    bump(capture.candidatePartialCopyBlend);special=3;
++                }else{
++                    bump(capture.candidatePartialOrBlend);capture.candidateWriteUnknown=true;special=4;
++                }
++                if(!capture.candidateSpecialKind||(special==4&&capture.candidateSpecialKind!=4)){
++                    capture.candidateSpecialKind=special;capture.candidateSpecialDraw=capture.drawCalls;
++                    capture.candidateSpecialSubpass=capture.currentSubpass;capture.candidateSpecialLocation=location;
++                    capture.candidateSpecialPipeline=pipe->boxed.toRaw();capture.candidateSpecialState=a;
++                }
+             }
+         }
+ #endif
+@@ -13625,7 +13646,24 @@
+             auto& p=active.slot->packedCandidate;
+             VkPhysicalDeviceMemoryProperties props{};
+             const char* reason="static_rg_write_state_unknown_or_missing";
+-            if(active.candidateWriteUnknown||!active.candidateWriteMask||
++            if(active.candidateSpecialKind){
++                const auto key="v3rgstate:"+std::to_string(active.renderPassGeneration)+":"+std::to_string(active.candidateSpecialKind);
++                if(d->depthDiagnosticShapes.size()<256&&d->depthDiagnosticShapes.insert(key).second){
++                    const auto& b=active.candidateSpecialState;
++                    GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_TEST candidate_write_state kind=%u draw_ordinal=%u "
++                        "subpass=%u location=%u pipeline=%llu mask=0x%x blend=%u src_color=%u dst_color=%u "
++                        "color_op=%u src_alpha=%u dst_alpha=%u alpha_op=%u partial_no_blend=%u "
++                        "partial_copy_blend=%u full_copy_blend=%u full_rg=%u noncopy_or_unknown=%u sdk=off",
++                        active.candidateSpecialKind,active.candidateSpecialDraw,active.candidateSpecialSubpass,
++                        active.candidateSpecialLocation,static_cast<unsigned long long>(active.candidateSpecialPipeline),
++                        uint32_t(b.colorWriteMask),uint32_t(b.blendEnable),uint32_t(b.srcColorBlendFactor),
++                        uint32_t(b.dstColorBlendFactor),uint32_t(b.colorBlendOp),uint32_t(b.srcAlphaBlendFactor),
++                        uint32_t(b.dstAlphaBlendFactor),uint32_t(b.alphaBlendOp),active.candidatePartialNoBlend,
++                        active.candidatePartialCopyBlend,active.candidateFullCopyBlend,active.candidateFullRgDraws,
++                        active.candidatePartialOrBlend);
++                }
++            }
++            if(active.candidateWriteUnknown||!active.candidateWriteMask||!active.candidateFullRgDraws||
+                !v3PackedImageLocked(*info,*d,p.nativeImage,p,props,reason)||
+                !(reason="private_copy_recording",active.slot->encodePackedCandidate(cmd,active.candidateWriteMask))){
+                 const auto key="v3finish:"+std::to_string(active.renderPassGeneration)+":"+reason;
+@@ -13633,10 +13671,12 @@
+                     GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_TEST candidate rejected reason=%s "
+                         "unknown_pipe=%u unknown_pipeline_state=%u pass_mismatch=%u subpass_mismatch=%u "
+                         "location_mismatch=%u no_rg_write=%u partial_or_blend=%u full_rg=%u "
++                        "partial_no_blend=%u partial_copy_blend=%u full_copy_blend=%u "
+                         "pipeline_reject_mask=0x%x unknown_dynamic_enum=%u sdk=off",reason,
+                         active.candidateUnknownPipe,active.candidateUnknownPipelineState,active.candidatePassMismatch,
+                         active.candidateSubpassMismatch,active.candidateLocationMismatch,active.candidateNoRgDraws,
+-                        active.candidatePartialOrBlend,active.candidateFullRgDraws,active.candidatePipelineRejectMask,
++                        active.candidatePartialOrBlend,active.candidateFullRgDraws,active.candidatePartialNoBlend,
++                        active.candidatePartialCopyBlend,active.candidateFullCopyBlend,active.candidatePipelineRejectMask,
+                         active.candidateUnknownDynamicState);
+                 }
+                 return;

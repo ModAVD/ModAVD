@@ -1,0 +1,56 @@
+diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
+index bb459ae..66df6d1 100644
+--- a/emulator/launcher/launch_qemu/launch_qemu.cc
++++ b/emulator/launcher/launch_qemu/launch_qemu.cc
+@@ -88,9 +88,11 @@ struct PresentPipeDescriptors {
+         for (int fd : fds) if (fd >= 0) _close(fd);
+     }
+ };
+-static std::shared_ptr<PresentPipeDescriptors> takePresentPipe() {
++static std::shared_ptr<PresentPipeDescriptors> takePresentPipe(
++        const char* readName="MODAVD_PRESENT_PIPE_READ",
++        const char* writeName="MODAVD_PRESENT_PIPE_WRITE") {
+     std::array<HANDLE, 2> h{};
+-    const char* names[] = {"MODAVD_PRESENT_PIPE_READ", "MODAVD_PRESENT_PIPE_WRITE"};
++    const char* names[] = {readName, writeName};
+     for (unsigned i = 0; i < h.size(); ++i) {
+         char value[32]{};
+         DWORD len = GetEnvironmentVariableA(names[i], value, sizeof(value));
+@@ -623,11 +625,36 @@ absl::StatusOr<::goldfish::async::LaunchConfig> LaunchQemu::launch_config() {
+     launch.environment.erase("MODAVD_PRESENT_PIPE_READ");
+     launch.environment.erase("MODAVD_PRESENT_PIPE_WRITE");
+     launch.environment.erase("MODAVD_PRESENT_PIPE_FDS");
+-    if (auto pipes = takePresentPipe()) {
++    // Independent test-only host pair. Old launchers/receivers only recognize
++    // the MFP1 names and cannot consume CaptureV2 bytes. Never give both
++    // protocols the same CRT descriptors. A controlled QA parent must supply
++    // the explicit inherited handle list to both actual executable processes.
++    launch.environment.erase("MODAVD_CAPTURE_V2_PIPE_READ");
++    launch.environment.erase("MODAVD_CAPTURE_V2_PIPE_WRITE");
++    launch.environment.erase("MODAVD_CAPTURE_V2_PIPE_FDS");
++    launch.environment.erase("MODAVD_CAPTURE_V2_TEST");
++    char captureFlag[2]{};
++    const bool captureRequested=GetEnvironmentVariableA("MODAVD_CAPTURE_V2_TEST",captureFlag,sizeof(captureFlag))==1&&captureFlag[0]=='1';
++    char legacyRead[2]{},legacyWrite[2]{};
++    const bool legacyPresent=GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_READ",legacyRead,sizeof(legacyRead))!=0||
++            GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_WRITE",legacyWrite,sizeof(legacyWrite))!=0;
++    if(captureRequested&&!legacyPresent){
++        if(auto pipes=takePresentPipe("MODAVD_CAPTURE_V2_PIPE_READ","MODAVD_CAPTURE_V2_PIPE_WRITE")){
++            launch.present_pipe_fds=pipes->fds;
++            launch.present_pipe_owner=pipes;
++            launch.environment["MODAVD_CAPTURE_V2_PIPE_FDS"]="3,4";
++            launch.environment["MODAVD_CAPTURE_V2_TEST"]="1";
++        }
++    }else if (auto pipes = takePresentPipe()) {
+         launch.present_pipe_fds = pipes->fds;
+         launch.present_pipe_owner = pipes;
+         launch.environment["MODAVD_PRESENT_PIPE_FDS"] = "3,4";
+     }
++    // In case of a conflicting or disabled diagnostic request never forward
++    // raw handles via environment. Only libuv's explicit descriptor list is
++    // inherited by the QEMU child.
++    SetEnvironmentVariableA("MODAVD_CAPTURE_V2_PIPE_READ",nullptr);
++    SetEnvironmentVariableA("MODAVD_CAPTURE_V2_PIPE_WRITE",nullptr);
+ #endif
+     return launch;
+ }

@@ -1,0 +1,810 @@
+diff --git a/src/gfxstream/codegen/scripts/cerealgenerator.py b/src/gfxstream/codegen/scripts/cerealgenerator.py
+index c370f8c..e844c6d 100644
+--- a/src/gfxstream/codegen/scripts/cerealgenerator.py
++++ b/src/gfxstream/codegen/scripts/cerealgenerator.py
+@@ -348,6 +348,7 @@ class CerealGenerator(OutputGenerator):
+         encoderInclude = f"""
+ #include "goldfish_vk_private_defs.h"
+ #include <memory>
++namespace modavd::frame_inputs {{ struct SubmitObjects; }}
+ 
+ namespace gfxstream {{
+ namespace guest {{
+diff --git a/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp b/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
+index 40265c9..bce4488 100644
+--- a/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
++++ b/src/gfxstream/guest/platform/drm/DrmVirtGpuDevice.cpp
+@@ -235,11 +235,15 @@ int32_t DrmVirtGpuDevice::init(int32_t descriptor) {
+     ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
+ #if DETECT_OS_ANDROID
+     if (ret && capset == kCapsetGfxStreamVulkan) {
+-        // The original Android17 driver requests 112 bytes. Retry its
+-        // exact legacy size, never retaining partially written capabilities.
++        // Retry the previous exact cap layouts without retaining partial data.
+         memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
+-        get_caps.size = offsetof(struct vulkanCapset, reservedGuestCapabilities);
++        get_caps.size = offsetof(struct vulkanCapset, modavdExplicitRenderInputVersion);
+         ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
++        if (ret) {
++            memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
++            get_caps.size = offsetof(struct vulkanCapset, reservedGuestCapabilities);
++            ret = drmIoctl(mDeviceHandle, DRM_IOCTL_VIRTGPU_GET_CAPS, &get_caps);
++        }
+         if (ret) memset(&mCaps.vulkanCapset, 0, sizeof(mCaps.vulkanCapset));
+     }
+ #endif
+diff --git a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+index 8a8514f..b7bdd63 100644
+--- a/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
++++ b/src/gfxstream/guest/vulkan/gfxstream_vk_device.cpp
+@@ -10,6 +10,8 @@
+ #include "GfxStreamRenderControl.h"
+ #include "GfxStreamVulkanConnection.h"
+ #include "ResourceTracker.h"
++#include "Resources.h"
++#include "modavd_explicit_render_input_api.h"
+ #include "VkEncoder.h"
+ #include "gfxstream_vk_entrypoints.h"
+ #include "gfxstream_vk_private.h"
+@@ -735,9 +737,62 @@ PFN_vkVoidFunction gfxstream_vk_GetInstanceProcAddr(VkInstance _instance, const
+     return vk_instance_get_proc_addr(&instance->vk, &gfxstream_vk_instance_entrypoints, pName);
+ }
+ 
++// Public, explicitly participating renderer command. Absence of the
++// negotiated production protocol means the ordinary display path.
++static VKAPI_ATTR VkResult VKAPI_CALL modavdSubmitRenderInputs(
++    VkDevice device, const ModavdExplicitRenderInputsV1* inputs) {
++    using namespace gfxstream::vk;
++    using namespace modavd::frame_inputs;
++    auto* resources = ResourceTracker::get();
++    if (resources->modavdExplicitRenderInputVersion() != kVersion)
++        return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!device || !inputs || inputs->version != kVersion ||
++        inputs->size != sizeof(ModavdExplicitRenderInputsV1) || !inputs->queue ||
++        !inputs->presentImage || !inputs->ready || !inputs->retired ||
++        inputs->ready==inputs->retired || inputs->metadataBytes!=kWireBytes ||
++        !inputs->metadata) return VK_ERROR_VALIDATION_FAILED_EXT;
++    const auto in = *inputs;
++    std::array<uint8_t,kWireBytes> bytes{};
++    std::memcpy(bytes.data(),in.metadata,bytes.size());
++    FrameMetadata metadata;
++    if (!decodeMetadata(bytes.data(),bytes.size(),metadata) || !validMetadata(metadata))
++        return VK_ERROR_VALIDATION_FAILED_EXT;
++    auto* d = gfxstream_vk_device_from_handle(device);
++    auto* q = gfxstream_vk_queue_from_handle(in.queue);
++    auto* ready = gfxstream_vk_semaphore_from_handle(in.ready);
++    auto* retired = gfxstream_vk_semaphore_from_handle(in.retired);
++    if (!d || !d->internal_object || !q || q->device!=d || !q->internal_object ||
++        (q->vk.flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) ||
++        !ready || !retired || ready->vk.base.device!=&d->vk || retired->vk.base.device!=&d->vk)
++        return VK_ERROR_VALIDATION_FAILED_EXT;
++    SubmitObjects objects{};
++    objects.device=get_host_u64_VkDevice(d->internal_object);
++    objects.queue=get_host_u64_VkQueue(q->internal_object);
++    objects.presentImage=resources->modavdExplicitImageObject(
++        d->internal_object,in.presentImage,Role::Count,metadata,true);
++    for(size_t i=0;i<kRoles;++i) {
++        objects.images[i]=resources->modavdExplicitImageObject(
++            d->internal_object,in.images[i],static_cast<Role>(i),metadata,false);
++    }
++    objects.ready=resources->modavdExplicitTimelineObject(d->internal_object,ready->internal_object);
++    objects.retired=resources->modavdExplicitTimelineObject(d->internal_object,retired->internal_object);
++    objects.readyValue=in.readyValue;
++    objects.retiredValue=in.retiredValue;
++    if (!validSubmitObjects(objects)) return VK_ERROR_VALIDATION_FAILED_EXT;
++    auto* encoder=ResourceTracker::getThreadLocalEncoder();
++    return encoder ? encoder->modavdSubmitRenderInputs(objects,bytes.data(),bytes.size()) :
++                     VK_ERROR_DEVICE_LOST;
++}
++
+ PFN_vkVoidFunction gfxstream_vk_GetDeviceProcAddr(VkDevice _device, const char* pName) {
+     MESA_TRACE_SCOPE("vkGetDeviceProcAddr");
+     VK_FROM_HANDLE(gfxstream_vk_device, device, _device);
++    if (pName && std::strcmp(pName, "vkModavdSubmitRenderInputsMODAVD")==0) {
++        if (!_device) return nullptr;
++        return gfxstream::vk::ResourceTracker::get()->modavdExplicitRenderInputVersion() ==
++                   modavd::frame_inputs::kVersion
++                   ? reinterpret_cast<PFN_vkVoidFunction>(modavdSubmitRenderInputs) : nullptr;
++    }
+     return vk_device_get_proc_addr(&device->vk, pName);
+ }
+ 
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+index feee04b..838e9c8 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.cpp
+@@ -1398,6 +1398,66 @@ void ResourceTracker::setImageInfo(VkImage image, VkDevice device,
+     info.createInfo = *pCreateInfo;
+ }
+ 
++uint64_t ResourceTracker::modavdExplicitImageObject(
++    VkDevice device, VkImage image, modavd::frame_inputs::Role role,
++    const modavd::frame_inputs::FrameMetadata& metadata, bool presentImage) {
++#if DETECT_OS_ANDROID
++    using modavd::frame_inputs::Role;
++    if (!device || !image || modavdExplicitRenderInputVersion()!=modavd::frame_inputs::kVersion)
++        return 0;
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++    const auto it = info_VkImage.find(image);
++    if (it == info_VkImage.end() || it->second.device != device) return 0;
++    const auto& info = it->second;
++    const auto& ci = info.createInfo;
++    if (ci.imageType != VK_IMAGE_TYPE_2D || ci.extent.depth != 1 ||
++        ci.extent.width != metadata.renderWidth || ci.extent.height != metadata.renderHeight ||
++        ci.mipLevels != 1 || ci.arrayLayers != 1 || ci.samples != VK_SAMPLE_COUNT_1_BIT ||
++        (ci.flags & (VK_IMAGE_CREATE_PROTECTED_BIT | VK_IMAGE_CREATE_SPARSE_BINDING_BIT)) ||
++        (ci.usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) return 0;
++    if (presentImage) {
++        // Android owns WSI. Accept only the driver's actual native buffer
++        // image; the host must still match an observed QueueSignalRelease
++        // and trusted SurfaceFlinger display binding.
++        if (!info.hasAnb || info.hasExternalFormat) return 0;
++        return get_host_u64_VkImage(image);
++    }
++    if (info.external || info.hasAnb || info.hasExternalFormat) return 0;
++    const auto required = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    if ((ci.usage & required) != required) return 0;
++    bool formatOk = false;
++    switch (role) {
++      case Role::PreHudColor: formatOk = ci.format == VK_FORMAT_R8G8B8A8_UNORM; break;
++      case Role::Depth: formatOk = ci.format == VK_FORMAT_D32_SFLOAT ||
++                                  ci.format == VK_FORMAT_R32_SFLOAT; break;
++      case Role::Motion: formatOk = ci.format == VK_FORMAT_R32G32_SFLOAT; break;
++      case Role::MotionValid:
++      case Role::HudAlpha: formatOk = ci.format == VK_FORMAT_R8_UNORM; break;
++      default: break;
++    }
++    return formatOk ? get_host_u64_VkImage(image) : 0;
++#else
++    (void)device; (void)image; (void)role; (void)metadata; (void)presentImage;
++    return 0;
++#endif
++}
++
++uint64_t ResourceTracker::modavdExplicitTimelineObject(VkDevice device, VkSemaphore semaphore) {
++#if DETECT_OS_ANDROID
++    if (!device || !semaphore || modavdExplicitRenderInputVersion()!=modavd::frame_inputs::kVersion)
++        return 0;
++    std::lock_guard<std::recursive_mutex> lock(mLock);
++    const auto it = info_VkSemaphore.find(semaphore);
++    if (it == info_VkSemaphore.end() || it->second.device != device ||
++        !it->second.modavdExplicitTimeline || it->second.modavdImportedPayload ||
++        it->second.syncFd.has_value()) return 0;
++    return get_host_u64_VkSemaphore(semaphore);
++#else
++    (void)device; (void)semaphore;
++    return 0;
++#endif
++}
++
+ uint64_t ResourceTracker::modavdOwnedQaImageObject(VkDevice device, VkImage image, uint32_t role) {
+     if (role >= modavd_qa::kCommitRole || !device || !image ||
+         modavdOwnedQaMetadataVersion() != modavd_qa::kVersion) return 0;
+@@ -5856,6 +5916,10 @@ VkResult ResourceTracker::on_vkCreateSemaphore(void* context, VkResult input_res
+     auto& info = it->second;
+ 
+     info.device = device;
++    const auto* modavdSemaphoreType = vk_find_struct_const(pCreateInfo, SEMAPHORE_TYPE_CREATE_INFO);
++    info.modavdExplicitTimeline = input_result == VK_SUCCESS && modavdSemaphoreType &&
++        modavdSemaphoreType->semaphoreType == VK_SEMAPHORE_TYPE_TIMELINE &&
++        (!exportSemaphoreInfoPtr || !exportSemaphoreInfoPtr->handleTypes);
+     info.eventHandle = event_handle;
+ #ifdef VK_USE_PLATFORM_FUCHSIA
+     info.eventKoid = getEventKoid(info.eventHandle);
+@@ -5984,6 +6048,7 @@ VkResult ResourceTracker::on_vkImportSemaphoreFdKHR(
+             mSyncHelper->close(info.syncFd.value());
+         }
+ 
++        info.modavdImportedPayload = true;
+         info.syncFd.emplace(pImportSemaphoreFdInfo->fd);
+ 
+         return VK_SUCCESS;
+@@ -5999,6 +6064,11 @@ VkResult ResourceTracker::on_vkImportSemaphoreFdKHR(
+         VkImportSemaphoreFdInfoKHR tmpInfo = *pImportSemaphoreFdInfo;
+         tmpInfo.fd = hostFd;
+         VkResult result = enc->vkImportSemaphoreFdKHR(device, &tmpInfo, true /* do lock */);
++        if (result == VK_SUCCESS) {
++            std::lock_guard<std::recursive_mutex> lock(mLock);
++            auto it = info_VkSemaphore.find(pImportSemaphoreFdInfo->semaphore);
++            if (it != info_VkSemaphore.end()) it->second.modavdImportedPayload = true;
++        }
+         mSyncHelper->close(fd);
+         return result;
+     }
+diff --git a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+index 7993d68..8b61c71 100644
+--- a/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
++++ b/src/gfxstream/guest/vulkan_enc/ResourceTracker.h
+@@ -23,6 +23,7 @@
+ #include "VulkanHandles.h"
+ #include "goldfish_vk_transform_guest.h"
+ #include "modavd_owned_qa_tag.h"
++#include "modavd_explicit_render_input_wire.h"
+ #include "util/perf/cpu_trace.h"
+ #include "util/detect_os.h"
+ #include "vulkan/vulkan_core.h"
+@@ -526,7 +527,8 @@ class ResourceTracker {
+     uint32_t modavdOwnedQaMetadataVersion() const {
+         static_assert(offsetof(vulkanCapset, reservedGuestCapabilities) == 112);
+         static_assert(offsetof(vulkanCapset, modavdOwnedQaMetadataVersion) == 120);
+-        static_assert(sizeof(vulkanCapset) == 124);
++        static_assert(offsetof(vulkanCapset, modavdExplicitRenderInputVersion) == 124);
++        static_assert(sizeof(vulkanCapset) == 128);
+ #if DETECT_OS_ANDROID
+         return mCaps.vulkanCapset.protocolVersion ?
+             mCaps.vulkanCapset.modavdOwnedQaMetadataVersion : 0;
+@@ -534,6 +536,18 @@ class ResourceTracker {
+         return 0;
+ #endif
+     }
++    uint32_t modavdExplicitRenderInputVersion() const {
++#if DETECT_OS_ANDROID
++        return mCaps.vulkanCapset.protocolVersion ?
++            mCaps.vulkanCapset.modavdExplicitRenderInputVersion : 0;
++#else
++        return 0;
++#endif
++    }
++    uint64_t modavdExplicitImageObject(VkDevice device, VkImage image,
++        modavd::frame_inputs::Role role, const modavd::frame_inputs::FrameMetadata& metadata,
++        bool presentImage);
++    uint64_t modavdExplicitTimelineObject(VkDevice device, VkSemaphore semaphore);
+     uint64_t modavdOwnedQaImageObject(VkDevice internalDevice, VkImage image, uint32_t role);
+     uint64_t modavdOwnedQaFenceObject(VkDevice internalDevice, VkFence internalFence);
+     void setupPlatformHelpers();
+@@ -806,6 +820,8 @@ class ResourceTracker {
+ 
+     struct VkSemaphore_Info {
+         VkDevice device;
++        bool modavdExplicitTimeline = false;
++        bool modavdImportedPayload = false;
+         zx_handle_t eventHandle = ZX_HANDLE_INVALID;
+         zx_koid_t eventKoid = ZX_KOID_INVALID;
+         std::optional<int> syncFd = {};
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+index c022ff6..9ef72f7 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.cpp.inl
+@@ -101,6 +101,33 @@ VkResult VkEncoder::modavdOwnedQaTag(VkDevice device, uint32_t objectType, uint6
+     return result;
+ }
+ 
++VkResult VkEncoder::modavdSubmitRenderInputs(
++    const modavd::frame_inputs::SubmitObjects& objects, const uint8_t* metadata, size_t size) {
++    using namespace modavd::frame_inputs;
++    const uint32_t cap = mImpl->resources()->modavdExplicitRenderInputVersion();
++    if (cap != kVersion) return VK_ERROR_FEATURE_NOT_PRESENT;
++    if (!metadata || size != kWireBytes || !validSubmitObjects(objects))
++        return VK_ERROR_VALIDATION_FAILED_EXT;
++    std::array<uint8_t,kWireBytes> owned{};
++    std::memcpy(owned.data(),metadata,size);
++    // Prepare everything before taking a sequence number, and serialize
++    // exactly like generated queue-sequenced Vulkan commands.
++    auto* stream = mImpl->stream();
++    const bool useSeq = stream->getFeatureBits() & VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT;
++    auto packet = makeSubmitPacket(cap,useSeq,0,objects,owned.data(),owned.size());
++    if (!packet.size) return VK_ERROR_VALIDATION_FAILED_EXT;
++    if (!useSeq) lock();
++    if (useSeq) {
++        const uint32_t seq = ResourceTracker::nextSeqno();
++        for(unsigned i=0;i<4;++i) packet.bytes[8+i] = uint8_t(seq>>(8*i));
++    }
++    std::memcpy(stream->reserve(packet.size),packet.bytes.data(),packet.size);
++    VkResult result = VK_ERROR_DEVICE_LOST;
++    stream->read(&result,sizeof(result));
++    if (!useSeq) unlock();
++    return result;
++}
++
+ void VkEncoder::lock() { mImpl->lock(); }
+ 
+ void VkEncoder::unlock() { mImpl->unlock(); }
+diff --git a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+index ae5d295..f1a0517 100644
+--- a/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
++++ b/src/gfxstream/guest/vulkan_enc/VkEncoder.h.inl
+@@ -5,6 +5,8 @@
+     void flush();
+     VkResult modavdOwnedQaTag(VkDevice internalDevice, uint32_t objectType, uint64_t boxedObject,
+                               const void* payload, size_t size);
++    VkResult modavdSubmitRenderInputs(const modavd::frame_inputs::SubmitObjects& objects,
++                                      const uint8_t* metadata, size_t size);
+     void lock();
+     void unlock();
+     void incRef();
+diff --git a/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_api.h b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_api.h
+new file mode 100644
+index 0000000..0527d87
+--- /dev/null
++++ b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_api.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <vulkan/vulkan.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++// Dedicated implementation-specific device command; resolve via
++// vkGetDeviceProcAddr. A null pointer means ordinary rendering. Explicit
++// metadata is 420 bytes of the published MFI1 little-endian wire contract.
++// All five input images belong to this device; presentImage is the acquired
++// swapchain image that will actually be queued for display (not an attachment).
++// Ready is signalled by the app after rendering and transitions. Retired is
++// signalled by the trusted host only once the accepted lease may be reused.
++// Application externally synchronizes all handles and keeps them allocated
++// until retirement, including if the frame is dropped. Never use the return
++// value as evidence of display or SDK completion.
++typedef struct ModavdExplicitRenderInputsV1 {
++    uint32_t version;
++    uint32_t size;
++    VkQueue queue;
++    VkImage presentImage;
++    VkImage images[5]; /* PreHudColor, Depth, Motion, MotionValid, HudAlpha */
++    VkSemaphore ready;
++    VkSemaphore retired;
++    uint64_t readyValue;
++    uint64_t retiredValue;
++    uint32_t metadataBytes;
++    const uint8_t* metadata;
++} ModavdExplicitRenderInputsV1;
++typedef VkResult (VKAPI_PTR *PFN_vkModavdSubmitRenderInputsMODAVD)(
++    VkDevice device, const ModavdExplicitRenderInputsV1* inputs);
++#ifdef __cplusplus
++}
++#endif
+diff --git a/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_contract.h b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_contract.h
+new file mode 100644
+index 0000000..e6ace94
+--- /dev/null
++++ b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_contract.h
+@@ -0,0 +1,352 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++
++namespace modavd::frame_inputs {
++
++// Transport-neutral V1 metadata. Explicit little-endian serialization; no
++// handles, addresses, PID, credentials or trust asserted by guest bytes.
++constexpr uint32_t kMagic = 0x3149464d;  // "MFI1"
++constexpr uint32_t kVersion = 1;
++constexpr uint32_t kWireBytes = 420;
++static_assert(kWireBytes==16+32+16+28+4*64+4*12+24);
++enum Flag : uint32_t {
++    Reset = 1u, DepthInverted = 2u, Orthographic = 4u,
++    CameraMotionIncluded = 8u, MotionJittered = 16u, SeparateUi = 32u, NoHud = 64u,
++};
++constexpr uint32_t kFlags = Reset | DepthInverted | Orthographic |
++                            CameraMotionIncluded | MotionJittered | SeparateUi | NoHud;
++using Mat4 = std::array<float,16>;
++using Vec3 = std::array<float,3>;
++struct FrameMetadata {
++    uint32_t flags = 0;
++    uint64_t epoch = 0, frame = 0, previous = 0, timestampNs = 0;
++    uint32_t renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0;
++    float jitterX = 0, jitterY = 0, mvScaleX = 0, mvScaleY = 0;
++    float deltaMs = 0, exposure = 0, preExposure = 0;
++    // Row-major, non-jittered matrices. Vulkan/D3D normalized [0,1] depth;
++    // current->previous motion in top-left pixel units, excludes jitter.
++    Mat4 cameraViewToClip{}, clipToCameraView{}, clipToPrevClip{}, prevClipToClip{};
++    Vec3 cameraPos{}, cameraUp{}, cameraRight{}, cameraFwd{};
++    float cameraNear = 0, cameraFar = 0, cameraFov = 0, cameraAspect = 0;
++    float pinholeX = 0, pinholeY = 0;
++};
++
++namespace detail {
++struct Writer {
++    std::array<uint8_t,kWireBytes> b{};
++    size_t at=0;
++    void u32(uint32_t x){for(unsigned i=0;i<4;++i)b[at++]=uint8_t(x>>(i*8));}
++    void u64(uint64_t x){for(unsigned i=0;i<8;++i)b[at++]=uint8_t(x>>(i*8));}
++    void f(float v){static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
++        uint32_t x;std::memcpy(&x,&v,4);u32(x);}
++    template<size_t N> void a(const std::array<float,N>& v){for(float x:v)f(x);}
++};
++struct Reader {
++    const uint8_t* b; size_t at=0;
++    uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(b[at++])<<(i*8);return x;}
++    uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(b[at++])<<(i*8);return x;}
++    float f(){uint32_t x=u32();float v;std::memcpy(&v,&x,4);return v;}
++    template<size_t N> void a(std::array<float,N>& v){for(auto& x:v)x=f();}
++};
++inline bool finiteBound(float x,float max){return std::isfinite(x)&&std::abs(x)<=max;}
++template<size_t N> bool finite(const std::array<float,N>& a,float bound=1.e8f){
++    for(float x:a)if(!finiteBound(x,bound))return false;
++    return true;
++}
++inline bool inverse(const Mat4& a,const Mat4& b){
++    if(!finite(a)||!finite(b))return false;
++    for(size_t r=0;r<4;++r)for(size_t c=0;c<4;++c){
++        double sum=0;
++        for(size_t k=0;k<4;++k)sum+=double(a[4*r+k])*b[4*k+c];
++        if(std::abs(sum-(r==c?1.:0.))>0.02)return false;
++    }
++    return true;
++}
++inline double dot(const Vec3& a,const Vec3& b){
++    return double(a[0])*b[0]+double(a[1])*b[1]+double(a[2])*b[2];
++}
++inline bool unitFrame(const Vec3& a,const Vec3& b,const Vec3& c){
++    return finite(a,2)&&finite(b,2)&&finite(c,2)&&
++        std::abs(dot(a,a)-1)<.02&&std::abs(dot(b,b)-1)<.02&&std::abs(dot(c,c)-1)<.02&&
++        std::abs(dot(a,b))<.02&&std::abs(dot(a,c))<.02&&std::abs(dot(b,c))<.02;
++}
++inline bool near(float a,float b){return std::isfinite(a)&&std::abs(a-b)<=std::max(1.e-7f,std::abs(b)*.001f);}
++}
++
++inline std::array<uint8_t,kWireBytes> encodeMetadata(const FrameMetadata& m){
++    detail::Writer w;
++    w.u32(kMagic);w.u32(kVersion);w.u32(kWireBytes);w.u32(m.flags);
++    w.u64(m.epoch);w.u64(m.frame);w.u64(m.previous);w.u64(m.timestampNs);
++    w.u32(m.renderWidth);w.u32(m.renderHeight);w.u32(m.outputWidth);w.u32(m.outputHeight);
++    w.f(m.jitterX);w.f(m.jitterY);w.f(m.mvScaleX);w.f(m.mvScaleY);
++    w.f(m.deltaMs);w.f(m.exposure);w.f(m.preExposure);
++    w.a(m.cameraViewToClip);w.a(m.clipToCameraView);w.a(m.clipToPrevClip);w.a(m.prevClipToClip);
++    w.a(m.cameraPos);w.a(m.cameraUp);w.a(m.cameraRight);w.a(m.cameraFwd);
++    w.f(m.cameraNear);w.f(m.cameraFar);w.f(m.cameraFov);w.f(m.cameraAspect);
++    w.f(m.pinholeX);w.f(m.pinholeY);
++    return w.b;
++}
++inline bool decodeMetadata(const uint8_t* bytes,size_t length,FrameMetadata& m){
++    if(!bytes||length!=kWireBytes)return false;
++    detail::Reader r{bytes};
++    if(r.u32()!=kMagic||r.u32()!=kVersion||r.u32()!=kWireBytes)return false;
++    FrameMetadata tmp;
++    tmp.flags=r.u32();
++    tmp.epoch=r.u64();tmp.frame=r.u64();tmp.previous=r.u64();tmp.timestampNs=r.u64();
++    tmp.renderWidth=r.u32();tmp.renderHeight=r.u32();tmp.outputWidth=r.u32();tmp.outputHeight=r.u32();
++    tmp.jitterX=r.f();tmp.jitterY=r.f();tmp.mvScaleX=r.f();tmp.mvScaleY=r.f();
++    tmp.deltaMs=r.f();tmp.exposure=r.f();tmp.preExposure=r.f();
++    r.a(tmp.cameraViewToClip);r.a(tmp.clipToCameraView);r.a(tmp.clipToPrevClip);r.a(tmp.prevClipToClip);
++    r.a(tmp.cameraPos);r.a(tmp.cameraUp);r.a(tmp.cameraRight);r.a(tmp.cameraFwd);
++    tmp.cameraNear=r.f();tmp.cameraFar=r.f();tmp.cameraFov=r.f();tmp.cameraAspect=r.f();
++    tmp.pinholeX=r.f();tmp.pinholeY=r.f();
++    if(r.at!=length)return false;
++    m=tmp;return true;
++}
++
++struct Limits {
++    uint32_t maxRenderWidth=4096,maxRenderHeight=4096,maxOutputWidth=4096,maxOutputHeight=4096;
++    uint64_t maxRenderPixels=uint64_t{3840}*2160,maxOutputPixels=uint64_t{3840}*2160;
++    // V1 supports only explicit no-HUD producers; separate UI color/alpha
++    // composition must be independently negotiated by a future version.
++};
++inline bool validMetadata(const FrameMetadata& m,const Limits& l={}){
++    if((m.flags&~kFlags)||!(m.flags&CameraMotionIncluded)||(m.flags&MotionJittered)||
++       !(m.flags&NoHud)||(m.flags&SeparateUi)||!m.epoch||!m.frame||!m.timestampNs)return false;
++    if(!m.renderWidth||!m.renderHeight||!m.outputWidth||!m.outputHeight||
++       m.renderWidth>l.maxRenderWidth||m.renderHeight>l.maxRenderHeight||
++       m.outputWidth>l.maxOutputWidth||m.outputHeight>l.maxOutputHeight||
++       uint64_t(m.renderWidth)*m.renderHeight>l.maxRenderPixels||
++       uint64_t(m.outputWidth)*m.outputHeight>l.maxOutputPixels||
++       m.outputWidth<m.renderWidth||m.outputHeight<m.renderHeight)return false;
++    if(!detail::finiteBound(m.jitterX,.5f)||!detail::finiteBound(m.jitterY,.5f)||
++       !detail::near(m.mvScaleX,1.f/float(m.renderWidth))||
++       !detail::near(m.mvScaleY,1.f/float(m.renderHeight))||
++       !std::isfinite(m.deltaMs)||m.deltaMs<=0||m.deltaMs>1000||
++       !std::isfinite(m.exposure)||m.exposure<=0||m.exposure>1.e6f||
++       !std::isfinite(m.preExposure)||m.preExposure<=0||m.preExposure>1.e6f)return false;
++    if(!detail::inverse(m.cameraViewToClip,m.clipToCameraView)||
++       !detail::inverse(m.clipToCameraView,m.cameraViewToClip)||
++       !detail::inverse(m.clipToPrevClip,m.prevClipToClip)||
++       !detail::inverse(m.prevClipToClip,m.clipToPrevClip)||
++       !detail::finite(m.cameraPos)||!detail::unitFrame(m.cameraUp,m.cameraRight,m.cameraFwd))return false;
++    if(!std::isfinite(m.cameraNear)||!std::isfinite(m.cameraFar)||
++       m.cameraNear<0||(!(m.flags&Orthographic)&&m.cameraNear<=0)||m.cameraFar<=m.cameraNear||
++       !std::isfinite(m.cameraFov)||m.cameraFov<0||m.cameraFov>=3.141593f||
++       (!(m.flags&Orthographic)&&m.cameraFov<=0)||
++       !detail::near(m.cameraAspect,float(m.renderWidth)/float(m.renderHeight))||
++       !detail::finiteBound(m.pinholeX,1.f)||!detail::finiteBound(m.pinholeY,1.f))return false;
++    return true;
++}
++
++// These keys originate solely from the authenticated instance control plane
++// and graphics backend's device/resource registry; they are NEVER decoded
++// from a guest metadata packet. Channel registration must be authorized by
++// user and bound to the opted-in app/device by a trusted guest broker.
++// The core is not itself an authenticator.
++struct Producer {
++    uint64_t instance=0,channel=0,device=0,generation=0,adapter=0,surface=0,surfaceGeneration=0;
++    uint32_t queueFamily=0;
++    bool valid()const{return instance&&channel&&device&&generation&&adapter&&surface&&surfaceGeneration&&queueFamily!=UINT32_MAX;}
++    bool operator==(const Producer& p)const{
++        return instance==p.instance&&channel==p.channel&&device==p.device&&generation==p.generation&&adapter==p.adapter&&surface==p.surface&&surfaceGeneration==p.surfaceGeneration&&queueFamily==p.queueFamily;
++    }
++};
++// Trusted control-plane result, not a decoded guest claim. The adapter
++// must prove the actual negotiated driver implements the dedicated command
++// and resource registry; stock VK_EXT_debug_utils is NOT this protocol.
++struct Negotiation {
++    uint32_t version=0;
++    bool userEnabled=false, appAuthorized=false, driverProtocol=false;
++    bool typedResourceRegistry=false, gpuTimelines=false, displayBinding=false;
++    bool valid()const{return version==kVersion&&userEnabled&&appAuthorized&&driverProtocol&&
++        typedResourceRegistry&&gpuTimelines&&displayBinding;}
++};
++struct ObjectId {
++    uint64_t id=0,generation=0;
++    bool valid()const{return id&&generation;}
++    bool operator==(const ObjectId& o)const{return id==o.id&&generation==o.generation;}
++};
++enum class Role:uint8_t { PreHudColor, Depth, Motion, MotionValid, HudAlpha, Count };
++enum class Format:uint8_t { Rgba8Unorm, D32Float, R32Float, Rg32Float, R8Unorm };
++enum class Layout:uint8_t { Undefined, ShaderRead, DepthRead };
++constexpr size_t kRoles=size_t(Role::Count);
++// Registry-resolved immutable lease of ONE whole image, one mip/layer/sample.
++// If alias allocation provenance is unknown, reject rather than guess.
++struct Resource {
++    Role role=Role::Count; Format format=Format::Rgba8Unorm; Layout layout=Layout::Undefined;
++    Producer owner{};ObjectId object{},allocation{};
++    uint64_t allocationOffset=0,allocationBytes=0;
++    uint32_t width=0,height=0,samples=0,mips=0,layers=0;
++    bool exportedByProducer=false,sampled=false,stored=false,protectedContent=true;
++    // Registry pin owns the actual native resource and allocation lifetime.
++    // A packet must never fabricate or deserialize this reference.
++    std::shared_ptr<const void> keepAlive{};
++};
++struct Timeline {
++    Producer owner{};ObjectId object{};uint64_t value=0;
++    bool trustedShareable=false,protectedContent=true;
++    std::shared_ptr<const void> keepAlive{};
++};
++// Registry-issued matching surface/queue-present token; never supplied
++// directly by guest packet. The backend binds this only after observing the
++// matching explicit present operation for the authorized producer and frame.
++// A timestamp/rgb hash alone cannot prove this correspondence.
++struct DisplayFrame {
++    Producer owner{};
++    uint64_t epoch=0,frame=0,presentSerial=0;
++    bool matchedExplicitPresent=false,protectedContent=true;
++};
++struct Submission {
++    FrameMetadata metadata{};
++    DisplayFrame display{};
++    std::array<Resource,kRoles> resources{};
++    Timeline ready{},retired{};
++};
++inline bool overlap(const Resource& a,const Resource& b){
++    if(a.object==b.object)return true;
++    if(!(a.allocation==b.allocation))return false;
++    // Both ranges were checked for overflow before calling overlap.
++    return a.allocationOffset<b.allocationOffset+b.allocationBytes&&
++           b.allocationOffset<a.allocationOffset+a.allocationBytes;
++}
++inline bool validResource(const Resource& r,Role role,const Producer& p,const FrameMetadata& m){
++    if(!(r.owner==p)||r.role!=role||!r.object.valid()||!r.allocation.valid()||
++       !r.allocationBytes||r.allocationOffset>UINT64_MAX-r.allocationBytes||
++       !r.exportedByProducer||!r.sampled||!r.stored||r.protectedContent||!r.keepAlive||
++       r.samples!=1||r.mips!=1||r.layers!=1)return false;
++    if(r.width!=m.renderWidth||r.height!=m.renderHeight)return false;
++    // V1 is deliberately narrow: normalized device depth, no transient,
++    // multisampled, packed stencil, or uncertain color/velocity formats.
++    if(role==Role::Depth)return
++        (r.format==Format::D32Float&&r.layout==Layout::DepthRead)||
++        (r.format==Format::R32Float&&r.layout==Layout::ShaderRead);
++    if(r.layout!=Layout::ShaderRead)return false;
++    if(role==Role::PreHudColor)return r.format==Format::Rgba8Unorm;
++    if(role==Role::Motion)return r.format==Format::Rg32Float;
++    return (role==Role::MotionValid||role==Role::HudAlpha)&&r.format==Format::R8Unorm;
++}
++inline bool validTimeline(const Timeline& f,const Producer& p){
++    return f.owner==p&&f.object.valid()&&f.value&&f.trustedShareable&&!f.protectedContent&&bool(f.keepAlive);
++}
++enum class Result { Ok, Unauthorized, InvalidMetadata, InvalidResource, InvalidFence, InvalidDisplay,
++                    Sequence, Busy, NeedReset, NotReady, NotFound, Order };
++
++// Serialized on the owning graphics queue/service thread. The methods receive
++// registry references and timeline observations ONLY from trusted host code.
++// Backing GPU resources remain pinned through the trusted registry references
++// copied into each slot. Destroy this session ONLY when drained or after the
++// graphics device/queue has been torn down; revoke first on policy change.
++class FrameSession {
++    enum class State { Free, Pending, Acquired, AwaitRetire };
++    struct Slot { State state=State::Free; Submission data{}; bool sdkAuthorized=false; };
++    static constexpr size_t kSlots=3;
++    Producer producer_;
++    Limits limits_;
++    Negotiation negotiated_;
++    FrameMetadata lastMetadata_{};
++    Format lastDepthFormat_=Format::D32Float;
++    std::array<Slot,kSlots> slots_{};
++    uint64_t epoch_=0,lastFrame_=0,lastTimestamp_=0,lastReady_=0,lastRetired_=0,lastDisplaySerial_=0;
++    uint64_t nextConsume_=1;
++    ObjectId readyId_{},retireId_{};
++    bool revoked_=false,historyGood_=false,inConsume_=false;
++
++    Slot* find(uint64_t epoch,uint64_t frame){
++        for(auto& s:slots_)if(s.state!=State::Free&&s.data.metadata.epoch==epoch&&s.data.metadata.frame==frame)return &s;
++        return nullptr;
++    }
++    bool empty()const{for(const auto& s:slots_)if(s.state!=State::Free)return false;return true;}
++public:
++    // Only the trusted, authorized broker may instantiate a real session.
++    explicit FrameSession(Producer p,Negotiation negotiation={},Limits limits={}):producer_(p),limits_(limits),negotiated_(negotiation){}
++    FrameSession(const FrameSession&)=delete;
++    FrameSession& operator=(const FrameSession&)=delete;
++    bool drained()const{return empty();}
++    void revoke(){revoked_=true;historyGood_=false;}
++    Result submit(const Producer& ingress,const Submission& frame){
++        if(revoked_||!negotiated_.valid()||!producer_.valid()||!(ingress==producer_))return Result::Unauthorized;
++        const auto& m=frame.metadata;
++        if(!validMetadata(m,limits_))return Result::InvalidMetadata;
++        const auto& display=frame.display;
++        if(!(display.owner==producer_)||display.epoch!=m.epoch||display.frame!=m.frame||
++           display.presentSerial<=lastDisplaySerial_||!display.matchedExplicitPresent||
++           display.protectedContent)return Result::InvalidDisplay;
++        const bool newEpoch=m.epoch!=epoch_;
++        if(newEpoch){
++            if(m.epoch<=epoch_||m.frame!=1||m.previous!=0||!(m.flags&Reset))return Result::Sequence;
++            if(!empty()||inConsume_)return Result::Busy;
++        }else{
++            if(lastFrame_==UINT64_MAX||m.frame!=lastFrame_+1||m.previous!=lastFrame_||
++               m.timestampNs<=lastTimestamp_)return Result::Sequence;
++            const bool discontinuity=m.renderWidth!=lastMetadata_.renderWidth||
++                m.renderHeight!=lastMetadata_.renderHeight||m.outputWidth!=lastMetadata_.outputWidth||
++                m.outputHeight!=lastMetadata_.outputHeight||
++                ((m.flags^lastMetadata_.flags)&(DepthInverted|Orthographic))||
++                frame.resources[size_t(Role::Depth)].format!=lastDepthFormat_;
++            if(discontinuity&&!(m.flags&Reset))return Result::NeedReset;
++            const double elapsed=double(m.timestampNs-lastTimestamp_)*1.e-6;
++            // Ordinary uninterrupted frames must agree with measured guest timestamp.
++            if(!(m.flags&Reset)&&std::abs(elapsed-double(m.deltaMs))>std::max(2.,elapsed*.1))
++                return Result::InvalidMetadata;
++        }
++        for(size_t i=0;i<kRoles;++i){
++            const auto& r=frame.resources[i];
++            if(!validResource(r,Role(i),producer_,m))return Result::InvalidResource;
++            for(size_t j=0;j<i;++j)if(overlap(r,frame.resources[j]))return Result::InvalidResource;
++            for(const auto& s:slots_)if(s.state!=State::Free)
++                for(const auto& old:s.data.resources)if(overlap(r,old))return Result::Busy;
++        }
++        if(!validTimeline(frame.ready,producer_)||!validTimeline(frame.retired,producer_)||
++           frame.ready.object==frame.retired.object||frame.ready.value<=lastReady_||
++           frame.retired.value<=lastRetired_||
++           (readyId_.valid()&&(!(readyId_==frame.ready.object)||!(retireId_==frame.retired.object))))
++            return Result::InvalidFence;
++        auto free=std::find_if(slots_.begin(),slots_.end(),[](const Slot& s){return s.state==State::Free;});
++        if(free==slots_.end())return Result::Busy;
++        // Commit only after every check; reject does not mutate temporal state.
++        if(newEpoch){epoch_=m.epoch;nextConsume_=1;historyGood_=false;}
++        lastFrame_=m.frame;lastTimestamp_=m.timestampNs;lastDisplaySerial_=frame.display.presentSerial;lastMetadata_=m;lastDepthFormat_=frame.resources[size_t(Role::Depth)].format;lastReady_=frame.ready.value;lastRetired_=frame.retired.value;
++        readyId_=frame.ready.object;retireId_=frame.retired.object;
++        free->data=frame;free->state=State::Pending;
++        return Result::Ok;
++    }
++    // observedReady is the actual host timeline (or the host's verified
++    // queue wait) for this resource, not a guest-supplied readiness boolean.
++    // consumeForSdk=false is an explicit ordinary-display/drop path; it
++    // permits ordered draining after revocation or invalid temporal history.
++    Result acquire(uint64_t epoch,uint64_t frame,const Timeline& observedReady,bool consumeForSdk=true){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::Pending||inConsume_||epoch!=epoch_||frame!=nextConsume_)return Result::Order;
++        if(!validTimeline(observedReady,producer_)||!(observedReady.object==slot->data.ready.object)||
++           observedReady.value<slot->data.ready.value)return Result::NotReady;
++        if(consumeForSdk&&(revoked_||(!historyGood_&&!(slot->data.metadata.flags&Reset))))return Result::NeedReset;
++        inConsume_=true;slot->sdkAuthorized=consumeForSdk;slot->state=State::Acquired;return Result::Ok;
++    }
++    // After submitting the SDK/ordinary-path work AND scheduling the
++    // retirement signal on the consuming GPU queue. A failed/not-evaluated
++    // frame breaks history; later frames require an explicit reset.
++    Result submitted(uint64_t epoch,uint64_t frame,bool evaluated){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::Acquired||!inConsume_||frame!=nextConsume_)return Result::Order;
++        if(evaluated&&(!slot->sdkAuthorized||revoked_))return Result::Unauthorized;
++        historyGood_=evaluated&&!revoked_;inConsume_=false;
++        nextConsume_=(frame==UINT64_MAX?0:frame+1);slot->state=State::AwaitRetire;return Result::Ok;
++    }
++    Result retire(uint64_t epoch,uint64_t frame,const Timeline& observedRetired){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::AwaitRetire)return Result::Order;
++        if(!validTimeline(observedRetired,producer_)||!(observedRetired.object==slot->data.retired.object)||
++           observedRetired.value<slot->data.retired.value)return Result::NotReady;
++        *slot=Slot{};return Result::Ok;
++    }
++};
++}  // namespace modavd::frame_inputs
+diff --git a/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_wire.h b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_wire.h
+new file mode 100644
+index 0000000..9908b49
+--- /dev/null
++++ b/src/gfxstream/guest/vulkan_enc/modavd_explicit_render_input_wire.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "modavd_explicit_render_input_contract.h"
++
++namespace modavd::frame_inputs {
++constexpr uint32_t kSubmitOpcode = 249069715; // SHA256-based Gfxstream opcode allocation
++constexpr size_t kSubmitBodyBytes = 96 + kWireBytes;
++constexpr size_t kSubmitMaxPacketBytes = 12 + kSubmitBodyBytes;
++
++struct SubmitObjects {
++    uint64_t device = 0, queue = 0, presentImage = 0;
++    std::array<uint64_t,kRoles> images{};
++    uint64_t ready = 0, retired = 0, readyValue = 0, retiredValue = 0;
++};
++inline bool validSubmitObjects(const SubmitObjects& o) {
++    if (!o.device || !o.queue || !o.presentImage || !o.ready || !o.retired ||
++        o.ready == o.retired || !o.readyValue || !o.retiredValue) return false;
++    for (size_t i=0; i<kRoles; ++i) {
++        if (!o.images[i] || o.images[i] == o.presentImage) return false;
++        for (size_t j=0; j<i; ++j) if (o.images[i] == o.images[j]) return false;
++    }
++    return true;
++}
++// Host decoder calls this only after validating the outer opcode, packet
++// length and negotiated stream sequence header. Typed IDs are still untrusted
++// here: ownership, layouts, aliasing, allocation pins and actual presentation
++// must be proven by the host registries before accepting the lease.
++inline bool decodeSubmitBody(const uint8_t* bytes, size_t size,
++                             SubmitObjects& objects, FrameMetadata& metadata) {
++    if (!bytes || size!=kSubmitBodyBytes) return false;
++    size_t at=0;
++    auto u64=[&]() {
++        uint64_t x=0;
++        for(unsigned i=0;i<8;++i) x |= uint64_t(bytes[at++])<<(8*i);
++        return x;
++    };
++    SubmitObjects o;
++    o.device=u64(); o.queue=u64(); o.presentImage=u64();
++    for(auto& image:o.images) image=u64();
++    o.ready=u64(); o.retired=u64(); o.readyValue=u64(); o.retiredValue=u64();
++    FrameMetadata m;
++    if (!validSubmitObjects(o) || !decodeMetadata(bytes+at,size-at,m) ||
++        !validMetadata(m)) return false;
++    objects=o; metadata=m;
++    return true;
++}
++struct SubmitPacket {
++    std::array<uint8_t,kSubmitMaxPacketBytes> bytes{};
++    size_t size = 0;
++};
++inline SubmitPacket makeSubmitPacket(uint32_t cap, bool sequenceEnabled, uint32_t seq,
++                                     const SubmitObjects& o, const uint8_t* metadata,
++                                     size_t size) {
++    SubmitPacket result;
++    FrameMetadata decoded;
++    if (cap != kVersion || !validSubmitObjects(o) ||
++        !decodeMetadata(metadata,size,decoded) || !validMetadata(decoded)) return result;
++    size_t at = 0;
++    auto u32 = [&](uint32_t x) {
++        for (unsigned i=0;i<4;++i) result.bytes[at++] = uint8_t(x>>(8*i));
++    };
++    auto u64 = [&](uint64_t x) {
++        for (unsigned i=0;i<8;++i) result.bytes[at++] = uint8_t(x>>(8*i));
++    };
++    const size_t length = (sequenceEnabled ? 12 : 8) + kSubmitBodyBytes;
++    u32(kSubmitOpcode); u32(static_cast<uint32_t>(length));
++    if (sequenceEnabled) u32(seq);
++    u64(o.device); u64(o.queue); u64(o.presentImage);
++    for (auto image : o.images) u64(image);
++    u64(o.ready); u64(o.retired); u64(o.readyValue); u64(o.retiredValue);
++    std::memcpy(result.bytes.data()+at,metadata,size);
++    at += size;
++    if (at != length) return {};
++    result.size = at;
++    return result;
++}
++} // namespace modavd::frame_inputs
+diff --git a/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h b/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h
+index 91e952b..e1f506e 100644
+--- a/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h
++++ b/src/virtio/virtio-gpu/virtgpu_gfxstream_protocol.h
+@@ -115,6 +115,8 @@ struct vulkanCapset {
+     uint32_t reservedAsyncResets;
+     // Private owned QA protocol version, exact host byte offset 120.
+     uint32_t modavdOwnedQaMetadataVersion;
++    // Production explicit renderer protocol, independently negotiated.
++    uint32_t modavdExplicitRenderInputVersion;
+ };
+ 
+ struct magmaCapset {

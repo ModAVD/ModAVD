@@ -1,0 +1,297 @@
+diff --git a/host/common/include/gfxstream/host/capture-v2-wire.h b/host/common/include/gfxstream/host/capture-v2-wire.h
+new file mode 100644
+index 0000000..d331e62
+--- /dev/null
++++ b/host/common/include/gfxstream/host/capture-v2-wire.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace modavd::capture_v2 {
++// Independent host-only, depth-copy diagnostic protocol. No present ID,
++// renderer metadata, motion vectors or SDK authorization can be represented.
++// Never send this to an MFP1 receiver. A future paired launcher must explicitly
++// enable both endpoints and authenticate the private inherited pipe first.
++constexpr uint32_t kVersion=2;
++constexpr uint32_t kHelloMagic=0x3248434d; // MCH2
++constexpr uint32_t kCaptureMagic=0x3244434d; // MCD2
++constexpr uint32_t kAckMagic=0x3241434d; // MCA2
++constexpr uint32_t kDepthR32Copy=1;
++constexpr uint32_t kCapabilityDepthCopy=1;
++constexpr size_t kHelloBytes=48,kCaptureBytes=160,kAckBytes=64;
++
++struct Id {
++    uint64_t id=0,generation=0;
++    constexpr bool valid()const noexcept{return id&&generation;}
++    constexpr bool operator==(const Id& x)const noexcept{return id==x.id&&generation==x.generation;}
++};
++struct Token {
++    uint64_t session=0,capture=0;
++    constexpr bool valid()const noexcept{return session&&capture;}
++    constexpr bool operator==(const Token& x)const noexcept{return session==x.session&&capture==x.capture;}
++};
++enum class HelloKind:uint32_t { Engine=1,Receiver=2 };
++struct Hello {
++    HelloKind kind=HelloKind::Engine;
++    uint32_t enginePid=0,receiverPid=0,capabilities=kCapabilityDepthCopy;
++    uint64_t receiverProcessHandle=0,session=0; // exact receiver echoes the engine-created session
++};
++struct Fence { Id object{};uint64_t value=0,receiverHandle=0; };
++struct Capture {
++    Token token{};
++    uint64_t adapter=0;
++    Id object{},allocation{};
++    uint64_t allocationBytes=0;
++    uint32_t width=0,height=0;
++    uint64_t receiverHandle=0;
++    Fence ready{},retired{};
++};
++enum class Disposition:uint32_t { GpuCopied=1,NeverConsumed=2 };
++struct Ack {
++    Token token{};
++    Id retiredObject{};
++    uint64_t retiredValue=0;
++    Disposition disposition=Disposition::NeverConsumed;
++};
++inline constexpr bool validHandle(uint64_t h) noexcept {
++    return h&&h<=uint64_t((std::numeric_limits<uintptr_t>::max)())&&
++           h!=uint64_t((std::numeric_limits<uintptr_t>::max)());
++}
++inline constexpr bool valid(const Hello& h) noexcept {
++    if(!h.enginePid||!h.session||h.capabilities!=kCapabilityDepthCopy)return false;
++    if(h.kind==HelloKind::Engine)return !h.receiverPid&&!h.receiverProcessHandle;
++    return h.kind==HelloKind::Receiver&&h.receiverPid&&h.receiverPid!=h.enginePid&&validHandle(h.receiverProcessHandle);
++}
++inline constexpr bool valid(const Capture& p) noexcept {
++    const auto pixels=uint64_t(p.width)*p.height;
++    return p.token.valid()&&p.adapter&&p.object.valid()&&p.allocation.valid()&&
++           !(p.object==p.allocation)&&p.width&&p.height&&p.width<=4096&&p.height<=4096&&
++           pixels<=uint64_t(3840)*2160&&p.allocationBytes>=pixels*4&&
++           p.allocationBytes<=uint64_t(128)*1024*1024&&
++           p.ready.object.valid()&&p.retired.object.valid()&&
++           !(p.ready.object==p.retired.object)&&!(p.object==p.ready.object)&&
++           !(p.object==p.retired.object)&&!(p.allocation==p.ready.object)&&!(p.allocation==p.retired.object)&&
++           p.ready.value&&p.retired.value&&p.ready.value!=UINT64_MAX&&p.retired.value!=UINT64_MAX&&
++           validHandle(p.receiverHandle)&&validHandle(p.ready.receiverHandle)&&validHandle(p.retired.receiverHandle)&&
++           p.receiverHandle!=p.ready.receiverHandle&&p.receiverHandle!=p.retired.receiverHandle&&
++           p.ready.receiverHandle!=p.retired.receiverHandle;
++}
++inline constexpr bool valid(const Ack& a) noexcept {
++    return a.token.valid()&&a.retiredObject.valid()&&a.retiredValue&&a.retiredValue!=UINT64_MAX&&
++        (a.disposition==Disposition::GpuCopied||a.disposition==Disposition::NeverConsumed);
++}
++inline constexpr bool matches(const Capture& p,const Ack& a) noexcept {
++    return valid(p)&&valid(a)&&p.token==a.token&&p.retired.object==a.retiredObject&&p.retired.value==a.retiredValue;
++}
++// Owned by one authenticated connection, not shared across reconnects.
++// The caller supplies a fresh host-generated session after negotiation.
++// Captures need not be consecutive: they are not temporal renderer frames.
++class CaptureOrder {
++public:
++    constexpr explicit CaptureOrder(uint64_t session) noexcept:session_(session){}
++    constexpr bool accept(const Capture& p) noexcept {
++        if(!valid(p)||!session_||p.token.session!=session_||p.token.capture<=last_)return false;
++        last_=p.token.capture;return true;
++    }
++private:
++    uint64_t session_=0,last_=0;
++};
++namespace detail {
++template<size_t N> struct Writer {
++    std::array<uint8_t,N> bytes{};size_t offset=0;
++    constexpr void u32(uint32_t x){for(unsigned i=0;i<4;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void u64(uint64_t x){for(unsigned i=0;i<8;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void id(const Id& x){u64(x.id);u64(x.generation);}
++    constexpr void token(const Token& x){u64(x.session);u64(x.capture);}
++    constexpr void fence(const Fence& f){id(f.object);u64(f.value);u64(f.receiverHandle);}
++    constexpr void header(uint32_t magic,uint32_t tag){u32(magic);u32(kVersion);u32(uint32_t(N));u32(tag);}
++};
++struct Reader {
++    const uint8_t* bytes;size_t offset=0;
++    constexpr uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(bytes[offset++])<<(8*i);return x;}
++    constexpr uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(bytes[offset++])<<(8*i);return x;}
++    constexpr Id id(){return {u64(),u64()};}
++    constexpr Token token(){return {u64(),u64()};}
++    constexpr Fence fence(){return {id(),u64(),u64()};}
++    constexpr bool header(uint32_t magic,size_t size){return u32()==magic&&u32()==kVersion&&u32()==size;}
++};
++}
++inline constexpr std::array<uint8_t,kHelloBytes> encode(const Hello& h) noexcept {
++    detail::Writer<kHelloBytes> w;w.header(kHelloMagic,uint32_t(h.kind));
++    w.u32(h.enginePid);w.u32(h.receiverPid);w.u32(h.capabilities);w.u32(0);w.u64(h.receiverProcessHandle);w.u64(h.session);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kCaptureBytes> encode(const Capture& p) noexcept {
++    detail::Writer<kCaptureBytes> w;w.header(kCaptureMagic,kDepthR32Copy);
++    w.token(p.token);w.u64(p.adapter);w.id(p.object);w.id(p.allocation);w.u64(p.allocationBytes);
++    w.u32(p.width);w.u32(p.height);w.u64(p.receiverHandle);w.fence(p.ready);w.fence(p.retired);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kAckBytes> encode(const Ack& a) noexcept {
++    detail::Writer<kAckBytes> w;w.header(kAckMagic,uint32_t(a.disposition));w.token(a.token);
++    w.id(a.retiredObject);w.u64(a.retiredValue);w.u64(0);return w.bytes;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Hello& output) noexcept {
++    if(!data||size!=kHelloBytes)return false;
++    detail::Reader r{data};if(!r.header(kHelloMagic,size))return false;
++    Hello h;h.kind=HelloKind(r.u32());h.enginePid=r.u32();h.receiverPid=r.u32();h.capabilities=r.u32();
++    if(r.u32()!=0)return false;
++    h.receiverProcessHandle=r.u64();h.session=r.u64();if(!valid(h))return false;
++    output=h;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Capture& output) noexcept {
++    if(!data||size!=kCaptureBytes)return false;
++    detail::Reader r{data};if(!r.header(kCaptureMagic,size)||r.u32()!=kDepthR32Copy)return false;
++    Capture p;p.token=r.token();p.adapter=r.u64();p.object=r.id();p.allocation=r.id();p.allocationBytes=r.u64();
++    p.width=r.u32();p.height=r.u32();p.receiverHandle=r.u64();p.ready=r.fence();p.retired=r.fence();
++    if(!valid(p))return false;
++    output=p;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Ack& output) noexcept {
++    if(!data||size!=kAckBytes)return false;
++    detail::Reader r{data};if(!r.header(kAckMagic,size))return false;
++    Ack a;a.disposition=Disposition(r.u32());a.token=r.token();a.retiredObject=r.id();a.retiredValue=r.u64();
++    if(r.u64()!=0||!valid(a))return false;
++    output=a;return true;
++}
++static_assert(kHelloBytes==16+4*4+2*8);
++static_assert(kCaptureBytes==16+16+8+16+16+8+8+8+2*32);
++static_assert(kAckBytes==16+16+16+8+8);
++} // namespace modavd::capture_v2
+diff --git a/host/capture_v2_transport.h b/host/capture_v2_transport.h
+new file mode 100644
+index 0000000..f8c4eff
+--- /dev/null
++++ b/host/capture_v2_transport.h
+@@ -0,0 +1,129 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <array>
++#include <cstdio>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include "gfxstream/host/capture-v2-wire.h"
++#include "vulkan/explicit_render_input_export_vk.h"
++
++namespace gfxstream::host {
++namespace capture_v2 = modavd::capture_v2;
++// NOT a registered transport. A future separately negotiated/authenticated
++// CaptureV2 pipe publisher owns a bounded set of these flights. MFP1/PresentBroker
++// never constructs them. No API accepts guest bytes or guesses a present token.
++class HostCaptureV2Flight {
++public:
++    HostCaptureV2Flight()=default;
++    HostCaptureV2Flight(const HostCaptureV2Flight&)=delete;
++    HostCaptureV2Flight& operator=(const HostCaptureV2Flight&)=delete;
++    ~HostCaptureV2Flight(){
++        if(lease_){
++            if(!published_)cancelUnsent();
++            // A lost/partial send or a missing validated ACK never authorizes
++            // retirement. Retain the fresh resource until process exit rather
++            // than recycle its export budget. The exporter has a 3-lease cap.
++            if(!pollRetired())retainUnresolved(lease_);
++        }
++        if(receiver_)CloseHandle(receiver_);
++    }
++    // receiver is a *local* process handle obtained by exact authenticated
++    // inherited-pipe hello (EngineExitWatcher). Never use a PID by itself.
++    // enabled is native opt-in, not a wire field. session is the host-generated
++    // authenticated channel ID; captureSerial belongs to the owned source slot.
++    bool prepare(bool enabled,HANDLE receiver,DWORD expectedPid,uint64_t session,
++                 std::shared_ptr<const HostDepthExportLease> lease) noexcept {
++        if(!enabled||receiver_||lease_||!receiver||!expectedPid||!session||!lease||
++           GetProcessId(receiver)!=expectedPid||WaitForSingleObject(receiver,0)!=WAIT_TIMEOUT||
++           !lease->keepAlive||!lease->readyComplete||!lease->readyComplete()||
++           !lease->retiredComplete||!lease->certifyNeverConsumed||lease->retiredComplete())return false;
++        capture_v2::Capture p;
++        p.token={session,lease->captureSerial};p.adapter=lease->adapter;
++        p.object={lease->object.id,lease->object.generation};
++        p.allocation={lease->allocation.id,lease->allocation.generation};
++        p.allocationBytes=lease->allocationBytes;p.width=lease->extent.width;p.height=lease->extent.height;
++        p.receiverHandle=lease->localHandle;
++        p.ready={{lease->ready.object.id,lease->ready.object.generation},lease->ready.value,lease->ready.localHandle};
++        p.retired={{lease->retired.object.id,lease->retired.object.generation},lease->retired.value,lease->retired.localHandle};
++        if(!capture_v2::valid(p)||!DuplicateHandle(GetCurrentProcess(),receiver,GetCurrentProcess(),
++            &receiver_,0,FALSE,DUPLICATE_SAME_ACCESS))return false;
++        lease_=std::move(lease);
++        const auto duplicate=[&](uint64_t local,uint64_t& remote) {
++            if(!capture_v2::validHandle(local))return false;
++            HANDLE h{};
++            if(!DuplicateHandle(GetCurrentProcess(),reinterpret_cast<HANDLE>(uintptr_t(local)),
++                receiver_,&h,0,FALSE,DUPLICATE_SAME_ACCESS))return false;
++            duplicated_[duplicatedCount_++]=h;remote=uint64_t(reinterpret_cast<uintptr_t>(h));return true;
++        };
++        if(!duplicate(p.receiverHandle,p.receiverHandle)||!duplicate(p.ready.receiverHandle,p.ready.receiverHandle)||
++           !duplicate(p.retired.receiverHandle,p.retired.receiverHandle)||!capture_v2::valid(p)){
++            cancelUnsent();return false;
++        }
++        packet_=p;prepared_=true;return true;
++    }
++    // Call just before the first byte of the packet is sent. After this,
++    // even a failed/partial send cannot revoke peer handles by numeric ID.
++    std::optional<std::array<uint8_t,capture_v2::kCaptureBytes>> wireBytes() noexcept {
++        if(!prepared_||published_||cancelled_)return {};
++        published_=true;
++        return capture_v2::encode(packet_);
++    }
++    bool acceptAck(const capture_v2::Ack& ack) noexcept {
++        if(!published_||acknowledged_||!lease_||!capture_v2::matches(packet_,ack))return false;
++        if(ack.disposition==capture_v2::Disposition::NeverConsumed){
++            // On the authenticated channel, this specifically attests all
++            // peer handles were closed and no GPU work referenced the lease.
++            lease_->certifyNeverConsumed();
++        }
++        acknowledged_=true;return true;
++    }
++    bool pollRetired() noexcept {
++        if(!lease_)return true;
++        if((acknowledged_||cancelled_)&&lease_->retiredComplete&&lease_->retiredComplete()){
++            lease_.reset();return true;
++        }
++        return false;
++    }
++private:
++    void cancelUnsent() noexcept {
++        if(published_||cancelAttempted_||!lease_)return;
++        // A failed revocation must remain unresolved, not become successful
++        // when a destructor calls this again with an empty bookkeeping list.
++        cancelAttempted_=true;
++        bool revoked=true;
++        if(receiver_&&WaitForSingleObject(receiver_,0)==WAIT_TIMEOUT){
++            for(unsigned i=0;i<duplicatedCount_;++i){
++                HANDLE local{};
++                const bool ok=DuplicateHandle(receiver_,duplicated_[i],GetCurrentProcess(),&local,0,FALSE,
++                    DUPLICATE_CLOSE_SOURCE|DUPLICATE_SAME_ACCESS)!=FALSE;
++                if(local)CloseHandle(local);
++                revoked=revoked&&ok;
++            }
++        }else if(!receiver_||WaitForSingleObject(receiver_,0)!=WAIT_OBJECT_0)revoked=false;
++        duplicatedCount_=0;
++        if(revoked){lease_->certifyNeverConsumed();cancelled_=true;}
++    }
++    static void retainUnresolved(const std::shared_ptr<const HostDepthExportLease>& lease) noexcept {
++        // An actual exporter-issued lease has a process-wide budget of three.
++        static std::mutex m;
++        static std::array<std::shared_ptr<const HostDepthExportLease>,3> lost;
++        std::lock_guard<std::mutex> lock(m);
++        for(auto& slot:lost)if(slot==lease)return;
++        for(auto& slot:lost)if(!slot){slot=lease;return;}
++        std::fprintf(stderr,"CaptureV2 unresolved retention invariant violated; native publisher must not create non-exporter leases\n");
++    }
++    HANDLE receiver_{};
++    capture_v2::Capture packet_{};
++    std::shared_ptr<const HostDepthExportLease> lease_;
++    std::array<HANDLE,3> duplicated_{};
++    unsigned duplicatedCount_=0;
++    bool prepared_=false,published_=false,acknowledged_=false,cancelAttempted_=false,cancelled_=false;
++};
++}
++#endif

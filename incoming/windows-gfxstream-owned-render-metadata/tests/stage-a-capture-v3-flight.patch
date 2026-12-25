@@ -1,0 +1,118 @@
+diff --git a/host/capture_v3_transport.h b/host/capture_v3_transport.h
+new file mode 100644
+index 0000000..ce535f4
+--- /dev/null
++++ b/host/capture_v3_transport.h
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#include "capture_v2_transport.h"
++#include "gfxstream/host/capture-v3-wire.h"
++#include "vulkan/explicit_capture_v3_vk.h"
++namespace gfxstream::host {
++namespace capture_v3=modavd::capture_v3;
++// This flight belongs solely to the authenticated private QA pipe, not the
++// presentation or Streamline broker. The native lease owns both resources.
++class HostCaptureV3Flight final {
++public:
++    HostCaptureV3Flight()=default;
++    HostCaptureV3Flight(const HostCaptureV3Flight&)=delete;
++    HostCaptureV3Flight& operator=(const HostCaptureV3Flight&)=delete;
++    ~HostCaptureV3Flight(){
++        if(lease_){
++            if(!published_)cancelUnsent();
++            if(!pollRetired())retainUnresolved(lease_);
++        }
++        if(receiver_)CloseHandle(receiver_);
++    }
++    bool prepare(HANDLE receiver,DWORD pid,uint64_t session,
++                 std::shared_ptr<const HostCaptureV3Lease> lease) noexcept {
++        if(receiver_||lease_||!receiver||!pid||!session||!lease||
++           GetProcessId(receiver)!=pid||WaitForSingleObject(receiver,0)!=WAIT_TIMEOUT||
++           !lease->keepAlive||!lease->readyComplete||!lease->readyComplete()||
++           !lease->retiredComplete||!lease->certifyNeverConsumed||lease->retiredComplete())return false;
++        capture_v3::Bundle p{};
++        p.token={session,lease->captureSerial};p.adapter=lease->adapter;
++        p.width=lease->extent.width;p.height=lease->extent.height;
++        const uint64_t pixels=uint64_t(p.width)*p.height;
++        for(size_t i=0;i<2;++i){
++            const auto& src=lease->planes[i];
++            if(src.format!=(i?VK_FORMAT_R32G32_SFLOAT:VK_FORMAT_R32_SFLOAT))return false;
++            p.resources[i]={i?capture_v3::Role::MotionCandidatePixelsXY:capture_v3::Role::Depth,
++              i?capture_v3::Format::RG32Float:capture_v3::Format::R32Float,
++              {src.object.id,src.object.generation},{src.allocation.id,src.allocation.generation},
++              src.allocationBytes,pixels*(i?8:4),src.localHandle};
++        }
++        p.ready={{lease->ready.object.id,lease->ready.object.generation},lease->ready.value,lease->ready.localHandle};
++        p.retired={{lease->retired.object.id,lease->retired.object.generation},lease->retired.value,lease->retired.localHandle};
++        if(!capture_v3::valid(p)||!DuplicateHandle(GetCurrentProcess(),receiver,GetCurrentProcess(),
++            &receiver_,0,FALSE,DUPLICATE_SAME_ACCESS))return false;
++        lease_=std::move(lease);
++        const auto duplicate=[&](uint64_t local,uint64_t& remote) {
++            if(!capture_v2::validHandle(local))return false;
++            HANDLE h{};
++            if(!DuplicateHandle(GetCurrentProcess(),reinterpret_cast<HANDLE>(uintptr_t(local)),
++                receiver_,&h,0,FALSE,DUPLICATE_SAME_ACCESS))return false;
++            duplicated_[duplicatedCount_++]=h;remote=uint64_t(reinterpret_cast<uintptr_t>(h));return true;
++        };
++        if(!duplicate(p.resources[0].receiverHandle,p.resources[0].receiverHandle)||
++           !duplicate(p.resources[1].receiverHandle,p.resources[1].receiverHandle)||
++           !duplicate(p.ready.receiverHandle,p.ready.receiverHandle)||
++           !duplicate(p.retired.receiverHandle,p.retired.receiverHandle)||!capture_v3::valid(p)){
++            cancelUnsent();return false;
++        }
++        packet_=p;prepared_=true;return true;
++    }
++    std::optional<std::array<uint8_t,capture_v3::kBundleBytes>> wireBytes() noexcept {
++        if(!prepared_||published_||cancelled_)return {};
++        published_=true;return capture_v3::encode(packet_);
++    }
++    bool acceptAck(const capture_v3::Ack& ack) noexcept {
++        if(!published_||acknowledged_||!lease_||!capture_v3::matches(packet_,ack))return false;
++        if(ack.disposition==capture_v3::Disposition::NeitherConsumed)lease_->certifyNeverConsumed();
++        acknowledged_=true;disposition_=ack.disposition;return true;
++    }
++    bool pollRetired() noexcept {
++        if(!lease_)return true;
++        if((acknowledged_||cancelled_)&&lease_->retiredComplete&&lease_->retiredComplete()){
++            if(published_)std::fprintf(stderr,"HOST_CAPTURE_V3 capture=%llu pair_retired=1 disposition=%u sdk=off\n",
++                  static_cast<unsigned long long>(packet_.token.capture),unsigned(disposition_));
++            lease_.reset();return true;
++        }
++        return false;
++    }
++    static void retainUnresolved(const std::shared_ptr<const HostCaptureV3Lease>& lease) noexcept {
++        static std::mutex m;
++        static auto* lost=new std::array<std::shared_ptr<const HostCaptureV3Lease>,3>;
++        std::lock_guard<std::mutex> lock(m);
++        for(auto& slot:*lost)if(slot==lease)return;
++        for(auto& slot:*lost)if(!slot){slot=lease;return;}
++        std::fprintf(stderr,"HOST_CAPTURE_V3 unresolved_pair_retention_invariant sdk=off\n");
++    }
++private:
++    void cancelUnsent() noexcept {
++        if(published_||cancelAttempted_||!lease_)return;
++        cancelAttempted_=true;bool revoked=true;
++        if(receiver_&&WaitForSingleObject(receiver_,0)==WAIT_TIMEOUT){
++            for(unsigned i=0;i<duplicatedCount_;++i){
++                HANDLE local{};
++                const bool ok=DuplicateHandle(receiver_,duplicated_[i],GetCurrentProcess(),&local,0,FALSE,
++                    DUPLICATE_CLOSE_SOURCE|DUPLICATE_SAME_ACCESS)!=FALSE;
++                if(local)CloseHandle(local);
++                revoked=revoked&&ok;
++            }
++        }else if(!receiver_||WaitForSingleObject(receiver_,0)!=WAIT_OBJECT_0)revoked=false;
++        duplicatedCount_=0;
++        if(revoked){lease_->certifyNeverConsumed();cancelled_=true;}
++    }
++    HANDLE receiver_{};
++    capture_v3::Bundle packet_{};
++    std::shared_ptr<const HostCaptureV3Lease> lease_;
++    std::array<HANDLE,4> duplicated_{};
++    unsigned duplicatedCount_=0;
++    capture_v3::Disposition disposition_=capture_v3::Disposition::NeitherConsumed;
++    bool prepared_=false,published_=false,acknowledged_=false,cancelAttempted_=false,cancelled_=false;
++};
++}
++#endif

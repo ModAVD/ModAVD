@@ -1,0 +1,152 @@
+diff --git a/host/vulkan/motion-candidate-decode.comp b/host/vulkan/motion-candidate-decode.comp
+new file mode 100644
+index 0000000..ab1ab47
+--- /dev/null
++++ b/host/vulkan/motion-candidate-decode.comp
+@@ -0,0 +1,49 @@
++// SPDX-License-Identifier: Apache-2.0
++// Generic test-only A2B10G10R10_UNORM_PACK32 candidate decoder.
++// No game profile/default semantics, validity mask, SDK or frame association.
++// Callers must prove actual resource ownership, defined contents, format,
++// extent, axis/index domain and real source completion before dispatch.
++#version 450
++layout(local_size_x=8, local_size_y=8, local_size_z=1) in;
++layout(std430, set=0, binding=0) readonly buffer PackedSource {
++    uint words[];
++} source;
++layout(std430, set=0, binding=1) writeonly buffer CandidateOutput {
++    vec2 xy[];
++} destination;
++layout(push_constant) uniform DecodeParameters {
++    uvec2 extent;
++    vec2 centerCode;
++    vec2 codeMax;
++    vec2 exponent;
++    vec2 gain;
++    uvec2 axes;
++    vec2 axisSign;
++} p;
++float decodeComponent(float q, float exponent, float gain) {
++    if (exponent == 2.0) {
++        return gain * q * abs(q);
++    }
++    return gain * sign(q) * pow(abs(q), exponent);
++}
++void main() {
++    uvec2 i = gl_GlobalInvocationID.xy;
++    if (any(greaterThanEqual(i, p.extent))) {
++        return;
++    }
++    // The host must independently validate multiplication, exact array
++    // capacity, distinct axes and all finite/bounded parameters.
++    uint index = i.y * p.extent.x + i.x;
++    if (index >= uint(source.words.length()) || index >= uint(destination.xy.length())) {
++        return;
++    }
++    uint packed = source.words[index];
++    vec2 code = vec2(float(packed & 1023u), float((packed >> 10u) & 1023u));
++    vec2 q = (code - p.centerCode) / p.codeMax;
++    vec2 normalized = vec2(decodeComponent(q.x, p.exponent.x, p.gain.x),
++                           decodeComponent(q.y, p.exponent.y, p.gain.y));
++    // Axis map and signs are supplied only by an independently validated
++    // profile. This is a candidate pixel-space vector, never a valid MV tag.
++    destination.xy[index] = vec2(normalized[p.axes.x], normalized[p.axes.y]) *
++                            p.axisSign * vec2(p.extent);
++}
+diff --git a/host/vulkan/motion-candidate-decode-contract.h b/host/vulkan/motion-candidate-decode-contract.h
+new file mode 100644
+index 0000000..5a7a145
+--- /dev/null
++++ b/host/vulkan/motion-candidate-decode-contract.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++// Independent test-only format/parameter and provenance contract.
++// Not a production renderer registration; cannot create an SDK lease.
++#ifdef MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <limits>
++namespace gfxstream::host::motion_candidate {
++struct Parameters {
++    std::array<uint32_t,2> extent{};
++    std::array<float,2> centerCode{}, codeMax{}, exponent{}, gain{};
++    std::array<uint32_t,2> axes{};
++    std::array<float,2> axisSign{};
++};
++static_assert(sizeof(Parameters)==56, "GLSL push-constant packing mismatch");
++inline bool valid(const Parameters& p,uint64_t sourceBytes,uint64_t outputBytes,
++                  uint64_t maxStorageRange,uint32_t maxWorkgroupsX,uint32_t maxWorkgroupsY){
++    // 32-bit shader index and exact buffer sizes; checked before GPU dispatch.
++    const uint64_t pixels=uint64_t(p.extent[0])*p.extent[1];
++    if(!pixels || pixels>std::numeric_limits<uint32_t>::max() ||
++       pixels*4!=sourceBytes || pixels*8!=outputBytes ||
++       sourceBytes>maxStorageRange || outputBytes>maxStorageRange ||
++       (uint64_t(p.extent[0])+7)/8>maxWorkgroupsX ||
++       (uint64_t(p.extent[1])+7)/8>maxWorkgroupsY ||
++       p.axes[0]>1 || p.axes[1]>1 || p.axes[0]==p.axes[1])return false;
++    for(unsigned i=0;i<2;++i){
++        if(!std::isfinite(p.centerCode[i]) || p.centerCode[i]<0 || p.centerCode[i]>1023 ||
++           !std::isfinite(p.codeMax[i]) || p.codeMax[i]<=0 ||
++           !std::isfinite(p.exponent[i]) || p.exponent[i]<=0 ||
++           !std::isfinite(p.gain[i]) ||
++           (p.axisSign[i]!=1.f && p.axisSign[i]!=-1.f))return false;
++        const double maxCentered=std::max(double(p.centerCode[i]),1023.-p.centerCode[i])/p.codeMax[i];
++        const double peak=std::abs(p.gain[i])*std::pow(maxCentered,p.exponent[i]);
++        if(!std::isfinite(peak) || peak>1.000001)return false;
++    }
++    return true;
++}
++// CPU oracle for arithmetic tests only; never used in rendering or as SDK input.
++inline std::array<float,2> oracle(uint32_t word,const Parameters& p){
++    std::array<float,2> v{};
++    for(unsigned i=0;i<2;++i){
++        const float code=float((word>>(i*10))&1023u);
++        const float q=(code-p.centerCode[i])/p.codeMax[i];
++        v[i]=p.gain[i]*(p.exponent[i]==2.f ? q*std::abs(q) :
++             std::copysign(std::pow(std::abs(q),p.exponent[i]),q));
++    }
++    return {v[p.axes[0]]*p.axisSign[0]*float(p.extent[0]),
++            v[p.axes[1]]*p.axisSign[1]*float(p.extent[1])};
++}
++}
++#endif
+diff --git a/host/vulkan/motion-candidate-decode-tests.cpp b/host/vulkan/motion-candidate-decode-tests.cpp
+new file mode 100644
+index 0000000..cd37682
+--- /dev/null
++++ b/host/vulkan/motion-candidate-decode-tests.cpp
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: Apache-2.0
++// Arithmetic and parameter validation only; no GPU/game data or SDK.
++#define MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST 1
++#include "motion-candidate-decode-contract.h"
++#include <cassert>
++#include <cstdio>
++using namespace gfxstream::host::motion_candidate;
++int main(){
++    Parameters p{{1382,778},{511.5f,511.5f},{1023.f,1023.f},
++                 {2.f,2.f},{-4.f,-4.f},{0,1},{1.f,1.f}};
++    const uint64_t pixels=uint64_t(p.extent[0])*p.extent[1];
++    assert(valid(p,pixels*4,pixels*8,1ull<<30,65535,65535));
++    double maxError=0;
++    for(uint32_t a=0;a<=1023;++a){
++        for(uint32_t b=0;b<=1023;++b){
++            // B/A are arbitrary and MUST NOT affect the two decoded channels.
++            const auto got=oracle(a|(b<<10)|((a^b)<<20)|((a&3u)<<30),p);
++            const double x=(double(a)-511.5)/1023.;
++            const double y=(double(b)-511.5)/1023.;
++            const double dx=-4*x*std::abs(x)*p.extent[0];
++            const double dy=-4*y*std::abs(y)*p.extent[1];
++            maxError=std::max(maxError,std::max(std::abs(got[0]-dx),std::abs(got[1]-dy)));
++            assert(std::abs(got[0]-dx)<.001&&std::abs(got[1]-dy)<.001);
++        }
++    }
++    auto q=p;q.axes={0,0};assert(!valid(q,pixels*4,pixels*8,1ull<<30,65535,65535));
++    assert(!valid(p,pixels*4-4,pixels*8,1ull<<30,65535,65535));
++    q=p;q.gain={-100.f,-100.f};assert(!valid(q,pixels*4,pixels*8,1ull<<30,65535,65535));
++    q=p;q.exponent={0.f,2.f};assert(!valid(q,pixels*4,pixels*8,1ull<<30,65535,65535));
++    std::printf("arithmetic tests: 1048576 pairs, max_error_px=%.9g; no GPU/SDK proof\n",maxError);
++}

@@ -1,0 +1,283 @@
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -7108,6 +7108,77 @@
+                                    descriptorCopyCount, pDescriptorCopies);
+     }
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    // No sampling or logging unless the explicit local QA marker is present.
++    // The existing prefix is only assigned for unprotected, non-snapshot devices.
++    bool projectionMarkerLocked(DeviceInfo& d) REQUIRES(mMutex) {
++        if(d.depthDiagnosticPrefix.empty()||!d.renderInputOwner||d.renderInputProtected||snapshotsEnabled())return false;
++        auto now=std::chrono::steady_clock::now();
++        if(now-d.projectionMarkerCheck>=std::chrono::milliseconds(250)){
++            d.projectionMarkerCheck=now;
++            std::error_code ec;
++            d.projectionMarkerArmed=std::filesystem::is_regular_file(d.depthDiagnosticPrefix+".projection",ec)&&!ec;
++        }
++        return d.projectionMarkerArmed;
++    }
++
++    // Extract only the selected entry spelling for ephemeral pipeline matching;
++    // the strict parser itself validates the full module & sole Vertex entry.
++    // No shader words or entry spellings survive in any logs.
++    void projectionInspectModuleLocked(DeviceInfo& d,ShaderModuleInfo& info,
++                                       const VkShaderModuleCreateInfo& ci) REQUIRES(mMutex) {
++        constexpr uint64_t bytesLimit=64ULL*1024*1024;
++        if(mProjectionModules>=4096||d.projectionModules>=2048||
++           !ci.pCode||ci.pNext||ci.flags||ci.codeSize<5*sizeof(uint32_t)||
++           ci.codeSize%sizeof(uint32_t)||
++           ci.codeSize>projection_candidate::detail::maxWords*sizeof(uint32_t)||
++           ci.codeSize>bytesLimit-mProjectionBytes||ci.codeSize>bytesLimit-d.projectionBytes||
++           !projectionMarkerLocked(d))return;
++        ++mProjectionModules;++d.projectionModules;
++        mProjectionBytes+=ci.codeSize;d.projectionBytes+=ci.codeSize;
++        const auto count=ci.codeSize/sizeof(uint32_t);
++        const auto* words=ci.pCode;
++        auto parse=[&](){
++            if(words[0]!=0x07230203)return;
++            for(size_t at=5;at<count;){
++                const auto len=words[at]>>16;
++                if(!len||len>count-at)return;
++                if((words[at]&65535u)==15){
++                    if(len<4||words[at+1]!=0)return;
++                    ShaderModuleInfo::PositionMeta candidate{};
++                    size_t n=0;
++                    bool ended=false;
++                    for(size_t i=3;i<len&&!ended&&n<candidate.entry.size();++i){
++                        for(unsigned j=0;j<4&&n<candidate.entry.size();++j){
++                            const auto byte=(words[at+i]>>(j*8))&255u;
++                            if(!byte){ended=true;break;}
++                            candidate.entry[n++]=static_cast<char>(byte);
++                        }
++                    }
++                    if(!ended||!n||n>=candidate.entry.size())return;
++                    candidate.candidate=projection_candidate::inspect(words,count,candidate.entry.data(),n);
++                    if(candidate.candidate.uniqueStaticPositionProduct){
++                        info.positionMeta=std::make_unique<ShaderModuleInfo::PositionMeta>(candidate);
++                        ++d.projectionCandidates;
++                    }
++                    return;
++                }
++                at+=len;
++            }
++        };
++        parse();
++        // Bounded progress counters only; no shaders, names or identifiers.
++        if(mProjectionProgressReports<128&&
++           (d.projectionModules==1||!(d.projectionModules&(d.projectionModules-1))||
++            d.projectionModules==2048)){
++            ++mProjectionProgressReports;
++            GFXSTREAM_WARNING("MODAVD_PROJECTION_TEST device_generation=%llu scanned=%u bytes=%llu candidates=%u",
++                static_cast<unsigned long long>(d.boxed.toRaw()),d.projectionModules,
++                static_cast<unsigned long long>(d.projectionBytes),d.projectionCandidates);
++        }
++    }
++#endif
++
+     VkResult on_vkCreateShaderModule(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                      Boxed<VkDevice> boxed_device,
+                                      const VkShaderModuleCreateInfo* pCreateInfo,
+@@ -7126,6 +7197,10 @@
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mShaderModuleInfo, *pShaderModule);
+         auto& shaderModuleInfo = mShaderModuleInfo[*pShaderModule];
+         shaderModuleInfo.device = device;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        if(auto* d=gfxstream::base::find(mDeviceInfo,device);d&&pCreateInfo)
++            projectionInspectModuleLocked(*d,shaderModuleInfo,*pCreateInfo);
++#endif
+ 
+         shaderModuleInfo.boxed = new_boxed_non_dispatchable_VkShaderModule(*pShaderModule);
+         *pShaderModule = shaderModuleInfo.boxed.value();
+@@ -7376,6 +7451,46 @@
+                 }
+             }
+ #endif
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++            // No library/extension/shader object/geometry/tessellation/mesh stage.
++            // Strict actual pName match; unknown specialization never selected.
++            auto* projectionDevice=gfxstream::base::find(mDeviceInfo,device);
++            if(result==VK_SUCCESS&&projectionDevice&&projectionMarkerLocked(*projectionDevice)&&
++               !ci.flags&&!ci.pNext&&ci.renderPass&&pipelineInfo.depthCaptureState&&
++               ci.pDepthStencilState&&!ci.pDepthStencilState->pNext&&
++               ci.pRasterizationState&&!ci.pRasterizationState->pNext&&
++               !ci.pRasterizationState->rasterizerDiscardEnable&&
++               ci.pStages&&ci.stageCount&&ci.stageCount<=2){
++                const auto* rp=gfxstream::base::find(mRenderPassInfo,ci.renderPass);
++                const ShaderModuleInfo::PositionMeta* selected=nullptr;
++                bool known=rp&&rp->device==device&&ci.subpass<rp->depthCaptureSubpasses.size();
++                bool seenVertex=false,seenFragment=false;
++                for(uint32_t j=0;known&&j<ci.stageCount;++j){
++                    const auto& st=ci.pStages[j];
++                    if(!st.module||!st.pName||st.flags||st.pNext||st.pSpecializationInfo){
++                        known=false;break;
++                    }
++                    if(st.stage==VK_SHADER_STAGE_VERTEX_BIT&&!seenVertex){
++                        seenVertex=true;
++                        const auto* m=gfxstream::base::find(mShaderModuleInfo,st.module);
++                        if(!m||m->device!=device||!m->positionMeta){known=false;break;}
++                        // Read no more than the trusted, terminated decoder pName.
++                        const auto& name=m->positionMeta->entry;
++                        size_t n=0;
++                        while(n<name.size()&&name[n]&&name[n]==st.pName[n])++n;
++                        if(n>=name.size()||name[n]||st.pName[n]){known=false;break;}
++                        selected=m->positionMeta.get();
++                    }else if(st.stage==VK_SHADER_STAGE_FRAGMENT_BIT&&!seenFragment){
++                        seenFragment=true;
++                    }else known=false;
++                }
++                if(known&&selected){
++                    pipelineInfo.positionMeta=selected->candidate;
++                    pipelineInfo.positionRenderPassGeneration=rp->boxed.toRaw();
++                    pipelineInfo.positionSubpass=ci.subpass;
++                }
++            }
++#endif
+             pipelineInfo.boxed = new_boxed_non_dispatchable_VkPipeline(pPipelines[i]);
+             pPipelines[i] = pipelineInfo.boxed.value();
+         }
+@@ -13505,7 +13620,7 @@
+         if(capture.offscreen)capture.depthDrawMask|=uint64_t{1}<<capture.currentSubpass;
+ #endif
+         if(capture.drawCalls!=UINT32_MAX)++capture.drawCalls;
+-        const auto* pipe=gfxstream::base::find(mPipelineInfo,info->depthCaptureGraphics);
++        auto* pipe=gfxstream::base::find(mPipelineInfo,info->depthCaptureGraphics);
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+         if(capture.captureV3&&capture.currentSubpass<64&&
+            (capture.candidateColorMask&(uint64_t{1}<<capture.currentSubpass))){
+@@ -13534,6 +13649,26 @@
+             capture.compareAmbiguous=true;return;
+         }
+         if(!*test||!*write)return;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++        if(mProjectionReports<256&&pipe->device==info->device&&
++           pipe->positionMeta.uniqueStaticPositionProduct&&!pipe->positionReported&&
++           capture.renderPassGeneration&&pipe->positionRenderPassGeneration==capture.renderPassGeneration&&
++           pipe->positionSubpass==capture.currentSubpass){
++            auto* d=gfxstream::base::find(mDeviceInfo,info->device);
++            if(d&&projectionMarkerLocked(*d)){
++                ++mProjectionReports;
++                pipe->positionReported=true;
++                const auto& p=pipe->positionMeta;
++                GFXSTREAM_WARNING("MODAVD_PROJECTION_TEST position_matrix_candidate device_generation=%llu pipeline_generation=%llu render_pass_generation=%llu subpass=%u descriptor_set=%u binding=%u member=%u offset=%u stride=%u major=%s multiply=%s projection_or_jitter_proven=0 event=recorded_depth_write_draw",
++                    static_cast<unsigned long long>(d->boxed.toRaw()),
++                    static_cast<unsigned long long>(pipe->boxed.toRaw()),
++                    static_cast<unsigned long long>(capture.renderPassGeneration),capture.currentSubpass,
++                    p.descriptorSet,p.binding,p.member,p.offset,p.stride,
++                    p.layout==projection_candidate::Layout::RowMajor?"row":"column",
++                    p.order==projection_candidate::Order::MatrixTimesVector?"matrix_vector":"vector_matrix");
++            }
++        }
++#endif
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         if(capture.depthWriteDraws!=UINT32_MAX)++capture.depthWriteDraws;
+         uint32_t orientation=pipe->depthStaticViewportOrientation;
+@@ -17129,6 +17264,10 @@
+     std::atomic<uint64_t> mPostSceneNativeSubmit{1};
+ #endif
+     uint64_t mDepthDiagnosticSetDeviceGeneration=0,mDepthTemporalOwner=0,mDepthCaptureV2DeviceGeneration=0;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    uint32_t mProjectionModules=0,mProjectionReports=0,mProjectionProgressReports=0;
++    uint64_t mProjectionBytes=0;
++#endif
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+ #endif
+     std::atomic<bool> mSnapshotLoadHasError = false;
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -15,6 +15,10 @@
+ #pragma once
+ #include "explicit_render_input_export_vk.h"
+ #include "host-depth-capture.h"
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++#include "projection-candidate-metadata-test.h"
++#include <array>
++#endif
+ #include "gfxstream/host/explicit_render_present_observer.h"
+ 
+ #include <vulkan/vulkan.h>
+@@ -325,6 +329,12 @@
+     uint32_t depthDiagnosticSetExpected=0,depthDiagnosticSetWritten=0;
+     const char* depthDiagnosticSetLaterStatus="none";
+     std::string depthDiagnosticPrefix;
++#ifdef MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST
++    bool projectionMarkerArmed=false;
++    std::chrono::steady_clock::time_point projectionMarkerCheck{};
++    uint32_t projectionModules=0,projectionCandidates=0;
++    uint64_t projectionBytes=0;
++#endif
+     bool depthDiagnosticFinished=false,depthDiagnosticArmed=false;
+     uint32_t depthDiagnosticAttempts=0,depthDiagnosticTopologyCount=0;
+     uint64_t depthDiagnosticGeneration=0,depthDiagnosticSubmitOrdinal=0;
+@@ -850,6 +860,14 @@
+ struct ShaderModuleInfo {
+     VkDevice device;
+     Boxed<VkShaderModule> boxed;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    struct PositionMeta {
++        projection_candidate::Candidate candidate;
++        // Entry name is pipeline selection metadata, never exported.
++        std::array<char,256> entry{};
++    };
++    std::unique_ptr<PositionMeta> positionMeta;
++#endif
+ };
+ 
+ struct SamplerYcbcrConversionInfo {
+@@ -870,6 +888,12 @@
+ struct PipelineInfo {
+     VkDevice device;
+     Boxed<VkPipeline> boxed;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
++    projection_candidate::Candidate positionMeta{};
++    uint64_t positionRenderPassGeneration=0;
++    uint32_t positionSubpass=UINT32_MAX;
++    bool positionReported=false;
++#endif
+     bool depthCaptureState=false,depthTestDynamic=false,depthWriteDynamic=false,depthCompareDynamic=false;
+     VkBool32 depthCaptureTest=VK_FALSE,depthCaptureWrite=VK_FALSE;
+     VkCompareOp depthCaptureCompare=VK_COMPARE_OP_ALWAYS;
+--- a/host/vulkan/BUILD.bazel
++++ b/host/vulkan/BUILD.bazel
+@@ -76,6 +76,11 @@
+     constraint_values = ["@platforms//os:windows"],
+ )
+ config_setting(
++    name = "projection_candidate_test",
++    define_values = {"modavd_depth_capture_test": "1", "modavd_projection_candidate_test": "1"},
++    constraint_values = ["@platforms//os:windows"],
++)
++config_setting(
+     name = "capture_v3_test",
+     define_values = {"modavd_depth_capture_test": "1", "modavd_capture_v3_test": "1"},
+     constraint_values = ["@platforms//os:windows"],
+@@ -192,6 +197,7 @@
+         "vk_decoder_internal_structs.h",
+         "explicit_render_input_export_vk.h",
+         "host-depth-capture.h",
++        "projection-candidate-metadata-test.h",
+         "post-scene-color-readback.h",
+         "explicit_capture_v3_vk.h",
+         "motion-candidate-decode-contract.h",
+@@ -247,6 +253,9 @@
+     }) + select({
+         ":post_scene_coverage_test": ["MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST=1"],
+         "//conditions:default": [],
++    }) + select({
++        ":projection_candidate_test": ["MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST=1"],
++        "//conditions:default": [],
+     }),
+     local_defines = GFXSTREAM_HOST_DEFINES,
+     textual_hdrs = [
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -68,6 +68,9 @@
+             target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST=1)
+         endif()
+     endif()
++    if(MODAVD_PROJECTION_CANDIDATE_TEST)
++        target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST=1)
++    endif()
+     if(MODAVD_CAPTURE_V3_TEST)
+         target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_CAPTURE_V3_TEST=1 MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST=1)
+     endif()

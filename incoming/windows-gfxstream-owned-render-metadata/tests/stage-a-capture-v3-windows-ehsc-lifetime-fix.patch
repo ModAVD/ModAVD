@@ -1,0 +1,100 @@
+diff --git a/build_variables.bzl b/build_variables.bzl
+--- a/build_variables.bzl
++++ b/build_variables.bzl
+@@ -48,6 +48,9 @@
+ 
+ GFXSTREAM_HOST_COPTS = GFXSTREAM_COMMON_COPTS + [
+ ] + select({
++    # CaptureV3 uses exception-safe bounded GPU leases in inline host headers.
++    # Only the explicit Windows diagnostic configuration enables exceptions.
++    "//host/vulkan:capture_v3_test": ["/EHsc"],
+     "@platforms//os:windows": [
+         "/EHs-c-",
+     ],
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -152,6 +152,9 @@
+         candidate_gpu::PackedSnapshot packedCandidate{};
+         candidate_gpu::VerifiedProfile candidateProfile{};
+         bool packedCandidateEncoded=false;
++        // A private V3 fence submit may have been accepted even on error.
++        // Do not recycle the packed/depth storage until proven device idle.
++        bool sampleSubmitUnresolved=false;
+         void resetPackedCandidate() {
+             if(packedCandidate.packedBuffer)vk->vkDestroyBuffer(device,packedCandidate.packedBuffer,nullptr);
+             if(packedCandidate.packedAllocation)vk->vkFreeMemory(device,packedCandidate.packedAllocation,nullptr);
+@@ -693,14 +696,28 @@
+         }
+ 
+         bool queueSampleFence(VkQueue queue) {
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            if(sampleSubmitUnresolved)return false;
++#endif
+             if(!sampleEncoded||!sampleFence||sampleFencePending)return false;
+             if(vk->vkResetFences(device,1,&sampleFence)!=VK_SUCCESS)return false;
+             if(packedD24){
+                 if(!recordD24Conversion())return false;
+                 VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                 submit.commandBufferCount=1;submit.pCommandBuffers=&d24Command;
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                if(packedCandidate.packedBuffer)sampleSubmitUnresolved=true;
++#endif
+                 if(vk->vkQueueSubmit(queue,1,&submit,sampleFence)!=VK_SUCCESS)return false;
+-            }else if(vk->vkQueueSubmit(queue,0,nullptr,sampleFence)!=VK_SUCCESS)return false;
++            }else{
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                if(packedCandidate.packedBuffer)sampleSubmitUnresolved=true;
++#endif
++                if(vk->vkQueueSubmit(queue,0,nullptr,sampleFence)!=VK_SUCCESS)return false;
++            }
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            sampleSubmitUnresolved=false;
++#endif
+             sampleFencePending=true;return true;
+         }
+ 
+@@ -848,6 +865,9 @@
+             if(slot->postScene&&(slot.use_count()!=1||(slot->postSceneSubmitAttempted&&
+                (!slot->postSceneSubmit||!slot->sampleReady()))))return false;
+ #endif
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            if(slot->sampleSubmitUnresolved)return false;
++#endif
+             if(slot->sampleFencePending&&!slot->sampleReady())return false;
+ #endif
+             return slot.use_count()==1&&(!slot->latestUse||IsDone(*slot->latestUse));
+@@ -898,6 +918,20 @@
+                 slot->device=VK_NULL_HANDLE;
+             }
+             std::fprintf(stderr,"MODAVD_POST_SCENE_COLOR unresolved_device_idle retained_until_process_exit=1 sdk=off\n");
++        }
++    }
++#endif
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++    void retainV3OnFailedIdle() noexcept {
++        // Terminal abandon only: a failed native device-idle cannot
++        // authorize Vulkan destruction of a possibly submitted V3 slot.
++        // The native device/resources intentionally survive process exit.
++        for(auto& slot:slots)if(slot&&(slot->packedCandidate.packedBuffer||slot->sampleSubmitUnresolved)){
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++            if(slot->postScene)slot->postScene->abandonAfterOwnerCannotRetire();
++#endif
++            slot->device=VK_NULL_HANDLE;
++            std::fprintf(stderr,"MODAVD_CAPTURE_V3_TEST unresolved_device_idle retained_until_process_exit=1 sdk=off\n");
+         }
+     }
+ #endif
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -16546,6 +16546,9 @@
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST)
+                 deviceInfo.depthCaptureRing.retainPostSceneOnFailedIdle();
+ #endif
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                deviceInfo.depthCaptureRing.retainV3OnFailedIdle();
++#endif
+                 return;
+             }
+ 

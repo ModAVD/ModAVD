@@ -1,0 +1,659 @@
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -22,6 +22,7 @@
+ #define MODAVD_GFXSTREAM_NATIVE_V3_PAIR 1
+ #include "explicit_capture_v3_vk.h"
+ #include "motion-candidate-gpu-job.h"
++#include "capture-v3-series-state.h"
+ #include <locale>
+ #include <sstream>
+ #endif
+@@ -151,7 +152,7 @@
+         uint32_t nativeMemoryType=UINT32_MAX;
+         candidate_gpu::PackedSnapshot packedCandidate{};
+         candidate_gpu::VerifiedProfile candidateProfile{};
+-        bool packedCandidateEncoded=false;
++        bool packedCandidateEncoded=false,packedCandidateSubmitSeen=false;
+         // A private V3 fence submit may have been accepted even on error.
+         // Do not recycle the packed/depth storage until proven device idle.
+         bool sampleSubmitUnresolved=false;
+@@ -159,7 +160,7 @@
+             if(packedCandidate.packedBuffer)vk->vkDestroyBuffer(device,packedCandidate.packedBuffer,nullptr);
+             if(packedCandidate.packedAllocation)vk->vkFreeMemory(device,packedCandidate.packedAllocation,nullptr);
+             diagnosticAllocatedBytes-=packedCandidate.packedAllocationBytes;
+-            packedCandidate={};candidateProfile={};packedCandidateEncoded=false;
++            packedCandidate={};candidateProfile={};packedCandidateEncoded=false;packedCandidateSubmitSeen=false;
+         }
+         bool initPackedCandidate(candidate_gpu::PackedSnapshot meta,const candidate_gpu::VerifiedProfile& profile,
+             const VkPhysicalDeviceMemoryProperties& props) {
+@@ -1012,10 +1013,23 @@
+     HostDepthCaptureOwner(RenderInputCopyContext c,std::shared_ptr<std::mutex> q):
+         context(c),queueMutex(std::move(q)){}
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+-    HostDepthCaptureOwner(RenderInputCopyContext c,std::shared_ptr<std::mutex> q,uint64_t deviceGeneration,uint32_t api):
+-        v3Mode(true),v3DeviceGeneration(deviceGeneration),v3Api(api),context(c),queueMutex(std::move(q)){}
++    HostDepthCaptureOwner(RenderInputCopyContext c,std::shared_ptr<std::mutex> q,uint64_t deviceGeneration,uint32_t api,
++                          uint32_t seriesLimit=1):
++        v3Mode(true),v3DeviceGeneration(deviceGeneration),v3Api(api),context(c),queueMutex(std::move(q)){
++        if(capture_v3_series::validLimit(seriesLimit))v3Series.emplace(seriesLimit);
++    }
+     bool isV3() const noexcept{return v3Mode;}
+-    void markV3Unresolved() noexcept {v3Unresolved.store(true,std::memory_order_release);}
++    bool isV3Series() const noexcept{return v3Series.has_value();}
++    bool v3SeriesReady() const noexcept{return v3Series&&v3Series->ready()&&!isClosing()&&!v3Unresolved;}
++    bool v3SeriesTerminal() const noexcept{return v3Series&&v3Series->terminal();}
++    bool v3SeriesSameQueue(VkQueue queue,uint32_t family,const std::shared_ptr<std::mutex>& q)const noexcept{
++        return isV3Series()&&context.queue==queue&&context.family==family&&queueMutex==q;
++    }
++    bool reserveV3Series() noexcept{return v3SeriesReady()&&v3Series->reserve();}
++    void failV3Series() noexcept{if(v3Series){v3Series->fail();beginClose();}}
++    uint32_t v3SeriesRetired()const noexcept{return v3Series?v3Series->retired():0;}
++    uint32_t v3SeriesIssued()const noexcept{return v3Series?v3Series->issued():0;}
++    void markV3Unresolved() noexcept {v3Unresolved.store(true,std::memory_order_release);failV3Series();}
+ #endif
+     static bool claimProcess() noexcept {
+         static std::atomic<bool> claimed{false};
+@@ -1024,12 +1038,21 @@
+     void beginClose() noexcept {closing.store(true,std::memory_order_release);}
+     bool isClosing() const noexcept {return closing.load(std::memory_order_acquire);}
+     bool registerSource(std::shared_ptr<DepthCaptureRing::Slot> slot,uint64_t serial) noexcept {
+-        std::unique_lock<std::timed_mutex> lock(mutex,std::try_to_lock);
++        std::unique_lock<std::timed_mutex> lock(mutex,std::defer_lock);
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++        if(isV3Series()){
++            // Call after actual guest submit, outside decoder and queue locks.
++            try{lock.lock();}catch(...){failV3Series();return false;}
++        }else
++#endif
++        lock.try_lock();
+         if(!lock.owns_lock()||isClosing()||used||!slot||!serial||!slot->exportOnly||slot->device!=context.device||
+            slot->nativeQueueFamily!=context.family||!slot->sampleFencePending||!slot->sampleFence)return false;
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+         if(v3Mode){
+             if(!slot->packedCandidateEncoded||slot->packedCandidate.deviceGeneration!=v3DeviceGeneration)return false;
++            if(v3Series&&(!slot->packedCandidateSubmitSeen||!v3Series->advance(
++                capture_v3_series::Phase::Reserved,capture_v3_series::Phase::Native)))return false;
+             auto& p=slot->packedCandidate;
+             p.physical=context.physical;p.device=context.device;p.queue=context.queue;p.family=context.family;
+             p.captureSerial=p.copySerial=serial;
+@@ -1041,7 +1064,7 @@
+     }
+     void service() noexcept {
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+-        if(v3Mode){serviceV3();return;}
++        if(v3Mode){if(v3Series)serviceV3Series();else serviceV3();return;}
+ #endif
+         if(isClosing()){
+             bool expected=false;
+@@ -1099,6 +1122,10 @@
+             if(v3Copy&&!v3Copy->complete())return false;
+             auto lease=v3Copy?v3Copy->lease():nullptr;
+             v3Copy.reset();v3Job.reset();source.reset();
++            // If already offered, never certify it unused. The transport
++            // and native exporter independently retain the D3D resources.
++            v3PublishedLease.reset();
++            if(v3Series&&!v3Series->terminal())v3Series->fail();
+             lock.unlock();cancelV3(std::move(lease));return true;
+         }
+ #endif
+@@ -1121,6 +1148,8 @@
+     std::atomic<bool> v3Unresolved{false};
+     uint64_t v3DeviceGeneration=0;
+     uint32_t v3Api=0;
++    std::optional<capture_v3_series::Sequence> v3Series;
++    std::shared_ptr<const HostCaptureV3Lease> v3PublishedLease;
+     std::shared_ptr<candidate_gpu::MotionCandidateGpuJob> v3Job;
+     std::unique_ptr<HostCaptureV3Copy> v3Copy;
+     static void cancelV3(std::shared_ptr<const HostCaptureV3Lease> lease) noexcept {
+@@ -1133,6 +1162,104 @@
+         if(!*retained)*retained=std::move(lease);
+         std::fprintf(stderr,"MODAVD_CAPTURE_V3_TEST cancellation unresolved; retained D3D lease\n");
+     }
++    void serviceV3Series() noexcept {
++        using Phase=capture_v3_series::Phase;
++        if(isClosing()){
++            bool expected=false;
++            if(closingDrainAttempted.compare_exchange_strong(expected,true,std::memory_order_acq_rel))
++                if(!close())std::fprintf(stderr,"MODAVD_CAPTURE_V3_SERIES close unresolved; retained native source\n");
++            return;
++        }
++        std::unique_lock<std::timed_mutex> lock(mutex,std::try_to_lock);
++        if(!lock.owns_lock()||isClosing()||v3Unresolved||!v3Series||v3Series->terminal())return;
++        auto fail=[&](const char* why,bool unresolved=false){
++            if(unresolved)v3Unresolved.store(true,std::memory_order_release);
++            failV3Series();
++            std::fprintf(stderr,"MODAVD_CAPTURE_V3_SERIES stopped reason=%s issued=%u retired=%u serial=%llu sdk=off\n",
++                why,v3Series->issued(),v3Series->retired(),static_cast<unsigned long long>(captureSerial));
++        };
++        const auto phase=v3Series->phase();
++        if(phase==Phase::Offered){
++            if(!v3PublishedLease||!v3PublishedLease->seriesTicket){fail("missing_offered_lease",true);return;}
++            const auto disposition=v3PublishedLease->seriesTicket->acknowledgedRetired.load(std::memory_order_acquire);
++            if(!disposition){
++                if(!captureV3ProducerReady())fail("transport_stopped_before_retirement");
++                return;
++            }
++            if(!v3PublishedLease->retiredComplete||!v3PublishedLease->retiredComplete()){
++                fail("ack_without_actual_retirement",true);return;
++            }
++            // Native export-copy completed before offer; transport has now
++            // matched ACK and observed actual common D3D fence. Only here
++            // release all prior source/job pins and admit another capture.
++            const auto ordinal=v3PublishedLease->seriesTicket->ordinal;
++            v3PublishedLease.reset();v3Job.reset();source.reset();used=false;
++            if(disposition!=1){fail("neither_consumed");return;}
++            if(!v3Series->retireBoth()){fail("retire_transition");return;}
++            std::fprintf(stderr,"MODAVD_CAPTURE_V3_SERIES retired=1 ordinal=%u completed=%u limit=%u serial=%llu final=%u sdk=off\n",
++                ordinal,v3Series->retired(),v3Series->limit(),static_cast<unsigned long long>(captureSerial),
++                unsigned(v3Series->terminal()));
++            return;
++        }
++        if(phase==Phase::Exporting){
++            if(!v3Copy){fail("missing_export",true);return;}
++            if(!v3Copy->complete())return;
++            auto original=v3Copy->lease();
++            if(!original){fail("lease_missing",true);return;}
++            std::shared_ptr<HostCaptureV3Lease> lease;
++            try{
++                lease=std::make_shared<HostCaptureV3Lease>(*original);
++                lease->seriesTicket=std::make_shared<HostCaptureV3SeriesTicket>(v3Series->limit(),v3Series->issued());
++            }catch(...){
++                v3Copy.reset();cancelV3(std::move(original));v3Job.reset();source.reset();fail("lease_allocate");return;
++            }
++            v3Copy.reset();
++            // No decoder or queue lock held; runtime has its own pending
++            // mutex. Keep owner mutex so teardown cannot race the offer.
++            if(isClosing()||!captureV3ProducerReady()||!offerNativeCaptureV3Lease(lease)){
++                cancelV3(std::move(lease));v3Job.reset();source.reset();fail("offer_rejected_unpublished");return;
++            }
++            v3PublishedLease=std::move(lease);
++            if(!v3Series->advance(Phase::Exporting,Phase::Offered)){fail("offer_transition",true);return;}
++            std::fprintf(stderr,"MODAVD_CAPTURE_V3_SERIES pair_offered=1 ordinal=%u limit=%u serial=%llu sdk=off\n",
++                v3Series->issued(),v3Series->limit(),static_cast<unsigned long long>(captureSerial));
++            return;
++        }
++        if(phase==Phase::Decoding){
++            if(!v3Job||!source){fail("missing_decode",true);return;}
++            auto candidate=v3Job->completedCandidate();if(!candidate)return;
++            try{
++                auto pair=std::make_shared<NativeCaptureV3Pair>(source,*candidate,context.physical);
++                std::lock_guard<std::mutex> qLock(*queueMutex);
++                if(isClosing())return;
++                v3Copy=submitHostCaptureV3Copy(context,std::move(pair));
++                if(!v3Copy){fail("native_pair_export",true);return;}
++            }catch(...){fail("native_pair_export_exception",true);return;}
++            if(!v3Series->advance(Phase::Decoding,Phase::Exporting))fail("export_transition",true);
++            return;
++        }
++        if(phase==Phase::Native){
++            if(!source){fail("missing_native_source",true);return;}
++            if(!source->sampleReady())return;
++            if(!captureV3ProducerReady()){source.reset();fail("transport_stopped");return;}
++            candidate_gpu::DecodeContext d{};
++            d.dispatch=source->vk;d.physical=context.physical;d.device=context.device;d.queue=context.queue;
++            d.physicalQueries=candidate_gpu::PhysicalQueries::resolve(context.instance,context.getInstanceProcAddr);
++            d.family=context.family;d.instanceApi=v3Api;d.deviceGeneration=v3DeviceGeneration;
++            d.explicitPrivateTest=true;d.devicePin=source;d.queueMutex=queueMutex;
++            auto p=source->packedCandidate;p.immutablePin=source;
++            candidate_gpu::Result result{};
++            v3Job=candidate_gpu::MotionCandidateGpuJob::submit(d,p,source->candidateProfile,result);
++            if(!v3Job){
++                const bool unresolved=result==candidate_gpu::Result::SubmitFailed;
++                if(!unresolved)source.reset();
++                std::fprintf(stderr,"MODAVD_CAPTURE_V3_SERIES candidate_rejected reason=%u sdk=off\n",unsigned(result));
++                fail("candidate_decode",unresolved);return;
++            }
++            if(!v3Series->advance(Phase::Native,Phase::Decoding))fail("decode_transition",true);
++        }
++        // Ready/Reserved: native submit hook is solely responsible for admission.
++    }
+     void serviceV3() noexcept {
+         if(isClosing())return;
+         std::shared_ptr<const HostCaptureV3Lease> lease;
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -317,6 +317,8 @@
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+     bool depthCaptureV3Mode=false;
+     std::optional<candidate_gpu::VerifiedProfile> depthCaptureV3Profile;
++    uint32_t depthCaptureV3SeriesLimit=1,depthCaptureV3SeriesBusyDrops=0,depthCaptureV3SeriesRecordBusySkips=0;
++    std::chrono::steady_clock::time_point depthCaptureV3SeriesDeadline{};
+ #endif
+     bool depthCapturePrivateMode() const noexcept {
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -11907,8 +11907,25 @@
+             }
+ #endif
+             captureV2Owner=deviceInfo->depthCaptureV2Owner;
++            bool privateAdmission=!mDepthCaptureV2DeviceGeneration;
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            const bool seriesMode=deviceInfo->depthCaptureV3Mode&&deviceInfo->depthCaptureV3SeriesLimit>1;
++            const char* seriesDropReason="extra_candidate_or_guard";
++            if(seriesMode){
++                if(sharedQueue||!queueMutex)seriesDropReason="shared_or_deferred_queue";
++                else if(!deviceInfo->depthCapturePrivateReady())seriesDropReason="transport_not_ready";
++                else if(!privateAdmission&&!captureV2Owner)seriesDropReason="process_owner_mismatch";
++            }
++            if(seriesMode&&captureV2Owner&&captureV2Owner->isV3Series()){
++                if(captureV2Owner->v3SeriesTerminal())deviceInfo->depthDiagnosticFinished=true;
++                privateAdmission=mDepthCaptureV2DeviceGeneration==deviceInfo->boxed.toRaw()&&
++                    captureV2Owner->v3SeriesReady()&&
++                    captureV2Owner->v3SeriesSameQueue(queue,queueInfo->queueFamilyIndex,queueMutex);
++                if(!privateAdmission)seriesDropReason=captureV2Owner->v3SeriesReady()?"queue_or_family_mismatch":"sequence_busy_or_terminal";
++            }
++#endif
+             if(deviceInfo->depthCapturePrivateMode()&&deviceInfo->depthCaptureV2Capable&&
+-               deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&!mDepthCaptureV2DeviceGeneration&&
++               deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&privateAdmission&&
+                !sharedQueue&&queueMutex&&pSubmits&&deviceInfo->depthCapturePrivateReady()&&
+                hasDeviceExtension(device,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)&&
+                hasDeviceExtension(device,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)){
+@@ -11924,19 +11941,33 @@
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+                                 if(deviceInfo->depthCaptureV3Mode!=cb->depthCaptureRecordedInfo.captureV3)continue;
+                                 if(deviceInfo->depthCaptureV3Mode){
+-                                    if(!cb->depthCaptureRecordedInfo.slot->packedCandidateEncoded)continue;
++                                    if(!cb->depthCaptureRecordedInfo.slot->packedCandidateEncoded||
++                                       (seriesMode&&cb->depthCaptureRecordedInfo.slot->packedCandidateSubmitSeen))continue;
+                                     uint32_t occurrences=0;
+                                     const auto native=getCommandBuffer(pSubmits[i],j);
+                                     for(uint32_t si=0;si<submitCount;++si)
+                                         for(uint32_t cj=0;cj<getCommandBufferCount(pSubmits[si]);++cj)
+                                             if(getCommandBuffer(pSubmits[si],cj)==native&&occurrences<2)++occurrences;
+-                                    if(occurrences!=1)continue;
++                                    if(occurrences!=1){
++                                        if(seriesMode)seriesDropReason="duplicate_native_cb";
++                                        continue;
++                                    }
+                                 }
+ #endif
+                                 diagnosticRecord=cb->depthCaptureRecordedInfo;break;
+                             }
+                         }
+-                    if(diagnosticRecord.slot&&mNextDepthDiagnosticCapture!=UINT64_MAX&&HostDepthCaptureOwner::claimProcess()){
++                    bool reservedExisting=false;
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                    if(diagnosticRecord.slot&&seriesMode&&captureV2Owner){
++                        reservedExisting=mNextDepthDiagnosticCapture!=UINT64_MAX&&
++                            captureV2Owner->v3SeriesSameQueue(queue,queueInfo->queueFamilyIndex,queueMutex)&&
++                            captureV2Owner->reserveV3Series();
++                        if(reservedExisting)captureV2Serial=mNextDepthDiagnosticCapture++;
++                        else diagnosticRecord={};
++                    }
++#endif
++                    if(!reservedExisting&&diagnosticRecord.slot&&mNextDepthDiagnosticCapture!=UINT64_MAX&&HostDepthCaptureOwner::claimProcess()){
+                         RenderInputCopyContext context{physical->instance,deviceInfo->physicalDevice,device,queue,
+                             queueInfo->queueFamilyIndex,m_vk->vkGetInstanceProcAddr,true,true,true};
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+@@ -11945,20 +11976,50 @@
+                               deviceInfo->boxed.toRaw(),[&](){
+                                 const auto* inst=gfxstream::base::find(mInstanceInfo,physical->instance);
+                                 return inst?inst->depthCaptureActualHostApiVersion:VK_API_VERSION_1_0;
+-                              }());
++                              }(),deviceInfo->depthCaptureV3SeriesLimit);
+                         else
+ #endif
+                         captureV2Owner=std::make_shared<HostDepthCaptureOwner>(context,queueMutex);
+                         deviceInfo->depthCaptureV2Owner=captureV2Owner;
+                         mDepthCaptureV2DeviceGeneration=deviceInfo->boxed.toRaw();
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                        if(seriesMode&&!captureV2Owner->reserveV3Series()){
++                            captureV2Owner->failV3Series();diagnosticRecord={};deviceInfo->depthDiagnosticFinished=true;
++                        }else
++#endif
+                         captureV2Serial=mNextDepthDiagnosticCapture++;
+-                    }else if(diagnosticRecord.slot){
++                    }else if(!reservedExisting&&diagnosticRecord.slot){
+                         diagnosticRecord={};
+                         deviceInfo->depthDiagnosticFinished=true;
+                         GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer rejected reason=process_capture_budget");
+                     }
+                 }
+             }
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            if(seriesMode&&pSubmits&&!deviceInfo->depthDiagnosticFinished){
++                // Every recorded private candidate that is attempted, including
++                // a busy/other-queue/repeated candidate, becomes ineligible
++                // for a later offer. Never relabel a prior command execution.
++                uint32_t dropped=0;
++                for(uint32_t i=0;i<submitCount;++i)
++                    for(uint32_t j=0;j<getCommandBufferCount(pSubmits[i]);++j){
++                        auto* cb=gfxstream::base::find(mCommandBufferInfo,getCommandBuffer(pSubmits[i],j));
++                        if(!cb||!cb->depthCaptureRecordedInfo.captureV3||!cb->depthCaptureRecordedInfo.slot)continue;
++                        auto& slot=*cb->depthCaptureRecordedInfo.slot;
++                        if(slot.packedCandidateSubmitSeen)continue;
++                        slot.packedCandidateSubmitSeen=true;
++                        if(!captureV2Serial||diagnosticRecord.slot.get()!=&slot)
++                            if(dropped!=UINT32_MAX)++dropped;
++                    }
++                if(dropped){
++                    auto& n=deviceInfo->depthCaptureV3SeriesBusyDrops;
++                    if(n<=UINT32_MAX-dropped)n+=dropped;
++                    else n=UINT32_MAX;
++                    if(n==dropped||(!(n&(n-1))))
++                        GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES dropped=%u cumulative=%u reason=%s sdk=off",dropped,n,seriesDropReason);
++                }
++            }
++#endif
+             if(deviceInfo->depthDiagnosticPending&&!deviceInfo->depthDiagnosticPending->record.offscreen&&
+                !deviceInfo->depthDiagnosticPending->released){
+                 auto ticket=deviceInfo->depthDiagnosticPending->ticket;
+@@ -12113,6 +12174,10 @@
+                                     result);
+                     builder.OnQueueSubmissionAborted(usedFence);
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                    if(captureV2Serial&&captureV2Owner&&captureV2Owner->isV3Series())
++                        captureV2Owner->markV3Unresolved();
++#endif
+                     if(captureV2Serial)GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer rejected reason=actual_guest_submit_failed capture_serial=%llu",
+                         static_cast<unsigned long long>(captureV2Serial));
+ #endif
+@@ -12555,6 +12620,7 @@
+             const bool registered=diagnosticSubmitted&&diagnosticRecord.exportOnly&&
+                 captureV2Owner->registerSource(diagnosticRecord.slot,captureV2Serial);
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++            if(captureV2Owner->isV3Series()&&!registered)captureV2Owner->failV3Series();
+             if(captureV2Owner->isV3())
+                 GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_TEST producer source_registered=%u capture_serial=%llu sdk=off",
+                     unsigned(registered),static_cast<unsigned long long>(captureV2Serial));
+@@ -13483,9 +13549,27 @@
+     }
+ 
+     bool refreshDepthDiagnosticLocked(DeviceInfo& device,bool force=false) REQUIRES(mMutex) {
++        const auto now=std::chrono::steady_clock::now();
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++        if(device.depthCaptureV3Mode&&device.depthCaptureV3SeriesLimit>1&&device.depthDiagnosticArmed&&
++           !device.depthDiagnosticFinished){
++            const auto& owner=device.depthCaptureV2Owner;
++            if(owner&&owner->v3SeriesTerminal()){
++                device.depthDiagnosticFinished=true;
++                GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES end issued=%u completed=%u limit=%u recorded_drops=%u pre_record_busy_skips=%u sdk=off",
++                    owner->v3SeriesIssued(),owner->v3SeriesRetired(),device.depthCaptureV3SeriesLimit,
++                    device.depthCaptureV3SeriesBusyDrops,device.depthCaptureV3SeriesRecordBusySkips);
++            }else if(now>=device.depthCaptureV3SeriesDeadline){
++                device.depthDiagnosticFinished=true;
++                if(owner){owner->failV3Series();owner->beginClose();}
++                GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES end reason=deadline issued=%u completed=%u limit=%u recorded_drops=%u pre_record_busy_skips=%u sdk=off",
++                    owner?owner->v3SeriesIssued():0,owner?owner->v3SeriesRetired():0,
++                    device.depthCaptureV3SeriesLimit,device.depthCaptureV3SeriesBusyDrops,device.depthCaptureV3SeriesRecordBusySkips);
++            }
++        }
++#endif
+         if(device.depthDiagnosticPrefix.empty()||mDepthDiagnosticFinished||device.depthTemporalRearmBlocked||
+            (device.depthDiagnosticFinished&&!device.depthTemporal))return false;
+-        const auto now=std::chrono::steady_clock::now();
+         if(!force&&now-device.depthDiagnosticLastCheck<std::chrono::milliseconds(250))
+             return device.depthDiagnosticArmed&&!device.depthDiagnosticFinished;
+         device.depthDiagnosticLastCheck=now;
+@@ -13510,7 +13594,18 @@
+ #endif
+ #endif
+ #ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
+-                device.depthCaptureV3Mode=mode=="capture_v3_candidate";
++                device.depthCaptureV3Mode=mode=="capture_v3_candidate"||mode.compare(0,17,"capture_v3_series")==0;
++                device.depthCaptureV3SeriesLimit=1;device.depthCaptureV3SeriesBusyDrops=0;device.depthCaptureV3SeriesRecordBusySkips=0;
++                if(mode.compare(0,17,"capture_v3_series")==0){
++                    if(mode.size()==19&&mode[17]==' '&&mode[18]>='2'&&mode[18]<='8'){
++                        device.depthCaptureV3SeriesLimit=uint32_t(mode[18]-'0');
++                        device.depthCaptureV3SeriesDeadline=now+std::chrono::seconds(180);
++                        GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES armed limit=%u sdk=off",device.depthCaptureV3SeriesLimit);
++                    }else{
++                        device.depthDiagnosticFinished=true;
++                        GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES rejected reason=invalid_marker");
++                    }
++                }
+                 device.depthCaptureV3Profile.reset();
+                 if(device.depthCaptureV3Mode){
+                     std::ifstream profile(device.depthDiagnosticPrefix+".profile",std::ios::binary);
+@@ -13549,6 +13644,13 @@
+                 armed?"armed":"removed",static_cast<unsigned long long>(device.depthDiagnosticGeneration));
+             if(!armed){
+                 if(device.depthCapturePrivateMode()&&device.depthCaptureV2Owner)device.depthCaptureV2Owner->beginClose();
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++                if(device.depthCaptureV3Mode&&device.depthCaptureV3SeriesLimit>1){
++                    if(device.depthCaptureV2Owner)device.depthCaptureV2Owner->failV3Series();
++                    device.depthDiagnosticFinished=true;
++                    GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES end reason=marker_removed sdk=off");
++                }
++#endif
+                 if(device.depthTemporal&&(device.depthDiagnosticPending||device.depthDiagnosticPendingLater||
+                     (device.depthTemporalInFlight&&device.depthTemporalInFlight->load(std::memory_order_acquire)))){
+                     // Marker removal cancels readback. Do not permit another
+@@ -14466,7 +14568,18 @@
+             cmd.depthCaptureReason="later_depth_or_renderpass_not_distinct";return VK_NULL_HANDLE;
+         }
+         const bool exportMode=device->depthCapturePrivateMode();
+-        if(exportMode&&(!device->depthCaptureV2Capable||cmd.depthCaptureRecorded||mDepthCaptureV2DeviceGeneration||
++        bool privateRecord=!mDepthCaptureV2DeviceGeneration;
++#ifdef MODAVD_GFXSTREAM_NATIVE_V3_PAIR
++        if(device->depthCaptureV3Mode&&device->depthCaptureV3SeriesLimit>1&&device->depthCaptureV2Owner){
++            privateRecord=mDepthCaptureV2DeviceGeneration==device->boxed.toRaw()&&device->depthCaptureV2Owner->v3SeriesReady();
++            if(!privateRecord){
++                auto& n=device->depthCaptureV3SeriesRecordBusySkips;
++                if(n!=UINT32_MAX)++n;
++                if(n&&!(n&(n-1)))GFXSTREAM_WARNING("MODAVD_CAPTURE_V3_SERIES pre_record_busy_skips=%u sdk=off",n);
++            }
++        }
++#endif
++        if(exportMode&&(!device->depthCaptureV2Capable||cmd.depthCaptureRecorded||!privateRecord||
+            !device->depthCapturePrivateReady()))return VK_NULL_HANDLE;
+         std::array<DiagnosticColorCandidate,2> candidates{};
+         uint32_t capacity=0;
+--- a/host/vulkan/explicit_capture_v3_vk.h
++++ b/host/vulkan/explicit_capture_v3_vk.h
+@@ -2,7 +2,15 @@
+ #pragma once
+ #include "explicit_render_input_export_vk.h"
+ #if defined(_WIN32)
++#include <atomic>
+ namespace gfxstream::host {
++struct HostCaptureV3SeriesTicket {
++    const uint32_t limit,ordinal;
++    // Set by authenticated host transport only AFTER matching ACK and real
++    // common-retirement fence; 0 means outstanding. Never put on the wire.
++    std::atomic<uint32_t> acknowledgedRetired{0};
++    HostCaptureV3SeriesTicket(uint32_t n,uint32_t i):limit(n),ordinal(i){}
++};
+ struct HostCaptureV3Plane {
+     VkImage image{};
+     VkDeviceMemory memory{}; // actual dedication, not an application resource ID
+@@ -46,6 +54,7 @@
+     std::function<bool()> readyComplete,retiredComplete;
+     // ONLY if authenticated proof establishes no receiver ever used the pair.
+     std::function<void()> certifyNeverConsumed;
++    std::shared_ptr<HostCaptureV3SeriesTicket> seriesTicket; // null for original one-shot
+ };
+ class HostCaptureV3Copy {
+ public:
+--- a/host/capture_v2_test_runtime.h
++++ b/host/capture_v2_test_runtime.h
+@@ -11,6 +11,7 @@
+ #include "capture_v2_transport.h"
+ #ifdef MODAVD_GFXSTREAM_CAPTURE_V3_TEST
+ #include "capture_v3_transport.h"
++#include "vulkan/capture-v3-series-state.h"
+ #endif
+ #include "gfxstream/host/depth-capture-diagnostic.h"
+ 
+@@ -43,7 +44,13 @@
+     bool offerV3(std::shared_ptr<const HostCaptureV3Lease> lease) noexcept {
+         if(!lease||!ready()||!candidateMode_||!lease->readyComplete||!lease->readyComplete())return false;
+         std::lock_guard<std::mutex> lock(pendingMutex_);
+-        if(!ready()||pendingV3_||v3Offered_)return false;
++        if(!ready()||pendingV3_)return false;
++        if(lease->seriesTicket){
++            const auto& ticket=*lease->seriesTicket;
++            if(ticket.acknowledgedRetired.load(std::memory_order_acquire)||
++               (v3Offered_&&!v3SeriesAdmission_.started())||
++               !v3SeriesAdmission_.offer(ticket.limit,ticket.ordinal,lease->captureSerial))return false;
++        }else if(v3Offered_)return false; // original one-shot unchanged
+         pendingV3_=std::move(lease);v3Offered_=true;return true;
+     }
+ #endif
+@@ -176,15 +183,29 @@
+         ready_.store(true,std::memory_order_release);
+         captureV3ProducerAuthenticated().store(true,std::memory_order_release);
+         std::array<uint8_t,capture_v3::kAckBytes> bytes{};size_t at=0;
+-        uint64_t deadline=0;
++        uint64_t deadline=0,activeSerial=0;
++        uint32_t activeDisposition=0;
++        std::shared_ptr<HostCaptureV3SeriesTicket> activeTicket;
+         while(!stopping_.load(std::memory_order_acquire)&&WaitForSingleObject(receiver_,0)==WAIT_TIMEOUT){
+             if(!readSome(bytes.data(),bytes.size(),at))return;
+             if(at==bytes.size()){
+                 capture_v3::Ack ack;at=0;
+                 if(!flightV3_||!capture_v3::decode(bytes.data(),bytes.size(),ack)||
+                    !ledger.confirm(ack)||!flightV3_->acceptAck(ack))return;
++                activeDisposition=static_cast<uint32_t>(ack.disposition);
++            }
++            if(flightV3_&&flightV3_->pollRetired()){
++                flightV3_.reset();deadline=0;
++                if(activeTicket){
++                    const bool both=activeDisposition==static_cast<uint32_t>(capture_v3::Disposition::BothGpuCopied);
++                    std::lock_guard<std::mutex> lock(pendingMutex_);
++                    if(!activeDisposition||!v3SeriesAdmission_.retire(activeTicket->ordinal,activeSerial,both))return;
++                    // Publish only after runtime admission is no longer busy.
++                    activeTicket->acknowledgedRetired.store(activeDisposition,std::memory_order_release);
++                    activeTicket.reset();
++                }
++                activeSerial=0;activeDisposition=0;
+             }
+-            if(flightV3_&&flightV3_->pollRetired()){flightV3_.reset();deadline=0;}
+             if(flightV3_&&deadline&&GetTickCount64()>=deadline){
+                 std::fprintf(stderr,"HOST_CAPTURE_V3 test_transport_timeout=pair_retirement sdk=off\n");return;
+             }
+@@ -206,6 +227,7 @@
+                     }
+                     if(!ledger.offer(flight->bundle()))return;
+                     auto wire=flight->wireBytes();if(!wire)return;
++                    activeTicket=lease->seriesTicket;activeSerial=lease->captureSerial;activeDisposition=0;
+                     flightV3_=std::move(flight);deadline=GetTickCount64()+15000;
+                     if(!write(wire->data(),wire->size()))return;
+                 }
+@@ -316,6 +338,7 @@
+     std::array<uint64_t,3> flightDeadline_{};
+ #ifdef MODAVD_GFXSTREAM_CAPTURE_V3_TEST
+     bool candidateMode_=false,v3Offered_=false;
++    capture_v3_series::Admission v3SeriesAdmission_;
+     std::unique_ptr<capture_v3::EngineHandshake> v3Handshake_;
+     std::shared_ptr<const HostCaptureV3Lease> pendingV3_;
+     std::unique_ptr<HostCaptureV3Flight> flightV3_;
+diff --git a/host/vulkan/capture-v3-series-state.h b/host/vulkan/capture-v3-series-state.h
+new file mode 100644
+index 0000000..f7b009a
+--- /dev/null
++++ b/host/vulkan/capture-v3-series-state.h
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <atomic>
++#include <cstdint>
++namespace gfxstream::host::capture_v3_series {
++// Host-only finite QA sequencing. A transition is an authorization to
++// continue; it is NEVER a synthetic Vulkan/D3D fence or ACK.
++enum class Phase:uint32_t { Ready,Reserved,Native,Decoding,Exporting,Offered,Complete,Failed };
++inline constexpr bool validLimit(uint32_t n) noexcept {return n>=2&&n<=8;}
++class Sequence {
++    const uint32_t limit_;
++    std::atomic<Phase> phase_;
++    std::atomic<uint32_t> issued_{0},retired_{0};
++public:
++    explicit Sequence(uint32_t n) noexcept:limit_(n),phase_(validLimit(n)?Phase::Ready:Phase::Failed){}
++    uint32_t limit()const noexcept{return limit_;}
++    Phase phase()const noexcept{return phase_.load(std::memory_order_acquire);}
++    uint32_t issued()const noexcept{return issued_.load(std::memory_order_acquire);}
++    uint32_t retired()const noexcept{return retired_.load(std::memory_order_acquire);}
++    bool ready()const noexcept{return phase()==Phase::Ready;}
++    bool terminal()const noexcept{const auto p=phase();return p==Phase::Complete||p==Phase::Failed;}
++    bool reserve() noexcept {
++        if(issued()>=limit_)return false;
++        Phase expected=Phase::Ready;
++        if(!phase_.compare_exchange_strong(expected,Phase::Reserved,std::memory_order_acq_rel))return false;
++        issued_.fetch_add(1,std::memory_order_release);return true;
++    }
++    bool advance(Phase previous,Phase next) noexcept {
++        if(!((previous==Phase::Reserved&&next==Phase::Native)||
++             (previous==Phase::Native&&next==Phase::Decoding)||
++             (previous==Phase::Decoding&&next==Phase::Exporting)||
++             (previous==Phase::Exporting&&next==Phase::Offered)))return false;
++        return phase_.compare_exchange_strong(previous,next,std::memory_order_acq_rel);
++    }
++    // Caller alone supplies matching BothGpuCopied ACK plus actual common
++    // retirement; calls serialized by native owner mutex.
++    bool retireBoth() noexcept {
++        if(phase()!=Phase::Offered||retired()>=issued()||issued()>limit_)return false;
++        const auto n=retired_.fetch_add(1,std::memory_order_acq_rel)+1;
++        Phase expected=Phase::Offered;
++        return phase_.compare_exchange_strong(expected,n==limit_?Phase::Complete:Phase::Ready,std::memory_order_acq_rel);
++    }
++    void fail() noexcept {
++        auto p=phase();
++        while(p!=Phase::Complete&&p!=Phase::Failed&&
++              !phase_.compare_exchange_weak(p,Phase::Failed,std::memory_order_acq_rel)){}
++    }
++};
++// Separate host transport admission; caller serializes under pendingMutex.
++// Only release after actual flight.pollRetired() and matching ACK.
++class Admission {
++    uint32_t limit_=0,ordinal_=0;
++    uint64_t last_=0;
++    bool busy_=false,failed_=false;
++public:
++    bool started()const noexcept{return limit_!=0;}
++    bool offer(uint32_t limit,uint32_t ordinal,uint64_t serial) noexcept {
++        if(!validLimit(limit)||failed_||busy_||!serial||serial<=last_||
++           ordinal!=ordinal_+1||ordinal>limit||(started()&&limit!=limit_))return false;
++        limit_=limit;ordinal_=ordinal;last_=serial;busy_=true;return true;
++    }
++    bool retire(uint32_t ordinal,uint64_t serial,bool bothGpuCopied) noexcept {
++        if(!busy_||ordinal!=ordinal_||serial!=last_)return false;
++        busy_=false;failed_=!bothGpuCopied;return true;
++    }
++};
++}
+diff --git a/host/vulkan/capture-v3-series-state-tests.cpp b/host/vulkan/capture-v3-series-state-tests.cpp
+new file mode 100644
+index 0000000..e360392
+--- /dev/null
++++ b/host/vulkan/capture-v3-series-state-tests.cpp
+@@ -0,0 +1,37 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "capture-v3-series-state.h"
++#include <array>
++#include <cstdio>
++#include <thread>
++using namespace gfxstream::host::capture_v3_series;
++int main(){
++    int checks=0,fail=0;
++    auto c=[&](bool t,const char* s){++checks;if(!t){++fail;std::fprintf(stderr,"FAIL %s\n",s);}};
++#define CHECK(x) c(bool(x),#x)
++    for(uint32_t n:{2u,4u,8u}){
++        Sequence s(n);Admission a;
++        for(uint32_t j=1;j<=n;++j){
++            CHECK(s.ready());CHECK(s.reserve());CHECK(!s.reserve());
++            CHECK(!s.retireBoth());CHECK(!s.advance(Phase::Reserved,Phase::Exporting));
++            CHECK(s.advance(Phase::Reserved,Phase::Native));CHECK(s.advance(Phase::Native,Phase::Decoding));
++            CHECK(s.advance(Phase::Decoding,Phase::Exporting));CHECK(s.advance(Phase::Exporting,Phase::Offered));
++            CHECK(a.offer(n,j,100+2*j));CHECK(!a.offer(n,j+1,100+2*j+1));
++            CHECK(!a.retire(j,99,true));CHECK(!a.retire(j+1,100+2*j,true));
++            CHECK(a.retire(j,100+2*j,true));CHECK(s.retireBoth());CHECK(s.retired()==j);
++            CHECK(!a.offer(n,j,100+2*j));
++        }
++        CHECK(s.phase()==Phase::Complete);CHECK(!s.reserve());CHECK(s.retired()==n);
++        CHECK(!a.offer(n,n+1,1000));s.fail();CHECK(s.phase()==Phase::Complete);
++    }
++    Sequence invalid(1),invalid2(9);CHECK(invalid.terminal()&&!invalid.reserve());CHECK(invalid2.terminal());
++    Sequence lost(2);CHECK(lost.reserve());lost.fail();CHECK(lost.terminal()&&!lost.reserve()&&!lost.retireBoth());
++    Admission deny;CHECK(!deny.offer(2,2,1));CHECK(deny.offer(2,1,1));CHECK(deny.retire(1,1,false));
++    CHECK(!deny.offer(2,2,2));
++    Sequence concurrent(2);std::atomic<unsigned> winners{0};
++    std::array<std::thread,16> threads;
++    for(auto& t:threads)t=std::thread([&]{if(concurrent.reserve())++winners;});
++    for(auto& t:threads)t.join();
++    CHECK(winners==1&&concurrent.issued()==1);
++    std::printf("V3 series state: %d checks, %d failures; synthetic only\n",checks,fail);
++    return fail!=0;
++}

@@ -1,0 +1,458 @@
+diff --git a/host/vulkan/motion-candidate-gpu-job.h b/host/vulkan/motion-candidate-gpu-job.h
+new file mode 100644
+index 0000000..88c2f6a
+--- /dev/null
++++ b/host/vulkan/motion-candidate-gpu-job.h
+@@ -0,0 +1,367 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++// Host-private QA helper only. No entry point, consumer, default profile, SDK
++// tag, presentation role, IPC, guest edits, shared handles, or CPU pixel access.
++// The capture owner must pin an actual private copy made AFTER the supported
++// render pass, BEFORE reuse, with guest image layout restored. It supplies
++// registry facts, never data inferred from a resource's format or dimensions.
++#ifdef MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST
++#include <array>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <optional>
++#include <vulkan/vulkan.h>
++#include "vulkan_dispatch.h"
++#include "motion-candidate-decode-contract.h"
++#include "motion-candidate-decode-spv.h"
++
++namespace gfxstream::host::vk::candidate_gpu {
++using motion_candidate::Parameters;
++
++struct DecodeContext {
++    VulkanDispatch* dispatch{};
++    VkPhysicalDevice physical{}; VkDevice device{}; VkQueue queue{};
++    uint32_t family=VK_QUEUE_FAMILY_IGNORED, instanceApi=0;
++    uint64_t deviceGeneration=0;
++    // Pins dispatch/device and the exact external-synchronization mutex used
++    // by EVERY submit on this same queue. No queue-idle wait or background thread.
++    std::shared_ptr<const void> devicePin;
++    std::shared_ptr<std::mutex> queueMutex;
++    bool explicitPrivateTest=false, protectedOrSnapshot=false;
++};
++
++struct PackedSnapshot {
++    VkPhysicalDevice physical{}; VkDevice device{}; VkQueue queue{};
++    uint32_t family=VK_QUEUE_FAMILY_IGNORED;
++    uint64_t deviceGeneration=0,captureSerial=0,copySerial=0,
++             imageGeneration=0,allocationGeneration=0,copyBufferGeneration=0;
++    VkImage nativeImage{}; VkDeviceMemory nativeAllocation{};
++    VkBuffer packedBuffer{}; VkDeviceMemory packedAllocation{};
++    VkFence copiedFence{}; // private fence on actual completed copy submit
++    VkImageCreateInfo nativeDesc{};
++    VkBufferCreateInfo packedDesc{};
++    VkImageSubresourceRange viewRange{};
++    VkRect2D area{};
++    VkImageLayout finalLayout=VK_IMAGE_LAYOUT_UNDEFINED,restoredLayout=VK_IMAGE_LAYOUT_UNDEFINED;
++    VkAttachmentLoadOp load=VK_ATTACHMENT_LOAD_OP_DONT_CARE;
++    VkAttachmentStoreOp store=VK_ATTACHMENT_STORE_OP_DONT_CARE;
++    uint32_t subpasses=0, packedMemoryType=UINT32_MAX;
++    uint64_t usedMask=0,preservedMask=0,drawWriteMask=0;
++    VkDeviceSize packedOffset=0,packedAllocationBytes=0;
++    VkImageUsageFlags originalUsage=0;
++    // Facts from exact command/device/allocation registry, NOT external flags.
++    bool exactProvenance=false,fullClearValue=false,singleOwnerRanges=false,
++         actualDirectCopySubmit=false,privateUnmappedCopy=false,originalLayoutRestored=false;
++    std::shared_ptr<const void> immutablePin; // includes packed buffer, memory, fence
++};
++
++struct VerifiedProfile {
++    Parameters p{};
++    std::array<uint8_t,32> evidenceDigest{};
++    bool candidateOnly=false, axesAndScaleValidated=false;
++};
++enum class Result { Ok, Disabled, InvalidSource, InvalidProfile, Unsupported, NotReady,
++                    Budget, CreateFailed, RecordFailed, SubmitFailed };
++inline constexpr VkImageUsageFlags kOutUsage=VK_IMAGE_USAGE_TRANSFER_DST_BIT|
++    VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
++inline constexpr uint64_t kMaxPixels=uint64_t(3840)*2160;
++inline constexpr uint64_t kMaxPrivateBytes=128ull*1024*1024;
++inline constexpr bool preservedThroughStore(uint32_t subpasses,uint64_t used,
++                                           uint64_t preserved,uint64_t written) noexcept {
++    if(!subpasses||subpasses>64||!used||!written||(written&~used)||(used&preserved))return false;
++    const auto all=subpasses==64?UINT64_MAX:((uint64_t{1}<<subpasses)-1);
++    if((used|preserved|written)&~all)return false;
++    // Conservatively insist on use or explicit preserve from first use
++    // through store, including any trailing unused subpass.
++    const auto first=used&(~used+1);
++    return ((used|preserved)&(all&~(first-1)))==(all&~(first-1));
++}
++inline bool validSource(const DecodeContext& c,const PackedSnapshot& s) noexcept {
++    const auto& i=s.nativeDesc;const auto& b=s.packedDesc;const auto& r=s.viewRange;
++    const uint64_t n=uint64_t(i.extent.width)*i.extent.height;
++    constexpr auto requiredImage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    constexpr auto requiredBuffer=VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
++    const bool layout=s.finalLayout==VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL||
++        s.finalLayout==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL||s.finalLayout==VK_IMAGE_LAYOUT_GENERAL||
++        s.finalLayout==VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++    return c.explicitPrivateTest&&!c.protectedOrSnapshot&&c.dispatch&&c.devicePin&&c.queueMutex&&
++        c.physical&&c.device&&c.queue&&c.family!=VK_QUEUE_FAMILY_IGNORED&&
++        c.instanceApi>=VK_API_VERSION_1_1&&c.physical==s.physical&&c.device==s.device&&
++        c.queue==s.queue&&c.family==s.family&&c.deviceGeneration&&c.deviceGeneration==s.deviceGeneration&&s.captureSerial&&
++        s.copySerial==s.captureSerial&&s.imageGeneration&&s.allocationGeneration&&s.copyBufferGeneration&&
++        s.nativeImage&&s.nativeAllocation&&s.packedBuffer&&s.packedAllocation&&
++        s.nativeAllocation!=s.packedAllocation&&s.copiedFence&&s.immutablePin&&
++        s.exactProvenance&&s.fullClearValue&&s.singleOwnerRanges&&s.actualDirectCopySubmit&&
++        s.privateUnmappedCopy&&s.originalLayoutRestored&&layout&&s.restoredLayout==s.finalLayout&&
++        s.load==VK_ATTACHMENT_LOAD_OP_CLEAR&&s.store==VK_ATTACHMENT_STORE_OP_STORE&&
++        preservedThroughStore(s.subpasses,s.usedMask,s.preservedMask,s.drawWriteMask)&&
++        i.sType==VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO&&!i.pNext&&!i.flags&&
++        i.format==VK_FORMAT_A2B10G10R10_UNORM_PACK32&&i.imageType==VK_IMAGE_TYPE_2D&&
++        i.tiling==VK_IMAGE_TILING_OPTIMAL&&i.sharingMode==VK_SHARING_MODE_EXCLUSIVE&&
++        i.mipLevels==1&&i.arrayLayers==1&&i.samples==VK_SAMPLE_COUNT_1_BIT&&
++        (i.usage&requiredImage)==requiredImage&&(s.originalUsage&requiredImage)==requiredImage&&
++        !((i.usage|s.originalUsage)&VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)&&
++        i.extent.width&&i.extent.height&&i.extent.depth==1&&i.extent.width<=4096&&
++        i.extent.height<=4096&&n<=kMaxPixels&&s.area.offset.x==0&&s.area.offset.y==0&&
++        s.area.extent.width==i.extent.width&&s.area.extent.height==i.extent.height&&
++        r.aspectMask==VK_IMAGE_ASPECT_COLOR_BIT&&!r.baseMipLevel&&r.levelCount==1&&
++        !r.baseArrayLayer&&r.layerCount==1&&b.sType==VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO&&
++        !b.pNext&&!b.flags&&b.sharingMode==VK_SHARING_MODE_EXCLUSIVE&&
++        (b.usage&requiredBuffer)==requiredBuffer&&b.size==n*4&&!s.packedOffset&&
++        s.packedAllocationBytes>=b.size&&s.packedAllocationBytes<=kMaxPrivateBytes;
++}
++inline bool validProfile(const PackedSnapshot& s,const VerifiedProfile& p,
++                         const VkPhysicalDeviceLimits& l) noexcept {
++    bool seen=false;for(auto byte:p.evidenceDigest)seen|=byte!=0;
++    const auto n=uint64_t(s.nativeDesc.extent.width)*s.nativeDesc.extent.height;
++    if(!seen||!p.candidateOnly||!p.axesAndScaleValidated||!n||n>kMaxPixels||
++       p.p.extent[0]!=s.nativeDesc.extent.width||p.p.extent[1]!=s.nativeDesc.extent.height||
++       l.maxPushConstantsSize<sizeof(Parameters)||l.maxComputeWorkGroupInvocations<64||
++       l.maxComputeWorkGroupSize[0]<8||l.maxComputeWorkGroupSize[1]<8||!l.maxComputeWorkGroupSize[2]||
++       !l.maxComputeWorkGroupCount[2]||l.maxPerStageDescriptorStorageBuffers<2||
++       l.maxDescriptorSetStorageBuffers<2||!l.maxBoundDescriptorSets)return false;
++    for(unsigned k=0;k<2;++k){
++        // Guarantees finite shader intermediates even for zero gain.
++        if(p.p.codeMax[k]<1.f||p.p.exponent[k]>32.f||
++           std::max(p.p.centerCode[k],1023.f-p.p.centerCode[k])>p.p.codeMax[k])return false;
++    }
++    return motion_candidate::valid(p.p,n*4,n*8,l.maxStorageBufferRange,
++        l.maxComputeWorkGroupCount[0],l.maxComputeWorkGroupCount[1]);
++}
++inline bool completeDispatch(const VulkanDispatch& v) noexcept {
++    return v.vkGetPhysicalDeviceProperties&&v.vkGetPhysicalDeviceMemoryProperties&&
++        v.vkGetPhysicalDeviceQueueFamilyProperties&&v.vkGetPhysicalDeviceFormatProperties&&
++        v.vkGetPhysicalDeviceImageFormatProperties&&v.vkGetFenceStatus&&
++        v.vkCreateBuffer&&v.vkDestroyBuffer&&v.vkCreateImage&&v.vkDestroyImage&&
++        v.vkGetBufferMemoryRequirements&&v.vkGetImageMemoryRequirements&&v.vkAllocateMemory&&
++        v.vkFreeMemory&&v.vkBindBufferMemory&&v.vkBindImageMemory&&
++        v.vkCreateShaderModule&&v.vkDestroyShaderModule&&v.vkCreateDescriptorSetLayout&&
++        v.vkDestroyDescriptorSetLayout&&v.vkCreatePipelineLayout&&v.vkDestroyPipelineLayout&&
++        v.vkCreateComputePipelines&&v.vkDestroyPipeline&&v.vkCreateDescriptorPool&&
++        v.vkDestroyDescriptorPool&&v.vkAllocateDescriptorSets&&v.vkUpdateDescriptorSets&&
++        v.vkCreateCommandPool&&v.vkDestroyCommandPool&&v.vkAllocateCommandBuffers&&
++        v.vkBeginCommandBuffer&&v.vkEndCommandBuffer&&v.vkCmdPipelineBarrier&&
++        v.vkCmdBindPipeline&&v.vkCmdBindDescriptorSets&&v.vkCmdPushConstants&&
++        v.vkCmdDispatch&&v.vkCmdCopyBufferToImage&&v.vkCreateFence&&v.vkDestroyFence&&v.vkQueueSubmit;
++}
++
++class MotionCandidateGpuJob final:public std::enable_shared_from_this<MotionCandidateGpuJob> {
++    struct State {
++        DecodeContext ctx;
++        std::shared_ptr<const void> sourcePin;
++        uint64_t captureSerial=0; VkImageCreateInfo outputDesc{};
++        VkBuffer values{};VkDeviceMemory valuesMemory{},imageMemory{};VkImage image{};
++        VkDescriptorSetLayout setLayout{};VkDescriptorPool descPool{};VkDescriptorSet set{};
++        VkPipelineLayout layout{};VkShaderModule shader{};VkPipeline pipeline{};
++        VkCommandPool pool{};VkCommandBuffer cmd{};VkFence fence{};
++        bool submitAttempted=false;
++        ~State(){
++            if(!ctx.dispatch)return;
++            auto& v=*ctx.dispatch;const auto d=ctx.device;
++            if(pool)v.vkDestroyCommandPool(d,pool,nullptr);
++            if(pipeline)v.vkDestroyPipeline(d,pipeline,nullptr);
++            if(shader)v.vkDestroyShaderModule(d,shader,nullptr);
++            if(descPool)v.vkDestroyDescriptorPool(d,descPool,nullptr);
++            if(layout)v.vkDestroyPipelineLayout(d,layout,nullptr);
++            if(setLayout)v.vkDestroyDescriptorSetLayout(d,setLayout,nullptr);
++            if(image)v.vkDestroyImage(d,image,nullptr);
++            if(imageMemory)v.vkFreeMemory(d,imageMemory,nullptr);
++            if(values)v.vkDestroyBuffer(d,values,nullptr);
++            if(valuesMemory)v.vkFreeMemory(d,valuesMemory,nullptr);
++            if(fence)v.vkDestroyFence(d,fence,nullptr);
++        }
++        bool done()const noexcept{return fence&&submitAttempted&&
++            ctx.dispatch->vkGetFenceStatus(ctx.device,fence)==VK_SUCCESS;}
++    };
++    struct Bank {
++        std::mutex mutex;
++        std::array<bool,2> used{};
++        std::array<std::unique_ptr<State>,2> pending;
++    };
++    // No static destructor may destroy in-flight native resources during exit.
++    static Bank& bank(){static Bank* p=new Bank;return *p;}
++    static unsigned reserve(){
++        std::array<std::unique_ptr<State>,2> release;
++        auto& b=bank();std::lock_guard<std::mutex> lock(b.mutex);
++        for(unsigned i=0;i<b.pending.size();++i)if(b.pending[i]&&b.pending[i]->done()){
++            release[i]=std::move(b.pending[i]);b.used[i]=false;
++        }
++        for(unsigned i=0;i<b.used.size();++i)if(!b.used[i]){b.used[i]=true;return i;}
++        return 2;
++    }
++    MotionCandidateGpuJob():state_(std::make_unique<State>()){}
++    std::unique_ptr<State> state_;
++    unsigned slot_=2;
++    static bool type(const VkPhysicalDeviceMemoryProperties& m,uint32_t i,uint32_t mask) noexcept{
++        if(i>=m.memoryTypeCount||i>=32||!(mask&(uint32_t{1}<<i)))return false;
++        const auto flags=m.memoryTypes[i].propertyFlags;
++        return (flags&VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)&&!(flags&(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|
++            VK_MEMORY_PROPERTY_PROTECTED_BIT|VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
++    }
++    static bool alloc(State& s,const VkMemoryRequirements& req,const VkPhysicalDeviceMemoryProperties& m,
++                      VkDeviceSize& remaining,VkDeviceMemory& out,VkImage image,VkBuffer buffer){
++        if(!req.size||req.size>remaining||!req.alignment)return false;
++        for(uint32_t i=0;i<m.memoryTypeCount;++i)if(type(m,i,req.memoryTypeBits)){
++            VkMemoryAllocateInfo a{};a.sType=VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++            VkMemoryDedicatedAllocateInfo dedicated{};dedicated.sType=VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
++            dedicated.image=image;dedicated.buffer=buffer;a.pNext=&dedicated;
++            a.allocationSize=req.size;a.memoryTypeIndex=i;
++            const VkResult r=s.ctx.dispatch->vkAllocateMemory(s.ctx.device,&a,nullptr,&out);
++            if(r==VK_SUCCESS){remaining-=req.size;return true;}
++            return false;
++        }
++        return false;
++    }
++    Result build(const DecodeContext& c,const PackedSnapshot& source,const VerifiedProfile& profile){
++        auto& s=*state_;s.ctx=c;s.sourcePin=source.immutablePin;s.captureSerial=source.captureSerial;
++        auto& v=*c.dispatch;const auto d=c.device;
++        const VkResult copyStatus=v.vkGetFenceStatus(d,source.copiedFence);
++        if(copyStatus!=VK_SUCCESS)return copyStatus==VK_NOT_READY?Result::NotReady:Result::InvalidSource;
++        VkPhysicalDeviceProperties props{};v.vkGetPhysicalDeviceProperties(c.physical,&props);
++        if(props.apiVersion<VK_API_VERSION_1_1)return Result::Unsupported;
++        if(!validProfile(source,profile,props.limits))return Result::InvalidProfile;
++        uint32_t count=0;v.vkGetPhysicalDeviceQueueFamilyProperties(c.physical,&count,nullptr);
++        if(!count||count>256||c.family>=count)return Result::Unsupported;
++        std::array<VkQueueFamilyProperties,256> families{};
++        v.vkGetPhysicalDeviceQueueFamilyProperties(c.physical,&count,families.data());
++        if(c.family>=count||!families[c.family].queueCount||!(families[c.family].queueFlags&VK_QUEUE_COMPUTE_BIT))
++            return Result::Unsupported;
++        VkPhysicalDeviceMemoryProperties memory{};v.vkGetPhysicalDeviceMemoryProperties(c.physical,&memory);
++        VkMemoryRequirements req{};v.vkGetBufferMemoryRequirements(d,source.packedBuffer,&req);
++        if(!req.alignment||req.size<source.packedDesc.size||req.size>source.packedAllocationBytes||
++           !type(memory,source.packedMemoryType,req.memoryTypeBits))return Result::InvalidSource;
++        constexpr auto fmt=VK_FORMAT_R32G32_SFLOAT;
++        VkFormatProperties fp{};v.vkGetPhysicalDeviceFormatProperties(c.physical,fmt,&fp);
++        constexpr auto features=VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT|
++            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
++        if((fp.optimalTilingFeatures&features)!=features)return Result::Unsupported;
++        VkImageFormatProperties ip{};
++        if(v.vkGetPhysicalDeviceImageFormatProperties(c.physical,fmt,VK_IMAGE_TYPE_2D,VK_IMAGE_TILING_OPTIMAL,
++            kOutUsage,0,&ip)!=VK_SUCCESS||!(ip.sampleCounts&VK_SAMPLE_COUNT_1_BIT)||!ip.maxMipLevels||
++            !ip.maxArrayLayers||source.area.extent.width>ip.maxExtent.width||
++            source.area.extent.height>ip.maxExtent.height||!ip.maxExtent.depth)return Result::Unsupported;
++        VkDeviceSize bytes=uint64_t(source.area.extent.width)*source.area.extent.height*8, budget=kMaxPrivateBytes;
++        if(bytes>ip.maxResourceSize)return Result::Unsupported;
++        VkBufferCreateInfo bi{};bi.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;bi.size=bytes;
++        bi.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;bi.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
++        if(v.vkCreateBuffer(d,&bi,nullptr,&s.values)!=VK_SUCCESS)return Result::CreateFailed;
++        v.vkGetBufferMemoryRequirements(d,s.values,&req);
++        if(req.size<bytes||!alloc(s,req,memory,budget,s.valuesMemory,VK_NULL_HANDLE,s.values)||
++           v.vkBindBufferMemory(d,s.values,s.valuesMemory,0)!=VK_SUCCESS)return Result::CreateFailed;
++        auto& im=s.outputDesc;im.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;im.imageType=VK_IMAGE_TYPE_2D;
++        im.format=fmt;im.extent=source.nativeDesc.extent;im.mipLevels=1;im.arrayLayers=1;
++        im.samples=VK_SAMPLE_COUNT_1_BIT;im.tiling=VK_IMAGE_TILING_OPTIMAL;im.usage=kOutUsage;
++        im.sharingMode=VK_SHARING_MODE_EXCLUSIVE;im.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
++        if(v.vkCreateImage(d,&im,nullptr,&s.image)!=VK_SUCCESS)return Result::CreateFailed;
++        v.vkGetImageMemoryRequirements(d,s.image,&req);
++        if(!alloc(s,req,memory,budget,s.imageMemory,s.image,VK_NULL_HANDLE)||
++           v.vkBindImageMemory(d,s.image,s.imageMemory,0)!=VK_SUCCESS)return Result::CreateFailed;
++        VkDescriptorSetLayoutBinding binding[2]{};
++        for(uint32_t i=0;i<2;++i){binding[i].binding=i;binding[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
++            binding[i].descriptorCount=1;binding[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
++        VkDescriptorSetLayoutCreateInfo dl{};dl.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
++        dl.bindingCount=2;dl.pBindings=binding;
++        if(v.vkCreateDescriptorSetLayout(d,&dl,nullptr,&s.setLayout)!=VK_SUCCESS)return Result::CreateFailed;
++        VkPushConstantRange pc{};pc.stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;pc.size=sizeof(Parameters);
++        VkPipelineLayoutCreateInfo pl{};pl.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
++        pl.setLayoutCount=1;pl.pSetLayouts=&s.setLayout;pl.pushConstantRangeCount=1;pl.pPushConstantRanges=&pc;
++        if(v.vkCreatePipelineLayout(d,&pl,nullptr,&s.layout)!=VK_SUCCESS)return Result::CreateFailed;
++        VkShaderModuleCreateInfo sm{};sm.sType=VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
++        sm.codeSize=sizeof(motion_candidate::kCandidateDecodeSpirv);sm.pCode=motion_candidate::kCandidateDecodeSpirv;
++        if(v.vkCreateShaderModule(d,&sm,nullptr,&s.shader)!=VK_SUCCESS)return Result::CreateFailed;
++        VkComputePipelineCreateInfo cp{};cp.sType=VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
++        cp.layout=s.layout;cp.stage.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
++        cp.stage.stage=VK_SHADER_STAGE_COMPUTE_BIT;cp.stage.module=s.shader;cp.stage.pName="main";
++        if(v.vkCreateComputePipelines(d,VK_NULL_HANDLE,1,&cp,nullptr,&s.pipeline)!=VK_SUCCESS)return Result::CreateFailed;
++        VkDescriptorPoolSize sz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,2};
++        VkDescriptorPoolCreateInfo dp{};dp.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
++        dp.maxSets=1;dp.poolSizeCount=1;dp.pPoolSizes=&sz;
++        if(v.vkCreateDescriptorPool(d,&dp,nullptr,&s.descPool)!=VK_SUCCESS)return Result::CreateFailed;
++        VkDescriptorSetAllocateInfo da{};da.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
++        da.descriptorPool=s.descPool;da.descriptorSetCount=1;da.pSetLayouts=&s.setLayout;
++        if(v.vkAllocateDescriptorSets(d,&da,&s.set)!=VK_SUCCESS)return Result::CreateFailed;
++        VkDescriptorBufferInfo db[2]{{source.packedBuffer,0,source.packedDesc.size},{s.values,0,bytes}};
++        VkWriteDescriptorSet wr[2]{};
++        for(uint32_t i=0;i<2;++i){wr[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;wr[i].dstSet=s.set;
++            wr[i].dstBinding=i;wr[i].descriptorCount=1;wr[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;wr[i].pBufferInfo=&db[i];}
++        v.vkUpdateDescriptorSets(d,2,wr,0,nullptr);
++        VkCommandPoolCreateInfo pool{};pool.sType=VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;pool.queueFamilyIndex=c.family;
++        if(v.vkCreateCommandPool(d,&pool,nullptr,&s.pool)!=VK_SUCCESS)return Result::CreateFailed;
++        VkCommandBufferAllocateInfo ca{};ca.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
++        ca.commandPool=s.pool;ca.level=VK_COMMAND_BUFFER_LEVEL_PRIMARY;ca.commandBufferCount=1;
++        if(v.vkAllocateCommandBuffers(d,&ca,&s.cmd)!=VK_SUCCESS)return Result::CreateFailed;
++        VkCommandBufferBeginInfo begin{};begin.sType=VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
++        begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++        if(v.vkBeginCommandBuffer(s.cmd,&begin)!=VK_SUCCESS)return Result::RecordFailed;
++        VkBufferMemoryBarrier bb{};bb.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
++        bb.srcQueueFamilyIndex=bb.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;bb.buffer=source.packedBuffer;
++        bb.size=source.packedDesc.size;bb.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;bb.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
++        v.vkCmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
++            0,0,nullptr,1,&bb,0,nullptr);
++        v.vkCmdBindPipeline(s.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.pipeline);
++        v.vkCmdBindDescriptorSets(s.cmd,VK_PIPELINE_BIND_POINT_COMPUTE,s.layout,0,1,&s.set,0,nullptr);
++        v.vkCmdPushConstants(s.cmd,s.layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Parameters),&profile.p);
++        v.vkCmdDispatch(s.cmd,(profile.p.extent[0]+7)/8,(profile.p.extent[1]+7)/8,1);
++        bb.buffer=s.values;bb.size=bytes;bb.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;bb.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
++        VkImageMemoryBarrier ib{};ib.sType=VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
++        ib.srcQueueFamilyIndex=ib.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;ib.image=s.image;
++        ib.oldLayout=VK_IMAGE_LAYOUT_UNDEFINED;ib.newLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
++        ib.dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ib.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
++        v.vkCmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
++            0,0,nullptr,1,&bb,1,&ib);
++        VkBufferImageCopy region{};region.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};region.imageExtent=im.extent;
++        v.vkCmdCopyBufferToImage(s.cmd,s.values,s.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&region);
++        ib.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;ib.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_TRANSFER_READ_BIT;
++        ib.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;ib.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++        v.vkCmdPipelineBarrier(s.cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++            0,0,nullptr,0,nullptr,1,&ib);
++        if(v.vkEndCommandBuffer(s.cmd)!=VK_SUCCESS)return Result::RecordFailed;
++        VkFenceCreateInfo fc{};fc.sType=VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
++        if(v.vkCreateFence(d,&fc,nullptr,&s.fence)!=VK_SUCCESS)return Result::CreateFailed;
++        VkSubmitInfo submit{};submit.sType=VK_STRUCTURE_TYPE_SUBMIT_INFO;submit.commandBufferCount=1;submit.pCommandBuffers=&s.cmd;
++        std::lock_guard<std::mutex> sync(*c.queueMutex);
++        s.submitAttempted=true;
++        return v.vkQueueSubmit(c.queue,1,&submit,s.fence)==VK_SUCCESS?Result::Ok:Result::SubmitFailed;
++    }
++public:
++    struct View {
++        VkDevice device{}; VkQueue queue{}; uint32_t family=VK_QUEUE_FAMILY_IGNORED;
++        VkImage image{};VkImageCreateInfo description{};VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED;
++        VkFence completedFence{};uint64_t captureSerial=0;
++        // Consumer MUST hold pin through its own actual GPU retirement fence.
++        std::shared_ptr<const MotionCandidateGpuJob> pin;
++    };
++    MotionCandidateGpuJob(const MotionCandidateGpuJob&)=delete;
++    MotionCandidateGpuJob& operator=(const MotionCandidateGpuJob&)=delete;
++    ~MotionCandidateGpuJob(){
++        if(slot_>=2)return;
++        auto& b=bank();
++        std::lock_guard<std::mutex> lock(b.mutex);
++        if(state_->submitAttempted&&!state_->done()){
++            b.pending[slot_]=std::move(state_); // bounded, pinned; never a successful retirement
++        }else b.used[slot_]=false;
++    }
++    static std::shared_ptr<MotionCandidateGpuJob> submit(const DecodeContext& c,
++        const PackedSnapshot& source,const VerifiedProfile& p,Result& result) noexcept{
++        result=Result::Disabled;if(!c.explicitPrivateTest||c.protectedOrSnapshot)return {};
++        result=Result::InvalidSource;if(!validSource(c,source))return {};
++        result=Result::Unsupported;if(!completeDispatch(*c.dispatch))return {};
++        try{
++            auto job=std::shared_ptr<MotionCandidateGpuJob>(new MotionCandidateGpuJob());
++            job->slot_=reserve();
++            if(job->slot_>=2){result=Result::Budget;return {};}
++            result=job->build(c,source,p);
++            if(result==Result::Ok)return job;
++        }catch(...){result=Result::CreateFailed;}
++        return {};
++    }
++    std::optional<View> completedCandidate() const {
++        if(!state_||!state_->done())return {};
++        return View{state_->ctx.device,state_->ctx.queue,state_->ctx.family,state_->image,state_->outputDesc,
++                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,state_->fence,state_->captureSerial,shared_from_this()};
++    }
++};
++} // namespace gfxstream::host::vk::candidate_gpu
++#endif
+diff --git a/host/vulkan/motion-candidate-gpu-job-tests.cpp b/host/vulkan/motion-candidate-gpu-job-tests.cpp
+new file mode 100644
+index 0000000..f4dd25f
+--- /dev/null
++++ b/host/vulkan/motion-candidate-gpu-job-tests.cpp
+@@ -0,0 +1,79 @@
++// SPDX-License-Identifier: Apache-2.0
++// Standalone pure contract tests. Fake opaque handles are identifiers only,
++// never passed to a driver. This suite does not assert a GPU or SDK success.
++#define MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST 1
++#include "motion-candidate-gpu-job.h"
++#include <cstdio>
++#include <limits>
++#include <type_traits>
++using namespace gfxstream::host::vk::candidate_gpu;
++template<class T>T token(uintptr_t n){
++    if constexpr(std::is_pointer_v<T>)return reinterpret_cast<T>(n);
++    else return static_cast<T>(n);
++}
++int main(){
++    int checks=0,failed=0;
++    auto check=[&](bool success,const char* what){++checks;if(!success){++failed;std::fprintf(stderr,"FAIL %s\n",what);}};
++#define CHECK(x) check(bool(x),#x)
++    std::remove_pointer_t<decltype(DecodeContext{}.dispatch)> v{};
++    DecodeContext c{};c.dispatch=&v;c.deviceGeneration=13;
++    c.physical=token<VkPhysicalDevice>(1);c.device=token<VkDevice>(2);c.queue=token<VkQueue>(3);
++    c.family=3;c.instanceApi=VK_API_VERSION_1_1;c.devicePin=std::make_shared<int>(0);
++    c.queueMutex=std::make_shared<std::mutex>();c.explicitPrivateTest=true;
++    PackedSnapshot s{};s.physical=c.physical;s.device=c.device;s.queue=c.queue;s.family=c.family;
++    s.deviceGeneration=13;s.captureSerial=s.copySerial=7;s.imageGeneration=s.allocationGeneration=s.copyBufferGeneration=1;
++    s.nativeImage=token<VkImage>(4);s.nativeAllocation=token<VkDeviceMemory>(5);
++    s.packedBuffer=token<VkBuffer>(6);s.packedAllocation=token<VkDeviceMemory>(7);s.copiedFence=token<VkFence>(8);
++    auto& i=s.nativeDesc;i.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;i.imageType=VK_IMAGE_TYPE_2D;
++    i.format=VK_FORMAT_A2B10G10R10_UNORM_PACK32;i.extent={17,11,1};i.arrayLayers=i.mipLevels=1;i.samples=VK_SAMPLE_COUNT_1_BIT;
++    i.usage=s.originalUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
++    s.viewRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};s.area={{0,0},{17,11}};
++    s.finalLayout=s.restoredLayout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
++    s.load=VK_ATTACHMENT_LOAD_OP_CLEAR;s.store=VK_ATTACHMENT_STORE_OP_STORE;
++    s.subpasses=5;s.usedMask=22;s.preservedMask=8;s.drawWriteMask=4;
++    auto& b=s.packedDesc;b.sType=VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
++    b.usage=VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    b.size=s.packedAllocationBytes=17*11*4;s.packedMemoryType=1;
++    s.exactProvenance=s.fullClearValue=s.singleOwnerRanges=s.actualDirectCopySubmit=true;
++    s.privateUnmappedCopy=s.originalLayoutRestored=true;s.immutablePin=std::make_shared<int>(0);
++    VerifiedProfile p{};p.candidateOnly=p.axesAndScaleValidated=true;p.evidenceDigest[0]=1;
++    p.p.extent={17,11};p.p.centerCode={511.5f,511.5f};p.p.codeMax={1023,1023};
++    p.p.exponent={2,2};p.p.gain={-4,-4};p.p.axes={0,1};p.p.axisSign={1,1};
++    VkPhysicalDeviceLimits l{};l.maxPushConstantsSize=128;l.maxComputeWorkGroupInvocations=64;
++    l.maxComputeWorkGroupSize[0]=l.maxComputeWorkGroupSize[1]=8;l.maxComputeWorkGroupSize[2]=1;
++    l.maxComputeWorkGroupCount[0]=3;l.maxComputeWorkGroupCount[1]=2;l.maxComputeWorkGroupCount[2]=1;
++    l.maxPerStageDescriptorStorageBuffers=l.maxDescriptorSetStorageBuffers=2;l.maxBoundDescriptorSets=1;l.maxStorageBufferRange=17*11*8;
++    CHECK(validSource(c,s));CHECK(validProfile(s,p,l));CHECK(!completeDispatch(v));
++    CHECK(preservedThroughStore(64,1ull<<63,0,1ull<<63));
++    CHECK(!preservedThroughStore(64,1,~uint64_t(3),1));CHECK(!preservedThroughStore(65,1,0,1));
++#define BAD_SOURCE(change) {auto x=s;change;check(!validSource(c,x),#change);}
++    BAD_SOURCE(x.queue=VK_NULL_HANDLE);BAD_SOURCE(x.family++);BAD_SOURCE(x.deviceGeneration++);
++    BAD_SOURCE(x.copySerial++);BAD_SOURCE(x.packedAllocation=x.nativeAllocation);BAD_SOURCE(x.immutablePin.reset());
++    BAD_SOURCE(x.copiedFence=VK_NULL_HANDLE);BAD_SOURCE(x.originalLayoutRestored=false);BAD_SOURCE(x.exactProvenance=false);
++    BAD_SOURCE(x.singleOwnerRanges=false);BAD_SOURCE(x.fullClearValue=false);BAD_SOURCE(x.actualDirectCopySubmit=false);
++    BAD_SOURCE(x.privateUnmappedCopy=false);BAD_SOURCE(x.imageGeneration=0);BAD_SOURCE(x.copyBufferGeneration=0);
++    BAD_SOURCE(x.nativeDesc.flags|=VK_IMAGE_CREATE_ALIAS_BIT);BAD_SOURCE(x.packedDesc.flags|=VK_BUFFER_CREATE_PROTECTED_BIT);
++    BAD_SOURCE(x.nativeDesc.format=VK_FORMAT_R16G16_SFLOAT);BAD_SOURCE(x.nativeDesc.samples=VK_SAMPLE_COUNT_4_BIT);
++    BAD_SOURCE(x.originalUsage=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);BAD_SOURCE(x.nativeDesc.usage|=VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
++    BAD_SOURCE(x.nativeDesc.sharingMode=VK_SHARING_MODE_CONCURRENT);BAD_SOURCE(x.packedDesc.sharingMode=VK_SHARING_MODE_CONCURRENT);
++    BAD_SOURCE(x.restoredLayout=VK_IMAGE_LAYOUT_GENERAL);BAD_SOURCE(x.finalLayout=x.restoredLayout=VK_IMAGE_LAYOUT_UNDEFINED);
++    BAD_SOURCE(x.area.offset.x=1);BAD_SOURCE(x.area.extent.width--);BAD_SOURCE(x.viewRange.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT);
++    BAD_SOURCE(x.packedDesc.size-=4);BAD_SOURCE(x.packedOffset=4);BAD_SOURCE(x.packedAllocationBytes--);
++    BAD_SOURCE(x.load=VK_ATTACHMENT_LOAD_OP_DONT_CARE);BAD_SOURCE(x.store=VK_ATTACHMENT_STORE_OP_DONT_CARE);
++    BAD_SOURCE(x.preservedMask=0);BAD_SOURCE(x.drawWriteMask=0);BAD_SOURCE(x.usedMask|=8);
++#define BAD_PROFILE(change) {auto x=p;change;check(!validProfile(s,x,l),#change);}
++    BAD_PROFILE(x.evidenceDigest.fill(0));BAD_PROFILE(x.axesAndScaleValidated=false);BAD_PROFILE(x.candidateOnly=false);
++    BAD_PROFILE(x.p.extent[1]++);BAD_PROFILE(x.p.axes[0]=1);BAD_PROFILE(x.p.axisSign[0]=0);
++    BAD_PROFILE(x.p.codeMax[0]=0);BAD_PROFILE(x.p.exponent[0]=33);
++    BAD_PROFILE(x.p.gain[1]=std::numeric_limits<float>::infinity());BAD_PROFILE(x.p.gain[1]=100);
++    BAD_PROFILE(x.p.centerCode[1]=std::numeric_limits<float>::quiet_NaN());
++#define BAD_LIMIT(change) {auto x=l;change;check(!validProfile(s,p,x),#change);}
++    BAD_LIMIT(x.maxDescriptorSetStorageBuffers=1);BAD_LIMIT(x.maxStorageBufferRange--);
++    BAD_LIMIT(x.maxComputeWorkGroupCount[0]=2);BAD_LIMIT(x.maxComputeWorkGroupCount[1]=1);
++    BAD_LIMIT(x.maxComputeWorkGroupSize[0]=7);BAD_LIMIT(x.maxPushConstantsSize=55);
++    Result r{};CHECK(!MotionCandidateGpuJob::submit(c,s,p,r)&&r==Result::Unsupported);
++    c.protectedOrSnapshot=true;CHECK(!MotionCandidateGpuJob::submit(c,s,p,r)&&r==Result::Disabled);
++    c.protectedOrSnapshot=false;c.explicitPrivateTest=false;CHECK(!MotionCandidateGpuJob::submit(c,s,p,r)&&r==Result::Disabled);
++    std::printf("pure-contract %d checks, %d failures; no driver submissions\n",checks,failed);
++    return failed?1:0;
++}

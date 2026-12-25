@@ -1,0 +1,1670 @@
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+index ecddc883..1a50e329 100644
+--- a/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.cpp
+@@ -39,6 +39,10 @@ public:
+ 
+     ~Win32EngineExitWatcher() override { stop(); }
+ 
++    uint32_t pinnedEnginePid() override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        return mProcessHandle&&WaitForSingleObject(mProcessHandle,0)==WAIT_TIMEOUT?GetProcessId(mProcessHandle):0;
++    }
+     uint64_t duplicateReceiverProcess(uint32_t enginePid) override {
+         std::lock_guard<std::mutex> lock(mMutex);
+         if (!mProcessHandle || GetProcessId(mProcessHandle) != enginePid ||
+diff --git a/android/android-ui/apps/fishtank/agents/engine_watcher.h b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+index f34c1b15..0c08e6a4 100644
+--- a/android/android-ui/apps/fishtank/agents/engine_watcher.h
++++ b/android/android-ui/apps/fishtank/agents/engine_watcher.h
+@@ -45,6 +45,8 @@ public:
+     // Return a limited receiver process handle duplicated into the exact
+     // still-held engine process; never resolve from an arbitrary caller PID.
+     virtual uint64_t duplicateReceiverProcess(uint32_t enginePid) = 0;
++    // Query the already pinned live engine, not a new process by supplied PID.
++    virtual uint32_t pinnedEnginePid() = 0;
+ #endif
+ };
+ 
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index 1721922c..ac44639b 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -59,6 +59,7 @@
+ #include "agents/engine_watcher.h"
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+ #include "agents/explicit-present-receiver.h"
++#include "agents/capture-v3-test-receiver.h"
+ #pragma section(".mdpr", read)
+ extern "C" __declspec(allocate(".mdpr")) const char modavd_fishtank_present_protocol[8] = "MAVDPR1";
+ #pragma comment(linker, "/include:modavd_fishtank_present_protocol")
+@@ -567,6 +568,8 @@ int main(int argc, char* argv[]) {
+ #endif
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+     // Consume inherited ends before Qt/other child processes can inherit them.
++    // Probe standalone QA pipes before the ordinary receiver consumes its names.
++    auto candidateReceiver = android::fishtank::CaptureV3TestReceiver::open();
+     std::shared_ptr<android::fishtank::ExplicitPresentReceiver> presentReceiver =
+             android::fishtank::ExplicitPresentReceiver::open();
+ #endif
+@@ -658,7 +661,7 @@ int main(int argc, char* argv[]) {
+ 
+     // Open a handle to the engine process before confirming the gRPC channel
+     // so PID reuse cannot attach us to an unrelated process.
+-    auto engineWatcher = android::fishtank::EngineExitWatcher::open(
++    std::shared_ptr<android::fishtank::EngineExitWatcher> engineWatcher = android::fishtank::EngineExitWatcher::open(
+             opts->fishtank ? std::string_view(opts->fishtank)
+                            : std::string_view{});
+ 
+@@ -790,15 +793,21 @@ int main(int argc, char* argv[]) {
+             window->postExplicitRendererFrame(std::move(frame));
+         });
+     }
++    if (candidateReceiver && !candidateReceiver->start(engineWatcher)) {
++        std::fprintf(stderr,"HOST_CAPTURE_V3 receiver_phase=start result=%s\n",
++                     engineWatcher?"thread_start_failed":"engine_not_pinned");
++        std::fflush(stderr);
++    }
+ #endif
+     if (window && engineWatcher) {
+         window->setEngineExitCleanup([watcher = engineWatcher.get()
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+-                , receiver = presentReceiver
++                , receiver = presentReceiver, candidate = candidateReceiver
+ #endif
+         ] {
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+             if (receiver) receiver->stop();
++            if (candidate) candidate->stop();
+ #endif
+             watcher->stop();
+         });
+@@ -806,6 +815,8 @@ int main(int argc, char* argv[]) {
+     }
+     skin_winsys_enter_main_loop(false);
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
++    if (candidateReceiver) candidateReceiver->stop();
++    candidateReceiver.reset();
+     if (presentReceiver) presentReceiver->stop();
+     presentReceiver.reset();
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+index e9b0f1a9..1ebb91a5 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+@@ -7,6 +7,7 @@
+ #include "sl.h"
+ #include "sl_security.h"
+ #include "dlss-host-presenter.h"
++#include "dlss-v3-qa-mailbox.h"
+ #include "host-frame-upload.h"
+ #ifdef MODAVD_HOST_DLSS_SR
+ #include "host-dlss-sr.h"
+@@ -33,10 +34,89 @@
+ #include <chrono>
+ #include <thread>
+ #include <cstring>
++#include <cstddef>
+ using Microsoft::WRL::ComPtr;
+ using Clock=std::chrono::steady_clock;
+ static HMODULE runtimeSL=nullptr;
++namespace {
++struct QaMailbox {
++ std::mutex lock;
++ uint64_t session=0,latest=0;
++ std::unique_ptr<modavd::V3QaPair> pending;
++};
++QaMailbox& qaBox(){static QaMailbox box;return box;}
++}
++bool modavd::v3QaDlssEnabled() noexcept {
++ static const bool value=[](){wchar_t f[2]{};
++  const bool qa=GetEnvironmentVariableW(L"MODAVD_CAPTURE_V3_DLSS_QA",f,2)==1&&f[0]==L'1';
++  const bool strict=GetEnvironmentVariableW(L"MODAVD_HOST_REQUIRE_RENDERER_INPUT",f,2)==1&&f[0]==L'1';
++  return qa&&!strict;}();return value;
++}
++void modavd::startV3QaSession(uint64_t s) noexcept {
++ auto& b=qaBox();std::lock_guard<std::mutex> l(b.lock);b.pending.reset();b.latest=0;b.session=s;
++}
++void modavd::endV3QaSession(uint64_t s) noexcept {
++ auto& b=qaBox();std::lock_guard<std::mutex> l(b.lock);
++ if(b.session==s){b.session=0;b.pending.reset();}
++}
++void modavd::offerV3QaCopy(std::unique_ptr<V3QaPair> p) noexcept {
++ auto& b=qaBox();std::lock_guard<std::mutex> l(b.lock);
++ if(!p||!p->depth||!p->motion||!b.session||p->session!=b.session||p->serial<=b.latest)return;
++ b.latest=p->serial;b.pending=std::move(p);
++}
++std::unique_ptr<modavd::V3QaPair> modavd::takeV3QaCopy() noexcept {
++ auto& b=qaBox();std::lock_guard<std::mutex> l(b.lock);auto p=std::move(b.pending);
++ if(!p||Clock::now()-p->received>std::chrono::milliseconds(100))return {};
++ return p; // no entry left to replay; this age bound is NOT a same-post claim
++}
++
+ static std::atomic<bool> contextInUse{false};
++static std::atomic<uint64_t> fgContextSequence{0};
++// Separate configured/requested FG from the applied SDK mode. A failed mode
++// call leaves ownership uncertain; shutdown still attempts an explicit Off.
++struct DlssFgLifecycle {
++    bool enabled=false,touched=false;
++    template<class Apply> bool enable(Apply apply) {
++        if(enabled)return false;
++        touched=true;apply(true);enabled=true;return true;
++    }
++    template<class Apply> bool disable(Apply apply) {
++        if(!touched)return false;
++        apply(false);touched=false;enabled=false;return true;
++    }
++};
++// Read-only subset of the public NVIDIA NVAPI SDK ABI (MIT).
++// See nvapi.h NV_GET_SLEEP_STATUS_PARAMS_V1 / nvapi_interface.h.
++// The current driver supplies these values, not Streamline frame counters
++// or an inferred classification. Do not synthesize values if unavailable.
++#pragma pack(push,8)
++struct NvapiSleepStatusV1 {
++    uint32_t version;
++    uint8_t lowLatency,fullscreenVrr,cplVsync;
++    uint32_t sleepIntervalUs;
++    uint8_t gameSleep,fullscreenIFlip,fgMultiplier,dfgControl;
++    uint32_t dfgFrameTimeTargetUs;
++    uint8_t reserved[114];
++};
++#pragma pack(pop)
++static_assert(sizeof(NvapiSleepStatusV1)==136);
++static_assert(offsetof(NvapiSleepStatusV1,fgMultiplier)==14);
++static bool queryDriverSleepStatus(ID3D12Device* device,NvapiSleepStatusV1& out,int& status) {
++    if(!device)return false;
++    HMODULE module{};
++    // Use only the driver module already loaded by Streamline, holding a
++    // temporary module reference through this read. No NVAPI setters.
++    if(!GetModuleHandleExW(0,L"nvapi64.dll",&module))return false;
++    using QueryInterface=void* (__cdecl*)(uint32_t);
++    using GetSleepStatus=int (__cdecl*)(IUnknown*,NvapiSleepStatusV1*);
++    const auto query=reinterpret_cast<QueryInterface>(GetProcAddress(module,"nvapi_QueryInterface"));
++    const auto get=query?reinterpret_cast<GetSleepStatus>(query(0xaef96ca1u)):nullptr;
++    out={};
++    out.version=uint32_t(sizeof(out))|(1u<<16); // official MAKE_NVAPI_VERSION(...,1)
++    if(get)status=get(device,&out);
++    FreeLibrary(module);
++    return get!=nullptr;
++}
+ template<class T> T* slLoad(const char* name){return reinterpret_cast<T*>(GetProcAddress(runtimeSL,name));}
+ extern "C" sl::Result slInit(const sl::Preferences& p,uint64_t i){
+ 
+@@ -114,7 +194,17 @@ struct modavd::DlssHostPresenter::Impl{
+  unsigned W=0,H=0,inW=0,inH=0,frameId=0;bool lockHeld=false,fgEnabled=true,srReported=false;
+  PFun_slDLSSGGetState* getState=nullptr;PFun_slDLSSGSetOptions* setOptions=nullptr;PFun_slReflexSetOptions* setReflex=nullptr;PFun_slReflexSleep* sleepReflex=nullptr;PFun_slPCLSetMarker* markPCL=nullptr;
+  bool active=false;HANDLE event{};UINT64 fenceId{};bool tearing=false;
+- ComPtr<IDXGIFactory6> factory;ComPtr<ID3D12Device> dev;ComPtr<ID3D12CommandQueue> queue;ComPtr<ID3D12CommandAllocator> alloc;
++ const bool qaV3=modavd::v3QaDlssEnabled();
++ bool qaUpscale=false,qaDiscontinuity=true,qaAwaiting=false;
++ Clock::time_point qaLastAccepted{};uint64_t qaMisses=0;
++ unsigned qaW=0,qaH=0;uint64_t qaLastSession=0,qaLastSerial=0;
++ uint32_t fgGeneratedRequested=0;
++ DlssFgLifecycle fgMode;
++ const uint64_t fgSession=++fgContextSequence;
++ Clock::time_point fgReport{};
++ uint64_t fgAnchorSamples=0,fgSdkPresents=0;
++ uint32_t fgSdkMin=UINT32_MAX,fgSdkMax=0;
++ ComPtr<IDXGIFactory6> factory;ComPtr<ID3D12Device> dev,nativeDiagnosticsDevice;ComPtr<ID3D12CommandQueue> queue;ComPtr<ID3D12CommandAllocator> alloc;
+  ComPtr<ID3D12GraphicsCommandList> list;ComPtr<ID3D12Fence> fence;ComPtr<IDXGISwapChain3> swap;
+  struct Tex{ComPtr<ID3D12Resource> image,upload;D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 bytes{};};
+  // Two slots bound CPU/GPU overlap to one additional real input. Each owns
+@@ -123,6 +213,7 @@ struct modavd::DlssHostPresenter::Impl{
+  struct FrameSlot{
+   ComPtr<ID3D12CommandAllocator> allocator;
+   Tex color,nativeColor;
++  ComPtr<ID3D12Resource> qaDepth,qaMotion;
+   uint8_t* mapped=nullptr;
+   UINT64 clientValue=0;
+   ComPtr<ID3D12Fence> inputsFence;
+@@ -180,6 +271,52 @@ struct modavd::DlssHostPresenter::Impl{
+   }
+   slot.inputsUnknown=false;
+  }
++ void applyFgMode(bool enable) {
++  if(GetCurrentThreadId()!=presentOwner)throw std::runtime_error("DLSS mode owner changed");
++  sl::DLSSGOptions options{};
++  options.mode=enable?sl::DLSSGMode::eOn:sl::DLSSGMode::eOff;
++  options.numFramesToGenerate=fgGeneratedRequested;
++  ck(setOptions(viewport,options),enable?"DLSS mode on":"DLSS mode off");
++  fprintf(stderr,"HOST_DLSS_MODE session=%llu enabled=%u frame=%u swapchain=%p owner=%lu gen=%u\n",
++          (unsigned long long)fgSession,unsigned(enable),frameId,static_cast<void*>(swap.Get()),
++          (unsigned long)GetCurrentThreadId(),fgGeneratedRequested);
++ }
++ bool enableFgForReadyFrame() {
++  if(!fgEnabled)return false;
++  const bool changed=fgMode.enable([&](bool enable){applyFgMode(enable);});
++  if(changed){
++   fgReport={};fgAnchorSamples=fgSdkPresents=0;fgSdkMin=UINT32_MAX;fgSdkMax=0;
++  }
++  return changed;
++ }
++ void disableFgAfterDrain() {
++  if(!fgMode.touched)return;
++  for(auto& slot:slots)waitSlot(slot);
++  fgMode.disable([&](bool enable){applyFgMode(enable);});
++#ifdef MODAVD_HOST_DLSS_SR
++  lastExplicit=false;if(explicitSession)explicitSession->breakHistory();
++#endif
++ }
++ void observeFg(const sl::DLSSGState& state,uint32_t frame) {
++  if(!fgMode.enabled)return;
++  ++fgAnchorSamples;fgSdkPresents+=state.numFramesActuallyPresented;
++  fgSdkMin=(std::min)(fgSdkMin,state.numFramesActuallyPresented);
++  fgSdkMax=(std::max)(fgSdkMax,state.numFramesActuallyPresented);
++  const auto now=Clock::now();
++  if(fgReport!=Clock::time_point{}&&now-fgReport<std::chrono::seconds(5))return;
++  NvapiSleepStatusV1 driver{};
++  int nvStatus=0;
++  const bool queried=queryDriverSleepStatus(nativeDiagnosticsDevice.Get(),driver,nvStatus);
++  fprintf(stderr,"HOST_DLSS_DRIVER session=%llu frame=%u swapchain=%p sdk_status=%u sdk_anchors=%llu sdk_presents=%llu sdk_min=%u sdk_max=%u nvapi_queried=%u",
++          (unsigned long long)fgSession,frame,static_cast<void*>(swap.Get()),unsigned(state.status),
++          (unsigned long long)fgAnchorSamples,(unsigned long long)fgSdkPresents,fgSdkMin,fgSdkMax,unsigned(queried));
++  if(queried)fprintf(stderr," nvapi_status=%d",nvStatus);
++  if(queried&&nvStatus==0)fprintf(stderr," driver_fg_multiplier=%u driver_iflip=%u driver_game_sleep=%u driver_sleep_us=%u driver_dfg=%u",
++          unsigned(driver.fgMultiplier),unsigned(driver.fullscreenIFlip),unsigned(driver.gameSleep),
++          driver.sleepIntervalUs,unsigned(driver.dfgControl));
++  fputc('\n',stderr);
++  fgReport=now;fgAnchorSamples=fgSdkPresents=0;fgSdkMin=UINT32_MAX;fgSdkMax=0;
++ }
+  bool shutdown() {
+   // A failed marker/GetState after Present cannot be treated as a known
+   // input lifetime. Recover the most recent successful Present on the
+@@ -202,7 +339,8 @@ struct modavd::DlssHostPresenter::Impl{
+   if(dlssSr){try{dlssSr->close();dlssSr.reset();}catch(...){return false;}}
+ #endif
+   if(active){
+-   if(setOptions){sl::DLSSGOptions off{};setOptions(viewport,off);}
++   try{if(setOptions)fgMode.disable([&](bool enable){applyFgMode(enable);});}
++   catch(...){return false;} // retain context if SDK mode/retirement is uncertain
+    try{if(queue&&fence&&event&&dev&&SUCCEEDED(dev->GetDeviceRemovedReason()))sync();}catch(...){return false;}
+    swap.Reset();if(slShutdown()!=sl::Result::eOk)return false;active=false;getState=nullptr;setOptions=nullptr;setReflex=nullptr;sleepReflex=nullptr;markPCL=nullptr;
+   }
+@@ -283,6 +421,7 @@ struct modavd::DlssHostPresenter::Impl{
+ #ifdef MODAVD_HOST_DLSS_SR
+    finishRendererRetirement(slot);
+ #endif
++   slot.qaDepth.Reset();slot.qaMotion.Reset();
+    slot.clientValue=slot.inputsValue=0;
+    slot.inputsFence.Reset();
+  }
+@@ -310,6 +449,7 @@ struct modavd::DlssHostPresenter::Impl{
+   if(targetShortEdge&&backendLength>=std::size(backendName))throw std::runtime_error("invalid super resolution backend");
+   const std::wstring_view srBackend=backendLength<std::size(backendName)?std::wstring_view(backendName,backendLength):std::wstring_view{};
+   const bool useDlssSr=srBackend==L"dlss";
++  if(qaV3&&targetShortEdge&&!useDlssSr)throw std::runtime_error("V3 QA requires DLSS or original size, not a spatial substitute");
+   if(!fgEnabled&&(!useDlssSr||!targetShortEdge))throw std::runtime_error("DLSS host without FG requires DLSS SR");
+   if(targetShortEdge&&!srBackend.empty()&&!useDlssSr&&srBackend!=L"fsr1")throw std::runtime_error("invalid super resolution backend");
+   if(useDlssSr){
+@@ -354,7 +494,9 @@ struct modavd::DlssHostPresenter::Impl{
+   if(!a)throw std::runtime_error("no compatible GPU");
+   auto d3d=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);auto create=reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d,"D3D12CreateDevice"));
+   if(!create)throw std::runtime_error("D3D12 missing");hr(create(a.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&dev)),"device");
+-  ck(slSetD3DDevice(dev.Get()),"set native device");upgrade(dev);upgrade(factory);
++  ck(slSetD3DDevice(dev.Get()),"set native device");
++  if(fgEnabled)nativeDiagnosticsDevice=dev; // NVAPI receives original device, not SL proxy.
++  upgrade(dev);upgrade(factory);
+   if(fgEnabled){feature(sl::kFeatureDLSS_G,"slDLSSGGetState",getState);feature(sl::kFeatureDLSS_G,"slDLSSGSetOptions",setOptions);feature(sl::kFeatureReflex,"slReflexSetOptions",setReflex);feature(sl::kFeatureReflex,"slReflexSleep",sleepReflex);feature(sl::kFeaturePCL,"slPCLSetMarker",markPCL);}
+   D3D12_COMMAND_QUEUE_DESC q{};q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;hr(dev->CreateCommandQueue(&q,IID_PPV_ARGS(&queue)),"queue");
+   hr(dev->CreateCommandAllocator(q.Type,IID_PPV_ARGS(&alloc)),"allocator");
+@@ -364,12 +506,19 @@ struct modavd::DlssHostPresenter::Impl{
+   DXGI_SWAP_CHAIN_DESC1 sc{};sc.Width=W;sc.Height=H;sc.Format=DXGI_FORMAT_R8G8B8A8_UNORM;sc.SampleDesc.Count=1;sc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sc.BufferCount=3;sc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;sc.Scaling=DXGI_SCALING_STRETCH;sc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;sc.Flags=tearing?DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING:0;
+   ComPtr<IDXGISwapChain1> temp;hr(factory->CreateSwapChainForHwnd(queue.Get(),wnd,&sc,nullptr,nullptr,&temp),"proxy swapchain");hr(temp.As(&swap),"swapchain3");temp.Reset();
+   if(fgEnabled){
++  presentOwner=GetCurrentThreadId();
+   sl::ReflexOptions reflex{};reflex.mode=sl::ReflexMode::eLowLatency;ck(setReflex(reflex),"reflex");
+   sl::DLSSGState state{};ck(getState(viewport,state,nullptr),"DLSS state");
+   fprintf(stderr,"HOST_DLSS maxMultiplier=%u requested=%u dynamic=%d\n",state.numFramesToGenerateMax+1,multiplier,int(state.bIsDynamicMFGSupported));
+   if(gen>state.numFramesToGenerateMax)throw std::runtime_error("unsupported multiplier");
+-  sl::DLSSGOptions options{};options.mode=gen?sl::DLSSGMode::eOn:sl::DLSSGMode::eOff;options.numFramesToGenerate=gen?gen:1;
+-  ck(setOptions(viewport,options),"DLSS options");
++  if(state.minWidthOrHeight&&(std::min)(W,H)<state.minWidthOrHeight)
++      throw std::runtime_error("DLSS-G output resolution below supported minimum");
++  fgGeneratedRequested=gen;
++  // Initialize resources and the proxy while mode remains off. Enable
++  // once, on this owner, only after the first valid input is ready.
++  fprintf(stderr,"HOST_DLSS_MODE session=%llu deferred=1 gen=%u owner=%lu\n",
++          (unsigned long long)fgSession,gen,(unsigned long)presentOwner);
++  if(!qaV3){
+   depth=texture(DXGI_FORMAT_R32_FLOAT);ui=texture(DXGI_FORMAT_R8_UNORM);
+   fprintf(stderr,"HOST_DLSS motion=static_host_plane (no game depth/motion supplied)\n");
+   // Static vectors exist only when the optional hardware path was not opened.
+@@ -383,11 +532,13 @@ struct modavd::DlssHostPresenter::Impl{
+   // initialization-only upload buffers can be released after the fence.
+   depth.upload.Reset();motion.upload.Reset();ui.upload.Reset();
+   }
++  }
+   const bool upscale=W!=inW||H!=inH;
+   if(upscale){
+       if(useDlssSr){
+ #ifdef MODAVD_HOST_DLSS_SR
+-          dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H);
++          if(qaV3)qaUpscale=true; // allocate only after observing exact pair extents
++          else {dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H);}
+ #else
+           throw std::runtime_error("official DLSS SR not built");
+ #endif
+@@ -417,10 +568,11 @@ struct modavd::DlssHostPresenter::Impl{
+  }
+ #ifdef MODAVD_HOST_DLSS_SR
+  std::optional<sl::DLSSGState> frameRenderer(const std::shared_ptr<frame_inputs::PendingRendererFrame>& inputFrame){
+-  if(!inputFrame)return {};
++  if(!inputFrame){disableFgAfterDrain();return {};}
+   const auto& packet=inputFrame->packet();const auto& m=packet.metadata;
+   frame_inputs::RendererGpuLease lease;
+-  auto reject=[&](){lease={};inputFrame->dropUnused();return std::optional<sl::DLSSGState>{};};
++  auto reject=[&](){lease={};inputFrame->dropUnused();disableFgAfterDrain();
++                    return std::optional<sl::DLSSGState>{};};
+   if(m.renderWidth!=inW||m.renderHeight!=inH||m.outputWidth!=W||m.outputHeight!=H||
+      !packet.producer.valid())return reject();
+   if((W!=inW||H!=inH) && (!dlssSr||!dlssSr->prepareRendererInput(inW,inH,W,H,m.preExposure)))return reject();
+@@ -473,12 +625,13 @@ struct modavd::DlssHostPresenter::Impl{
+    if(explicitSession->acquire(m.epoch,m.frame,ready,false)!=frame_inputs::Result::Ok)
+        throw std::runtime_error("renderer rejection acquisition order");
+    slot.rendererFrame=inputFrame;slot.rendererSession=explicitSession;slot.rendererLease=std::move(lease);
+-   scheduleRendererRetirement(slot);return {};
++   scheduleRendererRetirement(slot);disableFgAfterDrain();return {};
+   }
+   slot.rendererFrame=inputFrame;slot.rendererSession=explicitSession;slot.rendererLease=std::move(lease);
+   // SDK may retain tagged resources on any failure. Never acknowledge this lease as unused.
+   inputFrame->markGpuUsed();
+   auto& real=*slot.rendererLease;
++  enableFgForReadyFrame(); // authenticated, actual ready fence observed
+   sl::FrameToken* token{};ck(slGetNewFrameToken(token,&i),"renderer frame token");
+   if(fgEnabled){ck(sleepReflex(*token),"renderer reflex sleep");ck(markPCL(sl::PCLMarker::eSimulationStart,*token),"renderer sim start");
+                 ck(markPCL(sl::PCLMarker::eSimulationEnd,*token),"renderer sim end");
+@@ -517,14 +670,17 @@ struct modavd::DlssHostPresenter::Impl{
+   slot.presentSucceeded=true;
+   if(fgEnabled)ck(markPCL(sl::PCLMarker::ePresentEnd,*token),"renderer present end");
+   sl::DLSSGState state{};
+-  if(fgEnabled){ck(getState(viewport,state,nullptr),"renderer DLSS present state");rememberInputs(slot,state);}
++  if(fgEnabled){ck(getState(viewport,state,nullptr),"renderer DLSS present state");rememberInputs(slot,state);observeFg(state,i);}
+   else{state.numFramesActuallyPresented=1;state.status=sl::DLSSGStatus::eOk;}
+   slot.rendererPresented=state.status==sl::DLSSGStatus::eOk;
+   scheduleRendererRetirement(slot);lastExplicit=slot.rendererPresented;return state;
+  }
+ #endif
+  sl::DLSSGState frame(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+-  if(!pixels||stride<size_t(inW)*(rgb888?3:4))throw std::runtime_error("invalid host frame");uint32_t i=frameId++;
++  if(!pixels||stride<size_t(inW)*(rgb888?3:4)){
++   disableFgAfterDrain();throw std::runtime_error("invalid host frame");
++  }
++  uint32_t i=frameId++;
+ #ifdef MODAVD_HOST_DLSS_SR
+   if(lastExplicit){reset=true;lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
+ #endif
+@@ -535,6 +691,54 @@ struct modavd::DlssHostPresenter::Impl{
+   auto ms=[](Clock::time_point a,Clock::time_point b){return std::chrono::duration<double,std::milli>(b-a).count();};
+   const auto started=Clock::now();
+   waitSlot(slot);
++  qaAwaiting=false;
++  auto qa=qaV3?modavd::takeV3QaCopy():nullptr;
++  if(qaV3){
++   // Only private textures copied and GPU-retired by the authenticated receiver.
++   // A packet's serial is never equated to the RGB sequence. Consume it once.
++   auto original=[&](bool invalid=false){
++    qaAwaiting=true;
++    const bool idle=qaLastAccepted!=Clock::time_point{}&&started-qaLastAccepted>std::chrono::milliseconds(100);
++    // No proxy Present or SDK tagging on a short miss. Qt displays the original;
++    // don't disable/re-arm the SDK for alternating producer and display rates.
++    if(invalid||idle){qaDiscontinuity=true;if(fgMode.enabled)disableFgAfterDrain();}
++    ++qaMisses;
++    if(qaMisses==1||qaMisses%240==0)
++     fprintf(stderr,"HOST_V3_DLSS_QA original=1 sdk_submit=0 miss_total=%llu invalid=%u prolonged_gap=%u\n",
++             (unsigned long long)qaMisses,unsigned(invalid),unsigned(idle));
++    return sl::DLSSGState{};
++   };
++   if(!qa)return original();
++   LUID luid=dev->GetAdapterLuid();uint64_t bits{};static_assert(sizeof(luid)==sizeof(bits));
++   std::memcpy(&bits,&luid,sizeof(bits));
++   auto import=[&](HANDLE h,DXGI_FORMAT fmt,ComPtr<ID3D12Resource>& dst){
++    if(!h||FAILED(dev->OpenSharedHandle(h,IID_PPV_ARGS(&dst))))return false;
++    auto d=dst->GetDesc();
++    return d.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d.Format==fmt&&d.Width==qa->width&&d.Height==qa->height&&
++     d.DepthOrArraySize==1&&d.MipLevels==1&&d.SampleDesc.Count==1&&!(d.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
++   };
++   if(bits!=qa->adapter||!import(qa->depth,DXGI_FORMAT_R32_FLOAT,slot.qaDepth)||
++       !import(qa->motion,DXGI_FORMAT_R32G32_FLOAT,slot.qaMotion)){
++    fprintf(stderr,"HOST_V3_DLSS_QA capture=%llu dropped=import_failed sdk=off\n",(unsigned long long)qa->serial);
++    return original(true);
++   }
++#ifdef MODAVD_HOST_DLSS_SR
++   if(qaUpscale&&(!dlssSr||qaW!=qa->width||qaH!=qa->height)){
++    for(auto& s:slots)if(&s!=&slot)waitSlot(s);
++    if(dlssSr){dlssSr->close();dlssSr.reset();}
++    dlssSr=std::make_unique<HostDlssSrPass>();dlssSr->open(dev.Get(),inW,inH,W,H,qa->width,qa->height);
++    for(unsigned s=0;s<slots.size();++s)dlssSr->bind(s,slots[s].nativeColor.image.Get());
++    qaDiscontinuity=true;
++   }
++#endif
++   if(Clock::now()-qa->received>std::chrono::milliseconds(100)){// slow initial pipeline creation
++    qaW=qa->width;qaH=qa->height;return original(true);
++   }
++   reset=reset||qaDiscontinuity||qaLastSession!=qa->session||qaLastSerial+1!=qa->serial||
++         qaW!=qa->width||qaH!=qa->height;
++   qaW=qa->width;qaH=qa->height;qaLastSession=qa->session;qaLastSerial=qa->serial;qaDiscontinuity=false;qaLastAccepted=Clock::now();
++  }
++  if(enableFgForReadyFrame())reset=true;
+   const auto slotReady=Clock::now();
+   sl::FrameToken* token{};ck(slGetNewFrameToken(token,&i),"frame token");
+   if(fgEnabled)ck(sleepReflex(*token),"reflex sleep");const auto reflexEnd=Clock::now();
+@@ -556,11 +760,18 @@ struct modavd::DlssHostPresenter::Impl{
+   D3D12_TEXTURE_COPY_LOCATION uploadDst{};uploadDst.pResource=input.image.Get();uploadDst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+   list->CopyTextureRegion(&uploadDst,0,0,0,&uploadSrc,nullptr);
+     barrier(input.image.Get(),D3D12_RESOURCE_STATE_COPY_DEST,readState);
+-  ID3D12Resource* frameMotion=motion.image.Get();
++  if(qa){
++   barrier(slot.qaDepth.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
++   barrier(slot.qaMotion.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
++   c.mvecScale={1.f/qa->width,1.f/qa->height};
++  }
++  ID3D12Resource* frameMotion=qa?slot.qaMotion.Get():motion.image.Get();
+   if(fgEnabled){if(!frameMotion)throw std::runtime_error("motion texture unavailable");
+   ck(slSetConstants(c,*token,viewport),"constants");}
+ #ifdef MODAVD_HOST_DLSS_SR
+-  if(dlssSr){
++  if(qa&&qaUpscale){
++    dlssSr->recordQa(list.Get(),*token,unsigned(i%slots.size()),color.image.Get(),slot.qaDepth.Get(),slot.qaMotion.Get(),c);
++  }else if(dlssSr){
+     // Raw frame is already resident in the CPU upload path. A bounded grid
+     // observes broad content changes without reading any additional GPU data.
+     const auto scene=srScene.observe(pixels,stride,inW,inH,rgb888);
+@@ -572,7 +783,12 @@ struct modavd::DlssHostPresenter::Impl{
+ #endif
+   barrier(color.image.Get(),readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+   barrier(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(back.Get(),color.image.Get());barrier(back.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);barrier(color.image.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
+-  if(fgEnabled){sl::Resource rd(sl::ResourceType::eTex2d,depth.image.Get(),readState),rm(sl::ResourceType::eTex2d,frameMotion,readState),rc(sl::ResourceType::eTex2d,color.image.Get(),readState),ru(sl::ResourceType::eTex2d,ui.image.Get(),readState);
++  if(fgEnabled&&qa){
++   sl::Resource rd(sl::ResourceType::eTex2d,slot.qaDepth.Get(),readState),rm(sl::ResourceType::eTex2d,slot.qaMotion.Get(),readState);
++   sl::Extent full{0,0,W,H},pair{0,0,qa->width,qa->height};auto life=sl::ResourceLifecycle::eValidUntilPresent;
++   sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&full},{&rd,sl::kBufferTypeDepth,life,&pair},{&rm,sl::kBufferTypeMotionVectors,life,&pair}};
++   ck(slSetTagForFrame(*token,viewport,tags,3,list.Get()),"V3 QA measured planes");
++  }else if(fgEnabled){sl::Resource rd(sl::ResourceType::eTex2d,depth.image.Get(),readState),rm(sl::ResourceType::eTex2d,frameMotion,readState),rc(sl::ResourceType::eTex2d,color.image.Get(),readState),ru(sl::ResourceType::eTex2d,ui.image.Get(),readState);
+   sl::Extent full{0,0,W,H};auto life=sl::ResourceLifecycle::eValidUntilPresent;
+   sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&full},{&rd,sl::kBufferTypeDepth,life,&full},{&rm,sl::kBufferTypeMotionVectors,life,&full},{&rc,sl::kBufferTypeHUDLessColor,life,&full},{&ru,sl::kBufferTypeUIAlpha,life,&full}};
+   ck(slSetTagForFrame(*token,viewport,tags,5,list.Get()),"tag host plane");}execute();
+@@ -592,7 +808,7 @@ struct modavd::DlssHostPresenter::Impl{
+   // GetState is not thread safe: call it once on the Present owner thread,
+   // with null options (no expensive VRAM query). Only its output is counted.
+   sl::DLSSGState state{};
+-  if(fgEnabled){ck(getState(viewport,state,nullptr),"DLSS present state");rememberInputs(slot,state);}
++  if(fgEnabled){ck(getState(viewport,state,nullptr),"DLSS present state");rememberInputs(slot,state);observeFg(state,i);}
+   else{state.numFramesActuallyPresented=1;state.status=sl::DLSSGStatus::eOk;} // exactly one successful native Present, no generated frames
+ #ifdef MODAVD_HOST_DLSS_SR
+   if(dlssSr&&!srReported){
+@@ -602,6 +818,10 @@ struct modavd::DlssHostPresenter::Impl{
+       fprintf(stderr,"HOST_SR backend=NVIDIA_DLSS_SR status=gpu_evaluate_complete raw=%ux%u output=%ux%u fg=%s\n",inW,inH,W,H,fgEnabled?"DLSS":"off");
+   }
+ #endif
++  if(qa&&(qa->serial<=3||qa->serial%60==0||state.status!=sl::DLSSGStatus::eOk))
++   fprintf(stderr,"HOST_V3_DLSS_QA session=%llu capture=%llu host_frame=%u source=vulkan_depth+motion_candidate association=unverified reuse=0 camera=host_plane_assumed jitter=unknown_assumed_zero depth_convention=assumed_standard mv_units=assumed_pixels hud=unseparated rgb=%ux%u pair=%ux%u qa_color_resampled=%u fg=%u sr=%u sdk_status=%u sdk_presents=%u\n",
++    (unsigned long long)qa->session,(unsigned long long)qa->serial,i,inW,inH,qa->width,qa->height,
++    unsigned(qaUpscale&&(inW!=qa->width||inH!=qa->height)),unsigned(fgEnabled),unsigned(qaUpscale),unsigned(state.status),state.numFramesActuallyPresented);
+   const auto finished=Clock::now();
+   timings.add(ms(started,slotReady),ms(slotReady,reflexEnd),ms(copyStart,copyEnd),
+               ms(reflexEnd,copyStart)+ms(copyEnd,presentStart),ms(presentStart,presentEnd),
+@@ -647,7 +867,7 @@ std::optional<DlssHostPresenter::Result> DlssHostPresenter::presentRenderer(
+ DlssHostPresenter::Result DlssHostPresenter::present(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+     if(!impl)throw std::runtime_error("DLSS not open");
+     auto state=impl->frame(pixels,stride,reset,rgb888);
+-    return {state.numFramesActuallyPresented,uint32_t(state.status)};
++    return {state.numFramesActuallyPresented,uint32_t(state.status),!impl->qaAwaiting};
+ }
+ }
+ namespace modavd {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+index 00cf0f23..6c1f99c1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+@@ -16,7 +16,7 @@ HostFgCapabilities queryDlssCapabilities();
+ HostFgCapabilities queryDlssSrCapabilities();
+ class DlssHostPresenter {
+ public:
+-    struct Result { uint32_t presented=0; uint32_t status=0; };
++    struct Result { uint32_t presented=0; uint32_t status=0; bool submitted=true; };
+     DlssHostPresenter();
+     ~DlssHostPresenter();
+     DlssHostPresenter(const DlssHostPresenter&)=delete;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+index e3081ac2..d55d0341 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+@@ -86,6 +86,9 @@ void RenderPlane(uint3 id:SV_DispatchThreadID,uint3 groupId:SV_GroupID,
+  const float2 uv=(float2(id.xy)+0.5-jitter)/float2(size);
+ #if !NATIVE_INPUT
+  color[id.xy]=float4(SampleHostPlane(uv),1.0);
++#endif
++#if QA_COLOR_ONLY
++ return; // no writes to depth, motion or bias in QA; a resize of colour only
+ #endif
+  // Compile the steady-state variant without UAV accesses to immutable
+  // resources. This also lets the D3D12 validation layer see the exact state.
+@@ -119,7 +122,7 @@ struct HostDlssSrPass::Impl {
+  ComPtr<ID3D12Resource> color,depth,motion,bias;
+  ComPtr<ID3D12RootSignature> root;ComPtr<ID3D12PipelineState> psoInitial,psoSteady;ComPtr<ID3D12DescriptorHeap> heap;
+  std::array<ComPtr<ID3D12Resource>,2> sources;
+- unsigned rw{},rh{},ow{},oh{},iw{},ih{},stride{};bool configured=false, evaluationAttempted=false;
++ unsigned rw{},rh{},ow{},oh{},iw{},ih{},stride{};bool configured=false, evaluationAttempted=false,qaOnly=false;
+  bool planeSubmitted=false, planeRecorded=false;
+  sl::DLSSOptions ordinaryOptions{};bool rendererOptions=false;
+  sl::ViewportHandle viewport{1};
+@@ -143,7 +146,8 @@ struct HostDlssSrPass::Impl {
+  }
+  D3D12_CPU_DESCRIPTOR_HANDLE cpu(unsigned i){auto h=heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=size_t(i)*stride;return h;}
+  D3D12_GPU_DESCRIPTOR_HANDLE gpu(unsigned i){auto h=heap->GetGPUDescriptorHandleForHeapStart();h.ptr+=uint64_t(i)*stride;return h;}
+- void open(ID3D12Device* d,unsigned inW,unsigned inH,unsigned outW,unsigned outH){
++ void open(ID3D12Device* d,unsigned inW,unsigned inH,unsigned outW,unsigned outH,unsigned qaW,unsigned qaH){
++  qaOnly=qaW!=0&&qaH!=0;
+   if(!d||!inW||!inH||outW<inW||outH<inH)throw std::runtime_error("invalid DLSS SR plane extent");
+   dev=d;iw=inW;ih=inH;ow=outW;oh=outH;
+   resolve(getOptimal,"slDLSSGetOptimalSettings");
+@@ -162,8 +166,8 @@ struct HostDlssSrPass::Impl {
+    const auto minW=r.renderWidthMin?r.renderWidthMin:r.optimalRenderWidth,maxW=r.renderWidthMax?r.renderWidthMax:r.optimalRenderWidth;
+    const auto minH=r.renderHeightMin?r.renderHeightMin:r.optimalRenderHeight,maxH=r.renderHeightMax?r.renderHeightMax:r.optimalRenderHeight;
+    if(minW>maxW||minH>maxH)continue;
+-   const auto w=std::clamp(iw,minW,maxW), h=std::clamp(ih,minH,maxH);
+-   if(w<iw||h<ih)continue; // never ask SDK to pre-downsample the observed guest frame
++   const auto w=qaOnly?qaW:std::clamp(iw,minW,maxW), h=qaOnly?qaH:std::clamp(ih,minH,maxH);
++   if(qaOnly?(w<minW||w>maxW||h<minH||h>maxH):(w<iw||h<ih))continue; // never ask SDK to pre-downsample the observed guest frame
+    // Prefer exact original-size input in the accepted dynamic-resolution range,
+    // then mode nominal size closest to input; otherwise explicit resampling.
+    const double dist=std::abs(std::log(double(w)/iw))+std::abs(std::log(double(h)/ih));
+@@ -179,12 +183,13 @@ struct HostDlssSrPass::Impl {
+   const char* preset=selected.mode==sl::DLSSMode::eMaxPerformance?"M":selected.mode==sl::DLSSMode::eUltraPerformance?"L":"K";
+   fprintf(stderr,"HOST_SR_INIT backend=NVIDIA_DLSS_SR mode=%u requestedTransformerPreset=%s resolvedPreset=unverified raw=%ux%u renderPlane=%ux%u output=%ux%u sdkOptimal=%ux%u sdkRange=%ux%u..%ux%u sourceFilter=%s correction=source-consistency-box-v2-gamut history=scene-change-and-local-bias\n",
+           unsigned(selected.mode),preset,iw,ih,rw,rh,ow,oh,chosen.optimalRenderWidth,chosen.optimalRenderHeight,chosen.renderWidthMin,chosen.renderHeightMin,chosen.renderWidthMax,chosen.renderHeightMax,(rw==iw&&rh==ih)?"raw-texture-zero-jitter":"catmull-rom-preupsample-zero-jitter");
+-  color=texture(DXGI_FORMAT_R8G8B8A8_UNORM);depth=texture(DXGI_FORMAT_R32_FLOAT);motion=texture(DXGI_FORMAT_R32G32_FLOAT);bias=texture(DXGI_FORMAT_R32_FLOAT);
++  color=texture(DXGI_FORMAT_R8G8B8A8_UNORM);
++  if(!qaOnly){depth=texture(DXGI_FORMAT_R32_FLOAT);motion=texture(DXGI_FORMAT_R32G32_FLOAT);bias=texture(DXGI_FORMAT_R32_FLOAT);}
+   D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;hd.NumDescriptors=12;
+   hr(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)),"DLSS SR descriptors");stride=dev->GetDescriptorHandleIncrementSize(hd.Type);
+   for(unsigned slot=0;slot<2;++slot){
+    ID3D12Resource* res[]={color.Get(),depth.Get(),motion.Get(),bias.Get()};for(unsigned i=0;i<4;++i){
+-    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};desc.Format=res[i]->GetDesc().Format;desc.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
++    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};const DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R32_FLOAT};desc.Format=formats[i];desc.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+     dev->CreateUnorderedAccessView(res[i],nullptr,&desc,cpu(slot*6+2+i));
+    }
+   }
+@@ -202,16 +207,16 @@ struct HostDlssSrPass::Impl {
+   hr(serialize(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&signature,&err),"DLSS SR root serialize");
+   hr(dev->CreateRootSignature(0,signature->GetBufferPointer(),signature->GetBufferSize(),IID_PPV_ARGS(&root)),"DLSS SR root signature");
+   auto createPlanePso=[&](bool initialize,ComPtr<ID3D12PipelineState>& pso){
+-   const D3D_SHADER_MACRO defines[]={{"NATIVE_INPUT",(rw==iw&&rh==ih)?"1":"0"},{"INITIALIZE_PLANE",initialize?"1":"0"},{nullptr,nullptr}};
++   const D3D_SHADER_MACRO defines[]={{"NATIVE_INPUT",(rw==iw&&rh==ih)?"1":"0"},{"INITIALIZE_PLANE",initialize?"1":"0"},{"QA_COLOR_ONLY",qaOnly?"1":"0"},{nullptr,nullptr}};
+    ComPtr<ID3DBlob> bytecode,shaderErr;
+    auto status=compile(shader,sizeof(shader)-1,"HostPlane",defines,nullptr,"RenderPlane","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&bytecode,&shaderErr);
+    if(FAILED(status)){if(shaderErr)fprintf(stderr,"DLSS SR shader %s\n",static_cast<const char*>(shaderErr->GetBufferPointer()));throw std::runtime_error("DLSS SR host plane compiler");}
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};pd.pRootSignature=root.Get();pd.CS={bytecode->GetBufferPointer(),bytecode->GetBufferSize()};
+    hr(dev->CreateComputePipelineState(&pd,IID_PPV_ARGS(&pso)),"DLSS SR plane PSO");
+   };
+-  createPlanePso(true,psoInitial);
++  if(!qaOnly)createPlanePso(true,psoInitial);
+   createPlanePso(false,psoSteady);
+-  consistency.open(dev.Get(),iw,ih,ow,oh);
++  if(!qaOnly)consistency.open(dev.Get(),iw,ih,ow,oh);
+  }
+  void bind(unsigned slot,ID3D12Resource* source){
+   if(slot>=sources.size()||!source)throw std::runtime_error("invalid DLSS SR slot");
+@@ -272,6 +277,29 @@ struct HostDlssSrPass::Impl {
+   // the next record eligible to initialize its immutable plane again.
+   planeRecorded=initializePlane;
+  }
++ void recordQa(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,unsigned slot,
++               ID3D12Resource* output,ID3D12Resource* z,ID3D12Resource* mv,const sl::Constants& c){
++  if(!qaOnly||slot>=sources.size()||!sources[slot]||!output||!z||!mv)throw std::runtime_error("invalid V3 QA inputs");
++  ID3D12Resource* ci=sources[slot].Get();
++  if(rw!=iw||rh!=ih){
++   barrier(list,color.Get(),R,U);
++   struct Params {float x,y;uint32_t w,h,reject,native;} p{0,0,rw,rh,1,0};
++   ID3D12DescriptorHeap* heaps[]={heap.Get()};list->SetDescriptorHeaps(1,heaps);
++   list->SetComputeRootSignature(root.Get());list->SetPipelineState(psoSteady.Get());
++   list->SetComputeRootDescriptorTable(0,gpu(slot*6));list->SetComputeRoot32BitConstants(1,6,&p,0);
++   list->Dispatch((rw+7)/8,(rh+7)/8,1);barrier(list,color.Get(),U,R);ci=color.Get();
++  }
++  ck(slSetConstants(c,token,viewport),"V3 QA SR constants");barrier(list,output,R,U);
++  sl::Resource src(sl::ResourceType::eTex2d,ci,R),dst(sl::ResourceType::eTex2d,output,U),
++               dep(sl::ResourceType::eTex2d,z,R),vec(sl::ResourceType::eTex2d,mv,R);
++  sl::Extent in{0,0,rw,rh},out{0,0,ow,oh};auto life=sl::ResourceLifecycle::eValidUntilEvaluate;
++  sl::ResourceTag tags[]={{&src,sl::kBufferTypeScalingInputColor,life,&in},{&dst,sl::kBufferTypeScalingOutputColor,life,&out},
++                          {&dep,sl::kBufferTypeDepth,life,&in},{&vec,sl::kBufferTypeMotionVectors,life,&in}};
++  ck(slSetTagForFrame(token,viewport,tags,4,list),"V3 QA SR tags");
++  const sl::BaseStructure* inputs[]={&viewport};evaluationAttempted=true;
++  ck(slEvaluateFeature(sl::kFeatureDLSS,token,inputs,1,list),"V3 QA SR evaluate");
++  uavBarrier(list,output);barrier(list,output,U,R);
++ }
+  void markSubmitted(){
+   if(planeRecorded)planeSubmitted=true;
+   planeRecorded=false;
+@@ -296,10 +324,11 @@ struct HostDlssSrPass::Impl {
+ };
+ HostDlssSrPass::HostDlssSrPass()=default;
+ HostDlssSrPass::~HostDlssSrPass()=default;
+-void HostDlssSrPass::open(ID3D12Device* d,unsigned iw,unsigned ih,unsigned ow,unsigned oh){impl=std::make_unique<Impl>();try{impl->open(d,iw,ih,ow,oh);}catch(...){try{impl->close();}catch(...){}throw;}}
++void HostDlssSrPass::open(ID3D12Device* d,unsigned iw,unsigned ih,unsigned ow,unsigned oh,unsigned qw,unsigned qh){impl=std::make_unique<Impl>();try{impl->open(d,iw,ih,ow,oh,qw,qh);}catch(...){try{impl->close();}catch(...){}throw;}}
+ void HostDlssSrPass::bind(unsigned i,ID3D12Resource* s){impl->bind(i,s);}
+ bool HostDlssSrPass::prepareRendererInput(unsigned rw,unsigned rh,unsigned ow,unsigned oh,float pre){return impl&&impl->prepareRendererInput(rw,rh,ow,oh,pre);}
+ void HostDlssSrPass::record(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,unsigned i,ID3D12Resource* o,unsigned f,bool reset,bool retain){impl->record(l,t,i,o,f,reset,retain);}
++void HostDlssSrPass::recordQa(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,unsigned i,ID3D12Resource* o,ID3D12Resource* d,ID3D12Resource* m,const sl::Constants& c){impl->recordQa(l,t,i,o,d,m,c);}
+ void HostDlssSrPass::markSubmitted(){if(impl)impl->markSubmitted();}
+ void HostDlssSrPass::close(){if(impl){impl->close();impl.reset();}}
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+index 8518c573..b4f224df 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+@@ -13,7 +13,7 @@ class HostDlssSrPass {
+ public:
+  HostDlssSrPass();
+  ~HostDlssSrPass();
+- void open(ID3D12Device*,unsigned iw,unsigned ih,unsigned ow,unsigned oh);
++ void open(ID3D12Device*,unsigned iw,unsigned ih,unsigned ow,unsigned oh,unsigned qaWidth=0,unsigned qaHeight=0);
+  void bind(unsigned slot,ID3D12Resource* source);
+  bool prepareRendererInput(unsigned renderWidth,unsigned renderHeight,unsigned outputWidth,unsigned outputHeight,float preExposure);
+  // Render a fixed host plane; issue the actual DLSS evaluation for viewport 1.
+@@ -22,6 +22,8 @@ public:
+              ID3D12Resource* output,unsigned frame,bool reset,bool retainHistory=false);
+  // Call only after the recorded command list is submitted to the same queue.
+  // If a list is discarded, leave unmarked; the next record initializes again.
++ void recordQa(ID3D12GraphicsCommandList*,const sl::FrameToken&,unsigned slot,ID3D12Resource* output,
++               ID3D12Resource* depth,ID3D12Resource* candidate,const sl::Constants&);
+  void markSubmitted();
+  void close(); // owner drains client queue before releasing Streamline resources
+ private:
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+index f705341e..283524da 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -168,6 +168,7 @@ struct DlssPresenter final : Presenter {
+     bool submit(const QImage& image,float,bool reset) override {
+         const auto r=context.present(image.constBits(),size_t(image.bytesPerLine()),reset,image.format()==QImage::Format_RGB888);
+         if(r.status)throw std::runtime_error("DLSS frame generation status: "+std::to_string(r.status));
++        if(!r.submitted)return false; // no proxy Present; show original Qt image
+         ++counts.accepted;counts.output+=r.presented;return true;
+     }
+     bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>& frame) override {
+@@ -679,7 +680,19 @@ struct HostNativeFrameWindow::Impl {
+                         last={};lastSequence=0;
+                         continue;
+                     }
+-                }else accepted=ctx->submit(image,ms,reset);
++                }else{
++                    accepted=ctx->submit(image,ms,reset);
++                    if(!accepted&&kind==Backend::Dlss){
++                        if(notifiedReady){
++                            {std::lock_guard<std::mutex> lock(mutex);
++                             if(epoch==next->epoch){nativeShown=false;++visibilityGeneration;}}
++                            postHide(next->epoch);notifiedReady=false;
++                        }
++                        // Cadence is measured from the last actual SDK anchor.
++                        // A single miss need not destroy temporal history.
++                        continue;
++                    }
++                }
+                 const auto presentEnd=NativeClock::now();
+                 if(accepted){
+                     if(kind==Backend::Dlss){consecutiveDlssFailures=0;
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v2-wire.h b/android/android-ui/apps/fishtank/agents/capture-v2-wire.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v2-wire.h
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <limits>
++
++namespace modavd::capture_v2 {
++// Independent host-only, depth-copy diagnostic protocol. No present ID,
++// renderer metadata, motion vectors or SDK authorization can be represented.
++// Never send this to an MFP1 receiver. A future paired launcher must explicitly
++// enable both endpoints and authenticate the private inherited pipe first.
++constexpr uint32_t kVersion=2;
++constexpr uint32_t kHelloMagic=0x3248434d; // MCH2
++constexpr uint32_t kCaptureMagic=0x3244434d; // MCD2
++constexpr uint32_t kAckMagic=0x3241434d; // MCA2
++constexpr uint32_t kDepthR32Copy=1;
++constexpr uint32_t kCapabilityDepthCopy=1;
++constexpr size_t kHelloBytes=48,kCaptureBytes=160,kAckBytes=64;
++
++struct Id {
++    uint64_t id=0,generation=0;
++    constexpr bool valid()const noexcept{return id&&generation;}
++    constexpr bool operator==(const Id& x)const noexcept{return id==x.id&&generation==x.generation;}
++};
++struct Token {
++    uint64_t session=0,capture=0;
++    constexpr bool valid()const noexcept{return session&&capture;}
++    constexpr bool operator==(const Token& x)const noexcept{return session==x.session&&capture==x.capture;}
++};
++enum class HelloKind:uint32_t { Engine=1,Receiver=2 };
++struct Hello {
++    HelloKind kind=HelloKind::Engine;
++    uint32_t enginePid=0,receiverPid=0,capabilities=kCapabilityDepthCopy;
++    uint64_t receiverProcessHandle=0,session=0; // exact receiver echoes the engine-created session
++};
++struct Fence { Id object{};uint64_t value=0,receiverHandle=0; };
++struct Capture {
++    Token token{};
++    uint64_t adapter=0;
++    Id object{},allocation{};
++    uint64_t allocationBytes=0;
++    uint32_t width=0,height=0;
++    uint64_t receiverHandle=0;
++    Fence ready{},retired{};
++};
++enum class Disposition:uint32_t { GpuCopied=1,NeverConsumed=2 };
++struct Ack {
++    Token token{};
++    Id retiredObject{};
++    uint64_t retiredValue=0;
++    Disposition disposition=Disposition::NeverConsumed;
++};
++inline constexpr bool validHandle(uint64_t h) noexcept {
++    return h&&h<=uint64_t((std::numeric_limits<uintptr_t>::max)())&&
++           h!=uint64_t((std::numeric_limits<uintptr_t>::max)());
++}
++inline constexpr bool valid(const Hello& h) noexcept {
++    if(!h.enginePid||!h.session||h.capabilities!=kCapabilityDepthCopy)return false;
++    if(h.kind==HelloKind::Engine)return !h.receiverPid&&!h.receiverProcessHandle;
++    return h.kind==HelloKind::Receiver&&h.receiverPid&&h.receiverPid!=h.enginePid&&validHandle(h.receiverProcessHandle);
++}
++inline constexpr bool valid(const Capture& p) noexcept {
++    const auto pixels=uint64_t(p.width)*p.height;
++    return p.token.valid()&&p.adapter&&p.object.valid()&&p.allocation.valid()&&
++           !(p.object==p.allocation)&&p.width&&p.height&&p.width<=4096&&p.height<=4096&&
++           pixels<=uint64_t(3840)*2160&&p.allocationBytes>=pixels*4&&
++           p.allocationBytes<=uint64_t(128)*1024*1024&&
++           p.ready.object.valid()&&p.retired.object.valid()&&
++           !(p.ready.object==p.retired.object)&&!(p.object==p.ready.object)&&
++           !(p.object==p.retired.object)&&!(p.allocation==p.ready.object)&&!(p.allocation==p.retired.object)&&
++           p.ready.value&&p.retired.value&&p.ready.value!=UINT64_MAX&&p.retired.value!=UINT64_MAX&&
++           validHandle(p.receiverHandle)&&validHandle(p.ready.receiverHandle)&&validHandle(p.retired.receiverHandle)&&
++           p.receiverHandle!=p.ready.receiverHandle&&p.receiverHandle!=p.retired.receiverHandle&&
++           p.ready.receiverHandle!=p.retired.receiverHandle;
++}
++inline constexpr bool valid(const Ack& a) noexcept {
++    return a.token.valid()&&a.retiredObject.valid()&&a.retiredValue&&a.retiredValue!=UINT64_MAX&&
++        (a.disposition==Disposition::GpuCopied||a.disposition==Disposition::NeverConsumed);
++}
++inline constexpr bool matches(const Capture& p,const Ack& a) noexcept {
++    return valid(p)&&valid(a)&&p.token==a.token&&p.retired.object==a.retiredObject&&p.retired.value==a.retiredValue;
++}
++// Owned by one authenticated connection, not shared across reconnects.
++// The caller supplies a fresh host-generated session after negotiation.
++// Captures need not be consecutive: they are not temporal renderer frames.
++class CaptureOrder {
++public:
++    constexpr explicit CaptureOrder(uint64_t session) noexcept:session_(session){}
++    constexpr bool accept(const Capture& p) noexcept {
++        if(!valid(p)||!session_||p.token.session!=session_||p.token.capture<=last_)return false;
++        last_=p.token.capture;return true;
++    }
++private:
++    uint64_t session_=0,last_=0;
++};
++namespace detail {
++template<size_t N> struct Writer {
++    std::array<uint8_t,N> bytes{};size_t offset=0;
++    constexpr void u32(uint32_t x){for(unsigned i=0;i<4;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void u64(uint64_t x){for(unsigned i=0;i<8;++i)bytes[offset++]=uint8_t(x>>(8*i));}
++    constexpr void id(const Id& x){u64(x.id);u64(x.generation);}
++    constexpr void token(const Token& x){u64(x.session);u64(x.capture);}
++    constexpr void fence(const Fence& f){id(f.object);u64(f.value);u64(f.receiverHandle);}
++    constexpr void header(uint32_t magic,uint32_t tag){u32(magic);u32(kVersion);u32(uint32_t(N));u32(tag);}
++};
++struct Reader {
++    const uint8_t* bytes;size_t offset=0;
++    constexpr uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(bytes[offset++])<<(8*i);return x;}
++    constexpr uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(bytes[offset++])<<(8*i);return x;}
++    constexpr Id id(){return {u64(),u64()};}
++    constexpr Token token(){return {u64(),u64()};}
++    constexpr Fence fence(){return {id(),u64(),u64()};}
++    constexpr bool header(uint32_t magic,size_t size){return u32()==magic&&u32()==kVersion&&u32()==size;}
++};
++}
++inline constexpr std::array<uint8_t,kHelloBytes> encode(const Hello& h) noexcept {
++    detail::Writer<kHelloBytes> w;w.header(kHelloMagic,uint32_t(h.kind));
++    w.u32(h.enginePid);w.u32(h.receiverPid);w.u32(h.capabilities);w.u32(0);w.u64(h.receiverProcessHandle);w.u64(h.session);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kCaptureBytes> encode(const Capture& p) noexcept {
++    detail::Writer<kCaptureBytes> w;w.header(kCaptureMagic,kDepthR32Copy);
++    w.token(p.token);w.u64(p.adapter);w.id(p.object);w.id(p.allocation);w.u64(p.allocationBytes);
++    w.u32(p.width);w.u32(p.height);w.u64(p.receiverHandle);w.fence(p.ready);w.fence(p.retired);return w.bytes;
++}
++inline constexpr std::array<uint8_t,kAckBytes> encode(const Ack& a) noexcept {
++    detail::Writer<kAckBytes> w;w.header(kAckMagic,uint32_t(a.disposition));w.token(a.token);
++    w.id(a.retiredObject);w.u64(a.retiredValue);w.u64(0);return w.bytes;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Hello& output) noexcept {
++    if(!data||size!=kHelloBytes)return false;
++    detail::Reader r{data};if(!r.header(kHelloMagic,size))return false;
++    Hello h;h.kind=HelloKind(r.u32());h.enginePid=r.u32();h.receiverPid=r.u32();h.capabilities=r.u32();
++    if(r.u32()!=0)return false;
++    h.receiverProcessHandle=r.u64();h.session=r.u64();if(!valid(h))return false;
++    output=h;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Capture& output) noexcept {
++    if(!data||size!=kCaptureBytes)return false;
++    detail::Reader r{data};if(!r.header(kCaptureMagic,size)||r.u32()!=kDepthR32Copy)return false;
++    Capture p;p.token=r.token();p.adapter=r.u64();p.object=r.id();p.allocation=r.id();p.allocationBytes=r.u64();
++    p.width=r.u32();p.height=r.u32();p.receiverHandle=r.u64();p.ready=r.fence();p.retired=r.fence();
++    if(!valid(p))return false;
++    output=p;return true;
++}
++inline constexpr bool decode(const uint8_t* data,size_t size,Ack& output) noexcept {
++    if(!data||size!=kAckBytes)return false;
++    detail::Reader r{data};if(!r.header(kAckMagic,size))return false;
++    Ack a;a.disposition=Disposition(r.u32());a.token=r.token();a.retiredObject=r.id();a.retiredValue=r.u64();
++    if(r.u64()!=0||!valid(a))return false;
++    output=a;return true;
++}
++static_assert(kHelloBytes==16+4*4+2*8);
++static_assert(kCaptureBytes==16+16+8+16+16+8+8+8+2*32);
++static_assert(kAckBytes==16+16+16+8+8);
++} // namespace modavd::capture_v2
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v3-wire.h b/android/android-ui/apps/fishtank/agents/capture-v3-wire.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v3-wire.h
+@@ -0,0 +1,257 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "capture-v2-wire.h"
++
++namespace modavd::capture_v3 {
++namespace v2 = ::modavd::capture_v2;
++using Id=v2::Id;
++using Token=v2::Token;
++using Fence=v2::Fence;
++// Host QA protocol ONLY. Engine's first bytes are the unchanged V2 Engine Hello.
++// Request has the size of a V2 reply but a distinct magic/version, and NO handle.
++// A rejected V3 request ends the connection: never try interpreting it as V2.
++// OS identities/handle ownership, actual resource descriptions and both GPU
++// fence completions still require independent checks by the transport.
++constexpr uint32_t kVersion=3, kHelloMagic=0x3348434d, kBundleMagic=0x3344434d, kAckMagic=0x3341434d;
++constexpr uint32_t kPairedCopy=2;
++constexpr size_t kRequestBytes=48,kControlBytes=64,kResourceBytes=72,kBundleBytes=264,kAckBytes=64;
++enum class Kind:uint32_t { Request=1,Challenge=2,Proof=3,Ready=4,ReadyAck=5 };
++struct Peer {
++    uint32_t enginePid=0, receiverPid=0;
++    uint64_t session=0;
++    constexpr bool valid()const noexcept{return enginePid&&receiverPid&&enginePid!=receiverPid&&session;}
++    constexpr bool operator==(const Peer& p)const noexcept{
++        return enginePid==p.enginePid&&receiverPid==p.receiverPid&&session==p.session;
++    }
++};
++struct Request {Peer peer{};};
++struct Control {Kind kind=Kind::Challenge;Peer peer{};uint64_t nonce=0,receiverProcessHandle=0;};
++enum class Role:uint32_t {Depth=1,MotionCandidatePixelsXY=2};
++enum class Format:uint32_t {R32Float=1,RG32Float=2}; // canonical wire values, NOT API enums
++struct Resource {
++    Role role{};Format format{};
++    Id object{},allocation{};
++    uint64_t allocationBytes=0,payloadBytes=0,receiverHandle=0;
++};
++struct Bundle {
++    Token token{};uint64_t adapter=0;uint32_t width=0,height=0;
++    std::array<Resource,2> resources{};Fence ready{},retired{};
++};
++enum class Disposition:uint32_t {BothGpuCopied=1,NeitherConsumed=2};
++struct Ack {
++    Token token{};Id retiredObject{};uint64_t retiredValue=0;
++    Disposition disposition=Disposition::NeitherConsumed;
++};
++constexpr bool valid(const Request& r) noexcept{return r.peer.valid();}
++constexpr bool valid(const Control& c) noexcept{
++    if(!c.peer.valid()||!c.nonce||c.nonce==c.peer.session)return false;
++    switch(c.kind){
++        case Kind::Proof:return v2::validHandle(c.receiverProcessHandle);
++        case Kind::Challenge:case Kind::Ready:case Kind::ReadyAck:return !c.receiverProcessHandle;
++        default:return false;
++    }
++}
++constexpr bool fenceValid(const Fence& f) noexcept{
++    return f.object.valid()&&f.value&&f.value!=UINT64_MAX&&v2::validHandle(f.receiverHandle);
++}
++constexpr bool valid(const Bundle& b) noexcept{
++    if(!b.token.valid()||!b.adapter||!b.width||!b.height||b.width>4096||b.height>4096)return false;
++    const uint64_t pixels=uint64_t(b.width)*b.height;
++    if(pixels>uint64_t(3840)*2160||!fenceValid(b.ready)||!fenceValid(b.retired))return false;
++    constexpr uint64_t cap=128ull*1024*1024;
++    uint64_t remaining=cap;
++    for(size_t i=0;i<2;++i){
++        const auto& x=b.resources[i];
++        if(x.role!=(i?Role::MotionCandidatePixelsXY:Role::Depth)||
++           x.format!=(i?Format::RG32Float:Format::R32Float)||!x.object.valid()||
++           !x.allocation.valid()||x.payloadBytes!=pixels*(i?8:4)||
++           x.allocationBytes<x.payloadBytes||x.allocationBytes>remaining||
++           !v2::validHandle(x.receiverHandle))return false;
++        remaining-=x.allocationBytes;
++    }
++    // One bundle cannot refer to two generations of the same live object;
++    // handles must be distinct in the receiver's process. Real OS-object
++    // aliasing remains a runtime check, never inferred solely from numbers.
++    const uint64_t ids[]={b.resources[0].object.id,b.resources[0].allocation.id,
++        b.resources[1].object.id,b.resources[1].allocation.id,b.ready.object.id,b.retired.object.id};
++    const uint64_t handles[]={b.resources[0].receiverHandle,b.resources[1].receiverHandle,
++        b.ready.receiverHandle,b.retired.receiverHandle};
++    for(size_t i=0;i<6;++i)for(size_t j=0;j<i;++j)if(ids[i]==ids[j])return false;
++    for(size_t i=0;i<4;++i)for(size_t j=0;j<i;++j)if(handles[i]==handles[j])return false;
++    return true;
++}
++constexpr bool valid(const Ack& a) noexcept{
++    return a.token.valid()&&a.retiredObject.valid()&&a.retiredValue&&a.retiredValue!=UINT64_MAX&&
++        (a.disposition==Disposition::BothGpuCopied||a.disposition==Disposition::NeitherConsumed);
++}
++constexpr bool matches(const Bundle& b,const Ack& a) noexcept{
++    return valid(b)&&valid(a)&&a.token==b.token&&a.retiredObject==b.retired.object&&a.retiredValue==b.retired.value;
++}
++namespace detail {
++template<size_t N> using Writer=v2::detail::Writer<N>;
++using Reader=v2::detail::Reader;
++template<size_t N> constexpr void prefix(Writer<N>& w,uint32_t magic,uint32_t tag)noexcept{
++    w.u32(magic);w.u32(kVersion);w.u32(uint32_t(N));w.u32(tag);
++}
++constexpr bool prefix(Reader& r,uint32_t magic,size_t n)noexcept{
++    return r.u32()==magic&&r.u32()==kVersion&&r.u32()==n;
++}
++template<size_t N> constexpr void peer(Writer<N>& w,const Peer& p)noexcept{
++    w.u32(p.enginePid);w.u32(p.receiverPid);w.u32(kPairedCopy);w.u32(0);w.u64(p.session);
++}
++constexpr bool peer(Reader& r,Peer& p)noexcept{
++    p.enginePid=r.u32();p.receiverPid=r.u32();
++    if(r.u32()!=kPairedCopy||r.u32())return false;
++    p.session=r.u64();return p.valid();
++}
++}
++constexpr auto encode(const Request& x)noexcept{
++    detail::Writer<kRequestBytes>w;detail::prefix(w,kHelloMagic,uint32_t(Kind::Request));
++    detail::peer(w,x.peer);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Request& out)noexcept{
++    if(!data||n!=kRequestBytes)return false;
++    detail::Reader r{data};Request x;
++    if(!detail::prefix(r,kHelloMagic,n)||r.u32()!=uint32_t(Kind::Request)||
++       !detail::peer(r,x.peer)||r.u64()!=0)return false;
++    out=x;return true;
++}
++constexpr auto encode(const Control& x)noexcept{
++    detail::Writer<kControlBytes>w;detail::prefix(w,kHelloMagic,uint32_t(x.kind));
++    detail::peer(w,x.peer);w.u64(x.nonce);w.u64(x.receiverProcessHandle);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Control& out)noexcept{
++    if(!data||n!=kControlBytes)return false;
++    detail::Reader r{data};Control x;
++    if(!detail::prefix(r,kHelloMagic,n))return false;
++    x.kind=Kind(r.u32());if(!detail::peer(r,x.peer))return false;
++    x.nonce=r.u64();x.receiverProcessHandle=r.u64();
++    if(r.u64()||!valid(x))return false;
++    out=x;return true;
++}
++constexpr auto encode(const Bundle& x)noexcept{
++    detail::Writer<kBundleBytes>w;detail::prefix(w,kBundleMagic,kPairedCopy);
++    w.token(x.token);w.u64(x.adapter);w.u32(x.width);w.u32(x.height);w.u32(2);w.u32(0);
++    for(const auto& s:x.resources){
++        w.u32(uint32_t(s.role));w.u32(uint32_t(s.format));w.id(s.object);w.id(s.allocation);
++        w.u64(s.allocationBytes);w.u64(s.payloadBytes);w.u64(s.receiverHandle);w.u64(0);
++    }
++    w.fence(x.ready);w.fence(x.retired);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Bundle& out)noexcept{
++    if(!data||n!=kBundleBytes)return false;
++    detail::Reader r{data};Bundle x;
++    if(!detail::prefix(r,kBundleMagic,n)||r.u32()!=kPairedCopy)return false;
++    x.token=r.token();x.adapter=r.u64();x.width=r.u32();x.height=r.u32();
++    if(r.u32()!=2||r.u32())return false;
++    for(auto& s:x.resources){
++        s.role=Role(r.u32());s.format=Format(r.u32());s.object=r.id();s.allocation=r.id();
++        s.allocationBytes=r.u64();s.payloadBytes=r.u64();s.receiverHandle=r.u64();if(r.u64())return false;
++    }
++    x.ready=r.fence();x.retired=r.fence();if(!valid(x))return false;
++    out=x;return true;
++}
++constexpr auto encode(const Ack& x)noexcept{
++    detail::Writer<kAckBytes>w;detail::prefix(w,kAckMagic,uint32_t(x.disposition));w.token(x.token);
++    w.id(x.retiredObject);w.u64(x.retiredValue);w.u64(0);return w.bytes;
++}
++constexpr bool decode(const uint8_t* data,size_t n,Ack& out)noexcept{
++    if(!data||n!=kAckBytes)return false;
++    detail::Reader r{data};Ack x;
++    if(!detail::prefix(r,kAckMagic,n))return false;
++    x.disposition=Disposition(r.u32());x.token=r.token();x.retiredObject=r.id();x.retiredValue=r.u64();
++    if(r.u64()||!valid(x))return false;
++    out=x;return true;
++}
++static_assert(kRequestBytes==v2::kHelloBytes && kRequestBytes==16+24+8);
++static_assert(kControlBytes==16+24+8*3);
++static_assert(kResourceBytes==8+16*2+8*4);
++static_assert(kBundleBytes==16+16+8+8+8+2*kResourceBytes+2*32);
++static_assert(kAckBytes==16+16+16+8+8);
++
++// Single connection, single owning thread. Any invalid transition is terminal.
++// Before handling a request, caller pins its loaded engine + authenticated
++// private pipe peer. Nonces are fresh nonzero OS-generated random values;
++// this class checks echoes but is not an OS identity or randomness provider.
++class EngineHandshake {
++    enum class Stage{Request,Proof,ReadyAck,Complete,Failed};
++    Peer p_;uint64_t nonce_=0;Stage stage_=Stage::Failed;
++    bool fail()noexcept{stage_=Stage::Failed;return false;}
++public:
++    EngineHandshake(const v2::Hello& sent,uint32_t pinnedReceiverPid,bool candidateMode)noexcept:
++        p_{sent.enginePid,pinnedReceiverPid,sent.session}{
++        if(candidateMode&&v2::valid(sent)&&sent.kind==v2::HelloKind::Engine&&p_.valid())stage_=Stage::Request;
++    }
++    EngineHandshake(const EngineHandshake&)=delete;EngineHandshake& operator=(const EngineHandshake&)=delete;
++    bool challenge(const Request& req,uint64_t freshNonce,Control& out)noexcept{
++        if(stage_!=Stage::Request||!valid(req)||!(req.peer==p_)||!freshNonce||freshNonce==p_.session)return fail();
++        nonce_=freshNonce;out={Kind::Challenge,p_,nonce_,0};stage_=Stage::Proof;return true;
++    }
++    // Verifier must pin/check the actual OS process named by the duplicated
++    // handle against the independently pinned live receiver, not trust its PID.
++    template<class Verify>bool acceptProof(const Control& c,Verify&& verify,Control& out){
++        if(stage_!=Stage::Proof||!valid(c)||c.kind!=Kind::Proof||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        // Poison the transcript before invoking caller code (exceptions/reentry).
++        stage_=Stage::Failed;
++        if(!verify(c.receiverProcessHandle,p_.receiverPid))return false;
++        out={Kind::Ready,p_,nonce_,0};stage_=Stage::ReadyAck;return true;
++    }
++    bool acceptReadyAck(const Control& c)noexcept{
++        if(stage_!=Stage::ReadyAck||!valid(c)||c.kind!=Kind::ReadyAck||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        stage_=Stage::Complete;return true;
++    }
++    uint64_t admittedSession()const noexcept{return stage_==Stage::Complete?p_.session:0;}
++};
++class ReceiverHandshake {
++    enum class Stage{Request,Challenge,Proof,Ready,AckWrite,Complete,Failed};
++    Peer p_;uint64_t nonce_=0;Stage stage_=Stage::Failed;
++    bool fail()noexcept{stage_=Stage::Failed;return false;}
++public:
++    ReceiverHandshake(const v2::Hello& got,uint32_t pinnedEnginePid,uint32_t selfPid,bool candidateMode)noexcept:
++        p_{pinnedEnginePid,selfPid,got.session}{
++        if(candidateMode&&v2::valid(got)&&got.kind==v2::HelloKind::Engine&&got.enginePid==pinnedEnginePid&&p_.valid())
++            stage_=Stage::Request;
++    }
++    ReceiverHandshake(const ReceiverHandshake&)=delete;ReceiverHandshake& operator=(const ReceiverHandshake&)=delete;
++    bool request(Request& out)noexcept{
++        if(stage_!=Stage::Request)return fail();
++        out={p_};stage_=Stage::Challenge;return true;
++    }
++    bool acceptChallenge(const Control& c)noexcept{
++        if(stage_!=Stage::Challenge||!valid(c)||c.kind!=Kind::Challenge||!(c.peer==p_))return fail();
++        nonce_=c.nonce;stage_=Stage::Proof;return true;
++    }
++    // Duplicate into the already pinned engine ONLY after acceptChallenge.
++    bool proof(uint64_t duplicateIntoEngine,Control& out)noexcept{
++        if(stage_!=Stage::Proof||!v2::validHandle(duplicateIntoEngine))return fail();
++        out={Kind::Proof,p_,nonce_,duplicateIntoEngine};stage_=Stage::Ready;return true;
++    }
++    bool acceptReady(const Control& c,Control& out)noexcept{
++        if(stage_!=Stage::Ready||!valid(c)||c.kind!=Kind::Ready||!(c.peer==p_)||c.nonce!=nonce_)return fail();
++        out={Kind::ReadyAck,p_,nonce_,0};stage_=Stage::AckWrite;return true;
++    }
++    bool ackWritten(bool completeWrite)noexcept{
++        if(stage_!=Stage::AckWrite||!completeWrite)return fail();
++        stage_=Stage::Complete;return true;
++    }
++    uint64_t admittedSession()const noexcept{return stage_==Stage::Complete?p_.session:0;}
++};
++// Independent per-connection one-flight ledger. Matching an ACK is protocol
++// acknowledgement only: BothGpuCopied still requires actual GPU retired fence;
++// NeitherConsumed is legal only if receiver never submitted either resource.
++class Ledger {
++    uint64_t session_=0,last_=0;Bundle pending_{};bool flight_=false;
++public:
++    explicit Ledger(const EngineHandshake& h)noexcept:session_(h.admittedSession()){}
++    explicit Ledger(const ReceiverHandshake& h)noexcept:session_(h.admittedSession()){}
++    Ledger(const Ledger&)=delete;Ledger& operator=(const Ledger&)=delete;
++    bool offer(const Bundle& b)noexcept{
++        if(!session_||flight_||!valid(b)||b.token.session!=session_||b.token.capture<=last_)return false;
++        pending_=b;last_=b.token.capture;flight_=true;return true;
++    }
++    bool confirm(const Ack& a)noexcept{
++        if(!flight_||!matches(pending_,a))return false;
++        flight_=false;pending_={};return true;
++    }
++};
++} // namespace modavd::capture_v3
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h b/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v3-consumer.h
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#include <d3d12.h>
++#include <wrl/client.h>
++#include <array>
++#include <atomic>
++#include <cstring>
++#include <cstdio>
++#include <memory>
++#include <new>
++#include <optional>
++#include "capture-v3-wire.h"
++#include "android/skin/qt/dlss-v3-qa-mailbox.h"
++
++namespace android::fishtank {
++namespace capture_v3 = ::modavd::capture_v3;
++
++// Single owning authenticated QA receiver thread; off the display path.
++// The transport validates session/capture sequence with its V3 Ledger. A
++// MotionCandidatePixelsXY copy proves movement of bytes, not MV semantics.
++class CaptureV3Consumer {
++    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
++    using Bundle = capture_v3::Bundle;
++    using Ack = capture_v3::Ack;
++    using Disposition = capture_v3::Disposition;
++    static constexpr size_t kSlots = 3;
++
++    // Reserve an actual slot BEFORE allocating source/destination resources.
++    // A slot (and its permit) cannot be reassigned while quarantined.
++    enum class Owner : unsigned char { Free, Live, Quarantined };
++    struct Work {
++        Bundle packet{};
++        const std::chrono::steady_clock::time_point admitted=std::chrono::steady_clock::now();
++        bool issued = false, signalledLocal = false, signalledRetired = false;
++        Ptr<ID3D12Device> device;
++        Ptr<ID3D12Fence> ready, retired, local;
++        std::array<Ptr<ID3D12Resource>, 2> src, dst;
++        Ptr<ID3D12CommandQueue> queue;
++        Ptr<ID3D12CommandAllocator> allocator;
++        Ptr<ID3D12GraphicsCommandList> cmd;
++        bool complete() const noexcept {
++            if (!issued || !signalledLocal || !signalledRetired || !device ||
++                !ready || !retired || !local) return false;
++            const auto a = ready->GetCompletedValue(), b = local->GetCompletedValue(),
++                       c = retired->GetCompletedValue();
++            return a != UINT64_MAX && b != UINT64_MAX && c != UINT64_MAX &&
++                   a >= packet.ready.value && b >= 1 && c >= packet.retired.value &&
++                   device->GetDeviceRemovedReason() == S_OK;
++        }
++    };
++    struct Slot {
++        std::atomic<Owner> owner{Owner::Free};
++        // Raw on purpose: never statically Release in-flight GPU resources
++        // during shutdown. Only the Live owner touches ptr. Process teardown
++        // ultimately cleans an indeterminate submission, never a timeout.
++        Work* ptr = nullptr;
++    };
++    static Slot* slotPool() noexcept { static Slot pool[kSlots]; return pool; }
++    static void clear(Slot* slot) noexcept {
++        delete slot->ptr; slot->ptr = nullptr;
++        slot->owner.store(Owner::Free, std::memory_order_release);
++    }
++    static Slot* acquire() noexcept {
++        for (size_t i = 0; i < kSlots; ++i) {
++            Slot& s = slotPool()[i]; Owner expected = Owner::Quarantined;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) {
++                if (s.ptr->complete()) { delete s.ptr; s.ptr = nullptr; return &s; }
++                s.owner.store(Owner::Quarantined, std::memory_order_release);
++                continue;
++            }
++            expected = Owner::Free;
++            if (s.owner.compare_exchange_strong(expected, Owner::Live, std::memory_order_acq_rel)) return &s;
++        }
++        return nullptr;
++    }
++    struct Handles {
++        std::array<HANDLE, 4> h;
++        explicit Handles(const Bundle& p) noexcept : h{
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[0].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.resources[1].receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.ready.receiverHandle)),
++            reinterpret_cast<HANDLE>(uintptr_t(p.retired.receiverHandle))} {}
++        Handles(const Handles&) = delete;
++        Handles& operator=(const Handles&) = delete;
++        bool close() noexcept {
++            bool ok = true;
++            for (auto& v : h) if (v) {
++                if (CloseHandle(v)) v = nullptr;
++                else ok = false;
++            }
++            return ok;
++        }
++        ~Handles() { close(); }
++        bool distinct() const noexcept {
++            using Compare = BOOL (WINAPI*)(HANDLE,HANDLE);
++            const auto lib = GetModuleHandleW(L"kernelbase.dll");
++            const auto cmp = lib ? reinterpret_cast<Compare>(GetProcAddress(lib, "CompareObjectHandles")) : nullptr;
++            if (!cmp) return false;
++            for (size_t i = 0; i < h.size(); ++i) {
++                DWORD flags = 0;
++                if (!GetHandleInformation(h[i], &flags) || (flags & HANDLE_FLAG_PROTECT_FROM_CLOSE)) return false;
++                for (size_t j = 0; j < i; ++j) if (h[i] == h[j] || cmp(h[i], h[j])) return false;
++            }
++            return true;
++        }
++    };
++    static uint64_t luid(LUID value) noexcept {
++        uint64_t bits; static_assert(sizeof(bits) == sizeof(value));
++        std::memcpy(&bits, &value, sizeof(bits)); return bits;
++    }
++    static bool identities(IUnknown* a, IUnknown* b, bool equal) noexcept {
++        Ptr<IUnknown> ia, ib;
++        return a && b && SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ia))) &&
++               SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&ib))) && ((ia.Get() == ib.Get()) == equal);
++    }
++    static bool onDevice(ID3D12DeviceChild* child, ID3D12Device* device) noexcept {
++        Ptr<ID3D12Device> owner;
++        return child && SUCCEEDED(child->GetDevice(IID_PPV_ARGS(&owner))) && identities(owner.Get(), device, true);
++    }
++    static bool texture(Work& w, size_t i) noexcept {
++        auto* device = w.device.Get();
++        auto desc = w.src[i]->GetDesc();
++        const DXGI_FORMAT fmt = i == 0 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32G32_FLOAT;
++        // Only the two known interchangeable copy-compatible source flag
++        // profiles. Do not accept arbitrary cross-adapter, typed-depth, UAV
++        // or multisampled surfaces in this diagnostic contract.
++        if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != fmt ||
++            desc.Width != w.packet.width || desc.Height != w.packet.height ||
++            desc.DepthOrArraySize != 1 || desc.MipLevels != 1 || desc.SampleDesc.Count != 1 ||
++            desc.SampleDesc.Quality || desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
++            (desc.Flags != D3D12_RESOURCE_FLAG_NONE && desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) return false;
++        D3D12_FEATURE_DATA_FORMAT_SUPPORT cap{}; cap.Format = fmt;
++        if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &cap, sizeof(cap))) ||
++            !(cap.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D)) return false;
++        D3D12_HEAP_PROPERTIES heap{}; D3D12_HEAP_FLAGS flags{};
++        if (FAILED(w.src[i]->GetHeapProperties(&heap, &flags)) || heap.Type != D3D12_HEAP_TYPE_DEFAULT ||
++            heap.CreationNodeMask != 1 || heap.VisibleNodeMask != 1 || !(flags & D3D12_HEAP_FLAG_SHARED) ||
++            (flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) return false;
++        const auto allocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!allocation.Alignment || !allocation.SizeInBytes || allocation.SizeInBytes == UINT64_MAX ||
++            allocation.SizeInBytes != w.packet.resources[i].allocationBytes) return false;
++        // Distinct committed allocations are part of the trusted exporter
++        // contract; GetResourceAllocationInfo verifies required bytes, not a
++        // physical allocation ID for arbitrary third-party placed resources.
++        D3D12_HEAP_PROPERTIES priv{}; priv.Type = D3D12_HEAP_TYPE_DEFAULT;
++        priv.CreationNodeMask = priv.VisibleNodeMask = 1;
++        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
++        // Avoid assuming flag removal preserves size or accepts old explicit
++        // placement alignment. Bound private memory separately from imports.
++        desc.Alignment = 0;
++        const auto localAllocation = device->GetResourceAllocationInfo(1, 1, &desc);
++        if (!localAllocation.SizeInBytes || localAllocation.SizeInBytes > allocation.SizeInBytes) return false;
++        return SUCCEEDED(device->CreateCommittedResource(&priv, modavd::v3QaDlssEnabled()?D3D12_HEAP_FLAG_SHARED:D3D12_HEAP_FLAG_NONE, &desc,
++                    D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&w.dst[i])));
++    }
++    static bool prepare(Work& w, Handles& h, ID3D12Device* device) noexcept {
++        if (!device || device->GetDeviceRemovedReason() != S_OK || device->GetNodeCount() != 1 ||
++            luid(device->GetAdapterLuid()) != w.packet.adapter || !h.distinct()) return false;
++        w.device = device;
++        if (FAILED(device->OpenSharedHandle(h.h[0], IID_PPV_ARGS(&w.src[0]))) ||
++            FAILED(device->OpenSharedHandle(h.h[1], IID_PPV_ARGS(&w.src[1]))) ||
++            FAILED(device->OpenSharedHandle(h.h[2], IID_PPV_ARGS(&w.ready))) ||
++            FAILED(device->OpenSharedHandle(h.h[3], IID_PPV_ARGS(&w.retired))) || !h.close()) return false;
++        if (!identities(w.src[0].Get(), w.src[1].Get(), false) || !identities(w.ready.Get(), w.retired.Get(), false) ||
++            !onDevice(w.ready.Get(), device) || !onDevice(w.retired.Get(), device)) return false;
++        for (size_t i = 0; i < 2; ++i)
++            if (!onDevice(w.src[i].Get(), device) || !texture(w, i)) return false;
++        const auto ready = w.ready->GetCompletedValue(), retired = w.retired->GetCompletedValue();
++        if (ready == UINT64_MAX || retired == UINT64_MAX ||
++            ready < w.packet.ready.value || retired >= w.packet.retired.value) return false;
++        D3D12_COMMAND_QUEUE_DESC q{}; q.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++        if (FAILED(device->CreateCommandQueue(&q, IID_PPV_ARGS(&w.queue))) ||
++            FAILED(device->CreateCommandAllocator(q.Type, IID_PPV_ARGS(&w.allocator))) ||
++            FAILED(device->CreateCommandList(0, q.Type, w.allocator.Get(), nullptr, IID_PPV_ARGS(&w.cmd))) ||
++            FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&w.local)))) return false;
++        D3D12_RESOURCE_BARRIER bars[2]{};
++        for (size_t i = 0; i < 2; ++i) {
++            bars[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            bars[i].Transition = {w.src[i].Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                  D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
++        }
++        w.cmd->ResourceBarrier(2, bars);
++        w.cmd->CopyResource(w.dst[0].Get(), w.src[0].Get());
++        w.cmd->CopyResource(w.dst[1].Get(), w.src[1].Get());
++        for (auto& b : bars) {
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
++        }
++        w.cmd->ResourceBarrier(2, bars);
++        if (modavd::v3QaDlssEnabled()) {
++            // GPU copies remain byte-identical; return private shared resources
++            // to COMMON before exporting their completed handles to presenter.
++            for(size_t i=0;i<2;++i)
++                bars[i].Transition={w.dst[i].Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                                    D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON};
++            w.cmd->ResourceBarrier(2,bars);
++        }
++        return SUCCEEDED(w.cmd->Close());
++    }
++    static Ack ack(const Bundle& p, Disposition d) noexcept { return {p.token, p.retired.object, p.retired.value, d}; }
++    Slot* live_ = nullptr;
++    std::optional<Ack> result_;
++public:
++    CaptureV3Consumer() = default;
++    CaptureV3Consumer(const CaptureV3Consumer&) = delete;
++    CaptureV3Consumer& operator=(const CaptureV3Consumer&) = delete;
++    ~CaptureV3Consumer() {
++        if (!live_) return;
++        if (!live_->ptr->issued || live_->ptr->complete()) clear(live_);
++        else live_->owner.store(Owner::Quarantined, std::memory_order_release);
++    }
++    // false: NO transfer of handles. true: ALL four transferred here. Call
++    // only after complete same-session offer on an authenticated private pipe.
++    // Every failure before possible GPU submission releases imported COM refs
++    // and attempts to close all four handles before issuing NeitherConsumed.
++    bool start(bool explicitlyEnabled, bool authenticatedCaptureV3, const Bundle& p, ID3D12Device* device) noexcept {
++        if (!explicitlyEnabled || !authenticatedCaptureV3 || live_ || result_ || !capture_v3::valid(p)) return false;
++        Handles h(p);
++        live_ = acquire();
++        if (live_) live_->ptr = new(std::nothrow) Work{};
++        if (live_ && live_->ptr) live_->ptr->packet = p;
++        if (!live_ || !live_->ptr || !prepare(*live_->ptr, h, device)) {
++            if (live_) { clear(live_); live_ = nullptr; }
++            if (h.close()) result_ = ack(p, Disposition::NeitherConsumed);
++            return true;
++        }
++        Work& w = *live_->ptr;
++        w.issued = true;  // ANY queue API can leave an indeterminate submission
++        if (FAILED(w.queue->Wait(w.ready.Get(), p.ready.value))) return true;
++        ID3D12CommandList* lists[] = {w.cmd.Get()};
++        w.queue->ExecuteCommandLists(1, lists);
++        w.signalledLocal = SUCCEEDED(w.queue->Signal(w.local.Get(), 1));
++        if (w.signalledLocal) w.signalledRetired = SUCCEEDED(w.queue->Signal(w.retired.Get(), p.retired.value));
++        return true;
++    }
++    std::optional<Ack> takeAck() noexcept {
++        if (result_) { const auto a = result_; result_.reset(); return a; }
++        if (!live_ || !live_->ptr->complete()) return {};
++        const auto a = ack(live_->ptr->packet, Disposition::BothGpuCopied);
++        if(modavd::v3QaDlssEnabled()) {
++            const auto& w=*live_->ptr; HANDLE d=nullptr,m=nullptr;
++            const auto dr=w.device->CreateSharedHandle(w.dst[0].Get(),nullptr,GENERIC_ALL,nullptr,&d);
++            const auto mr=w.device->CreateSharedHandle(w.dst[1].Get(),nullptr,GENERIC_ALL,nullptr,&m);
++            if(SUCCEEDED(dr)&&SUCCEEDED(mr)&&d&&m) {
++                std::unique_ptr<modavd::V3QaPair> p(new(std::nothrow) modavd::V3QaPair);
++                if(p){p->depth=d;p->motion=m;p->session=w.packet.token.session;p->serial=w.packet.token.capture;
++                      p->adapter=w.packet.adapter;p->width=w.packet.width;p->height=w.packet.height;
++                      p->received=w.admitted;modavd::offerV3QaCopy(std::move(p));}
++                else {CloseHandle(d);CloseHandle(m);}
++            } else {
++                if(d)CloseHandle(d); if(m)CloseHandle(m);
++                std::fprintf(stderr,"HOST_V3_DLSS_QA handoff_failed depth_hresult=%08lx motion_hresult=%08lx\n",
++                             (unsigned long)dr,(unsigned long)mr);
++            }
++        }
++        clear(live_); live_ = nullptr;
++        return a;
++    }
++};
++} // namespace android::fishtank
++#endif // _WIN32
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v3-test-receiver.h b/android/android-ui/apps/fishtank/agents/capture-v3-test-receiver.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v3-test-receiver.h
+@@ -0,0 +1,236 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#include "capture-v3-consumer.h"
++#include "engine_watcher.h"
++#include <dxgi1_6.h>
++#include <charconv>
++#include <algorithm>
++#include <thread>
++
++namespace android::fishtank {
++namespace capture_v2 = ::modavd::capture_v2;
++// Private QA receiver for two GPU planes. This wire has no source colour or
++// post token; a new capture serial is not proof of a matching displayed image.
++class CaptureV3TestReceiver : public std::enable_shared_from_this<CaptureV3TestReceiver> {
++public:
++    static std::shared_ptr<CaptureV3TestReceiver> open(){
++        char flag[2]{},legacy[2]{},candidate[2]{};
++        const bool candidateMode=GetEnvironmentVariableA("MODAVD_CAPTURE_V3_CANDIDATE",candidate,sizeof(candidate))==1&&candidate[0]=='1';
++        SetEnvironmentVariableA("MODAVD_CAPTURE_V3_CANDIDATE",nullptr);
++        const bool testEnabled=GetEnvironmentVariableA("MODAVD_CAPTURE_V2_TEST",flag,sizeof(flag))==1&&flag[0]=='1';
++        const bool legacyPresent=GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_READ",legacy,sizeof(legacy))||
++            GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_WRITE",legacy,sizeof(legacy));
++        const bool enabled=candidateMode&&testEnabled&&!legacyPresent;
++        if(candidateMode) {
++            std::fprintf(stderr,"HOST_CAPTURE_V3 receiver_open candidate=1 test=%u legacy=%u qa_sdk=%u\n",
++                unsigned(testEnabled),unsigned(legacyPresent),unsigned(modavd::v3QaDlssEnabled()));
++            std::fflush(stderr);
++        }
++        HANDLE h[2]{};
++        const char* names[]={"MODAVD_CAPTURE_V2_PIPE_READ","MODAVD_CAPTURE_V2_PIPE_WRITE"};
++        for(unsigned i=0;i<2;++i){
++            char text[32]{};DWORD len=GetEnvironmentVariableA(names[i],text,sizeof(text));
++            SetEnvironmentVariableA(names[i],nullptr);
++            uintptr_t word=0;
++            if(!enabled||!len||len>=sizeof(text)){
++                if(enabled)diagnostic(i?"open_write":"open_read",!len?"missing_environment":"invalid_length");
++                continue;
++            }
++            const auto parsed=std::from_chars(text,text+len,word);
++            if(parsed.ec!=std::errc()||parsed.ptr!=text+len||!capture_v2::validHandle(word)){
++                diagnostic(i?"open_write":"open_read","invalid_handle_number");continue;
++            }
++            auto candidate=reinterpret_cast<HANDLE>(word);DWORD flags=0;
++            if(GetFileType(candidate)!=FILE_TYPE_PIPE)diagnostic(i?"open_write":"open_read","not_pipe",GetLastError());
++            else if(!GetHandleInformation(candidate,&flags))diagnostic(i?"open_write":"open_read","get_info_failed",GetLastError());
++            else if(!(flags&HANDLE_FLAG_INHERIT))diagnostic(i?"open_write":"open_read","not_inherited");
++            else h[i]=candidate;
++        }
++        if(!h[0]||!h[1]||h[0]==h[1]||
++           !SetHandleInformation(h[0],HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(h[1],HANDLE_FLAG_INHERIT,0)){
++            if(candidateMode)diagnostic("open","rejected_pair",GetLastError());
++            if(h[0])CloseHandle(h[0]);if(h[1]&&h[1]!=h[0])CloseHandle(h[1]);return {};
++        }
++        diagnostic("open","pipe_pair_valid");
++        return std::shared_ptr<CaptureV3TestReceiver>(new CaptureV3TestReceiver(h[0],h[1]));
++    }
++    bool start(std::shared_ptr<EngineExitWatcher> engine){
++        if(!engine||worker_.joinable()||stopping_.load(std::memory_order_acquire))return false;
++        auto self=shared_from_this();
++        try{worker_=std::thread([self,engine=std::move(engine)]{self->run(*engine);});return true;}
++        catch(...){return false;}
++    }
++    void stop() noexcept {
++        std::lock_guard<std::mutex> lock(stopMutex_);
++        stopping_.store(true,std::memory_order_release);
++        if(!worker_.joinable())return;
++        if(worker_.get_id()==std::this_thread::get_id()){worker_.detach();return;}
++        const auto deadline=GetTickCount64()+3000;
++        while(!exited_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            CancelSynchronousIo(worker_.native_handle());Sleep(1);
++        }
++        if(exited_.load(std::memory_order_acquire))worker_.join();
++        else worker_.detach(); // thread owns self and exact EngineExitWatcher until exit
++    }
++    ~CaptureV3TestReceiver(){stop();if(read_)CloseHandle(read_);if(write_)CloseHandle(write_);}
++private:
++    CaptureV3TestReceiver(HANDLE r,HANDLE w):read_(r),write_(w){}
++    static void diagnostic(const char* phase,const char* result,DWORD error=0) noexcept {
++        // Deliberately omit raw handles, session nonce, and credential bytes.
++        std::fprintf(stderr,"HOST_CAPTURE_V3 receiver_phase=%s result=%s win32_error=%lu\n",phase,result,(unsigned long)error);
++        std::fflush(stderr);
++    }
++    bool read(uint8_t* p,size_t size,ULONGLONG deadline,const char* phase=nullptr) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            DWORD available=0;
++            if(!PeekNamedPipe(read_,nullptr,0,nullptr,&available,nullptr)){
++                if(phase)diagnostic(phase,"peek_failed",GetLastError());return false;
++            }
++            if(!available){Sleep(1);continue;}
++            DWORD n=0;
++            if(!ReadFile(read_,p+at,(std::min)(available,DWORD(size-at)),&n,nullptr)){
++                if(phase)diagnostic(phase,"read_failed",GetLastError());return false;
++            }
++            if(!n){if(phase)diagnostic(phase,"empty_read");return false;}
++            at+=n;
++        }
++        if(at!=size&&phase)diagnostic(phase,stopping_.load(std::memory_order_acquire)?"stopped":"deadline");
++        return at==size;
++    }
++    bool write(const uint8_t* p,size_t size,const char* phase=nullptr) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)){
++            DWORD n=0;
++            if(!WriteFile(write_,p+at,DWORD(size-at),&n,nullptr)){
++                if(phase)diagnostic(phase,"write_failed",GetLastError());return false;
++            }
++            if(!n){if(phase)diagnostic(phase,"empty_write");return false;}
++            at+=n;
++        }
++        return at==size;
++    }
++    static Microsoft::WRL::ComPtr<ID3D12Device> openDevice(uint64_t adapterWord) noexcept {
++        using Microsoft::WRL::ComPtr;
++        static auto dxgi=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        static auto d3d=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        const auto factoryFn=dxgi?reinterpret_cast<decltype(&CreateDXGIFactory2)>(GetProcAddress(dxgi,"CreateDXGIFactory2")):nullptr;
++        const auto deviceFn=d3d?reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d,"D3D12CreateDevice")):nullptr;
++        if(!factoryFn||!deviceFn)return {};
++        LUID id{};static_assert(sizeof(id)==sizeof(adapterWord));std::memcpy(&id,&adapterWord,sizeof(id));
++        ComPtr<IDXGIFactory4> f;ComPtr<IDXGIAdapter1> a;ComPtr<ID3D12Device> d;
++        if(FAILED(factoryFn(0,IID_PPV_ARGS(&f)))||FAILED(f->EnumAdapterByLuid(id,IID_PPV_ARGS(&a))))return {};
++        DXGI_ADAPTER_DESC1 desc{};
++        if(FAILED(a->GetDesc1(&desc))||(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)||
++           FAILED(deviceFn(a.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d))))return {};
++        return d;
++    }
++    void runV3(EngineExitWatcher& engine,const capture_v2::Hello& hello){
++        const auto pinned=engine.pinnedEnginePid();
++        capture_v3::ReceiverHandshake machine(hello,pinned,GetCurrentProcessId(),true);
++        capture_v3::Request request;
++        if(!machine.request(request)){diagnostic("hello","identity_rejected");return;}
++        diagnostic("hello","validated");
++        const auto initial=capture_v3::encode(request);
++        if(!write(initial.data(),initial.size(),"request"))return;
++        diagnostic("request","sent");
++        std::array<uint8_t,capture_v3::kControlBytes> bytes{};
++        capture_v3::Control challenge,proof,ready,ack;
++        if(!read(bytes.data(),bytes.size(),GetTickCount64()+10000,"challenge"))return;
++        if(!capture_v3::decode(bytes.data(),bytes.size(),challenge)||!machine.acceptChallenge(challenge)){
++            diagnostic("challenge","rejected");return;
++        }
++        diagnostic("challenge","validated");
++        const auto peer=engine.duplicateReceiverProcess(hello.enginePid);
++        if(!machine.proof(peer,proof)){diagnostic("proof","rejected",GetLastError());return;}
++        const auto proofWire=capture_v3::encode(proof);
++        if(!write(proofWire.data(),proofWire.size(),"proof"))return;
++        diagnostic("proof","sent");
++        if(!read(bytes.data(),bytes.size(),GetTickCount64()+10000,"ready"))return;
++        if(!capture_v3::decode(bytes.data(),bytes.size(),ready)||!machine.acceptReady(ready,ack)){
++            diagnostic("ready","rejected");return;
++        }
++        const auto ackWire=capture_v3::encode(ack);
++        if(!machine.ackWritten(write(ackWire.data(),ackWire.size(),"ready_ack"))){
++            diagnostic("ready_ack","rejected");return;
++        }
++        modavd::startV3QaSession(hello.session);
++        struct SessionEnd {uint64_t s; ~SessionEnd(){modavd::endV3QaSession(s);}} sessionEnd{hello.session};
++        capture_v3::Ledger ledger(machine);
++        std::fprintf(stderr,"HOST_CAPTURE_V3 receiver_ready=1 diagnostic_stream=1 sdk=off\n");
++        std::fflush(stderr);
++        bool first=true;
++        uint64_t adapter=0;
++        Microsoft::WRL::ComPtr<ID3D12Device> device;
++        while(!stopping_.load(std::memory_order_acquire)){
++            std::array<uint8_t,capture_v3::kBundleBytes> wire{};
++            capture_v3::Bundle p;
++            const auto idleDeadline=GetTickCount64()+(first?300000:60000);
++            if(!read(wire.data(),wire.size(),idleDeadline)){
++                if(!stopping_.load(std::memory_order_acquire))
++                    std::fprintf(stderr,"HOST_CAPTURE_V3 receiver_read_ended=%s sdk=off\n",GetTickCount64()>=idleDeadline?"idle_timeout":"pipe_failure");
++                return;
++            }
++            if(!capture_v3::decode(wire.data(),wire.size(),p)||!ledger.offer(p))return;
++            first=false;
++            if (!device || adapter != p.adapter || FAILED(device->GetDeviceRemovedReason())) {
++                device=openDevice(p.adapter); adapter=p.adapter;
++            }
++            CaptureV3Consumer consumer;
++            std::optional<capture_v3::Ack> result;
++            if(!consumer.start(true,true,p,device.Get())){
++                // The consumer's false return guarantees it adopted none of
++                // these authenticated packet handles and submitted no work.
++                const uint64_t handles[]={p.resources[0].receiverHandle,p.resources[1].receiverHandle,
++                                         p.ready.receiverHandle,p.retired.receiverHandle};
++                bool allClosed=true;
++                for(auto h:handles)allClosed=(CloseHandle(reinterpret_cast<HANDLE>(uintptr_t(h)))!=FALSE)&&allClosed;
++                if(!allClosed)return;
++                result=capture_v3::Ack{p.token,p.retired.object,p.retired.value,capture_v3::Disposition::NeitherConsumed};
++            }else{
++                const auto deadline=GetTickCount64()+10000;
++                while(!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++                    result=consumer.takeAck();if(result)break;
++                    Sleep(1);
++                }
++                if(!result)return; // uncertain pair completion, no ACK
++            }
++            if(!ledger.confirm(*result))return;
++            const auto encoded=capture_v3::encode(*result);
++            if(!write(encoded.data(),encoded.size()))return;
++            const bool copied=result->disposition==capture_v3::Disposition::BothGpuCopied;
++            std::fprintf(stderr,"HOST_CAPTURE_V3 capture=%llu disposition=%u planes=%u depth_copy=%u candidate_copy=%u pair_retired=%u same_post=unavailable sdk=off\n",
++                static_cast<unsigned long long>(result->token.capture),unsigned(result->disposition),copied?2u:0u,
++                unsigned(copied),unsigned(copied),unsigned(copied));
++        }
++    }
++    void run(EngineExitWatcher& engine) noexcept {
++        struct Exit {CaptureV3TestReceiver* self;~Exit(){
++            if(self->read_){CloseHandle(self->read_);self->read_=nullptr;}
++            if(self->write_){CloseHandle(self->write_);self->write_=nullptr;}
++            self->exited_.store(true,std::memory_order_release);
++        }} done{this};
++        try{
++            if(!engine.pinnedEnginePid()){diagnostic("worker","engine_not_pinned");return;}
++            diagnostic("worker","started");
++            std::array<uint8_t,capture_v2::kHelloBytes> helloBytes{};
++            capture_v2::Hello hello;
++            // QEMU may not have initialized/loaded the renderer yet. Match the
++            // peer's pre-challenge startup budget without extending challenge bounds.
++            diagnostic("hello","waiting_120s");
++            if(!read(helloBytes.data(),helloBytes.size(),GetTickCount64()+120000,"hello"))return;
++            if(!capture_v2::decode(helloBytes.data(),helloBytes.size(),hello)||
++               hello.kind!=capture_v2::HelloKind::Engine){
++                diagnostic("hello","invalid_wire");return;
++            }
++            runV3(engine,hello);
++        }catch(...){diagnostic("worker","exception");/* ordinary display remains independent */}
++    }
++    HANDLE read_{},write_{};
++    std::atomic<bool> stopping_{false},exited_{false};
++    std::mutex stopMutex_;
++    std::thread worker_;
++};
++}
++#endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-v3-qa-mailbox.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-v3-qa-mailbox.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-v3-qa-mailbox.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <windows.h>
++#include <chrono>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++namespace modavd {
++// Private same-process handoff of completed D3D12 copies. Never correlate
++// this sequence with an Android post ID. It is not the strict MFI1 protocol.
++struct V3QaPair {
++    HANDLE depth{}, motion{};
++    uint64_t session{}, serial{}, adapter{};
++    unsigned width{},height{};
++    std::chrono::steady_clock::time_point received;
++    ~V3QaPair(){if(depth)CloseHandle(depth);if(motion)CloseHandle(motion);}
++    V3QaPair()=default;
++    V3QaPair(const V3QaPair&)=delete;V3QaPair& operator=(const V3QaPair&)=delete;
++};
++bool v3QaDlssEnabled() noexcept;
++void startV3QaSession(uint64_t session) noexcept;
++void endV3QaSession(uint64_t session) noexcept;
++void offerV3QaCopy(std::unique_ptr<V3QaPair> pair) noexcept;
++std::unique_ptr<V3QaPair> takeV3QaCopy() noexcept;
++}

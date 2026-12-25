@@ -1,0 +1,651 @@
+diff --git a/host/common/include/gfxstream/host/depth-capture-diagnostic.h b/host/common/include/gfxstream/host/depth-capture-diagnostic.h
+index 7b1373b..45ba6dc 100644
+--- a/host/common/include/gfxstream/host/depth-capture-diagnostic.h
++++ b/host/common/include/gfxstream/host/depth-capture-diagnostic.h
+@@ -3,10 +3,37 @@
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+ #include <atomic>
+ #include <mutex>
++#include <memory>
++#include <utility>
+ #include "gfxstream/host/color_buffer_interface.h"
+ 
+ namespace gfxstream::host {
+ 
++#if defined(_WIN32)
++struct HostDepthExportLease;
++struct CaptureV2TestProducerService {
++    bool (*offer)(std::shared_ptr<const HostDepthExportLease>) noexcept;
++};
++// Registered by the authenticated upper host runtime, never by guest data.
++// The callback table has process lifetime; unregister prevents new offers.
++inline std::atomic<const CaptureV2TestProducerService*>& captureV2ProducerService() {
++    static std::atomic<const CaptureV2TestProducerService*> service{nullptr};return service;
++}
++inline std::atomic<bool>& captureV2ProducerAuthenticated() {
++    static std::atomic<bool> ready{false};return ready;
++}
++inline bool captureV2ProducerReady() noexcept {
++    // The upper runtime publishes this only after the actual pipe handshake.
++    // A global-device preflight needs no callback, runtime mutex or I/O.
++    return captureV2ProducerService().load(std::memory_order_acquire)&&
++        captureV2ProducerAuthenticated().load(std::memory_order_acquire);
++}
++inline bool offerNativeCaptureV2Lease(std::shared_ptr<const HostDepthExportLease> lease) noexcept {
++    const auto* s=captureV2ProducerService().load(std::memory_order_acquire);
++    return s&&s->offer&&s->offer(std::move(lease));
++}
++#endif
++
+ // Independent test-only same-generation present association. This carries no
+ // GPU handles, data, or SDK authorization and never calls Vulkan.
+ enum class DepthDiagnosticFailure : uint32_t {
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index d803d51..b91da27 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -15,6 +15,10 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <vector>
++#ifdef _WIN32
++#include <thread>
++#include "explicit_render_input_export_vk.h"
++#endif
+ #endif
+ #include "vulkan_dispatch.h"
+ 
+@@ -102,7 +106,9 @@ public:
+         VkDeviceMemory diagnosticColorMemory=VK_NULL_HANDLE;
+         uint32_t colorCapacity=0,colorPlanes=0;
+         uint64_t diagnosticAllocatedBytes=0;
+-        bool diagnosticTest=false;
++        bool diagnosticTest=false,exportOnly=false;
++        VkImageCreateInfo nativeCreation{};
++        uint32_t nativeQueueFamily=VK_QUEUE_FAMILY_IGNORED;
+         bool reserveDiagnosticMemory(VkDeviceSize bytes) {
+             constexpr uint64_t cap=64ull*1024*1024;
+             if(!diagnosticTest)return true;
+@@ -166,13 +172,13 @@ public:
+         bool init(VulkanDispatch* dispatch,VkDevice d,VkExtent2D e,
+                   const VkPhysicalDeviceMemoryProperties& memory,bool test=false,
+                   uint32_t timestampBits=0,float timestampPeriod=0,
+-                  bool d24=false,uint32_t family=UINT32_MAX,uint32_t colors=0) {
++                  bool d24=false,uint32_t family=UINT32_MAX,uint32_t colors=0,bool exportMode=false) {
+             vk=dispatch;device=d;extent=e;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+-            packedD24=d24;colorCapacity=colors;diagnosticTest=test;
+-            if(colors>2||(!test&&colors))return false;
++            packedD24=d24;colorCapacity=colors;diagnosticTest=test;exportOnly=exportMode;nativeQueueFamily=family;
++            if(colors>2||(!test&&(colors||exportMode))||(exportMode&&colors))return false;
+ #else
+-            if(d24||colors)return false;
++            if(d24||colors||exportMode)return false;
+ #endif
+             VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+             ci.imageType=VK_IMAGE_TYPE_2D;ci.format=VK_FORMAT_R32_SFLOAT;
+@@ -185,6 +191,9 @@ public:
+ #endif
+             ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+             if(vk->vkCreateImage(d,&ci,nullptr,&image)!=VK_SUCCESS)return false;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++            nativeCreation=ci; // completed host-owned create parameters, not guest bytes
++#endif
+             VkMemoryRequirements req{};vk->vkGetImageMemoryRequirements(d,image,&req);
+             auto type=memoryType(memory,req.memoryTypeBits);if(!type)return false;
+             VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+@@ -224,6 +233,7 @@ public:
+ 
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+         bool initSample(const VkPhysicalDeviceMemoryProperties& props,uint32_t timestampBits,float timestampPeriod) {
++            if(!exportOnly){
+             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+             bi.size=colorCapacity?colorOffset()+colorCapacity*colorBytes():uint64_t(extent.width)*extent.height*8;
+             bi.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+@@ -245,6 +255,7 @@ public:
+             if(!reserveDiagnosticMemory(req.size))return false;
+             if(vk->vkAllocateMemory(device,&ma,nullptr,&sampleMemory)!=VK_SUCCESS||
+                vk->vkBindBufferMemory(device,sampleBuffer,sampleMemory,0)!=VK_SUCCESS)return false;
++            }
+             VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+             if(vk->vkCreateFence(device,&fi,nullptr,&sampleFence)!=VK_SUCCESS)return false;
+             if(timestampBits&&timestampPeriod>0){
+@@ -427,6 +438,15 @@ public:
+             vk->vkCmdBindPipeline(d24Command,VK_PIPELINE_BIND_POINT_COMPUTE,d24Pipeline);
+             vk->vkCmdBindDescriptorSets(d24Command,VK_PIPELINE_BIND_POINT_COMPUTE,d24PipelineLayout,0,1,&d24Set,0,nullptr);
+             vk->vkCmdDispatch(d24Command,(extent.width+7)/8,(extent.height+7)/8,1);
++            if(exportOnly){
++                imageBarrier.oldLayout=VK_IMAGE_LAYOUT_GENERAL;
++                imageBarrier.newLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
++                imageBarrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;imageBarrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
++                vk->vkCmdPipelineBarrier(d24Command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                    0,0,nullptr,0,nullptr,1,&imageBarrier);
++                if(sampleQueries)vk->vkCmdWriteTimestamp(d24Command,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,sampleQueries,3);
++                return vk->vkEndCommandBuffer(d24Command)==VK_SUCCESS;
++            }
+             imageBarrier.oldLayout=VK_IMAGE_LAYOUT_GENERAL;imageBarrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+             imageBarrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;imageBarrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+             vk->vkCmdPipelineBarrier(d24Command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+@@ -493,6 +513,7 @@ public:
+         // The private depth buffer/image was captured at the end of the pass.
+         // No color readback, guessed color or dependency on presentation.
+         void encodeDepthOnlySample(VkCommandBuffer cmd) {
++            if(exportOnly){depthOnlySample=true;sampleEncoded=true;return;}
+             if(!sampleBuffer)return;
+             depthOnlySample=true;
+             if(!packedD24){
+@@ -585,7 +606,7 @@ public:
+         // Diagnostic test only: read the actual finished GPU staging allocation.
+         // No production-path MapMemory calls exist.
+         bool writeSample(const char* path,uint64_t& gpuNs,uint64_t& colorGpuNs) {
+-            if(!sampleReady()||!sampleEncoded||!path)return false;
++            if(exportOnly||!sampleReady()||!sampleEncoded||!path)return false;
+             gpuNs=0;colorGpuNs=0;
+             if(sampleQueries){
+                 uint64_t ts[4]{};
+@@ -711,7 +732,7 @@ public:
+ 
+     std::shared_ptr<Slot> acquire(VulkanDispatch* vk,VkDevice device,VkExtent2D extent,
+                                   const VkPhysicalDeviceMemoryProperties& memory,uint32_t family,bool test=false,
+-                                  uint32_t timestampBits=0,float timestampPeriod=0,bool d24=false,uint32_t colors=0) {
++                                  uint32_t timestampBits=0,float timestampPeriod=0,bool d24=false,uint32_t colors=0,bool exportMode=false) {
+         if(family==UINT32_MAX||!extent.width||!extent.height||extent.width>4096||extent.height>4096||
+            uint64_t(extent.width)*extent.height>uint64_t(3840)*2160)return {};
+         auto safe=[](const auto& slot){
+@@ -721,16 +742,16 @@ public:
+ #endif
+             return slot.use_count()==1&&(!slot->latestUse||IsDone(*slot->latestUse));
+         };
+-        if(!slots[0]||queueFamily!=family||isTestRing!=test||isD24Ring!=d24||colorRingCapacity!=colors||
++        if(!slots[0]||queueFamily!=family||isTestRing!=test||isD24Ring!=d24||colorRingCapacity!=colors||isExportRing!=exportMode||
+            slots[0]->extent.width!=extent.width||slots[0]->extent.height!=extent.height) {
+             for(auto& slot:slots)if(!safe(slot))return {};
+             std::array<std::shared_ptr<Slot>,3> next;
+             const size_t n=test?2:next.size();
+             for(size_t i=0;i<n;++i){
+                 auto& slot=next[i];slot=std::make_shared<Slot>();
+-                if(!slot->init(vk,device,extent,memory,test,timestampBits,timestampPeriod,d24,family,colors))return {};
++                if(!slot->init(vk,device,extent,memory,test,timestampBits,timestampPeriod,d24,family,colors,exportMode))return {};
+             }
+-            slots=std::move(next);queueFamily=family;isTestRing=test;isD24Ring=d24;colorRingCapacity=colors;
++            slots=std::move(next);queueFamily=family;isTestRing=test;isD24Ring=d24;colorRingCapacity=colors;isExportRing=exportMode;
+         }
+         for(auto& slot:slots)if(slot&&safe(slot)){
+             slot->latestUse.reset();
+@@ -748,10 +769,112 @@ public:
+ private:
+     std::array<std::shared_ptr<Slot>,3> slots{};
+     uint32_t queueFamily=UINT32_MAX;
+-    bool isTestRing=false,isD24Ring=false;
++    bool isTestRing=false,isD24Ring=false,isExportRing=false;
+     uint32_t colorRingCapacity=0;
+ };
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++// A one-shot native producer. Its mutex is never acquired while the decoder
++// mutex is held. A source is strong-pinned from publication through the
++// actual private Vulkan export-copy fence. Once complete, the D3D-only
++// lease has independent lifetime and is offered outside both locks.
++class HostDepthCaptureOwner {
++public:
++    HostDepthCaptureOwner(RenderInputCopyContext c,std::shared_ptr<std::mutex> q):
++        context(c),queueMutex(std::move(q)){}
++    static bool claimProcess() noexcept {
++        static std::atomic<bool> claimed{false};
++        bool expected=false;return claimed.compare_exchange_strong(expected,true,std::memory_order_acq_rel);
++    }
++    void beginClose() noexcept {closing.store(true,std::memory_order_release);}
++    bool isClosing() const noexcept {return closing.load(std::memory_order_acquire);}
++    bool registerSource(std::shared_ptr<DepthCaptureRing::Slot> slot,uint64_t serial) noexcept {
++        std::unique_lock<std::timed_mutex> lock(mutex,std::try_to_lock);
++        if(!lock.owns_lock()||isClosing()||used||!slot||!serial||!slot->exportOnly||slot->device!=context.device||
++           slot->nativeQueueFamily!=context.family||!slot->sampleFencePending||!slot->sampleFence)return false;
++        used=true;source=std::move(slot);captureSerial=serial;return true;
++    }
++    void service() noexcept {
++        if(isClosing()){
++            bool expected=false;
++            if(closingDrainAttempted.compare_exchange_strong(expected,true,std::memory_order_acq_rel))
++                if(!close())std::fprintf(stderr,"MODAVD_CAPTURE_V2_TEST producer close unresolved; retained native source\n");
++            return;
++        }
++        std::shared_ptr<const HostDepthExportLease> lease;
++        {
++            std::unique_lock<std::timed_mutex> lock(mutex,std::try_to_lock);
++            if(!lock.owns_lock()||isClosing())return;
++            if(copy){
++                if(!copy->complete())return;
++                lease=copy->lease();copy.reset();source.reset();
++            }else if(source&&source->sampleReady()){
++                if(!captureV2ProducerReady()){
++                    std::fprintf(stderr,"MODAVD_CAPTURE_V2_TEST producer rejected reason=transport_not_ready serial=%llu\n",
++                        static_cast<unsigned long long>(captureSerial));source.reset();return;
++                }
++                HostDepthCopySource src{};
++                src.nativeCaptureAuthorized=true;src.physical=context.physical;src.device=context.device;
++                src.queue=context.queue;src.family=context.family;src.image=source->image;src.creation=source->nativeCreation;
++                src.layout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;src.producerComplete=source->sampleFence;
++                src.captureSerial=captureSerial;src.sourcePin=source;
++                std::lock_guard<std::mutex> qLock(*queueMutex);
++                if(isClosing())return;
++                copy=submitHostDepthCopy(context,src);
++                if(!copy){
++                    std::fprintf(stderr,"MODAVD_CAPTURE_V2_TEST producer rejected reason=native_copy_submit_failed serial=%llu\n",
++                        static_cast<unsigned long long>(captureSerial));source.reset();
++                }
++                return;
++            }
++        }
++        if(lease){
++            const bool offered=!isClosing()&&offerNativeCaptureV2Lease(lease);
++            std::fprintf(stderr,"MODAVD_CAPTURE_V2_TEST producer offer=%u serial=%llu adapter=%llu\n",
++                unsigned(offered),static_cast<unsigned long long>(lease->captureSerial),static_cast<unsigned long long>(lease->adapter));
++            if(!offered)cancelUnpublished(std::move(lease));
++        }
++    }
++    bool close() noexcept {
++        beginClose();
++        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
++        std::unique_lock<std::timed_mutex> lock(mutex,std::defer_lock);
++        if(!lock.try_lock_until(deadline))return false;
++        if(copy){
++            while(!copy->complete()&&std::chrono::steady_clock::now()<deadline)
++                std::this_thread::sleep_for(std::chrono::milliseconds(2));
++            if(!copy->complete())return false;
++            auto lease=copy->lease();copy.reset();source.reset();
++            lock.unlock();cancelUnpublished(std::move(lease));return true;
++        }
++        // No export copy submitted; ordinary slot's GPU fence is still tracked
++        // by the ring, and normal device teardown performs its existing idle.
++        source.reset();return true;
++    }
++private:
++    static void cancelUnpublished(std::shared_ptr<const HostDepthExportLease> lease) noexcept {
++        if(!lease)return;
++        if(lease->certifyNeverConsumed)lease->certifyNeverConsumed();
++        if(lease->retiredComplete&&lease->retiredComplete())return;
++        // One native producer admission per process; unresolved D3D-only lease
++        // is bounded, retained fail-closed, and never reported as a retirement.
++        static auto* retained=new std::shared_ptr<const HostDepthExportLease>;
++        static std::mutex retainMutex;
++        std::lock_guard<std::mutex> lock(retainMutex);
++        if(!*retained)*retained=std::move(lease);
++        std::fprintf(stderr,"MODAVD_CAPTURE_V2_TEST producer cancellation unresolved; retained D3D lease\n");
++    }
++    const RenderInputCopyContext context;
++    const std::shared_ptr<std::mutex> queueMutex;
++    std::timed_mutex mutex;
++    std::atomic<bool> closing{false},closingDrainAttempted{false};
++    bool used=false;
++    uint64_t captureSerial=0;
++    std::shared_ptr<DepthCaptureRing::Slot> source;
++    std::unique_ptr<HostDepthCopy> copy;
++};
++#endif
++
+ struct DepthPassRecord {
+     VkImage image=VK_NULL_HANDLE,colorImage=VK_NULL_HANDLE;
+     VkImageLayout layout=VK_IMAGE_LAYOUT_UNDEFINED,colorLayout=VK_IMAGE_LAYOUT_UNDEFINED;
+@@ -763,7 +886,7 @@ struct DepthPassRecord {
+     uint64_t diagnosticGeneration=0,depthSubpassMask=0,renderPassGeneration=0,depthDrawMask=0,captureSubmitSerial=0;
+     uint64_t temporalExecutionSerial=0,temporalQueueGeneration=0;
+     uint32_t temporalOccurrenceIndex=UINT32_MAX;
+-    bool temporal=false;
++    bool temporal=false,exportOnly=false;
+     uint32_t currentSubpass=0,subpassCount=0,depthWriteDraws=0,colorCandidateCount=0,captureOrdinal=1;
+     std::array<DiagnosticColorCandidate,2> colorCandidates{};
+     uint32_t viewportDynamicOrientation=0,viewportOrientation=0,viewportObservedDraws=0,viewportUnknownDraws=0;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 12f8a09..2534986 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -406,6 +406,20 @@ class VkDecoderGlobalState::Impl {
+ 
+     ~Impl() = default;
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++    bool drainCaptureV2OwnersForReset() {
++        std::vector<std::shared_ptr<HostDepthCaptureOwner>> owners;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for(auto& [device,info]:mDeviceInfo)if(info.depthCaptureV2Owner){
++                info.depthCaptureV2Owner->beginClose();owners.push_back(info.depthCaptureV2Owner);
++            }
++        }
++        for(const auto& owner:owners)if(!owner->close())return false;
++        return true;
++    }
++#endif
++
+     // Resets all internal tracking info.
+     // Assumes that the heavyweight cleanup operations have already happened.
+     void clearLocked() REQUIRES(mMutex) {
+@@ -1004,6 +1018,12 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     bool load(gfxstream::Stream* stream, GfxApiLogger& gfxLogger) {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        if(!drainCaptureV2OwnersForReset()){
++            GFXSTREAM_ERROR("MODAVD_CAPTURE_V2_TEST producer teardown failed; refusing snapshot reset");
++            return false;
++        }
++#endif
+         // assume that we already destroyed all instances
+         // from FrameBuffer's onLoad method.
+         GFXSTREAM_DEBUG("VulkanSnapshots load (begin)");
+@@ -1803,6 +1823,9 @@ class VkDecoderGlobalState::Impl {
+ 
+     void vkDestroyInstanceImpl(VkInstance instance) {
+         std::vector<VkDevice> devicesToDestroy;
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        std::vector<std::shared_ptr<HostDepthCaptureOwner>> captureOwners;
++#endif
+ 
+         // Get the list of devices to destroy inside the lock ...
+         {
+@@ -1812,10 +1835,22 @@ class VkDecoderGlobalState::Impl {
+                 auto* physDevInfo = gfxstream::base::find(mPhysdevInfo, deviceInfo.physicalDevice);
+                 if (physDevInfo && instance == physDevInfo->instance) {
+                     devicesToDestroy.push_back(device);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++                    if(deviceInfo.depthCaptureV2Owner){
++                        deviceInfo.depthCaptureV2Owner->beginClose();
++                        captureOwners.push_back(deviceInfo.depthCaptureV2Owner);
++                    }
++#endif
+                 }
+             }
+         }
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        for(const auto& owner:captureOwners)if(!owner->close()){
++            GFXSTREAM_ERROR("MODAVD_CAPTURE_V2_TEST producer teardown failed; retained instance and live device");
++            return;
++        }
++#endif
+         // ... but process the delayed remove callbacks out of the lock as callbacks may
+         // call into `VkDecoderGlobalState` methods.
+         for (auto device : devicesToDestroy) {
+@@ -3153,6 +3188,31 @@ class VkDecoderGlobalState::Impl {
+         // Host-only interoperability capability is not renderer authorization.
+         // Actual app/owner/device admission occurs at explicit submit.
+         bool productionInterop=false;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        bool captureV2Interop=false;
++        if(!qaProtectedRequested&&!snapshotsEnabled()&&captureV2ProducerReady()){
++            VkPhysicalDeviceProperties props{};
++            vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
++            uint32_t count=0;
++            if(props.apiVersion>=VK_API_VERSION_1_2&&
++               vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,nullptr)==VK_SUCCESS){
++                std::vector<VkExtensionProperties> properties(count);
++                if(vk->vkEnumerateDeviceExtensionProperties(physicalDevice,nullptr,&count,properties.data())==VK_SUCCESS){
++                    const auto supported=[&](const char* name){
++                        return std::any_of(properties.begin(),properties.end(),[&](const auto& x){
++                            return std::strcmp(x.extensionName,name)==0;});
++                    };
++                    if(supported(VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)&&
++                       supported(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)){
++                        for(const char* ext:{VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME})
++                            if(std::none_of(updatedDeviceExtensions.begin(),updatedDeviceExtensions.end(),
++                                [ext](const char* p){return std::strcmp(p,ext)==0;}))updatedDeviceExtensions.push_back(ext);
++                        captureV2Interop=true;
++                    }
++                }
++            }
++        }
++#endif
+         if (!qaProtectedRequested && !snapshotsEnabled() &&
+             m_vkEmulation && m_vkEmulation->getGlobalState() &&
+             m_vkEmulation->getGlobalState()->explicitRenderPresentObserver()) {
+@@ -3273,6 +3333,12 @@ class VkDecoderGlobalState::Impl {
+             deviceInfo.renderInputTimeline=feat->timelineSemaphore;
+         if(const auto* feat=vk_find_struct<VkPhysicalDeviceVulkan12Features>(&createInfoFiltered))
+             deviceInfo.renderInputTimeline=feat->timelineSemaphore;
++#ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++        deviceInfo.depthCaptureV2Capable=captureV2Interop&&deviceInfo.renderInputTimeline&&
++            bool(deviceInfo.renderInputOwner)&&!deviceInfo.renderInputProtected;
++        if(captureV2Interop&&!deviceInfo.depthCaptureV2Capable)
++            GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer disabled reason=actual_device_timeline_or_owner_unavailable");
++#endif
+ #endif
+         deviceInfo.maxImageDimension2D = physicalDeviceInfo.props.limits.maxImageDimension2D;
+         deviceInfo.emulateTextureEtc2 = emulateTextureEtc2;
+@@ -4098,7 +4164,18 @@ class VkDecoderGlobalState::Impl {
+     void on_vkDestroyDevice(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                             Boxed<VkDevice> boxed_device, const VkAllocationCallbacks*) {
+         auto device = unbox_VkDevice(boxed_device);
+-
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        std::shared_ptr<HostDepthCaptureOwner> owner;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            auto* d=gfxstream::base::find(mDeviceInfo,device);
++            if(d&&d->depthCaptureV2Owner){owner=d->depthCaptureV2Owner;owner->beginClose();}
++        }
++        if(owner&&!owner->close()){
++            GFXSTREAM_ERROR("MODAVD_CAPTURE_V2_TEST producer teardown failed; retained live device");
++            return;
++        }
++#endif
+         processDelayedRemovesForDevice(device);
+ 
+         std::lock_guard<std::mutex> lock(mMutex);
+@@ -10552,6 +10629,8 @@ class VkDecoderGlobalState::Impl {
+         uint64_t temporalGeneration=0,temporalActualSubmit=0,temporalFirstExecution=0;
+         uint32_t temporalSelected=UINT32_MAX,temporalOverflow=0;
+         bool temporalOtherQueue=false,temporalDeferred=false;
++        std::shared_ptr<HostDepthCaptureOwner> captureV2Owner;
++        uint64_t captureV2Serial=0;
+ #endif
+ 
+         {
+@@ -10638,6 +10717,38 @@ class VkDecoderGlobalState::Impl {
+             deviceOpTracker = deviceInfo->deviceOpTracker;
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+             pollDepthDiagnosticLocked(*deviceInfo);
++            captureV2Owner=deviceInfo->depthCaptureV2Owner;
++            if(deviceInfo->depthCaptureV2Mode&&deviceInfo->depthCaptureV2Capable&&
++               deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&!mDepthCaptureV2DeviceGeneration&&
++               !sharedQueue&&queueMutex&&pSubmits&&captureV2ProducerReady()&&
++               hasDeviceExtension(device,VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME)&&
++               hasDeviceExtension(device,VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME)&&deviceInfo->renderInputTimeline){
++                auto* physical=gfxstream::base::find(mPhysdevInfo,deviceInfo->physicalDevice);
++                if(physical&&m_vk&&m_vk->vkGetInstanceProcAddr){
++                    for(uint32_t i=0;i<submitCount&&!diagnosticRecord.slot;++i)
++                        for(uint32_t j=0;j<getCommandBufferCount(pSubmits[i]);++j){
++                            auto* cb=gfxstream::base::find(mCommandBufferInfo,getCommandBuffer(pSubmits[i],j));
++                            if(cb&&cb->depthCaptureOneShot&&cb->depthCaptureRecordedInfo.slot&&
++                               cb->depthCaptureRecordedInfo.exportOnly&&cb->depthCaptureRecordedInfo.slot->sampleEncoded&&
++                               cb->depthCaptureRecordedInfo.slot->nativeQueueFamily==queueInfo->queueFamilyIndex&&
++                               cb->depthCaptureRecordedInfo.diagnosticGeneration==deviceInfo->depthDiagnosticGeneration){
++                                diagnosticRecord=cb->depthCaptureRecordedInfo;break;
++                            }
++                        }
++                    if(diagnosticRecord.slot&&mNextDepthDiagnosticCapture!=UINT64_MAX&&HostDepthCaptureOwner::claimProcess()){
++                        RenderInputCopyContext context{physical->instance,deviceInfo->physicalDevice,device,queue,
++                            queueInfo->queueFamilyIndex,m_vk->vkGetInstanceProcAddr,true,true,true};
++                        captureV2Owner=std::make_shared<HostDepthCaptureOwner>(context,queueMutex);
++                        deviceInfo->depthCaptureV2Owner=captureV2Owner;
++                        mDepthCaptureV2DeviceGeneration=deviceInfo->boxed.toRaw();
++                        captureV2Serial=mNextDepthDiagnosticCapture++;
++                    }else if(diagnosticRecord.slot){
++                        diagnosticRecord={};
++                        deviceInfo->depthDiagnosticFinished=true;
++                        GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer rejected reason=process_capture_budget");
++                    }
++                }
++            }
+             if(deviceInfo->depthDiagnosticPending&&!deviceInfo->depthDiagnosticPending->record.offscreen&&
+                !deviceInfo->depthDiagnosticPending->released){
+                 auto ticket=deviceInfo->depthDiagnosticPending->ticket;
+@@ -10680,7 +10791,7 @@ class VkDecoderGlobalState::Impl {
+                     }
+                 }
+             }
+-            if(!deviceInfo->depthTemporal&&deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
++            if(!deviceInfo->depthCaptureV2Mode&&!deviceInfo->depthTemporal&&deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&
+                !deviceInfo->depthDiagnosticPending&&!mDepthDiagnosticFinished&&!mDepthDiagnosticSetDeviceGeneration&&
+                mDepthDiagnosticTotalAttempts<32&&!sharedQueue&&pSubmits){
+                 for(uint32_t i=0;i<submitCount&&!diagnosticRecord.slot;++i)
+@@ -10721,6 +10832,9 @@ class VkDecoderGlobalState::Impl {
+             }
+         }
+ 
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        if(captureV2Owner)captureV2Owner->service();
++#endif
+         for (HandleType cb : acquiredColorBuffers) {
+             m_vkEmulation->getGlobalState()->invalidateColorBuffer(cb);
+         }
+@@ -10776,6 +10890,10 @@ class VkDecoderGlobalState::Impl {
+                     GFXSTREAM_WARNING("dispatchVkQueueSubmit failed: %s [%d]", string_VkResult(result),
+                                     result);
+                     builder.OnQueueSubmissionAborted(usedFence);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++                    if(captureV2Serial)GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer rejected reason=actual_guest_submit_failed capture_serial=%llu",
++                        static_cast<unsigned long long>(captureV2Serial));
++#endif
+                     return result;
+                 }
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+@@ -10916,7 +11034,7 @@ class VkDecoderGlobalState::Impl {
+                 }
+                 temporalInFlight.reset();
+                 checkDepthTemporalLimitsLocked(d);
+-            }else if(diagnosticSubmitted&&!diagnosticRecord.temporal){
++            }else if(diagnosticSubmitted&&!diagnosticRecord.temporal&&!diagnosticRecord.exportOnly){
+                 auto* d=diagnosticDevice;
+                 if(d&&refreshDepthDiagnosticLocked(*d)&&!d->depthDiagnosticPending&&!mDepthDiagnosticSetDeviceGeneration&&
+                    diagnosticRecord.diagnosticGeneration==d->depthDiagnosticGeneration&&
+@@ -11099,6 +11217,17 @@ class VkDecoderGlobalState::Impl {
+                 }
+             }
+         }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++        if(captureV2Serial&&captureV2Owner){
++            const bool registered=diagnosticSubmitted&&diagnosticRecord.exportOnly&&
++                captureV2Owner->registerSource(diagnosticRecord.slot,captureV2Serial);
++            GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer source_registered=%u capture_serial=%llu",
++                unsigned(registered),static_cast<unsigned long long>(captureV2Serial));
++            // A later invocation polls the real producer fence. No wait/map
++            // or cross-process offer while the global decoder lock is held.
++            if(registered)captureV2Owner->service();
++        }
++#endif
+         return VK_SUCCESS;
+     }
+ 
+@@ -11984,7 +12113,14 @@ class VkDecoderGlobalState::Impl {
+                 request.read(text,sizeof(text)-1);
+                 std::string mode(text,static_cast<size_t>(request.gcount()));
+                 while(!mode.empty()&&(mode.back()=='\n'||mode.back()=='\r'||mode.back()==' '))mode.pop_back();
+-                if(mode=="temporal"||(mode.size()==10&&mode.compare(0,9,"temporal ")==0&&mode[9]>='1'&&mode[9]<='8')){
++                device.depthCaptureV2Mode=mode=="capture_v2";
++                if(device.depthCaptureV2Mode){
++                    if(!device.depthCaptureV2Capable||!captureV2ProducerReady()){
++                        device.depthDiagnosticFinished=true;
++                        GFXSTREAM_WARNING("MODAVD_CAPTURE_V2_TEST producer rejected device_generation=%llu reason=device_not_negotiated_before_creation_or_transport_not_ready",
++                            static_cast<unsigned long long>(device.boxed.toRaw()));
++                    }
++                }else if(mode=="temporal"||(mode.size()==10&&mode.compare(0,9,"temporal ")==0&&mode[9]>='1'&&mode[9]<='8')){
+                     device.depthTemporal=true;device.depthTemporalLimit=mode=="temporal"?6:static_cast<uint32_t>(mode[9]-'0');
+                     device.depthTemporalStop=false;device.depthTemporalStopReason="none";
+                     device.depthTemporalAccepted=device.depthTemporalWritten=device.depthTemporalDropped=0;
+@@ -12002,6 +12138,7 @@ class VkDecoderGlobalState::Impl {
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST request=%s generation=%llu",
+                 armed?"armed":"removed",static_cast<unsigned long long>(device.depthDiagnosticGeneration));
+             if(!armed){
++                if(device.depthCaptureV2Mode&&device.depthCaptureV2Owner)device.depthCaptureV2Owner->beginClose();
+                 if(device.depthTemporal&&(device.depthDiagnosticPending||device.depthDiagnosticPendingLater||
+                     (device.depthTemporalInFlight&&device.depthTemporalInFlight->load(std::memory_order_acquire)))){
+                     // Marker removal cancels readback. Do not permit another
+@@ -12404,7 +12541,7 @@ class VkDecoderGlobalState::Impl {
+ 
+     bool prepareDepthCaptureLocked(CommandBufferInfo& cmd,VulkanDispatch* vk,VkImageView colorView,
+         VkImageView depthView,VkRect2D area,VkImageLayout layout,VkImageLayout colorLayout,
+-        VkAttachmentStoreOp store,bool dynamic,bool offscreen=false,uint32_t colorCapacity=0) REQUIRES(mMutex) {
++        VkAttachmentStoreOp store,bool dynamic,bool offscreen=false,uint32_t colorCapacity=0,bool exportMode=false) REQUIRES(mMutex) {
+         cmd.depthCaptureActive={};
+         const auto reject=[&](const char* reason){
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+@@ -12554,7 +12691,7 @@ class VkDecoderGlobalState::Impl {
+                 return reject("colorbuffer_generation_extent");
+         }
+         auto slot=device->depthCaptureRing.acquire(dispatch_VkDevice(device->boxed),cmd.device,area.extent,props,
+-            cp->depthCaptureQueueFamily,test,timestampBits,timestampPeriod,d24,colorCapacity);
++            cp->depthCaptureQueueFamily,test,timestampBits,timestampPeriod,d24,colorCapacity,exportMode);
+         if(!slot)return reject("ring_unavailable");
+         auto& active=cmd.depthCaptureActive;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
+@@ -12746,9 +12883,12 @@ class VkDecoderGlobalState::Impl {
+            cmd.depthCaptureRecordedInfo.renderPassGeneration==rp->boxed.toRaw())){
+             cmd.depthCaptureReason="later_depth_or_renderpass_not_distinct";return VK_NULL_HANDLE;
+         }
++        const bool exportMode=device->depthCaptureV2Mode;
++        if(exportMode&&(!device->depthCaptureV2Capable||cmd.depthCaptureRecorded||mDepthCaptureV2DeviceGeneration||
++           !captureV2ProducerReady()))return VK_NULL_HANDLE;
+         std::array<DiagnosticColorCandidate,2> candidates{};
+         uint32_t capacity=0;
+-        uint32_t colors=collectOffscreenColorCandidatesLocked(cmd,*rp,fb,offscreen,begin->renderArea.extent,candidates,capacity);
++        uint32_t colors=exportMode?0:collectOffscreenColorCandidatesLocked(cmd,*rp,fb,offscreen,begin->renderArea.extent,candidates,capacity);
+         if(temporal){
+             if(device->depthTemporalColor){
+                 uint32_t selected=0;
+@@ -12764,7 +12904,7 @@ class VkDecoderGlobalState::Impl {
+         }
+         if(!prepareDepthCaptureLocked(cmd,vk,VK_NULL_HANDLE,fb.depthCaptureViews[offscreen.depth],
+              begin->renderArea,offscreen.attachment.final,VK_IMAGE_LAYOUT_UNDEFINED,
+-             offscreen.attachment.store,false,true,capacity)){
++             offscreen.attachment.store,false,true,capacity,exportMode)){
+             markOccurrence(cmd.depthCaptureReason);return VK_NULL_HANDLE;
+         }
+         if(temporal&&!device->depthTemporalDepth){
+@@ -12779,6 +12919,7 @@ class VkDecoderGlobalState::Impl {
+         }
+         auto& record=cmd.depthCaptureActive;
+         record.temporal=temporal;record.temporalOccurrenceIndex=occurrenceIndex;
++        record.exportOnly=device->depthCaptureV2Mode;
+         record.captureOrdinal=cmd.depthCaptureRecorded?2:1;
+         record.colorCandidateCount=colors;record.colorCandidates=candidates;
+         record.depthSubpassMask=offscreen.depthSubpassMask;record.subpassCount=offscreen.subpassCount;
+@@ -16231,7 +16372,7 @@ class VkDecoderGlobalState::Impl {
+     const std::shared_ptr<std::atomic<uint64_t>> mDepthOffscreenActiveCount=std::make_shared<std::atomic<uint64_t>>(0);
+     uint64_t mNextDepthDiagnosticCapture=1;
+     uint32_t mDepthDiagnosticTotalAttempts=0;
+-    uint64_t mDepthDiagnosticSetDeviceGeneration=0,mDepthTemporalOwner=0;
++    uint64_t mDepthDiagnosticSetDeviceGeneration=0,mDepthTemporalOwner=0,mDepthCaptureV2DeviceGeneration=0;
+     bool mDepthDiagnosticPrefixLogged=false,mDepthDiagnosticFinished=false;
+ #endif
+     std::atomic<bool> mSnapshotLoadHasError = false;
+@@ -16338,6 +16479,17 @@ VkDecoderGlobalState* VkDecoderGlobalState::tryGet() { return sGlobalDecoderStat
+ 
+ // static
+ void VkDecoderGlobalState::reset() {
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
++    if(sGlobalDecoderState&&!sGlobalDecoderState->mImpl->drainCaptureV2OwnersForReset()){
++        // One admitted producer per process. Keep the live registry and every
++        // pinned resource until process exit rather than destroying a device
++        // with unresolved native export work.
++        GFXSTREAM_ERROR("MODAVD_CAPTURE_V2_TEST producer teardown failed; retained live decoder state");
++        static VkDecoderGlobalState* retained=nullptr;
++        if(!retained)retained=sGlobalDecoderState;
++        sGlobalDecoderState=nullptr;return;
++    }
++#endif
+     delete sGlobalDecoderState;
+     sGlobalDecoderState = nullptr;
+ }
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index 318c100..713319c 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -294,6 +294,8 @@ struct DeviceInfo {
+         bool released=false;
+     };
+     std::optional<DepthDiagnosticPending> depthDiagnosticPending,depthDiagnosticPendingLater;
++    bool depthCaptureV2Capable=false,depthCaptureV2Mode=false;
++    std::shared_ptr<HostDepthCaptureOwner> depthCaptureV2Owner;
+     uint32_t depthDiagnosticSetExpected=0,depthDiagnosticSetWritten=0;
+     const char* depthDiagnosticSetLaterStatus="none";
+     std::string depthDiagnosticPrefix;

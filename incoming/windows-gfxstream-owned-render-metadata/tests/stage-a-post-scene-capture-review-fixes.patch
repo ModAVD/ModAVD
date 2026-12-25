@@ -1,0 +1,328 @@
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -127,12 +127,13 @@
+         std::unique_ptr<PostSceneColorReadback> postScene;
+         PostSceneCaptureMeta postSceneMeta{};
+         uint64_t postSceneQueue=0,postSceneSubmit=0;
++        bool postSceneSubmitAttempted=false; // set for every child-bearing submitted CB under decoder lock
+         void resetPostScene() {
+             if(postScene){
+                 diagnosticAllocatedBytes-=postScene->allocated();
+                 postScene.reset();
+             }
+-            postSceneMeta={};postSceneQueue=postSceneSubmit=0;
++            postSceneMeta={};postSceneQueue=postSceneSubmit=0;postSceneSubmitAttempted=false;
+         }
+ #endif
+         VkImageCreateInfo nativeCreation{};
+@@ -769,6 +770,11 @@
+         auto safe=[](const auto& slot){
+             if(!slot)return true;
+ #ifdef MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++            // Other owners may be attaching the private completion fence.
++            if(slot->postScene&&(slot.use_count()!=1||(slot->postSceneSubmitAttempted&&
++               (!slot->postSceneSubmit||!slot->sampleReady()))))return false;
++#endif
+             if(slot->sampleFencePending&&!slot->sampleReady())return false;
+ #endif
+             return slot.use_count()==1&&(!slot->latestUse||IsDone(*slot->latestUse));
+@@ -797,6 +803,28 @@
+         return {};
+     }
+ 
++#if defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST)
++    void retainPostSceneOnFailedIdle() noexcept {
++        // This diagnostic has at most 16 process-local allocation attempts.
++        // On an actual device-idle error, do not call any destructor that
++        // could destroy potentially pending native storage. Process exit
++        // is the only remaining retirement boundary.
++        static auto* retained=new std::array<std::shared_ptr<Slot>,32>;
++        static std::mutex retainedMutex;std::lock_guard<std::mutex> lock(retainedMutex);
++        for(auto& slot:slots)if(slot&&slot->postScene){
++            bool placed=false;
++            for(auto& pin:*retained)if(pin==slot){placed=true;break;}
++            if(!placed)for(auto& pin:*retained)if(!pin){pin=slot;placed=true;break;}
++            if(!placed){
++                // The process bound should make this unreachable. Even if
++                // violated, do not destroy a possibly in-flight native image.
++                slot->postScene->abandonAfterOwnerCannotRetire();
++                slot->device=VK_NULL_HANDLE;
++            }
++            std::fprintf(stderr,"MODAVD_POST_SCENE_COLOR unresolved_device_idle retained_until_process_exit=1 sdk=off\n");
++        }
++    }
++#endif
+     void destroyAfterIdle(){
+         for(auto& slot:slots)if(slot){slot->destroy();slot.reset();}
+     }
+--- a/host/vulkan/post-scene-color-readback.h
++++ b/host/vulkan/post-scene-color-readback.h
+@@ -124,6 +124,9 @@
+         allocation_=bytes_=0;fence_=VK_NULL_HANDLE;recorded_=attempted_=false;
+         coherent_=false;extent_={};format_=VK_FORMAT_UNDEFINED;
+     }
++    // Only used when the owner explicitly reports device-wait-idle failure.
++    // Native handles are intentionally not destroyed; process teardown reclaims them.
++    void abandonAfterOwnerCannotRetire() noexcept {vk_=nullptr;device_=VK_NULL_HANDLE;}
+     bool recorded()const noexcept{return recorded_;}
+     uint64_t size()const noexcept{return bytes_;}
+     VkDeviceSize allocated()const noexcept{return allocation_;}
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -10346,6 +10346,17 @@
+         if (result != VK_SUCCESS) {
+             return result;
+         }
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST)
++        if(mPostSceneEverArmed.load(std::memory_order_relaxed)){
++            std::lock_guard<std::mutex> lock(mMutex);
++            const auto* cp=gfxstream::base::find(mCommandPoolInfo,commandPool);
++            if(cp&&cp->device==device)for(auto handle:cp->cmdBuffers){
++                auto* cb=gfxstream::base::find(mCommandBufferInfo,handle);
++                if(cb&&(cb->postSceneActive||(cb->depthCaptureRecordedInfo.slot&&cb->depthCaptureRecordedInfo.slot->postScene)))
++                    cb->reset();
++            }
++        }
++#endif
+         return result;
+     }
+ 
+@@ -10717,6 +10728,16 @@
+             deviceOpTracker = deviceInfo->deviceOpTracker;
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+             pollDepthDiagnosticLocked(*deviceInfo);
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++            if(mPostSceneEverArmed.load(std::memory_order_relaxed)&&pSubmits){
++                for(uint32_t i=0;i<submitCount;++i)
++                    for(uint32_t j=0;j<getCommandBufferCount(pSubmits[i]);++j){
++                        auto* cb=gfxstream::base::find(mCommandBufferInfo,getCommandBuffer(pSubmits[i],j));
++                        if(cb&&cb->depthCaptureRecordedInfo.slot&&cb->depthCaptureRecordedInfo.slot->postScene)
++                            cb->depthCaptureRecordedInfo.slot->postSceneSubmitAttempted=true;
++                    }
++            }
++#endif
+             captureV2Owner=deviceInfo->depthCaptureV2Owner;
+             if(deviceInfo->depthCaptureV2Mode&&deviceInfo->depthCaptureV2Capable&&
+                deviceInfo->depthDiagnosticArmed&&!deviceInfo->depthDiagnosticFinished&&!mDepthCaptureV2DeviceGeneration&&
+@@ -10801,13 +10822,16 @@
+                            cb->depthCaptureRecordedInfo.offscreen&&cb->depthCaptureRecordedInfo.slot->sampleEncoded&&
+                            cb->depthCaptureRecordedInfo.diagnosticGeneration==deviceInfo->depthDiagnosticGeneration
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
+-                           &&(!deviceInfo->depthPostSceneMode||(cb->depthCaptureRecordedInfo.slot->postScene&&
+-                               cb->depthCaptureRecordedInfo.slot->postScene->recorded()&&cb->subCmds.empty()&&
+-                               cb->depthCaptureRecordedInfo.slot->nativeQueueFamily==queueInfo->queueFamilyIndex))
++                           &&(!deviceInfo->depthPostSceneMode||postSceneSubmitEligibleLocked(
++                               *cb,*deviceInfo,device,queueInfo->queueFamilyIndex))
+ #endif
+                            ){
+                             diagnosticRecord=cb->depthCaptureRecordedInfo;
+-                            if(mDepthDiagnosticTotalAttempts<31&&cb->depthCaptureRecordedLater&&cb->depthCaptureRecordedLater->slot&&
++                            if(mDepthDiagnosticTotalAttempts<31
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++                               &&!deviceInfo->depthPostSceneMode
++#endif
++                               &&cb->depthCaptureRecordedLater&&cb->depthCaptureRecordedLater->slot&&
+                                cb->depthCaptureRecordedLater->offscreen&&
+                                cb->depthCaptureRecordedLater->depthGeneration==diagnosticRecord.depthGeneration&&
+                                cb->depthCaptureRecordedLater->diagnosticGeneration==diagnosticRecord.diagnosticGeneration&&
+@@ -12133,6 +12157,7 @@
+                 device.depthCaptureV2Mode=mode=="capture_v2";
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
+                 device.depthPostSceneMode=mode=="post_scene_color";
++                if(device.depthPostSceneMode)mPostSceneEverArmed.store(true,std::memory_order_release);
+ #endif
+                 if(device.depthCaptureV2Mode){
+                     if(!device.depthCaptureV2Capable||!captureV2ProducerReady()){
+@@ -12283,51 +12308,6 @@
+         const bool rawExists=std::filesystem::exists(rawPath,rawError);
+         const bool jsonExists=std::filesystem::exists(jsonPath,jsonError);
+         const bool outputAvailable=safeName&&!rawError&&!jsonError&&!rawExists&&!jsonExists;
+-#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
+-        if(outputAvailable&&device.depthPostSceneMode&&pending.record.slot->postScene){
+-            auto& slot=*pending.record.slot;const auto& p=slot.postSceneMeta;
+-            const auto ident=[](uint64_t v){return static_cast<unsigned long long>(v);};
+-            if(slot.postSceneQueue&&slot.postSceneSubmit&&p.session==device.depthDiagnosticGeneration&&
+-               p.device==device.boxed.toRaw()&&p.depth==pending.record.depthGeneration&&
+-               p.depthPass==pending.record.renderPassGeneration){
+-                const auto stem=device.depthDiagnosticPrefix+"-"+std::to_string(pending.ticket->captureSerial)+"-postscene";
+-                const auto colorRaw=stem+".raw",colorJson=stem+".json";
+-                const auto bytes=slot.postScene->size();
+-                bool colorOk=false,rawCreated=false,jsonCreated=false;
+-                GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=fence_ready capture=%llu submit=%llu sdk=off",
+-                    ident(pending.ticket->captureSerial),ident(slot.postSceneSubmit));
+-                if(auto* raw=std::fopen(colorRaw.c_str(),"wbx")){
+-                    rawCreated=true;
+-                    const bool wrote=slot.postScene->writeRaw(raw);
+-                    colorOk=std::fclose(raw)==0&&wrote;
+-                }
+-                if(colorOk){
+-                    if(auto* out=std::fopen(colorJson.c_str(),"wbx")){
+-                        jsonCreated=true;
+-                        const int wrote=std::fprintf(out,
+-                            "{\"schema\":1,\"scope\":\"post_scene_candidate_snapshot\",\"source_format\":%u,"
+-                            "\"width\":%u,\"height\":%u,\"byte_length\":%llu,\"load_op\":%u,\"store_op\":%u,"
+-                            "\"device_generation\":%llu,\"session_generation\":%llu,\"command_buffer_generation\":%llu,"
+-                            "\"image_generation\":%llu,\"view_generation\":%llu,\"render_pass_generation\":%llu,"
+-                            "\"depth_generation\":%llu,\"depth_pass_generation\":%llu,\"later_ordinal\":%u,"
+-                            "\"queue_generation\":%llu,\"native_submit_serial\":%llu,\"capture_serial\":%llu,"
+-                            "\"gpu_fence_observed\":true,\"same_native_submit\":true,\"depth_pairing_verified\":false,"
+-                            "\"presentation_bound\":false,\"semantic_role\":\"unknown\",\"scene_rgb_proven\":false,"
+-                            "\"jitter_known\":false}\n",
+-                            uint32_t(p.format),p.extent.width,p.extent.height,ident(bytes),uint32_t(p.load),uint32_t(p.store),
+-                            ident(p.device),ident(p.session),ident(p.cb),ident(p.image),ident(p.viewGeneration),ident(p.pass),
+-                            ident(p.depth),ident(p.depthPass),p.ordinal,ident(slot.postSceneQueue),ident(slot.postSceneSubmit),
+-                            ident(pending.ticket->captureSerial));
+-                        colorOk=std::fclose(out)==0&&wrote>0;
+-                    }else colorOk=false;
+-                }
+-                if(!colorOk){std::error_code ec;if(rawCreated)std::filesystem::remove(colorRaw,ec);
+-                    if(jsonCreated)std::filesystem::remove(colorJson,ec);}
+-                GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=%s capture=%llu bytes=%llu semantic_role=unknown sdk=off",
+-                    colorOk?"raw_complete":"raw_drop",ident(pending.ticket->captureSerial),ident(bytes));
+-            }
+-        }
+-#endif
+         if(outputAvailable&&pending.record.slot->writeSample(rawPath.c_str(),gpuNs,colorGpuNs)){
+             const auto& p=pending.record;
+             std::ofstream json(jsonPath,std::ios::binary);
+@@ -12385,10 +12365,66 @@
+             json.close();
+             const bool written=bool(json);
+             if(!written){std::error_code ec;std::filesystem::remove(rawPath,ec);std::filesystem::remove(jsonPath,ec);}
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++        bool postSceneWritten=!device.depthPostSceneMode;
++        if(written&&device.depthPostSceneMode&&pending.record.slot->postScene){
++            auto& slot=*pending.record.slot;const auto& p=slot.postSceneMeta;
++            const auto ident=[](uint64_t v){return static_cast<unsigned long long>(v);};
++            if(slot.postSceneQueue&&slot.postSceneSubmit&&p.session==device.depthDiagnosticGeneration&&
++               p.device==device.boxed.toRaw()&&p.depth==pending.record.depthGeneration&&
++               p.depthPass==pending.record.renderPassGeneration){
++                const auto stem=device.depthDiagnosticPrefix+"-"+std::to_string(pending.ticket->captureSerial)+"-postscene";
++                const auto colorRaw=stem+".raw",colorJson=stem+".json";
++                const auto bytes=slot.postScene->size();
++                bool colorOk=false,rawCreated=false,jsonCreated=false;
++                GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=fence_ready capture=%llu submit=%llu sdk=off",
++                    ident(pending.ticket->captureSerial),ident(slot.postSceneSubmit));
++                if(auto* raw=std::fopen(colorRaw.c_str(),"wbx")){
++                    rawCreated=true;
++                    const bool wrote=slot.postScene->writeRaw(raw);
++                    colorOk=std::fclose(raw)==0&&wrote;
++                }
++                if(colorOk){
++                    if(auto* out=std::fopen(colorJson.c_str(),"wbx")){
++                        jsonCreated=true;
++                        const int wrote=std::fprintf(out,
++                            "{\"schema\":1,\"scope\":\"post_scene_candidate_snapshot\",\"source_format\":%u,"
++                            "\"width\":%u,\"height\":%u,\"byte_length\":%llu,\"load_op\":%u,\"store_op\":%u,"
++                            "\"device_generation\":%llu,\"session_generation\":%llu,\"command_buffer_generation\":%llu,"
++                            "\"image_generation\":%llu,\"view_generation\":%llu,\"render_pass_generation\":%llu,"
++                            "\"depth_generation\":%llu,\"depth_pass_generation\":%llu,\"later_ordinal\":%u,"
++                            "\"queue_generation\":%llu,\"native_submit_serial\":%llu,\"capture_serial\":%llu,"
++                            "\"gpu_fence_observed\":true,\"same_native_submit\":true,\"depth_pairing_verified\":false,"
++                            "\"presentation_bound\":false,\"semantic_role\":\"unknown\",\"scene_rgb_proven\":false,"
++                            "\"jitter_known\":false}\n",
++                            uint32_t(p.format),p.extent.width,p.extent.height,ident(bytes),uint32_t(p.load),uint32_t(p.store),
++                            ident(p.device),ident(p.session),ident(p.cb),ident(p.image),ident(p.viewGeneration),ident(p.pass),
++                            ident(p.depth),ident(p.depthPass),p.ordinal,ident(slot.postSceneQueue),ident(slot.postSceneSubmit),
++                            ident(pending.ticket->captureSerial));
++                        colorOk=std::fclose(out)==0&&wrote>0;
++                    }else colorOk=false;
++                }
++                if(!colorOk){std::error_code ec;if(rawCreated)std::filesystem::remove(colorRaw,ec);
++                    if(jsonCreated)std::filesystem::remove(colorJson,ec);}
++                postSceneWritten=colorOk;
++                GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=%s capture=%llu bytes=%llu semantic_role=unknown sdk=off",
++                    colorOk?"raw_complete":"raw_drop",ident(pending.ticket->captureSerial),ident(bytes));
++            }
++        }
++#endif
++
+             GFXSTREAM_WARNING("MODAVD_DEPTH_CAPTURE_TEST device_generation=%llu capture_serial=%llu capture_ordinal=%u sample=%u present_matched=%u presentation_reason=%s gpu_timestamp=%u",
+                 static_cast<unsigned long long>(device.boxed.toRaw()),
+                 static_cast<unsigned long long>(pending.ticket->captureSerial),p.captureOrdinal,unsigned(written),
+                 unsigned(serial!=0),presentationReason,unsigned(gpuNs!=0));
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++            if(device.depthPostSceneMode){
++                GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=sample_set_result depth_written=%u postscene_written=%u sdk=off",
++                    unsigned(written),unsigned(postSceneWritten));
++                advanceDepthDiagnosticSetLocked(device,written&&postSceneWritten,
++                    written&&postSceneWritten?"post_scene_candidate_complete":"post_scene_candidate_failed");return;
++            }
++#endif
+             advanceDepthDiagnosticSetLocked(device,written,written?"completed":"sample_write_failed");return;
+         }else{
+             if(outputAvailable){std::error_code ec;std::filesystem::remove(rawPath,ec);}
+@@ -13177,9 +13213,17 @@
+ 
+     void trackDepthNextSubpass(VkCommandBuffer cmd,bool inlineKnown) {
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+-        if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire))return;
++        if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire)
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++           &&!mPostSceneEverArmed.load(std::memory_order_relaxed)
++#endif
++           )return;
+         std::lock_guard<std::mutex> lock(mMutex);
+         auto* info=gfxstream::base::find(mCommandBufferInfo,cmd);
++#ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
++        // The candidate requires exactly one subpass and a recognized end.
++        if(info)info->postSceneActive.reset();
++#endif
+         if(!info||!info->depthCaptureActive.slot||!info->depthCaptureActive.offscreen)return;
+         auto& active=info->depthCaptureActive;
+         if(!inlineKnown||active.currentSubpass+1>=active.subpassCount){active={};return;}
+@@ -13301,10 +13345,25 @@
+             !(flags&(VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT|VK_MEMORY_PROPERTY_PROTECTED_BIT|
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+     }
++    bool postSceneSubmitEligibleLocked(const CommandBufferInfo& cmd,const DeviceInfo& d,
++        VkDevice device,uint32_t family) REQUIRES(mMutex) {
++        const auto& r=cmd.depthCaptureRecordedInfo;
++        if(cmd.device!=device||cmd.depthCaptureLevel!=VK_COMMAND_BUFFER_LEVEL_PRIMARY||
++           !cmd.depthCaptureOneShot||cmd.postSceneActive||!cmd.subCmds.empty()||!r.slot||
++           r.slot->device!=device||r.slot->nativeQueueFamily!=family||!r.slot->postScene||
++           !r.slot->postScene->recorded()||!r.slot->postSceneSubmitAttempted||r.slot->postSceneSubmit)return false;
++        const auto& p=r.slot->postSceneMeta;
++        if(p.session!=d.depthDiagnosticGeneration||p.device!=d.boxed.toRaw()||
++           p.cb!=cmd.boxed.toRaw()||p.depth!=r.depthGeneration||p.depthPass!=r.renderPassGeneration)return false;
++        VkPhysicalDeviceMemoryProperties props{};
++        return postSceneImageLocked(cmd,d,p,props);
++    }
+     void recordPostSceneCandidateLocked(CommandBufferInfo& cmd,const RenderPassInfo* rp,
+         const FramebufferInfo& fb,const VkRenderPassBeginInfo* begin,bool inlinePass) REQUIRES(mMutex) {
+         cmd.postSceneActive.reset();
+         const auto& scene=cmd.depthCaptureRecordedInfo;
++        if(!scene.slot||!scene.slot->sampleEncoded||!scene.offscreen||scene.exportOnly||
++           scene.temporal||scene.slot->postScene)return;
+         auto* d=gfxstream::base::find(mDeviceInfo,cmd.device);
+         const auto* cp=gfxstream::base::find(mCommandPoolInfo,cmd.cmdPool);
+         if(!d||!d->depthPostSceneMode||!d->depthDiagnosticArmed||d->depthDiagnosticFinished||
+@@ -13425,7 +13484,8 @@
+         reportDepthTopologyLocked(*cmdBufferInfo,rpInfo,*fbInfo,pRenderPassBegin,
+             bool(cmdBufferInfo->depthCaptureActive.slot));
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
+-        recordPostSceneCandidateLocked(*cmdBufferInfo,rpInfo,*fbInfo,pRenderPassBegin,preserved!=nullptr);
++        if(mPostSceneEverArmed.load(std::memory_order_relaxed))
++            recordPostSceneCandidateLocked(*cmdBufferInfo,rpInfo,*fbInfo,pRenderPassBegin,preserved!=nullptr);
+ #endif
+ #endif
+ #endif
+@@ -16105,6 +16165,9 @@
+                     "Cannot destroy Vulkan device and objects. "
+                     "vkDeviceWaitIdle failed with %s [%d].",
+                     string_VkResult(res), res);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST)
++                deviceInfo.depthCaptureRing.retainPostSceneOnFailedIdle();
++#endif
+                 return;
+             }
+ 
+@@ -16582,6 +16645,7 @@
+     uint32_t mDepthDiagnosticTotalAttempts=0;
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST
+     uint32_t mPostSceneCaptureAttempts=0;
++    std::atomic<bool> mPostSceneEverArmed{false};
+     std::atomic<uint64_t> mPostSceneNativeSubmit{1};
+ #endif
+     uint64_t mDepthDiagnosticSetDeviceGeneration=0,mDepthTemporalOwner=0,mDepthCaptureV2DeviceGeneration=0;

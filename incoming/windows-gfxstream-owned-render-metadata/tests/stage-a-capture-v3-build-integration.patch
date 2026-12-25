@@ -1,0 +1,100 @@
+--- a/host/vulkan/explicit_render_input_export_vk.cpp
++++ b/host/vulkan/explicit_render_input_export_vk.cpp
+@@ -7,6 +7,9 @@
+ #define NOMINMAX
+ #endif
+ #include "explicit_render_input_export_vk.h"
++#ifdef MODAVD_GFXSTREAM_CAPTURE_V3_TEST
++#include "explicit_capture_v3_vk.h"
++#endif
+ #include <atomic>
+ #include <mutex>
+ #include <windows.h>
+@@ -561,4 +564,7 @@
+     catch(const std::exception& e){std::fprintf(stderr,"Host depth copy rejected: %s\n",e.what());return nullptr;}
+     catch(...){return nullptr;}
+ }
++#ifdef MODAVD_GFXSTREAM_CAPTURE_V3_TEST
++#include "explicit_capture_v3_vk.inc"
++#endif
+ }
+--- a/host/vulkan/BUILD.bazel
++++ b/host/vulkan/BUILD.bazel
+@@ -68,6 +68,11 @@
+ config_setting(
+     name = "post_scene_color_test",
+     define_values = {"modavd_depth_capture_test": "1", "modavd_post_scene_color_test": "1"},
++    constraint_values = ["@platforms//os:windows"],
++)
++config_setting(
++    name = "capture_v3_test",
++    define_values = {"modavd_depth_capture_test": "1", "modavd_capture_v3_test": "1"},
+     constraint_values = ["@platforms//os:windows"],
+ )
+ 
+@@ -183,6 +188,10 @@
+         "explicit_render_input_export_vk.h",
+         "host-depth-capture.h",
+         "post-scene-color-readback.h",
++        "explicit_capture_v3_vk.h",
++        "motion-candidate-decode-contract.h",
++        "motion-candidate-decode-spv.h",
++        "motion-candidate-gpu-job.h",
+         "vk_decoder_snapshot.h",
+         "vk_decoder_snapshot_utils.h",
+         "vk_emulated_physical_device_memory.h",
+@@ -227,10 +236,14 @@
+     }) + select({
+         ":post_scene_color_test": ["MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST=1"],
+         "//conditions:default": [],
++    }) + select({
++        ":capture_v3_test": ["MODAVD_GFXSTREAM_CAPTURE_V3_TEST=1", "MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST=1"],
++        "//conditions:default": [],
+     }),
+     local_defines = GFXSTREAM_HOST_DEFINES,
+     textual_hdrs = [
+         "vk_sub_decoder.cpp",
++        "explicit_capture_v3_vk.inc",
+     ],
+     deps = [
+         ":gfxstream_vulkan_headers",
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -65,6 +65,9 @@
+     if(MODAVD_POST_SCENE_COLOR_TEST)
+         target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST=1)
+     endif()
++    if(MODAVD_CAPTURE_V3_TEST)
++        target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_CAPTURE_V3_TEST=1 MODAVD_GFXSTREAM_MOTION_CANDIDATE_TEST=1)
++    endif()
+ endif()
+ set_source_files_properties(vk_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
+ set_source_files_properties(vk_sub_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -180,6 +180,7 @@
+         "explicit_render_present_ipc.h",
+         "capture_v2_test_runtime.h",
+         "capture_v2_transport.h",
++        "capture_v3_transport.h",
+     ],
+     copts = GFXSTREAM_HOST_COPTS + [
+         "-Wno-extern-c-compat",
+@@ -218,6 +219,7 @@
+         "explicit_render_present_ipc.h",
+         "capture_v2_test_runtime.h",
+         "capture_v2_transport.h",
++        "capture_v3_transport.h",
+     ],
+     copts = GFXSTREAM_HOST_COPTS + select({
+         "@platforms//os:windows": ["/EHsc"],
+--- a/host/capture_v2_test_runtime.h
++++ b/host/capture_v2_test_runtime.h
+@@ -7,6 +7,7 @@
+ #include <array>
+ #include <algorithm>
+ #include <mutex>
++#include <new>
+ #include "capture_v2_transport.h"
+ #ifdef MODAVD_GFXSTREAM_CAPTURE_V3_TEST
+ #include "capture_v3_transport.h"

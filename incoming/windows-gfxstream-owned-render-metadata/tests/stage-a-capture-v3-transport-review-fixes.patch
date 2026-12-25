@@ -1,0 +1,45 @@
+--- a/host/capture_v3_transport.h
++++ b/host/capture_v3_transport.h
+@@ -2,6 +2,7 @@
+ #pragma once
+ #ifdef _WIN32
+ #include "capture_v2_transport.h"
++#include <new>
+ #include "gfxstream/host/capture-v3-wire.h"
+ #include "vulkan/explicit_capture_v3_vk.h"
+ namespace gfxstream::host {
+@@ -62,6 +63,7 @@
+         if(!prepared_||published_||cancelled_)return {};
+         published_=true;return capture_v3::encode(packet_);
+     }
++    bool ownsLease()const noexcept{return bool(lease_);}
+     const capture_v3::Bundle& bundle()const noexcept{return packet_;}
+     bool acceptAck(const capture_v3::Ack& ack) noexcept {
+         if(!published_||acknowledged_||!lease_||!capture_v3::matches(packet_,ack))return false;
+@@ -79,7 +81,12 @@
+     }
+     static void retainUnresolved(const std::shared_ptr<const HostCaptureV3Lease>& lease) noexcept {
+         static std::mutex m;
+-        static auto* lost=new std::array<std::shared_ptr<const HostCaptureV3Lease>,3>;
++        static auto* lost=new(std::nothrow) std::array<std::shared_ptr<const HostCaptureV3Lease>,3>;
++        if(!lost){
++            // The native exporter independently self-quarantines an offered
++            // pair. Allocation failure here must not crash the emulator.
++            std::fprintf(stderr,"HOST_CAPTURE_V3 local_retention_storage_unavailable sdk=off\n");return;
++        }
+         std::lock_guard<std::mutex> lock(m);
+         for(auto& slot:*lost)if(slot==lease)return;
+         for(auto& slot:*lost)if(!slot){slot=lease;return;}
+--- a/host/capture_v2_test_runtime.h
++++ b/host/capture_v2_test_runtime.h
+@@ -196,6 +196,10 @@
+                         // No published wire bytes. The flight owns any attempted
+                         // remote handle revocation; retain rather than certify
+                         // remotely unresolved resources from a failed prepare.
++                        // prepare() takes lease ownership before any remote
++                        // resource duplicate, so a failure with no owned
++                        // lease is provably never-consumed.
++                        if(!flight->ownsLease()&&lease->certifyNeverConsumed)lease->certifyNeverConsumed();
+                         flight.reset();
+                         if(!lease->retiredComplete||!lease->retiredComplete())HostCaptureV3Flight::retainUnresolved(lease);
+                         return;

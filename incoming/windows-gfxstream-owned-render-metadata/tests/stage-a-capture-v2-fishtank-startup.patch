@@ -1,0 +1,214 @@
+diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
+index afe6901b..05fcd925 100644
+--- a/android/android-ui/apps/fishtank/main.cpp
++++ b/android/android-ui/apps/fishtank/main.cpp
+@@ -60,6 +60,7 @@
+ #include "agents/engine_watcher.h"
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+ #include "agents/explicit-present-receiver.h"
++#include "agents/capture-v2-test-receiver.h"
+ #pragma section(".mdpr", read)
+ extern "C" __declspec(allocate(".mdpr")) const char modavd_fishtank_present_protocol[8] = "MAVDPR1";
+ #pragma comment(linker, "/include:modavd_fishtank_present_protocol")
+@@ -567,6 +568,8 @@ int main(int argc, char* argv[]) {
+ #endif
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+     // Consume inherited ends before Qt/other child processes can inherit them.
++    // The test opener must see the original legacy names to reject conflicts.
++    auto captureTestReceiver = android::fishtank::CaptureV2TestReceiver::open();
+     std::shared_ptr<android::fishtank::ExplicitPresentReceiver> presentReceiver =
+             android::fishtank::ExplicitPresentReceiver::open();
+ #endif
+@@ -658,7 +661,7 @@ int main(int argc, char* argv[]) {
+ 
+     // Open a handle to the engine process before confirming the gRPC channel
+     // so PID reuse cannot attach us to an unrelated process.
+-    auto engineWatcher = android::fishtank::EngineExitWatcher::open(
++    std::shared_ptr<android::fishtank::EngineExitWatcher> engineWatcher = android::fishtank::EngineExitWatcher::open(
+             opts->fishtank ? std::string_view(opts->fishtank)
+                            : std::string_view{});
+ 
+@@ -782,15 +785,22 @@ int main(int argc, char* argv[]) {
+             window->postExplicitRendererFrame(std::move(frame));
+         });
+     }
++    // Already authenticated gRPC/discovery process. Independent test receiver
++    // requires its own explicitly inherited pair and never waits for or calls
++    // the native DLSS presenter. No old MFP1 bytes are consumed here.
++    if (captureTestReceiver && engineWatcher) {
++        captureTestReceiver->start(engineWatcher);
++    }
+ #endif
+     if (window && engineWatcher) {
+         window->setEngineExitCleanup([watcher = engineWatcher.get()
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+-                , receiver = presentReceiver
++                , receiver = presentReceiver, captureReceiver = captureTestReceiver
+ #endif
+         ] {
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
+             if (receiver) receiver->stop();
++            if (captureReceiver) captureReceiver->stop();
+ #endif
+             watcher->stop();
+         });
+@@ -798,6 +808,8 @@ int main(int argc, char* argv[]) {
+     }
+     skin_winsys_enter_main_loop(false);
+ #ifdef MODAVD_EXPLICIT_RENDERER_INPUT
++    if (captureTestReceiver) captureTestReceiver->stop();
++    captureTestReceiver.reset();
+     if (presentReceiver) presentReceiver->stop();
+     presentReceiver.reset();
+ #endif
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v2-test-receiver.h b/android/android-ui/apps/fishtank/agents/capture-v2-test-receiver.h
+new file mode 100644
+index 00000000..188859ad
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/agents/capture-v2-test-receiver.h
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifdef _WIN32
++#include "capture-v2-consumer.h"
++#include "engine_watcher.h"
++#include <dxgi1_6.h>
++#include <charconv>
++#include <algorithm>
++#include <thread>
++
++namespace android::fishtank {
++// Explicit host-only QA pair; neither old MFP1 nor the native DLSS
++// presenter can receive this protocol. No background capture is requested.
++class CaptureV2TestReceiver : public std::enable_shared_from_this<CaptureV2TestReceiver> {
++public:
++    static std::shared_ptr<CaptureV2TestReceiver> open(){
++        char flag[2]{},legacy[2]{};
++        const bool enabled=GetEnvironmentVariableA("MODAVD_CAPTURE_V2_TEST",flag,sizeof(flag))==1&&flag[0]=='1'&&
++            !GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_READ",legacy,sizeof(legacy))&&
++            !GetEnvironmentVariableA("MODAVD_PRESENT_PIPE_WRITE",legacy,sizeof(legacy));
++        HANDLE h[2]{};
++        const char* names[]={"MODAVD_CAPTURE_V2_PIPE_READ","MODAVD_CAPTURE_V2_PIPE_WRITE"};
++        for(unsigned i=0;i<2;++i){
++            char text[32]{};DWORD len=GetEnvironmentVariableA(names[i],text,sizeof(text));
++            SetEnvironmentVariableA(names[i],nullptr);
++            uintptr_t word=0;
++            if(!enabled||!len||len>=sizeof(text))continue;
++            const auto parsed=std::from_chars(text,text+len,word);
++            if(parsed.ec!=std::errc()||parsed.ptr!=text+len||!capture_v2::validHandle(word))continue;
++            auto candidate=reinterpret_cast<HANDLE>(word);DWORD flags=0;
++            if(GetFileType(candidate)==FILE_TYPE_PIPE&&GetHandleInformation(candidate,&flags)&&(flags&HANDLE_FLAG_INHERIT))
++                h[i]=candidate;
++        }
++        if(!h[0]||!h[1]||h[0]==h[1]||
++           !SetHandleInformation(h[0],HANDLE_FLAG_INHERIT,0)||!SetHandleInformation(h[1],HANDLE_FLAG_INHERIT,0)){
++            if(h[0])CloseHandle(h[0]);if(h[1]&&h[1]!=h[0])CloseHandle(h[1]);return {};
++        }
++        return std::shared_ptr<CaptureV2TestReceiver>(new CaptureV2TestReceiver(h[0],h[1]));
++    }
++    bool start(std::shared_ptr<EngineExitWatcher> engine){
++        if(!engine||worker_.joinable()||stopping_.load(std::memory_order_acquire))return false;
++        auto self=shared_from_this();
++        try{worker_=std::thread([self,engine=std::move(engine)]{self->run(*engine);});return true;}
++        catch(...){return false;}
++    }
++    void stop() noexcept {
++        std::lock_guard<std::mutex> lock(stopMutex_);
++        stopping_.store(true,std::memory_order_release);
++        if(!worker_.joinable())return;
++        if(worker_.get_id()==std::this_thread::get_id()){worker_.detach();return;}
++        const auto deadline=GetTickCount64()+3000;
++        while(!exited_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            CancelSynchronousIo(worker_.native_handle());Sleep(1);
++        }
++        if(exited_.load(std::memory_order_acquire))worker_.join();
++        else worker_.detach(); // thread owns self and exact EngineExitWatcher until exit
++    }
++    ~CaptureV2TestReceiver(){stop();if(read_)CloseHandle(read_);if(write_)CloseHandle(write_);}
++private:
++    CaptureV2TestReceiver(HANDLE r,HANDLE w):read_(r),write_(w){}
++    bool read(uint8_t* p,size_t size,ULONGLONG deadline) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++            DWORD available=0;
++            if(!PeekNamedPipe(read_,nullptr,0,nullptr,&available,nullptr))return false;
++            if(!available){Sleep(1);continue;}
++            DWORD n=0;
++            if(!ReadFile(read_,p+at,(std::min)(available,DWORD(size-at)),&n,nullptr)||!n)return false;
++            at+=n;
++        }
++        return at==size;
++    }
++    bool write(const uint8_t* p,size_t size) noexcept {
++        size_t at=0;
++        while(at<size&&!stopping_.load(std::memory_order_acquire)){
++            DWORD n=0;
++            if(!WriteFile(write_,p+at,DWORD(size-at),&n,nullptr)||!n)return false;
++            at+=n;
++        }
++        return at==size;
++    }
++    static Microsoft::WRL::ComPtr<ID3D12Device> openDevice(uint64_t adapterWord) noexcept {
++        using Microsoft::WRL::ComPtr;
++        static auto dxgi=LoadLibraryExW(L"dxgi.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        static auto d3d=LoadLibraryExW(L"d3d12.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        const auto factoryFn=dxgi?reinterpret_cast<decltype(&CreateDXGIFactory2)>(GetProcAddress(dxgi,"CreateDXGIFactory2")):nullptr;
++        const auto deviceFn=d3d?reinterpret_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(d3d,"D3D12CreateDevice")):nullptr;
++        if(!factoryFn||!deviceFn)return {};
++        LUID id{};static_assert(sizeof(id)==sizeof(adapterWord));std::memcpy(&id,&adapterWord,sizeof(id));
++        ComPtr<IDXGIFactory4> f;ComPtr<IDXGIAdapter1> a;ComPtr<ID3D12Device> d;
++        if(FAILED(factoryFn(0,IID_PPV_ARGS(&f)))||FAILED(f->EnumAdapterByLuid(id,IID_PPV_ARGS(&a))))return {};
++        DXGI_ADAPTER_DESC1 desc{};
++        if(FAILED(a->GetDesc1(&desc))||(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)||
++           FAILED(deviceFn(a.Get(),D3D_FEATURE_LEVEL_12_0,IID_PPV_ARGS(&d))))return {};
++        return d;
++    }
++    void run(EngineExitWatcher& engine) noexcept {
++        struct Exit {CaptureV2TestReceiver* self;~Exit(){
++            if(self->read_){CloseHandle(self->read_);self->read_=nullptr;}
++            if(self->write_){CloseHandle(self->write_);self->write_=nullptr;}
++            self->exited_.store(true,std::memory_order_release);
++        }} done{this};
++        try{
++            std::array<uint8_t,capture_v2::kHelloBytes> helloBytes{};
++            capture_v2::Hello hello;
++            if(!read(helloBytes.data(),helloBytes.size(),GetTickCount64()+10000)||
++               !capture_v2::decode(helloBytes.data(),helloBytes.size(),hello)||
++               hello.kind!=capture_v2::HelloKind::Engine)return;
++            const auto peer=engine.duplicateReceiverProcess(hello.enginePid);
++            if(!peer)return;
++            auto reply=capture_v2::encode(capture_v2::Hello{capture_v2::HelloKind::Receiver,
++                hello.enginePid,GetCurrentProcessId(),capture_v2::kCapabilityDepthCopy,peer,hello.session});
++            if(!write(reply.data(),reply.size()))return;
++            capture_v2::CaptureOrder order(hello.session);
++            std::fprintf(stderr,"HOST_CAPTURE_V2 receiver_ready=1 sdk=off\n");
++            while(!stopping_.load(std::memory_order_acquire)){
++                std::array<uint8_t,capture_v2::kCaptureBytes> wire{};
++                capture_v2::Capture p;
++                if(!read(wire.data(),wire.size(),GetTickCount64()+60000)||
++                   !capture_v2::decode(wire.data(),wire.size(),p)||!order.accept(p))return;
++                auto device=openDevice(p.adapter);
++                CaptureV2Consumer consumer;
++                if(!consumer.start(true,true,p,device.Get()))return;
++                std::optional<capture_v2::Ack> a;
++                const auto deadline=GetTickCount64()+10000;
++                while(!stopping_.load(std::memory_order_acquire)&&GetTickCount64()<deadline){
++                    a=consumer.takeAck();if(a)break;
++                    Sleep(1);
++                }
++                if(!a)return; // unknown GPU completion: no ACK
++                const auto encoded=capture_v2::encode(*a);
++                if(!write(encoded.data(),encoded.size()))return;
++                std::fprintf(stderr,"HOST_CAPTURE_V2 capture=%llu disposition=%u gpu_copy=%u sdk=off\n",
++                    static_cast<unsigned long long>(a->token.capture),unsigned(a->disposition),
++                    unsigned(a->disposition==capture_v2::Disposition::GpuCopied));
++            }
++        }catch(...){/* ordinary display remains independent */}
++    }
++    HANDLE read_{},write_{};
++    std::atomic<bool> stopping_{false},exited_{false};
++    std::mutex stopMutex_;
++    std::thread worker_;
++};
++}
++#endif

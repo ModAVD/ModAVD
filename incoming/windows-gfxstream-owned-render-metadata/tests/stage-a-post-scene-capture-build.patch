@@ -1,0 +1,78 @@
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -12375,6 +12375,7 @@
+                p.depthPass==pending.record.renderPassGeneration){
+                 const auto stem=device.depthDiagnosticPrefix+"-"+std::to_string(pending.ticket->captureSerial)+"-postscene";
+                 const auto colorRaw=stem+".raw",colorJson=stem+".json";
++                const auto colorBasename=std::filesystem::path(colorRaw).filename().string();
+                 const auto bytes=slot.postScene->size();
+                 bool colorOk=false,rawCreated=false,jsonCreated=false;
+                 GFXSTREAM_WARNING("MODAVD_POST_SCENE_COLOR event=fence_ready capture=%llu submit=%llu sdk=off",
+@@ -12388,18 +12389,20 @@
+                     if(auto* out=std::fopen(colorJson.c_str(),"wbx")){
+                         jsonCreated=true;
+                         const int wrote=std::fprintf(out,
+-                            "{\"schema\":1,\"scope\":\"post_scene_candidate_snapshot\",\"source_format\":%u,"
++                            "{\"schema\":1,\"scope\":\"post_scene_candidate_snapshot\",\"raw_file\":\"%s\",\"source_format\":%u,"
+                             "\"width\":%u,\"height\":%u,\"byte_length\":%llu,\"load_op\":%u,\"store_op\":%u,"
+                             "\"device_generation\":%llu,\"session_generation\":%llu,\"command_buffer_generation\":%llu,"
+                             "\"image_generation\":%llu,\"view_generation\":%llu,\"render_pass_generation\":%llu,"
+                             "\"depth_generation\":%llu,\"depth_pass_generation\":%llu,\"later_ordinal\":%u,"
++                            "\"attachment_index\":%u,\"final_layout\":%u,\"observed_draw_commands\":%u,"
+                             "\"queue_generation\":%llu,\"native_submit_serial\":%llu,\"capture_serial\":%llu,"
+                             "\"gpu_fence_observed\":true,\"same_native_submit\":true,\"depth_pairing_verified\":false,"
+                             "\"presentation_bound\":false,\"semantic_role\":\"unknown\",\"scene_rgb_proven\":false,"
+                             "\"jitter_known\":false}\n",
+-                            uint32_t(p.format),p.extent.width,p.extent.height,ident(bytes),uint32_t(p.load),uint32_t(p.store),
++                            colorBasename.c_str(),uint32_t(p.format),p.extent.width,p.extent.height,ident(bytes),uint32_t(p.load),uint32_t(p.store),
+                             ident(p.device),ident(p.session),ident(p.cb),ident(p.image),ident(p.viewGeneration),ident(p.pass),
+-                            ident(p.depth),ident(p.depthPass),p.ordinal,ident(slot.postSceneQueue),ident(slot.postSceneSubmit),
++                            ident(p.depth),ident(p.depthPass),p.ordinal,p.attachment,uint32_t(p.layout),p.draws,
++                            ident(slot.postSceneQueue),ident(slot.postSceneSubmit),
+                             ident(pending.ticket->captureSerial));
+                         colorOk=std::fclose(out)==0&&wrote>0;
+                     }else colorOk=false;
+--- a/host/vulkan/BUILD.bazel
++++ b/host/vulkan/BUILD.bazel
+@@ -63,6 +63,11 @@
+ config_setting(
+     name = "depth_capture_test",
+     define_values = {"modavd_depth_capture_test": "1"},
++    constraint_values = ["@platforms//os:windows"],
++)
++config_setting(
++    name = "post_scene_color_test",
++    define_values = {"modavd_depth_capture_test": "1", "modavd_post_scene_color_test": "1"},
+     constraint_values = ["@platforms//os:windows"],
+ )
+ 
+@@ -177,6 +182,7 @@
+         "vk_decoder_internal_structs.h",
+         "explicit_render_input_export_vk.h",
+         "host-depth-capture.h",
++        "post-scene-color-readback.h",
+         "vk_decoder_snapshot.h",
+         "vk_decoder_snapshot_utils.h",
+         "vk_emulated_physical_device_memory.h",
+@@ -217,6 +223,9 @@
+         "//conditions:default": [],
+     }) + select({
+         ":depth_capture_test": ["MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST=1"],
++        "//conditions:default": [],
++    }) + select({
++        ":post_scene_color_test": ["MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST=1"],
+         "//conditions:default": [],
+     }),
+     local_defines = GFXSTREAM_HOST_DEFINES,
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -62,6 +62,9 @@
+ endif()
+ if(WIN32 AND MODAVD_DEPTH_CAPTURE_TEST)
+     target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST=1)
++    if(MODAVD_POST_SCENE_COLOR_TEST)
++        target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST=1)
++    endif()
+ endif()
+ set_source_files_properties(vk_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
+ set_source_files_properties(vk_sub_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)

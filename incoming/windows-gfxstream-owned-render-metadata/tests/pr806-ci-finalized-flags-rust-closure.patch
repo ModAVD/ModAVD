@@ -1,0 +1,39 @@
+diff --git a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
+--- a/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
++++ b/incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json
+@@ -466,11 +466,16 @@
+       "commit": "1f5e95cd6e996995023c9c0f7df0f15a8a43269e",
+       "modules": [
+         "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
+-        "^bindgen$"
++        "^bindgen$",
++        "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$"
+       ],
+       "initial": true,
+       "cone": [
+         "crates/bindgen-cli",
++        "crates/serde_json",
++        "crates/tinytemplate",
++        "crates/itoa",
++        "crates/ryu",
+         "crates/font-types",
+         "crates/read-fonts",
+         "crates/skrifa",
+diff --git a/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh b/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
+--- a/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
++++ b/incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh
+@@ -117,6 +117,14 @@
+ names=set()
+ with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
+     for command in proc.stdout:
++        # ALLOW_MISSING_DEPENDENCIES may omit a Rust --extern entirely instead
++        # of emitting a synthetic missing-module command. The pinned aconfig
++        # converter's Android.bp declares both of these direct dependencies.
++        if "build/make/tools/aconfig/convert_finalized_flags/src/main.rs" in command and "rustc" in command:
++            for crate,module in (("serde_json","libserde_json"),("tinytemplate","libtinytemplate")):
++                if f"--extern {crate}=" not in command:
++                    names.add(module)
++                    print(f"Selected aconfig converter missing declared --extern {crate}",file=sys.stderr)
+         if "missing dependencies:" not in command or "&& false" not in command:
+             continue
+         match=re.search(r"missing dependencies:\s*(.*?)'\s*&& false",command)

@@ -1,0 +1,554 @@
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -66,6 +66,9 @@
+         target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST=1)
+         if(MODAVD_POST_SCENE_COVERAGE_TEST)
+             target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST=1)
++            if(MODAVD_FULLSCREEN_SEMANTIC_TEST)
++                target_compile_definitions(gfxstream-vulkan-server PUBLIC MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST=1)
++            endif()
+         endif()
+     endif()
+     if(MODAVD_PROJECTION_CANDIDATE_TEST)
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -7462,6 +7462,152 @@
+     }
+ #endif
+ 
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    bool fullscreenMarkerLocked(DeviceInfo& d) REQUIRES(mMutex) {
++        if(d.depthDiagnosticPrefix.empty()||!d.renderInputOwner||d.renderInputProtected||snapshotsEnabled())return false;
++        const auto now=std::chrono::steady_clock::now();
++        if(now-d.fullscreenMarkerCheck>=std::chrono::milliseconds(250)){
++            d.fullscreenMarkerCheck=now;
++            std::error_code ec;
++            d.fullscreenMarkerArmed=std::filesystem::is_regular_file(d.depthDiagnosticPrefix+".fullscreen",ec)&&!ec;
++        }
++        if(d.fullscreenMarkerArmed)mFullscreenEverArmed.store(true,std::memory_order_release);
++        return d.fullscreenMarkerArmed;
++    }
++    void fullscreenInspectModuleLocked(DeviceInfo& d,ShaderModuleInfo& info,const VkShaderModuleCreateInfo& ci)
++        REQUIRES(mMutex) {
++        constexpr uint64_t bytesLimit=64ull*1024*1024;
++        if(mFullscreenModules>=4096||d.fullscreenModules>=2048||!ci.pCode||ci.pNext||ci.flags||
++           ci.codeSize<5*sizeof(uint32_t)||ci.codeSize%sizeof(uint32_t)||
++           ci.codeSize>fullscreen_semantic::detail::maxWords*sizeof(uint32_t)||
++           ci.codeSize>bytesLimit-mFullscreenBytes||ci.codeSize>bytesLimit-d.fullscreenBytes||
++           !fullscreenMarkerLocked(d))return;
++        ++mFullscreenModules;++d.fullscreenModules;mFullscreenBytes+=ci.codeSize;d.fullscreenBytes+=ci.codeSize;
++        const auto* words=ci.pCode;const auto count=ci.codeSize/sizeof(uint32_t);
++        if(words[0]!=0x07230203)return;
++        for(size_t at=5;at<count;){
++            const auto len=words[at]>>16;if(!len||len>count-at)return;
++            if((words[at]&65535u)==15){
++                if(len<4||(words[at+1]!=0&&words[at+1]!=4))return;
++                ShaderModuleInfo::FullscreenMeta m{};m.stage=words[at+1];
++                size_t n=0;bool ended=false;
++                for(size_t j=3;j<len&&!ended&&n<m.entry.size();++j)
++                    for(unsigned k=0;k<4&&n<m.entry.size();++k){
++                        const auto ch=(words[at+j]>>(8*k))&255u;
++                        if(!ch){ended=true;break;}
++                        m.entry[n++]=static_cast<char>(ch);
++                    }
++                if(!ended||!n||n>=m.entry.size())return;
++                if(m.stage==0)m.vertex=fullscreen_semantic::inspectVertex(words,count,m.entry.data(),n);
++                else m.fragment=fullscreen_semantic::inspectFragment(words,count,m.entry.data(),n);
++                if(m.vertex.exactPosition||m.fragment.fullLocation0Store){
++                    info.fullscreenMeta=m;++d.fullscreenCandidates;
++                }
++                return; // parser itself proves sole entry/function and selected spelling
++            }
++            at+=len;
++        }
++    }
++    void fullscreenInspectPipelineLocked(DeviceInfo& d,PipelineInfo& info,const VkGraphicsPipelineCreateInfo& ci)
++        REQUIRES(mMutex) {
++        if(!fullscreenMarkerLocked(d)||ci.flags||ci.pNext||!ci.renderPass||ci.subpass||
++           !ci.pStages||ci.stageCount!=2)return;
++        const auto* rp=gfxstream::base::find(mRenderPassInfo,ci.renderPass);
++        PipelineInfo::FullscreenState state{};
++        if(rp&&rp->device==info.device)state.renderPassGeneration=rp->boxed.toRaw();
++        bool vertex=false,fragment=false;
++        for(uint32_t i=0;i<ci.stageCount;++i){
++            const auto& st=ci.pStages[i];
++            if(st.flags||st.pNext||st.pSpecializationInfo||!st.module||!st.pName)return;
++            if(st.stage==VK_SHADER_STAGE_VERTEX_BIT&&!vertex)vertex=true;
++            else if(st.stage==VK_SHADER_STAGE_FRAGMENT_BIT&&!fragment)fragment=true;
++            else return;
++            const auto* sm=gfxstream::base::find(mShaderModuleInfo,st.module);
++            if(!sm||sm->device!=info.device||!sm->fullscreenMeta)continue;
++            const auto& m=*sm->fullscreenMeta;
++            if(m.stage!=(st.stage==VK_SHADER_STAGE_VERTEX_BIT?0u:4u))continue;
++            size_t j=0;
++            while(j<m.entry.size()&&m.entry[j]&&st.pName[j]==m.entry[j])++j;
++            if(j>=m.entry.size()||m.entry[j]||st.pName[j])continue;
++            if(st.stage==VK_SHADER_STAGE_VERTEX_BIT)state.vertex=m.vertex;
++            else state.fragment=m.fragment;
++        }
++        if(!vertex||!fragment)return;
++        // Preserve independent static shader evidence even if strict raster
++        // pipeline/coverage cannot be established. No shader data is retained.
++        info.fullscreen=state;
++        auto& out=*info.fullscreen;
++        // Exact renderpass identity for coverage. Independent shader proofs
++        // above remain available even when the raster gate is not established.
++        if(!rp||rp->device!=info.device||!rp->depthCaptureTopologyComplete||!rp->depthCaptureOffscreenMetadataSafe||
++           rp->depthCaptureSubpasses.size()!=1)return;
++        const auto& sub=rp->depthCaptureSubpasses[0];
++        if(sub.offscreenUnsafe||sub.hasInputs||sub.hasResolve||sub.depth!=VK_ATTACHMENT_UNUSED||sub.colors.size()!=1||
++           sub.colors[0]>=rp->depthCaptureAttachments.size())return;
++        const auto& color=rp->depthCaptureAttachments[sub.colors[0]];
++        if(color.offscreenUnsafe||color.samples!=VK_SAMPLE_COUNT_1_BIT)return;
++        out.gateReason=2;
++        if(ci.pDynamicState){
++            const auto& dyn=*ci.pDynamicState;
++            if(dyn.flags||dyn.pNext||(dyn.dynamicStateCount&&!dyn.pDynamicStates)||dyn.dynamicStateCount>64)return;
++            for(uint32_t j=0;j<dyn.dynamicStateCount;++j){
++                switch(dyn.pDynamicStates[j]){
++                case VK_DYNAMIC_STATE_VIEWPORT:
++                    if(out.viewportKind)return;
++                    out.viewportKind=1;break;
++                case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
++                    if(out.viewportKind)return;
++                    out.viewportKind=2;break;
++                case VK_DYNAMIC_STATE_SCISSOR:
++                    if(out.scissorKind)return;
++                    out.scissorKind=1;break;
++                case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
++                    if(out.scissorKind)return;
++                    out.scissorKind=2;break;
++                // All of these are irrelevant with fill, depth-bias off,
++                // blending off and no depth/stencil attachment.
++                case VK_DYNAMIC_STATE_LINE_WIDTH:case VK_DYNAMIC_STATE_DEPTH_BIAS:
++                case VK_DYNAMIC_STATE_BLEND_CONSTANTS:case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
++                case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
++                case VK_DYNAMIC_STATE_STENCIL_REFERENCE:break;
++                default:return;
++                }
++            }
++        }
++        out.gateReason=3;
++        const auto* vi=ci.pVertexInputState;
++        const auto* ia=ci.pInputAssemblyState;
++        const auto* rs=ci.pRasterizationState;
++        const auto* ms=ci.pMultisampleState;
++        const auto* blend=ci.pColorBlendState;
++        const auto* vp=ci.pViewportState;
++        if(!vi||vi->pNext||vi->flags||vi->vertexBindingDescriptionCount||vi->vertexAttributeDescriptionCount||
++           !ia||ia->pNext||ia->flags||ia->topology!=VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST||ia->primitiveRestartEnable||
++           ci.pTessellationState||!rs||rs->pNext||rs->flags||rs->rasterizerDiscardEnable||rs->depthClampEnable||
++           rs->polygonMode!=VK_POLYGON_MODE_FILL||rs->cullMode!=VK_CULL_MODE_NONE||rs->depthBiasEnable||
++           !ms||ms->pNext||ms->flags||ms->rasterizationSamples!=VK_SAMPLE_COUNT_1_BIT||
++           ms->sampleShadingEnable||ms->alphaToCoverageEnable||ms->alphaToOneEnable||
++           (ms->pSampleMask&&!(ms->pSampleMask[0]&1))||
++           !blend||blend->pNext||blend->flags||blend->logicOpEnable||blend->attachmentCount!=1||!blend->pAttachments||
++           blend->pAttachments[0].blendEnable||blend->pAttachments[0].colorWriteMask!=15)return;
++        // No depth/stencil attachment was proven; don't dereference the
++        // ignored optional pDepthStencilState. Likewise when both actual
++        // counts are dynamic, pViewportState may be ignored by Vulkan.
++        out.gateReason=4;
++        if(out.viewportKind==2&&out.scissorKind==2){
++            // A supplied ignored/extension-bearing state cannot be safely
++            // inspected or assumed inert; unknown rather than guess.
++            if(vp)return;
++        }else{
++            if(!vp||vp->pNext||vp->flags||
++               (out.viewportKind==2?vp->viewportCount!=0:vp->viewportCount!=1)||
++               (out.scissorKind==2?vp->scissorCount!=0:vp->scissorCount!=1))return;
++            if(!out.viewportKind){if(!vp->pViewports)return;out.viewport=vp->pViewports[0];}
++            if(!out.scissorKind){if(!vp->pScissors)return;out.scissor=vp->pScissors[0];}
++        }
++        out.strict=true;out.gateReason=0;
++    }
++#endif
+     VkResult on_vkCreateShaderModule(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                      Boxed<VkDevice> boxed_device,
+                                      const VkShaderModuleCreateInfo* pCreateInfo,
+@@ -7480,6 +7626,10 @@
+         VALIDATE_NEW_HANDLE_INFO_ENTRY(mShaderModuleInfo, *pShaderModule);
+         auto& shaderModuleInfo = mShaderModuleInfo[*pShaderModule];
+         shaderModuleInfo.device = device;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        if(auto* d=gfxstream::base::find(mDeviceInfo,device);d&&pCreateInfo)
++            fullscreenInspectModuleLocked(*d,shaderModuleInfo,*pCreateInfo);
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+         if(auto* d=gfxstream::base::find(mDeviceInfo,device);d&&pCreateInfo)
+             projectionInspectModuleLocked(*d,shaderModuleInfo,*pCreateInfo);
+@@ -7669,6 +7819,11 @@
+             auto& pipelineInfo = mPipelineInfo[pPipelines[i]];
+             pipelineInfo.device = device;
+             const auto& ci=pCreateInfos[i];
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++            if(result==VK_SUCCESS)
++                if(auto* d=gfxstream::base::find(mDeviceInfo,device))
++                    fullscreenInspectPipelineLocked(*d,pipelineInfo,ci);
++#endif
+             if(ci.pDepthStencilState){
+                 pipelineInfo.depthCaptureState=true;
+                 pipelineInfo.depthCaptureTest=ci.pDepthStencilState->depthTestEnable;
+@@ -11399,6 +11554,21 @@
+                                m.session!=s.diagnosticGeneration||!coverageIdentityLocked(*cb,m))continue;
+                             VkPhysicalDeviceMemoryProperties props{};
+                             row.copyEligible=row.copyEligible&&postSceneImageLocked(*cb,*deviceInfo,m,props);
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++                            if(row.fullscreenAttempt){
++                                uint32_t occurrences=0;
++                                const auto native=getCommandBuffer(pSubmits[i],j);
++                                for(uint32_t si=0;si<submitCount;++si)
++                                    for(uint32_t cj=0;cj<getCommandBufferCount(pSubmits[si]);++cj)
++                                        if(getCommandBuffer(pSubmits[si],cj)==native&&occurrences<2)++occurrences;
++                                if(occurrences!=1||!fullscreenMarkerLocked(*deviceInfo)){
++                                    row.fullscreenAttempt=false;
++                                    row.fullscreenPipelineGate=row.vertexPositionProven=row.vertexSampleEnclosureProven=row.fragmentFullStorePathProven=false;
++                                    row.fullscreenViewportKnown=row.fullscreenScissorKnown=false;
++                                    row.fullscreenGateReason=8;
++                                }
++                            }
++#endif
+                             coverageRows.push_back(row);--mCoverageRows;
+                         }
+                     }
+@@ -11636,11 +11806,22 @@
+                     const auto submit=mCoverageNativeSubmit.fetch_add(1,std::memory_order_relaxed);
+                     const auto id=[](uint64_t n){return static_cast<unsigned long long>(n);};
+                     for(const auto& x:coverageRows){const auto& p=x.meta;
+-                        GFXSTREAM_WARNING("MODAVD_POST_SCENE_COVERAGE event=recorded_pass_submitted submit=%llu queue=%llu device=%llu session=%llu cb=%llu pass=%llu image=%llu view=%llu depth=%llu depth_pass=%llu later=%u attachment=%u extent=%ux%u format=%u load=%u store=%u draw_commands=%u direct_draws=%u vertices=%u instances=%u first_vertex=%u first_instance=%u pipeline=%llu clear_commands=%u full_guest_clear=%u last_full_clear_after_draw=%u unknown_clear=%u copy_eligible=%u coverage=unproven shader=unknown gpu_fence=unobserved image_content=unread semantic_role=unknown",
++                        GFXSTREAM_WARNING("MODAVD_POST_SCENE_COVERAGE event=recorded_pass_submitted submit=%llu queue=%llu device=%llu session=%llu cb=%llu pass=%llu image=%llu view=%llu depth=%llu depth_pass=%llu later=%u attachment=%u extent=%ux%u format=%u load=%u store=%u draw_commands=%u direct_draws=%u vertices=%u instances=%u first_vertex=%u first_instance=%u pipeline=%llu clear_commands=%u full_guest_clear=%u last_full_clear_after_draw=%u unknown_clear=%u copy_eligible=%u coverage=unproven shader=unknown gpu_fence=unobserved image_content=unread semantic_role=unknown"
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++                            " fullscreen_attempt=%u fullscreen_pipeline_gate=%u fullscreen_gate_reason=%u fullscreen_modules=%u fullscreen_shader_candidates=%u vertex_position_proven=%u vertex_sample_enclosure_proven=%u fragment_full_store_path_proven=%u viewport_known=%u scissor_known=%u source_texels_defined=unknown final_color_proven=0"
++#endif
++                            ,
+                             id(submit),id(boxed_queue.toRaw()),id(p.device),id(p.session),id(p.cb),id(p.pass),id(p.image),id(p.viewGeneration),
+                             id(p.depth),id(p.depthPass),p.ordinal,p.attachment,p.extent.width,p.extent.height,uint32_t(p.format),
+                             uint32_t(p.load),uint32_t(p.store),p.draws,x.direct,x.vertices,x.instances,x.firstVertex,x.firstInstance,
+-                            id(x.pipeline),x.clearCalls,unsigned(x.fullGuestClear),x.lastFullClearAfterDraw,unsigned(x.unknownClear),unsigned(x.copyEligible));
++                            id(x.pipeline),x.clearCalls,unsigned(x.fullGuestClear),x.lastFullClearAfterDraw,unsigned(x.unknownClear),unsigned(x.copyEligible)
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++                            ,unsigned(x.fullscreenAttempt),unsigned(x.fullscreenPipelineGate),x.fullscreenGateReason,
++                            x.fullscreenModules,x.fullscreenShaderCandidates,unsigned(x.vertexPositionProven),
++                            unsigned(x.vertexSampleEnclosureProven),unsigned(x.fragmentFullStorePathProven),
++                            unsigned(x.fullscreenViewportKnown),unsigned(x.fullscreenScissorKnown)
++#endif
++                            );
+                     }
+                 }
+ #endif
+@@ -12593,6 +12774,19 @@
+             std::lock_guard<std::mutex> lock(mMutex);
+             if(auto* cmd=gfxstream::base::find(mCommandBufferInfo,commandBuffer)){
+                 cmd->depthCaptureGraphics=pipeline;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++                if(mFullscreenEverArmed.load(std::memory_order_relaxed)){
++                    const auto* p=gfxstream::base::find(mPipelineInfo,pipeline);
++                    // Binding a static or unclassified pipeline invalidates
++                    // prior values; never assume a dynamic value persists.
++                    if(!p||!p->fullscreen||!p->fullscreen->strict||!p->fullscreen->viewportKind){
++                        cmd->fullscreenViewport.reset();cmd->fullscreenViewportKind=0;
++                    }
++                    if(!p||!p->fullscreen||!p->fullscreen->strict||!p->fullscreen->scissorKind){
++                        cmd->fullscreenScissor.reset();cmd->fullscreenScissorKind=0;
++                    }
++                }
++#endif
+                 cmd->depthDynamicTest.reset();cmd->depthDynamicWrite.reset();cmd->depthDynamicCompare.reset();
+             }
+         }
+@@ -14093,7 +14287,31 @@
+         if(x.direct!=UINT32_MAX)++x.direct;
+         if(x.direct==1){x.vertices=vertices;x.instances=instances;x.firstVertex=firstVertex;x.firstInstance=firstInstance;
+             const auto* p=gfxstream::base::find(mPipelineInfo,c->depthCaptureGraphics);
+-            if(p&&p->device==c->device)x.pipeline=p->boxed.toRaw();}
++            if(p&&p->device==c->device)x.pipeline=p->boxed.toRaw();
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++            if(x.fullscreenAttempt&&vertices==3&&instances==1&&!firstVertex&&!firstInstance&&
++               p&&p->device==c->device&&p->fullscreen){
++                const auto& state=*p->fullscreen;
++                x.vertexPositionProven=state.vertex.exactPosition;
++                x.fragmentFullStorePathProven=state.fragment.fullLocation0Store;
++                x.fullscreenPipelineGate=state.strict&&state.renderPassGeneration==x.meta.pass;
++                x.fullscreenGateReason=state.renderPassGeneration!=x.meta.pass?6:state.gateReason;
++                if(x.fullscreenPipelineGate){
++                    const VkViewport* vp=!state.viewportKind?&state.viewport:
++                        c->fullscreenViewport&&c->fullscreenViewportKind==state.viewportKind?&*c->fullscreenViewport:nullptr;
++                    const VkRect2D* sc=!state.scissorKind?&state.scissor:
++                        c->fullscreenScissor&&c->fullscreenScissorKind==state.scissorKind?&*c->fullscreenScissor:nullptr;
++                    x.fullscreenViewportKnown=vp!=nullptr;x.fullscreenScissorKnown=sc!=nullptr;
++                    if(vp&&sc&&sc->offset.x==0&&sc->offset.y==0&&
++                       sc->extent.width==x.meta.extent.width&&sc->extent.height==x.meta.extent.height&&
++                       std::isfinite(vp->minDepth)&&std::isfinite(vp->maxDepth)&&
++                       vp->minDepth>=0&&vp->maxDepth<=1&&vp->minDepth<=vp->maxDepth)
++                        x.vertexSampleEnclosureProven=fullscreen_semantic::coversViewportSampleCenters(state.vertex,
++                            vp->x,vp->y,vp->width,vp->height,0,0,x.meta.extent.width,x.meta.extent.height);
++                }
++            }
++#endif
++        }
+     }
+ #endif
+     void trackDepthDraw(VkCommandBuffer cmd) {
+@@ -14225,9 +14443,22 @@
+ 
+     void trackDepthViewport(VkCommandBuffer cmd,uint32_t first,uint32_t count,const VkViewport* viewports,bool withCount) {
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+-        if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire))return;
++        if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire)
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++           &&!mFullscreenEverArmed.load(std::memory_order_relaxed)
++#endif
++           )return;
+         std::lock_guard<std::mutex> lock(mMutex);
+         auto* info=gfxstream::base::find(mCommandBufferInfo,cmd);
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        if(info&&mFullscreenEverArmed.load(std::memory_order_relaxed)){
++            info->fullscreenViewport.reset();info->fullscreenViewportKind=0;
++            auto* d=gfxstream::base::find(mDeviceInfo,info->device);
++            if(d&&fullscreenMarkerLocked(*d)&&!first&&count==1&&viewports){
++                info->fullscreenViewport=viewports[0];info->fullscreenViewportKind=withCount?2:1;
++            }
++        }
++#endif
+         if(!info||!info->depthCaptureActive.slot||!info->depthCaptureActive.offscreen)return;
+         auto& record=info->depthCaptureActive;
+         record.viewportDynamicOrientation=0;record.viewportDynamicWithCount=withCount;
+@@ -14236,6 +14467,19 @@
+ #endif
+     }
+ 
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    void trackFullscreenScissor(VkCommandBuffer native,uint32_t first,uint32_t count,const VkRect2D* scissors,bool withCount){
++        if(!mFullscreenEverArmed.load(std::memory_order_relaxed))return;
++        std::lock_guard<std::mutex> lock(mMutex);
++        if(auto* c=gfxstream::base::find(mCommandBufferInfo,native)){
++            c->fullscreenScissor.reset();c->fullscreenScissorKind=0;
++            auto* d=gfxstream::base::find(mDeviceInfo,c->device);
++            if(d&&fullscreenMarkerLocked(*d)&&!first&&count==1&&scissors){
++                c->fullscreenScissor=scissors[0];c->fullscreenScissorKind=withCount?2:1;
++            }
++        }
++    }
++#endif
+     void trackDepthNextSubpass(VkCommandBuffer cmd,bool inlineKnown) {
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST)
+         if(!mDepthOffscreenActiveCount->load(std::memory_order_acquire)
+@@ -14461,6 +14705,10 @@
+         if(!coverageIdentityLocked(cmd,p))return;
+         VkPhysicalDeviceMemoryProperties props{};
+         row.copyEligible=postSceneImageLocked(cmd,*d,p,props); // report only, never copy.
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        row.fullscreenAttempt=fullscreenMarkerLocked(*d);
++        if(row.fullscreenAttempt){row.fullscreenModules=d->fullscreenModules;row.fullscreenShaderCandidates=d->fullscreenCandidates;}
++#endif
+         cmd.coverageActive=row;
+     }
+     void finishCoverageCandidateLocked(CommandBufferInfo& cmd,bool dynamic) REQUIRES(mMutex){
+@@ -14473,6 +14721,13 @@
+            !coverageIdentityLocked(cmd,row.meta))return;
+         VkPhysicalDeviceMemoryProperties props{};
+         row.copyEligible=row.copyEligible&&postSceneImageLocked(cmd,*d,row.meta,props);
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        if(row.direct!=1||row.meta.draws!=1||row.vertices!=3||row.instances!=1||row.firstVertex||row.firstInstance){
++            row.fullscreenPipelineGate=row.vertexPositionProven=row.vertexSampleEnclosureProven=row.fragmentFullStorePathProven=false;
++            row.fullscreenViewportKnown=row.fullscreenScissorKnown=false;
++            row.fullscreenGateReason=7;
++        }
++#endif
+         cmd.coverageRows.push_back(row);
+     }
+ #endif
+@@ -17778,6 +18033,11 @@
+     std::atomic<bool> mCoverageEverArmed{false};
+     std::atomic<uint64_t> mCoverageNativeSubmit{1};
+     uint32_t mCoverageRows=128;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    std::atomic<bool> mFullscreenEverArmed{false};
++    uint32_t mFullscreenModules=0;
++    uint64_t mFullscreenBytes=0;
++#endif
+ #endif
+     std::atomic<uint64_t> mPostSceneNativeSubmit{1};
+ #endif
+@@ -18932,6 +19192,9 @@
+ void VkDecoderGlobalState::trackCoverageDirectDraw(VkCommandBuffer c,uint32_t v,uint32_t i,uint32_t fv,uint32_t fi) {mImpl->trackCoverageDirectDraw(c,v,i,fv,fi);}
+ #endif
+ void VkDecoderGlobalState::trackDepthNextSubpass(VkCommandBuffer cmd,bool inlineKnown) {mImpl->trackDepthNextSubpass(cmd,inlineKnown);}
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++void VkDecoderGlobalState::trackFullscreenScissor(VkCommandBuffer c,uint32_t first,uint32_t count,const VkRect2D* scissors,bool withCount) {mImpl->trackFullscreenScissor(c,first,count,scissors,withCount);}
++#endif
+ void VkDecoderGlobalState::trackDepthViewport(VkCommandBuffer cmd,uint32_t first,uint32_t count,const VkViewport* viewports,bool withCount) {mImpl->trackDepthViewport(cmd,first,count,viewports,withCount);}
+ void VkDecoderGlobalState::finishDepthCapture(VkCommandBuffer cmd,bool dynamic) {mImpl->finishDepthCapture(cmd,dynamic);}
+ 
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -97,6 +97,9 @@
+     void trackCoverageDirectDraw(VkCommandBuffer,uint32_t,uint32_t,uint32_t,uint32_t);
+ #endif
+     void trackDepthNextSubpass(VkCommandBuffer,bool inlineKnown);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++    void trackFullscreenScissor(VkCommandBuffer,uint32_t,uint32_t,const VkRect2D*,bool);
++#endif
+     void trackDepthViewport(VkCommandBuffer,uint32_t,uint32_t,const VkViewport*,bool);
+     void finishDepthCapture(VkCommandBuffer,bool dynamic);
+     void invalidateRenderInputTimeline(VkSemaphore);
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -15,6 +15,10 @@
+ #pragma once
+ #include "explicit_render_input_export_vk.h"
+ #include "host-depth-capture.h"
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) &&     defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) &&     defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++#define MODAVD_GFXSTREAM_FULLSCREEN_METADATA 1
++#include "fullscreen-semantic-metadata-test.h"
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+ #include "projection-candidate-metadata-test.h"
+ #include "projection-descriptor-range-test.h"
+@@ -328,6 +332,12 @@
+     bool depthPostSceneMode=false;
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST
+     bool depthPostSceneCoverageMode=false;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    bool fullscreenMarkerArmed=false;
++    std::chrono::steady_clock::time_point fullscreenMarkerCheck{};
++    uint32_t fullscreenModules=0,fullscreenCandidates=0;
++    uint64_t fullscreenBytes=0;
++#endif
+ #endif
+ #endif
+     std::shared_ptr<HostDepthCaptureOwner> depthCaptureV2Owner;
+@@ -881,6 +891,15 @@
+ struct ShaderModuleInfo {
+     VkDevice device;
+     Boxed<VkShaderModule> boxed;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    struct FullscreenMeta {
++        std::array<char,256> entry{};
++        uint32_t stage=UINT32_MAX;
++        fullscreen_semantic::VertexProof vertex;
++        fullscreen_semantic::FragmentProof fragment;
++    };
++    std::optional<FullscreenMeta> fullscreenMeta;
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+     struct PositionMeta {
+         projection_candidate::Candidate candidate;
+@@ -913,6 +932,20 @@
+ struct PipelineInfo {
+     VkDevice device;
+     Boxed<VkPipeline> boxed;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    struct FullscreenState {
++        fullscreen_semantic::VertexProof vertex;
++        fullscreen_semantic::FragmentProof fragment;
++        uint64_t renderPassGeneration=0;
++        bool strict=false;
++        uint32_t gateReason=1; // 0 pass, 1 renderpass, 2 dynamic, 3 fixed raster state, 4 viewport state
++        // 0 static, 1 SetViewport/Scissor, 2 WithCount variants.
++        uint32_t viewportKind=0,scissorKind=0;
++        VkViewport viewport{};
++        VkRect2D scissor{};
++    };
++    std::optional<FullscreenState> fullscreen;
++#endif
+ #if defined(_WIN32) && defined(MODAVD_GFXSTREAM_PROJECTION_CANDIDATE_TEST)
+     projection_candidate::Candidate positionMeta{};
+     uint64_t positionRenderPassGeneration=0;
+@@ -981,10 +1014,22 @@
+         uint32_t direct=0,vertices=0,instances=0,firstVertex=0,firstInstance=0,clearCalls=0,lastFullClearAfterDraw=0;
+         uint64_t pipeline=0;
+         bool fullGuestClear=false,unknownClear=false,copyEligible=false;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        bool fullscreenAttempt=false,fullscreenPipelineGate=false;
++        bool vertexPositionProven=false,vertexSampleEnclosureProven=false,fragmentFullStorePathProven=false;
++        bool fullscreenViewportKnown=false,fullscreenScissorKnown=false;
++        uint32_t fullscreenGateReason=5; // 5 no recognized pipeline, 6 pass mismatch, 7 draw, 8 marker
++        uint32_t fullscreenModules=0,fullscreenShaderCandidates=0;
++#endif
+     };
+     std::optional<CoverageRow> coverageActive;
+     std::vector<CoverageRow> coverageRows;
+     uint32_t coverageOrdinal=0;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++    std::optional<VkViewport> fullscreenViewport;
++    std::optional<VkRect2D> fullscreenScissor;
++    uint32_t fullscreenViewportKind=0,fullscreenScissorKind=0;
++#endif
+ #endif
+ #endif
+     const char* depthCaptureReason="not_evaluated";
+@@ -1056,6 +1101,10 @@
+         postSceneActive.reset();postSceneOrdinal=0;
+ #ifdef MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST
+         coverageActive.reset();coverageRows.clear();coverageOrdinal=0;
++#ifdef MODAVD_GFXSTREAM_FULLSCREEN_METADATA
++        fullscreenViewport.reset();fullscreenScissor.reset();
++        fullscreenViewportKind=fullscreenScissorKind=0;
++#endif
+ #endif
+ #endif
+         depthCaptureRecordedLater.reset();
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -6316,6 +6316,9 @@
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissor(unboxed_commandBuffer, firstScissor, scissorCount,
+                                         pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    m_state->trackFullscreenScissor(unboxed_commandBuffer,firstScissor,scissorCount,pScissors,false);
++#endif
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -10602,6 +10605,9 @@
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCount(unboxed_commandBuffer, scissorCount, pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    m_state->trackFullscreenScissor(unboxed_commandBuffer,0,scissorCount,pScissors,true);
++#endif
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -18326,6 +18332,9 @@
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCountEXT(unboxed_commandBuffer, scissorCount, pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    m_state->trackFullscreenScissor(unboxed_commandBuffer,0,scissorCount,pScissors,true);
++#endif
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+--- a/host/vulkan/vk_sub_decoder.cpp
++++ b/host/vulkan/vk_sub_decoder.cpp
+@@ -972,6 +972,9 @@
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissor((VkCommandBuffer)dispatchHandle, firstScissor, scissorCount,
+                                         pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    this->trackFullscreenScissor((VkCommandBuffer)dispatchHandle,firstScissor,scissorCount,pScissors,false);
++#endif
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetScissor(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -2172,6 +2175,9 @@
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCount((VkCommandBuffer)dispatchHandle, scissorCount,
+                                                  pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    this->trackFullscreenScissor((VkCommandBuffer)dispatchHandle,0,scissorCount,pScissors,true);
++#endif
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetScissorWithCount(
+@@ -4035,6 +4041,9 @@
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetScissorWithCountEXT((VkCommandBuffer)dispatchHandle, scissorCount,
+                                                     pScissors);
++#if defined(_WIN32) && defined(MODAVD_GFXSTREAM_DEPTH_CAPTURE_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COLOR_TEST) && defined(MODAVD_GFXSTREAM_POST_SCENE_COVERAGE_TEST) && defined(MODAVD_GFXSTREAM_FULLSCREEN_SEMANTIC_TEST)
++                    this->trackFullscreenScissor((VkCommandBuffer)dispatchHandle,0,scissorCount,pScissors,true);
++#endif
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetScissorWithCountEXT(
