@@ -24,7 +24,3 @@
  * FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
  * OTHER DEALINGS IN THE SOFTWARE.
  */
-/**
-     * This indicates that the client is attempting to use a feature
-     * that is not available for the license type for the current system.
-     */

@@ -50,6 +50,8 @@ AOSP 的构建只把声明了许可证的模块写进引擎的 `notice.md`。其
 
 只有头文件的库，以及某个库里许可证不同的个别文件，不在链接命令里，预检查不出来。补丁或新基准带进这类代码时，自己在 `libraries` 里加一项。
 
+沿用旧引擎的版本也按当前这份 `next-engine-libraries.json` 写声明，预检不再核对。所以 `libraries`、`covered` 和 `prebuilt` 的改动，要和带新编引擎的那一版一起进。
+
 ## English
 
 The sources of FFmpeg, x264, GLib, 7-Zip, SeaBIOS and iPXE as used by the new engine are in `ModAVD-<version>-sources.zip` of each [Release](https://github.com/ModAVD/ModAVD/releases). `SOURCES.txt` in that ZIP describes each file, and `next-source-lock.json` records the origin URLs, sizes and SHA-256 values. The latter is [config/next-source-lock.json](config/next-source-lock.json) in this repository, called the lock below.
@@ -97,3 +99,5 @@ For an engine built for the release, preflight checks three things: every exe an
 | The compiler toolchain or system libraries | `toolchain` |
 
 Header-only libraries, and files under another license inside a library, are on no link command, so preflight cannot find them. When a patch or a new base brings in such code, add an entry in `libraries` yourself.
+
+A release that reuses an older engine also gets its notices from the current `next-engine-libraries.json`, and preflight does not check them. So merge changes to `libraries`, `covered` and `prebuilt` with the release that ships the rebuilt engine.

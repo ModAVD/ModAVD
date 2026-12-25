@@ -237,7 +237,7 @@
       "texts": {
         "ffmpeg-files/vc1dsp_mmx.c": "42e74ffbb940b1e53a30d47a6b6cbab08442861f073a016b00a3be4163a4863c",
         "ffmpeg-files/oggparsevorbis.c": "99212592ca5b2f24d7316895d97f53f9de7b765483a1808c163a6aa34837172f",
-        "ffmpeg-files/nvEncodeAPI.h": "c82fff061d5e80e23b453560f7f247cd50b55061a19cf096124ead1424572160",
+        "ffmpeg-files/nvEncodeAPI.h": "d16e880f3cb8cad439b6d9d3ee898f4e588a5078ec2e3267806e13b1f7ea995b",
         "ffmpeg-files/aom_film_grain_template.c": "d4e899dc8009ad31a5d36e5eece57643314be1ddea73e1e55a2101222bd69f12",
         "ffmpeg-files/jrevdct.c": "c5d96aa8ff9e78b9214a1bec3d2dd5d65e3196eae08fa7c6ba7466a5a793ba0f",
         "ffmpeg-files/avsscanf.c": "42a19ec5a465065a01311bfeffa2482e93a54e936deba11e43400f6a05c6b8ce"
@@ -588,9 +588,9 @@
         "bin/netsimd.exe"
       ],
       "texts": {
-        "netsim-crates/CRATES.txt": "fecd59bb160521399bb670a3b852ab86bc58056efdc805c6f1edc630f5a3c023"
+        "netsim-crates/CRATES.txt": "2d077cafaec9784760466a89b9c365bac829cc45ae888ca896b7d6d76a9f5dec"
       },
-      "note": "This entry is a set of 138 crates; CRATES.txt lists the version, license and source of each one, including crates that are only declared as dependencies and leave no trace in the programs."
+      "note": "This entry is a set of 138 crates; CRATES.txt lists the version, license and source of each one. 73 of them left source paths in the programs, the others are inferred from the declared dependencies."
     },
     {
       "name": "Ooura FFT (in WebRTC)",
@@ -662,7 +662,7 @@
     {
       "name": "pixman: notices of the source files",
       "repo": "pixman-files",
-      "license": "HPND-sell-variant AND MIT",
+      "license": "HPND-sell-variant AND HPND AND MIT-open-group AND MIT",
       "source": "https://www.pixman.org/",
       "files": [
         "bin/qemu-system-x86_64.exe",
@@ -672,7 +672,7 @@
         "pixman-files/pixman-access.c": "efa3bc8e9a6494dd2f6782d2a06eecdc2e705ffb581ca08d27535370af3c64be",
         "pixman-files/pixman-solid-fill.c": "0b2d0f6a3a47b0ad5a09777057cbe9e19332aaec58ee753d2762aaf5edcf49c3",
         "pixman-files/pixman-region.c": "44e69d207da201608b8db761d8b5cd6ffae6da46e11e88bc3452ec5b0074cada",
-        "pixman-files/pixman-combine-float.c": "24e4408599e41f9641fe9c10a9c72f2aefd09fc84f43344fead0c31bd71a4862",
+        "pixman-files/pixman-combine-float.c": "346ec6598732c31ededc3651bcfc432c628037d6cc805bc862ae18366e1d78c0",
         "pixman-files/COPYRIGHTS.txt": "1a4e0eb499bd3c93ea6e152440190a3627930acb32c0da8a0f3e42d9bbb0c0b7"
       },
       "note": "Most pixman files have the notice in pixman-access.c instead of the MIT text in the pixman section above."
@@ -694,13 +694,13 @@
     {
       "name": "QEMU files under other licenses",
       "repo": "qemu-files",
-      "license": "MIT AND BSD-3-Clause AND BSD-2-Clause AND LicenseRef-SoftFloat-2a AND Apache-2.0",
+      "license": "MIT AND BSD-3-Clause AND BSD-2-Clause AND LicenseRef-SoftFloat-2a AND LicenseRef-Lance-Norskog-And-Sundry-Contributors AND Apache-2.0",
       "source": "https://android.googlesource.com/platform/external/qemu/",
       "files": [
         "bin/qemu-system-x86_64.exe"
       ],
       "texts": {
-        "qemu-files/COPYRIGHTS.txt": "2cb02f1a7a4886a39c6933086a4b7db1c6152b99ecf294cf8fac71280bf7c3b6",
+        "qemu-files/COPYRIGHTS.txt": "b803bac8a66abd5434109baabb1669e71a150b4d9b1ac8cd2d2647ff88971787",
         "qemu-files/tcg.c": "7ae12027e922e1f3613ab988d92da1d392177350d93f825d0833169b5206a9f7",
         "qemu-files/softfloat.c": "af44d15ef231833ea3a8fdb7f7a6e01cb56be5f36cce37ba5005a4b9ac443d88",
         "qemu-files/sd.c": "61277b25e0ddf4c1a5e1b8f70b79ce41c769813f1b6f7b96c01552dc29507334",
@@ -709,6 +709,10 @@
         "qemu-files/exit-with-parent.c": "82600f236d79ad760cdc48bf97ac23d4bb3a9be40f2124ef6ca250aabee5e8e6",
         "qemu-files/spdm-socket.c": "781afecc1c6caae2e01f0e090804a3d66a2fb33719f89de409cc9904ad0ab4df",
         "qemu-files/xxhash.h": "5e05c5ea37eeb146ea56ade4b1835dcab7577fabe7142452b3e6a0e4a5094b62",
+        "qemu-files/queue.h": "dc7f5257972144832e5b03c1d7d23f7b2e15e43aaf9bcfac1eb17db9ba1c3a5f",
+        "qemu-files/mpi.h": "2dff32974d9449fbed2a1d2e671bec6699910716ca86f62e6cae790f9396f983",
+        "qemu-files/mfi.h": "079392d8037e8099ce012abf88f3175aced90da1e8887487112ebedee6b54494",
+        "qemu-files/mixeng.c": "62803d1a69aa5cab31fb5c2bf05b4d34582c874ba20cd5be2cbb445f992c7b13",
         "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
       },
       "note": "The qemu section above names GPL-2.0, the license of QEMU as a whole. These are the notices of its source files under other licenses."

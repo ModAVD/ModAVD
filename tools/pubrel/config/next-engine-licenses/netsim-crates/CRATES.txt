@@ -1,9 +1,10 @@
 Rust crates in bin/netsimd.exe and bin/netsim.exe
 
-138 crates: name, version, license, source. 73 of them left source paths in the programs. The others are
-their dependencies on Windows x86-64, as declared in the Cargo.toml files of the crates and the BUILD
-files of tools/netsim. Procedural macros and build scripts run only during the build and are not listed.
-The versions are those that tools/netsim selects (cargo/local_rust_crates.bzl, commit 80f683d1787d).
+138 crates: name, version, license, source. 73 of them left source paths in the programs. The other 65 are
+inferred: their dependencies on Windows x86-64, as declared in the Cargo.toml files of the crates and the
+BUILD files of tools/netsim. Procedural macros and build scripts run only during the build and are not listed.
+netsimd.exe reports version 1.0.34+17018400, whose source commit is not recorded. The versions are those that
+the source of netsim 1.0.35 selects (tools/netsim commit 80f683d1787d, cargo/local_rust_crates.bzl).
 "std" is the Rust standard library, which itself contains hashbrown 0.16.1 and rustc-demangle 0.1.26.
 
 Crates offered under a choice that includes Apache-2.0 are used under Apache-2.0, crates offered under
