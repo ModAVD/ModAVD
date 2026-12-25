@@ -6,6 +6,12 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   -ComponentsDir 使用已准备的离线组件附件和源码。-DryRun 不写远端；要全程离线，
   同时给 -NoFetch、-ComponentsDir 和本地回放仓库副本。Next-only 仍核官方过渡版。
   续跑时复用本轮组件解析结果，并校验工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
+
+  引擎、窗口和共享文件按 config\package-inputs.json 登记的 Release 下载，不用给路径。Linux 包也看这份登记表：
+  登记的版本和这一版相同就带，否则不带。
+
+  不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
+  跑完用同一条命令加 -PackageRun <运行号> 接着往下。
 #>
 [CmdletBinding()]
 param(
@@ -61,7 +67,16 @@ param(
     # the published ModAVD-<W>-win-x64.zip of release W: ships the window archive built for that earlier release
     # unchanged (verified reuse, release_tools.py --window-reuse-package); never for a window rebuilt for -Version
     [string]$WindowReusePackage,
-    [string]$NextSharedRuntime, [string]$NextSharedSources
+    # With -NextOnly these, the engine and the window come from config\package-inputs.json. Paths are for offline tests
+    # and trial packages; a real release takes only files with the registered hashes.
+    [string]$NextSharedRuntime, [string]$NextSharedSources,
+    # number of a package-windows.yml run whose package is taken instead of assembling one here (kept for reruns);
+    # with -DryRun also the path of an artifact that is already here, ZIP or folder
+    [string]$PackageRun,
+    # with -DryRun: folder with a Linux package and its sources that is not registered yet
+    [string]$DesktopAssets,
+    # a release without Windows packages: the release branch must be as the previous release left it
+    [switch]$WithoutWindows
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -104,6 +119,19 @@ function Confirm-WindowRegistration([string]$ContentRoot) {
         Stop-Chain "独立窗口源码未在 $Tool 核验：$registration"
     }
 }
+if ($DesktopAssets -and -not $DryRun) {
+    Stop-Chain '-DesktopAssets 只用来试包（-DryRun）：正式发版的 Linux 包要先发到 ModAVD 仓库的 Release，再登记进 config\package-inputs.json'
+}
+if ($WithoutWindows) {
+    foreach ($name in 'NextOnly', 'MinUpdater', 'PackageRun', 'Sdk', 'NextEngine', 'NextEngineManifest', 'WindowArchive', 'WindowManifest',
+        'WindowSource', 'WindowReusePackage', 'NextSharedRuntime', 'NextSharedSources', 'KernelsuNextDir', 'NoNextBridge', 'KeepIncoming',
+        'RequireRebuiltEngine', 'RequireReleasePr', 'MinorReason', 'MajorReason', 'ResolvedComponents', 'RefreshComponents', 'RequiredManagerPr') {
+        if ($PSBoundParameters.ContainsKey($name)) { Stop-Chain "-WithoutWindows 不和 -$name 一起用：不带 Windows 的版本不换引擎、窗口和组件，只加第三位" }
+    }
+    if (-not $Version -or -not $Note.Count -or $Note.Count -ne $NoteEn.Count) {
+        Stop-Chain '-WithoutWindows 要给 -Version，并用 -Note、-NoteEn 写明这一版带来什么：发版分支上没有新的更新说明'
+    }
+}
 if ($NextOnly) {
     if ($Sdk) { Stop-Chain '-NextOnly does not use a Classic -Sdk' }
     if ($MinUpdater -cnotmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
@@ -114,12 +142,15 @@ if ($NextOnly) {
     if ($Version -and $updaterVersion -ge [version]$Version) {
         Stop-Chain '-MinUpdater must be strictly older than the Next-only package'
     }
-    foreach ($value in @($WindowArchive, $WindowManifest, $NextEngine, $NextEngineManifest, $NextSharedRuntime, $NextSharedSources)) {
-        if (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf)) {
-            Stop-Chain '-NextOnly requires Next engine and window archive pairs, -NextSharedRuntime, -NextSharedSources'
+    $inputFiles = @($WindowArchive, $WindowManifest, $NextEngine, $NextEngineManifest, $NextSharedRuntime, $NextSharedSources)
+    # 一个路径都没给，就按登记表取（第 0 步下载）；给了就要给全
+    $RegisteredInputs = -not ($inputFiles + $WindowSource + $WindowReusePackage | Where-Object { $_ })
+    foreach ($value in $inputFiles) {
+        if (-not $RegisteredInputs -and (-not $value -or -not (Test-Path -LiteralPath $value -PathType Leaf))) {
+            Stop-Chain '-NextOnly requires Next engine and window archive pairs, -NextSharedRuntime, -NextSharedSources (or none of the paths, to take the registered files)'
         }
     }
-    if (-not $Version -or -not $WindowSource) {
+    if (-not $Version -or -not ($WindowSource -or $RegisteredInputs)) {
         Stop-Chain 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
     }
     try { $Python = Resolve-ReleasePython $Python; $WindowBaseline = Use-Local Baseline $null '-Baseline' }
@@ -155,7 +186,7 @@ $SrcRoot = Use-Local SrcRoot $SrcRoot '-SrcRoot'
 # 桌面的 APK 和源码克隆：缺了在下面的预检（Get-LauncherPin）里走 Stop-Chain 报，不在这里未包装地 throw
 # 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
 $Baseline = Use-Local Baseline $null '-Baseline' -Optional
-$EmuSrc = if (-not $NextOnly) { Use-Local EmuSrc $null '-EmuSrc' }
+$EmuSrc = if (-not $NextOnly -and -not $WithoutWindows) { Use-Local EmuSrc $null '-EmuSrc' }
 $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
 $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 $Python = Resolve-ReleasePython $Python
@@ -219,7 +250,7 @@ function Get-ReleaseRoute {
         & $GitExe -C $Repository diff --quiet $prevTag $head -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt
         if ($LASTEXITCODE -notin 0, 1) { Stop-Chain '比较进包内容失败' }
         $unchanged = $LASTEXITCODE -eq 0
-        if ($unchanged -and -not $NextOnly) {
+        if ($unchanged -and -not $NextOnly -and -not $WithoutWindows) {
             $buildInfo = Get-Content -Raw -LiteralPath (Join-Path $Sdk 'build-info.json') | ConvertFrom-Json
             if ($buildInfo.window_build.version -ceq $Version) { $unchanged = $false }
         }
@@ -294,9 +325,58 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     if (Invoke-Git $wtPath --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=all '--' manifests/window.xml patches tools/build/window-source-lock.json tools/build/window-runtime-files.txt) {
         Stop-Chain "$Wt 的独立窗口登记有未提交改动"
     }
+    if ($RegisteredInputs -and -not $script:WindowProofTaken) {
+        # 核对窗口来源要的公开提交按发版 worktree 里的锁取；窗口沿用更早版本的，再取那一版发布的整包
+        Get-RegisteredFiles @('--parts', 'window-source', '--content', $wtPath) $InputRoot
+        Set-RegisteredPaths
+        $script:WindowProofTaken = $true
+    }
     Confirm-WindowRegistration $wtPath
     if ((Invoke-Git $wtPath rev-parse HEAD) -cne $head) { Stop-Chain "$Wt 在独立窗口核验期间变更了提交" }
     return $head
+}
+
+# ---- 登记表 config\package-inputs.json：Windows 的引擎、窗口、共享文件，和别的平台打好的包
+$InputTable = Join-Path $ToolRoot 'config\package-inputs.json'
+function Read-InputTable { Get-Content -LiteralPath $InputTable -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable }
+function Get-RegisteredFiles([string[]]$options, [string]$folder) {
+    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'package_inputs.py') --version $Version @options --output $folder | Out-Host
+    if ($LASTEXITCODE) { Stop-Chain '按 config\package-inputs.json 取成品没成（原因见上面）' }
+}
+function Set-RegisteredPaths {
+    foreach ($entry in (Get-PackageInputPaths $InputRoot).GetEnumerator()) { Set-Variable -Scope Script -Name $entry.Key -Value $entry.Value }
+}
+# 正式发版给了路径时，文件要和登记的是同一份
+function Assert-RegisteredInputs {
+    $table = Read-InputTable
+    $groups = @{ NextEngine = 'engine'; NextEngineManifest = 'engine'; WindowArchive = 'window'; WindowManifest = 'window'
+        NextSharedRuntime = 'shared'; NextSharedSources = 'shared' }
+    foreach ($name in $groups.Keys) {
+        $file = Get-Variable -Scope Script -Name $name -ValueOnly
+        if ((Sha $file) -cnotin @($table['win-x64'][$groups[$name]].files.Values)) {
+            Stop-Chain "-$name 不是登记的成品：先传到 ModAVDPrebuilts，再在 config\package-inputs.json 登记；不给路径就按登记的取"
+        }
+    }
+}
+# 这一版带不带 Linux 包：返回来源的说明，不带时 Included 为假
+function Get-LinuxPlan {
+    if ($DesktopAssets) { return @{ Included = $true; Text = "带，取自目录 $DesktopAssets（没有登记，只能试包）" } }
+    $entry = (Read-InputTable)['linux-x64']
+    if ($entry -and $entry.version -ceq $Version -and $entry.package) {
+        return @{ Included = $true; Text = "带，取自 $($entry.package.repo) $($entry.package.tag)" }
+    }
+    @{ Included = $false; Text = "不带（登记表里$(if (-not $entry) { '没有 Linux' } elseif ($entry.version -cne $Version) { "是 $($entry.version)" } else { '还没有登记打好的包' })）" }
+}
+# 取来并先核一遍，免得打完 Windows 包才发现不能用
+function Get-LinuxAssets {
+    if ($DesktopAssets) { $folder = (Resolve-Path -LiteralPath $DesktopAssets).Path }
+    else {
+        Get-RegisteredFiles @('--platform', 'linux-x64', '--parts', 'package') (Join-Path $WorkRoot 'linux-x64')
+        $folder = Join-Path $WorkRoot 'linux-x64\package'
+    }
+    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'desktop_package.py') --version $Version --assets $folder | Out-Host
+    if ($LASTEXITCODE) { Stop-Chain 'Linux 包没过核对（原因见上面）：请打包的人用 desktop_package.py 自查' }
+    $folder
 }
 
 # Validate both user-supplied versions and versions from tags before deriving a branch.
@@ -362,7 +442,7 @@ function Get-DefaultSdk([string]$emuSrc, [string]$buildFull, [string]$version, [
     }
     Join-Path $emuSrc "sdk-$buildFull"
 }
-if (-not $NextOnly -and -not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
+if (-not $NextOnly -and -not $WithoutWindows -and -not $Sdk) { $Sdk = Get-DefaultSdk $EmuSrc $BuildFull $Version ([bool]$WindowArchive) }
 if (-not $WorkRoot) { $WorkRoot = Join-Path (Use-Local TempRoot $null '-WorkRoot') "rel-$Version" }
 $Wt = Join-Path $WorkRoot 'ModAVD'
 New-Item -ItemType Directory -Force $WorkRoot, (Join-Path $WorkRoot 'logs') | Out-Null
@@ -377,6 +457,18 @@ function Done([string]$stage, $data = $null) { $State.stages[$stage] = @{ at = (
 $PlanPath = Join-Path $WorkRoot "publish-$Version.psd1"
 $OutputRoot = Join-Path $WorkRoot 'package'
 $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+$InputRoot = Join-Path $WorkRoot 'inputs'
+# 接了 GitHub 拼的包以后续跑不用再给；要改回本机打包就换新工作目录
+if (-not $PackageRun) { $PackageRun = [string]$State.packageRun }
+if ($PackageRun) {
+    if (-not $NextOnly) { Stop-Chain '-PackageRun 只和 -NextOnly 一起用' }
+    if ($PackageRun -notmatch '^[1-9][0-9]*$' -and -not ($DryRun -and (Test-Path -LiteralPath $PackageRun))) {
+        Stop-Chain '-PackageRun 要给 package-windows.yml 的运行号；本机的 artifact 说不清来历，只能在 -DryRun 下用'
+    }
+    foreach ($name in 'MinorReason', 'MajorReason', 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
+        if (Get-Variable -Name $name -ValueOnly) { Stop-Chain "-PackageRun 不和 -$name 一起用：GitHub 上拼包时没有这一项，改在本机打包" }
+    }
+}
 if ($ComponentsDir -and $ComponentCache) { Stop-Chain 'Give -ComponentsDir or -ComponentCache, not both' }
 if (-not ($ComponentsDir -or $ComponentCache)) { $ComponentCache = Join-Path $OutputRoot 'components' }
 if ($ComponentsDir -and (Test-Inside $ComponentsDir @($Output))) {
@@ -606,8 +698,10 @@ function Get-PackageFingerprint {
     if ($MajorReason) { $in['major_reason'] = $MajorReason }
     $in['keep-incoming'] = $KeepIncoming -join ','
     $in['modavd:package'] = "$(Try-Git $Wt rev-parse HEAD:package)".Trim()
+    # GitHub 上拼好的包按运行和 artifact 认，不随工具和发版提交变：导入时已经和它们对过，提交记录以后不用重来
+    if ($CiPackage) { $in['ci-package'] = @($CiPackage.run, $CiPackage.attempt, $CiPackage.digest, $CiPackage.content) -join ' ' }
     foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1') {
-        $in["modavd:$p"] = "$(Try-Git $ToolRoot rev-parse "HEAD:$p")".Trim()
+        if (-not $CiPackage) { $in["modavd:$p"] = "$(Try-Git $ToolRoot rev-parse "HEAD:$p")".Trim() }
     }
     $in['changelog'] = Sha $Changelog
     if ($Route.Attachments) { $in['release-head'] = $Route.Head }
@@ -634,6 +728,7 @@ function Get-PackageFingerprint {
         if ($WindowReusePackage) { $in['file:WindowReusePackage'] = Sha $WindowReusePackage }
         foreach ($p in 'tools/build/window-source-lock.json', 'tools/build/window-runtime-files.txt',
             'manifests/window.xml', 'patches/series.json', 'patches/BASE.md') {
+            if ($CiPackage -and $p.StartsWith('patches/')) { continue }
             $in["modavd:$p"] = "$(Try-Git $Wt rev-parse "HEAD:$p")".Trim()
         }
     }
@@ -649,7 +744,7 @@ function Get-PackageFingerprint {
     # 许可证包的 LICENSES\ 和源码基准的校验表是 release.ps1 的外部输入：修了许可证（或换了基准）以后不能静默沿用旧包
     $in['license-package'] = Get-TreeHash (Join-Path $Wt 'package/LICENSES')
     $sourcesSums = if ($Baseline) { Join-Path $Baseline 'SHA256SUMS-sources.txt' } else { '' }
-    $in['baseline-sources'] = if ($sourcesSums -and (Test-Path -LiteralPath $sourcesSums -PathType Leaf)) { Sha $sourcesSums } else { '' }
+    if (-not $CiPackage) { $in['baseline-sources'] = if ($sourcesSums -and (Test-Path -LiteralPath $sourcesSums -PathType Leaf)) { Sha $sourcesSums } else { '' } }
     $json = $in | ConvertTo-Json -Compress
     @{ hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($json))).ToLowerInvariant(); inputs = $in }
 }
@@ -776,6 +871,139 @@ function Stop-PackageHeadMismatch {
     $head = Invoke-Git $Wt rev-parse HEAD
     Stop-Chain "$Wt 工作树干净，但 HEAD $head 和记录的打包状态不符。上次可能已提交补丁撤回、尚未保存状态；请先核对 git log 和本轮状态文件，不要把这个提交当成未提交改动清理。"
 }
+# ---- 用 GitHub 上拼好的包（-PackageRun）
+# 运行是哪一次、artifact 是哪一份由 GitHub 说，内容提交和工具提交由那次运行里 main 上的工具写在 logs\built-from.json 里
+function Get-CiPackage {
+    if ($Route.Attachments) { Stop-Chain '进包内容没变的版本没有带汇总更新内容的提交，GitHub 上拼不了：加 -RequireReleasePr 走发版 PR，或者在本机打包' }
+    $found = & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') fetch --version $Version --run $PackageRun --folder (Join-Path $WorkRoot 'ci')
+    if ($LASTEXITCODE) { Stop-Chain "取不到或核不过运行 $PackageRun 的包（原因见上面）" }
+    $found | Select-Object -Last 1 | ConvertFrom-Json -AsHashtable
+}
+# 只在第一次接收时核：之后 main 上的工具再变，包还是那一份，用当前的工具重新核对就够了
+function Assert-CiTools($ci) {
+    $root = (Resolve-Path (Join-Path $ToolRoot '../..')).Path
+    if (-not (Test-Ancestor $root $ci.tools 'HEAD')) { Stop-Chain "运行 $PackageRun 用的工具提交 $($ci.tools) 不在本机工具检出的历史里（main 上没有它？）" }
+    foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1') {
+        if ((Invoke-Git $root rev-parse "$($ci.tools):$p") -cne (Invoke-Git $root rev-parse "HEAD:$p")) {
+            Stop-Chain "main 上的 $p 在运行 $PackageRun 之后变了：用同一个内容提交再跑一次 package-windows.yml，换成新的运行号"
+        }
+    }
+}
+# 从拼包用的提交到现在的 HEAD，只能多出发版链自己的记录：组包带出的清单和 incoming 删除、补丁登记、release/<版本>.*。
+# 补丁登记要和包里导出的一样
+function Assert-CiContent($ci) {
+    if (-not (Test-Ancestor $Wt $ci.content 'HEAD')) { Stop-Chain "运行 $PackageRun 拼的是提交 $($ci.content)，不在 $Wt 的历史里" }
+    $records = "^(manifests/manifest-[^/]+\.xml|patches/(BASE\.md|series\.json)|release/$([regex]::Escape($Version))\..+)$"
+    $other = @(Invoke-Git $Wt -c core.quotepath=false diff --name-status --no-renames $ci.content HEAD | Where-Object {
+            $status, $path = $_ -split "`t", 2
+            $path -cnotmatch $records -and -not ($status -ceq 'D' -and $path.StartsWith('incoming/', [StringComparison]::Ordinal)) })
+    if ($other) {
+        Stop-Chain "拼包以后发版分支上又有了别的改动（$(($other | Select-Object -First 5) -join '；')）：推新的提交、再跑一次 package-windows.yml，换成新的运行号"
+    }
+}
+function Assert-CiPatchRecords($ci) {
+    foreach ($p in 'patches/BASE.md', 'patches/series.json') {
+        if ((Invoke-Git $Wt rev-parse "$($ci.content):$p") -ceq (Invoke-Git $Wt rev-parse "HEAD:$p")) { continue }
+        $exported = [IO.File]::ReadAllText((Join-Path $Output $p)).Replace("`r`n", "`n").TrimEnd("`n")
+        if (((Invoke-Git $Wt show "HEAD:$p") -join "`n").TrimEnd("`n") -cne $exported) { Stop-Chain "发版分支上的 $p 和包里导出的不一样，核对后再跑" }
+    }
+}
+function Import-CiPackage {
+    $protect = @(Use-Local ProtectedRoots $null '' -Optional | Where-Object { $_ } | ForEach-Object { '--protect', $_ })
+    if (Test-Path -LiteralPath $Output) {
+        Invoke-Tool check-owned --output $Output --build $BuildFull | Out-Null
+        Remove-Item -LiteralPath $Output -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force $OutputRoot | Out-Null
+    $import = @('import', '--path', $CiPackage.path, '--version', $Version, '--build', $Build, '--content', $CiPackage.content, '--min-updater', $MinUpdater,
+        '--output', $Output, '--repository', $Wt, '--component-cache', $ComponentCache, '--resolved-components', $ComponentSelection,
+        '--next-engine', $NextEngine, '--window-archive', $WindowArchive) + $protect
+    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') @import | Out-Host
+    if ($LASTEXITCODE) { Stop-Chain "运行 $PackageRun 的包和这一版选定的输入对不上（原因见上面）" }
+    Invoke-Tool verify-zip --output $Output --repository $Wt | Out-Host
+    # 校验表和公告用本机的工具和更新内容重做一遍，要和拼包时的逐字节相同
+    $written = 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md'
+    $before = @($written | ForEach-Object { Sha (Join-Path $Output $_) })
+    Invoke-Tool sums --output $Output | Out-Host
+    Invoke-Tool notes --output $Output --version $Version --changelog $Changelog | Out-Host
+    for ($i = 0; $i -lt $written.Count; $i++) {
+        if ((Sha (Join-Path $Output $written[$i])) -cne $before[$i]) { Stop-Chain "$($written[$i]) 重做出来和运行 $PackageRun 里的不一样" }
+    }
+    # 收录 incoming：结果要和拼包时相同。已经提交过删除的（重新导入时）本机不再有，不比
+    $log = Join-Path $Output 'logs\incoming.json'
+    $text = [IO.File]::ReadAllText($log)
+    $there = @($text | ConvertFrom-Json | Where-Object { Test-Path -LiteralPath (Join-Path $Wt "incoming/$($_.topic)") } | ForEach-Object { $_ | ConvertTo-Json -Compress })
+    $keep = @($KeepIncoming | ForEach-Object { '--keep-incoming', $_ })
+    Invoke-Tool incoming --repository $Wt --output $Output --next-only --require-planned-incoming @protect @keep | Out-Host
+    $here = @([IO.File]::ReadAllText($log) | ConvertFrom-Json | ForEach-Object { $_ | ConvertTo-Json -Compress })
+    if (($there -join "`n") -cne ($here -join "`n")) {
+        Stop-Chain "收录或扣下的 incoming 补丁和拼包时不同：核对 -KeepIncoming 和 config\package-inputs.json 里的 keep_incoming"
+    }
+    [IO.File]::WriteAllText($log, $text)
+    Invoke-PrivacyScan
+}
+# 私有规则全扫打包输出，按缓存跳过没变过的文件（release.ps1 第 8 步同样的缓存）
+function Invoke-PrivacyScan {
+    $cache = Use-Local PrivacyCache $null '' -Optional
+    if (-not $cache) { $cache = Join-Path $OutputRoot 'privacy-cache.json' }
+    Invoke-Tool privacy-release --private-rules $PrivateRules --repository $Wt --privacy-cache $cache --output $Output | Out-Host
+}
+# 把 Linux 包放进这一版的输出（这一版不带了就拿掉上次放的），重写校验表和公告。Windows 的包不重打
+function Sync-PlatformPackages {
+    $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
+    if (-not $LinuxAssets -and -not @($packages | Where-Object platform -CNE 'win-x64')) { return }
+    $options = @(if ($LinuxAssets) { '--desktop-assets', $LinuxAssets })
+    Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
+    # 扫过才记下：中途停了，重跑还会再扫
+    $key = "$(Sha (Join-Path $Output 'SHA256SUMS.txt')) $(Sha (Join-Path $Output 'release-notes.md'))"
+    if ($State.platformScan -cne $key) {
+        Invoke-PrivacyScan
+        $State.platformScan = $key; Save-State
+    }
+    Ok "平台：$(if ($LinuxAssets) { 'Linux x64 的包和源码已放进这一版' } else { '上次放进来的 Linux 包已拿掉' })"
+}
+# 不带 Windows 的版本：输出里只有别的平台的包，记录沿用发版分支上的
+function Invoke-PlatformsOnly {
+    if (Test-Path -LiteralPath $Output) {
+        Invoke-Tool check-owned --output $Output --build $BuildFull | Out-Null
+        Remove-Item -LiteralPath $Output -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force $Output | Out-Null
+    Invoke-Tool own --output $Output --build $BuildFull | Out-Null
+    Invoke-Tool platforms-only --output $Output --build $BuildFull --version $Version --changelog $Changelog --repository $Wt --history $History --resolved-components $ComponentSelection
+    $State.Remove('platformScan')
+    Sync-PlatformPackages
+}
+# 不带 Windows 的版本关哪些 issue 只听 -IssuesFile：写着修复 PR 的多半是等 Windows 发的
+function Get-PlatformIssues {
+    $listed = @(if ($IssuesFile) { (Import-PowerShellDataFile -LiteralPath $IssuesFile).Issues })
+    foreach ($e in $listed) {
+        if (@($e.Prs | Where-Object { $_ }).Count -or -not "$($e.Note)".Trim()) { Stop-Chain "不带 Windows 的版本里 #$($e.Issue) 不能写 Prs，要在 Note 里写明这一版做了什么" }
+    }
+    if (-not $listed) { Note '没有要关的 issue（要关就写进 -IssuesFile）' }
+    , $listed
+}
+# 组件表照抄上一版，只换版本号：下一个 Windows 版本要拿它算组件更新
+function Save-PreviousComponents {
+    $previous = $prevTag.Substring(1)
+    $attached = Join-Path $PreviousDir "$previous.components.json"
+    $text = if (Test-Path -LiteralPath $attached) { [IO.File]::ReadAllText($attached) } else { (Invoke-Git $Repository show "${prevTag}:release/$previous.components.json") -join "`n" }
+    $table = $text | ConvertFrom-Json -AsHashtable
+    $table.version = $Version
+    $path = Join-Path $WorkRoot 'components.previous.json'
+    Write-Lf $path (($table | ConvertTo-Json -Depth 8) + "`n")
+    $path
+}
+function Assert-WithoutWindows {
+    if (-not $Route.Attachments) { Stop-Chain "$ReleaseBranch 相对 $prevTag 有还没发的进包改动：不带 Windows 的版本会把它们的更新说明用掉，先发 Windows" }
+    if ((Read-InputTable).version -ceq $Version) { Stop-Chain "config\package-inputs.json 里 Windows 的成品是按 $Version 登记的，这一版应该带 Windows" }
+    foreach ($name in 'mirrorchyan_release.yml', 'mirrorchyan_release_note.yml') {
+        # 发布时跑的是 tag 上的工作流，不是 main 上的
+        if ("$(Try-Git $Repository show "$($Route.Head):.github/workflows/$name")" -cnotmatch 'windows-package') {
+            Stop-Chain "$ReleaseBranch 上的 $name 还不会跳过没有 Windows 包的版本，会把这一版推给 Windows 用户：从 main 切新发版线以后再发"
+        }
+    }
+}
 function Invoke-Package {
     # 不能把别人改的 manifests/ 或 incoming/ 当成上次的产物还原。
     $pk = $State.stages.package
@@ -804,6 +1032,7 @@ function Invoke-Package {
             Save-State
         }
     }
+    if ($CiPackage) { Import-CiPackage; return }
     $a = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release.ps1'), '-Build', $Build, '-Version', $Version,
         '-OutputRoot', $OutputRoot, '-Repository', $Wt, '-Changelog', $Changelog, '-History', $History, '-PrivateRules', $PrivateRules, '-Python', $Python) + $componentOptions
     if ($NextOnly) {
@@ -1374,7 +1603,13 @@ function Get-IncomingPr([string]$repo, [int]$num) {
     $refs = @(if ($pr.topics) {
         Get-IncomingIssueRefs (Get-GhJson pr view $num --repo $repo --json body).body
     })
-    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs }
+    $files = @($paths | ForEach-Object { $_ | ConvertFrom-Json })
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; linux = Test-LinuxOnly $files }
+}
+# 只改了 Linux 那边的 PR：它的修复随 Linux 包发，不带 Linux 的版本里还没发出去
+function Test-LinuxOnly([string[]]$files) {
+    $code = @($files | Where-Object { $_ -cnotmatch '^(changelog\.d|docs|\.github)/|^[^/]+\.md$|^tools/pubrel/config/package-inputs\.json$' })
+    [bool]$code.Count -and -not @($code | Where-Object { $_ -cnotmatch '^(ports|tests)/linux/' }).Count
 }
 
 # 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
@@ -1390,7 +1625,7 @@ function Get-IssuePr([string]$repo, [int]$num) {
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
     if ($incoming) { return Get-IncomingPr $repo $num }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
-    if ($code.Count) { return @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid } }
+    if ($code.Count) { return @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; linux = $repo -ceq "$Org/ModAVD" -and (Test-LinuxOnly $pr.files.path) } }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1423,7 +1658,7 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @(); $unshippedEngine = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $unshippedLinux = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
@@ -1436,6 +1671,8 @@ function Find-Issues([object[]]$sources) {
                     $pr = $prFiles[$ref]
                     if ($pr -and $pr.topics) {
                         if ($n -in $pr.refs) { $kept += $pr.topics }
+                    } elseif ($pr -and $pr.linux -and -not $LinuxAssets) {
+                        $unshippedLinux += "$short#$num"
                     } elseif ($pr -and -not $pr.only_notes) {
                         if ($tags.ContainsKey($repo)) {
                             if ($pr.merge -notmatch '^[0-9a-f]{40}$') { Stop-Chain "$ref 缺少合并提交" }
@@ -1460,6 +1697,11 @@ function Find-Issues([object[]]$sources) {
         }
         if ($unshippedEngine) {
             $reason = "补丁没进这一版的引擎（$($unshippedEngine -join '、')；沿用成品）。"
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
+        if ($unshippedLinux) {
+            $reason = "修复在 Linux 包里（$($unshippedLinux -join '、')），这一版不带 Linux。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
@@ -1498,7 +1740,7 @@ function Write-Plan([object[]]$sources, [object[]]$issues) {
         "    SeriesFallback = $(Q (Join-Path $Output 'patches\series.json'))",
         "    SrcRoot = $(Q $SrcRoot)",
         "    PrevBranch = $(Q $PrevBranch)",
-        "    Manager = $(Q $own.manager.version)",
+        "    Manager = $(Q $(if ($own) { $own.manager.version } else { $pinned.manager.tag.Substring(1) }))",
         "    Components = @{ $($tags -join '; ') }")
     if ($Route.Attachments) {
         $lines += "    ReleaseHead = $(Q $Route.Head); PreviousTag = $(Q $prevTag)"
@@ -1766,6 +2008,12 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
 
 try {
     Step '0. 预检：构建输入、上一版记录和发版分支'
+    if ($RegisteredInputs) {
+        Get-RegisteredFiles @('--parts', 'engine,window,shared') $InputRoot
+        Set-RegisteredPaths
+        if (-not $KeepIncoming) { $KeepIncoming = @((Read-InputTable).keep_incoming | Where-Object { $_ }) }
+        Ok "引擎、窗口、共享文件按 config\package-inputs.json 取自已发布的 Release$(if ($KeepIncoming) { "；incoming 里照登记的留下 $($KeepIncoming -join '、')" })"
+    }
     # 新引擎的两个参数必须成对，给了的路径要存在：只给一个或路径不在时，不能当成「不带新引擎」继续，
     # 否则指纹和沿用旧包的判断都会把它当成没给
     if ([bool]$NextEngine -ne [bool]$NextEngineManifest) {
@@ -1798,6 +2046,7 @@ try {
     }
     if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
     Assert-ReleaseTools
+    if ($NextOnly -and -not $RegisteredInputs -and -not $DryRun) { Assert-RegisteredInputs }
     if (-not $PreviousDir) { Initialize-History }
     $guardArgs = @(if ($NextEngineManifest) { '--next-engine-manifest', $NextEngineManifest })
     $checkedTag = Invoke-Tool release-version-check --repository $Repository --build $Build --version $Version --changelog (Join-Path $PreviousDir 'changelog.json') "--minor-reason=$MinorReason" "--major-reason=$MajorReason" @guardArgs
@@ -1811,7 +2060,23 @@ try {
     } else {
         Note "发版 PR 路线：$RelBranch -> $ReleaseBranch $($Route.Head)，提交记录、开发版 PR、发布后并回"
     }
+    $linuxPlan = Get-LinuxPlan
+    Note "平台：Windows x64：$(if ($WithoutWindows) { '不带' } else { '带（标准包、full 包）' })；Linux x64：$($linuxPlan.Text)"
+    if ($WithoutWindows) {
+        if (-not $linuxPlan.Included) { Stop-Chain '一个平台都不带，没有可发的' }
+        Assert-WithoutWindows
+    }
     if ($Until -eq 'plan') { return }
+    $LinuxAssets = if ($linuxPlan.Included) { Get-LinuxAssets }
+    $CiPackage = $null
+    if ($PackageRun) {
+        $CiPackage = Get-CiPackage
+        if ($State.packageRun -cne $PackageRun) {
+            Assert-CiTools $CiPackage
+            $State.packageRun = $PackageRun; Save-State
+        }
+        Note "整包取自 GitHub：运行 $PackageRun，拼的是提交 $($CiPackage.content.Substring(0, 12))，artifact $($CiPackage.digest)"
+    }
     $verifiedWindowHead = ''
     if ($WindowArchive) {
         $verifiedWindowHead = Confirm-WindowReleaseWorktree
@@ -1855,6 +2120,7 @@ try {
         }
         $State.historyTag = $prevTag
     }
+    if ($WithoutWindows) { $ResolvedComponents = Save-PreviousComponents }
     Initialize-ReleaseComponents
     $ComponentSelectionSha = Sha $ComponentSelection
     $script:EngineReusePlan = $null
@@ -1886,6 +2152,11 @@ try {
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
     $engineHolds = @($script:EngineReusePlan.omitted | ForEach-Object { $_.fragments } | Sort-Object -Unique)
+    if ($WithoutWindows) {
+        # 上一版自动扣下的说明（补丁还没进引擎之类）接着扣，下一个 Windows 版本再重新算
+        $held = Get-Content -LiteralPath (Join-Path $PreviousDir 'changelog-held.json') -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+        $engineHolds = @($held[$prevTag]._auto_modavd | Where-Object { $_ })
+    }
     if ($engineHolds.Count) { $ccl += @('-EngineHold', ($engineHolds -join ',')) }
     # 逗号连成一个实参：pwsh -File 把分开的几个当成位置参数，-Hold 只收到第一个（0.54.0）
     if ($Hold.Count) { $ccl += @('-Hold', ($Hold -join ',')) }
@@ -1893,15 +2164,20 @@ try {
     & $PwshExe @ccl 2>&1 | Tee-Object -FilePath (Join-Path $WorkRoot 'logs\collect-changelog.log')
     if ($LASTEXITCODE) { Stop-Chain "collect-changelog.ps1 返回 $LASTEXITCODE（说明文件不合格就改那个文件再跑）" }
     if (-not $Route.Attachments) {
-        Invoke-Git $Wt add -A '--' tools/pubrel/config | Out-Null
+        # 选定的组件表和更新内容一起提交：在 GitHub 上拼包时照它取组件，不会取到之后发的
+        $table = "release/$Version.components.json"
+        New-Item -ItemType Directory -Force (Join-Path $Wt 'release') | Out-Null
+        Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt $table) -Force
+        $notePaths = 'tools/pubrel/config', $table
+        Invoke-Git $Wt add -A '--' @notePaths | Out-Null
         # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
         $diffArgs = @('--raw', '--no-abbrev', '--no-renames')
-        $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' tools/pubrel/config)
+        $expected = @(Invoke-Git $Wt diff --cached @diffArgs $beforeNotes '--' @notePaths)
         if ($expected) {
-            if ($expected -cnotmatch '\ttools/pubrel/config/(changelog(-held)?\.json)$') {
+            if ($expected -cnotmatch "\t(tools/pubrel/config/changelog(-held)?\.json|$([regex]::Escape($table)))`$") {
                 Stop-Chain "$Wt 汇总时有预期以外的配置改动，核对后再跑"
             }
-            Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总" '--' tools/pubrel/config | Out-Null
+            Invoke-Git $Wt commit -q -m "发版准备：$Version 更新内容汇总" '--' @notePaths | Out-Null
             $afterNotes = Invoke-Git $Wt rev-parse HEAD
             $actual = @(Invoke-Git $Wt diff @diffArgs $beforeNotes $afterNotes)
             if ((Invoke-Git $Wt rev-list --parents -n 1 $afterNotes) -cne "$afterNotes $beforeNotes" -or
@@ -1918,12 +2194,33 @@ try {
         } else { Ok '更新内容没变' }
     }
     Done 'changelog'
-    if ($Until -eq 'changelog') { return }
+    if ($Until -eq 'changelog') {
+        if ($RegisteredInputs -and -not $Route.Attachments) {
+            $extra = @(Compare-Object @((Read-InputTable).keep_incoming | Where-Object { $_ }) @($KeepIncoming | Where-Object { $_ }))
+            if ($extra) { Warn "这一版留在 incoming/ 的是 $($KeepIncoming -join '、')，和 config\package-inputs.json 的 keep_incoming 不同：要在 GitHub 上拼包，先开 PR 改登记表，再从新的 main 重跑" }
+            $content = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+            Write-Host "在 GitHub 上拼包：推这个提交（fork 就行），触发工作流，跑完用同一条命令加 -PackageRun <运行号>、去掉 -Until 接着往下"
+            Write-Host "  git -C `"$Wt`" push origin HEAD:refs/heads/$RelBranch"
+            Write-Host "  gh workflow run package-windows.yml --repo $Org/ModAVD --ref main -f version=$Version -f content=$content"
+        }
+        return
+    }
 
     # ================= 2. package
     $script:CurrentStage = 'package'
-    Step '2. 打包（release.ps1）'
+    if ($WithoutWindows) {
+        Step '2. 不带 Windows 的版本：别的平台的包、记录和发布清单'
+        Invoke-PlatformsOnly
+        if ($Until -eq 'package') { return }
+        $issues = Get-PlatformIssues
+        Write-Plan @() $issues
+        if ($Until -in 'replay', 'issues') { return }
+        Complete-AttachmentRelease @() $issues
+        return
+    }
+    Step "2. 打包（$(if ($CiPackage) { "GitHub 上的运行 $PackageRun" } else { 'release.ps1' })）"
     Read-ReleaseComponents | Out-Null
+    if ($CiPackage) { Assert-CiContent $CiPackage }
     $fp = Get-PackageFingerprint
     $pk = $State.stages['package']
     $have = Test-PackageReuse $pk $fp
@@ -1940,6 +2237,8 @@ try {
         if ($null -eq $key) { Stop-Chain "$Wt 有打包产物以外的改动，核对后再跑" }
         Done 'package' @{ fingerprint = $fp.hash; inputs = $fp.inputs; output = $Output; worktree = $key; filling = $filling }
     }
+    if ($CiPackage) { Assert-CiPatchRecords $CiPackage }
+    Sync-PlatformPackages
     Check-PackageOwn
     if ($have) {
         # 沿用时没有跑 release.ps1 的第 3 步，仍须复核标准包和 full 包的内容、KernelSU 和许可证。

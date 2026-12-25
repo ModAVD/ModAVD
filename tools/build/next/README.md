@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-Windows 整包里的新引擎由这里编出。`build-next.ps1` 从 `emu-main-next` 源码树回放 [`patches/next/`](../../../patches/next/) 的补丁，用 Bazel 编译、跑单测、出包，产物是成品 ZIP 和 `build-next-manifest.json`，一起交给 [`release-chain.ps1`](../../pubrel/README.md)。源码树单独检出，不和[编窗口程序](../README.md)的那份共用。
+Windows 整包里的新引擎由这里编出。`build-next.ps1` 从 `emu-main-next` 源码树回放 [`patches/next/`](../../../patches/next/) 的补丁，用 Bazel 编译、跑单测、出包，产物是成品 ZIP 和 `build-next-manifest.json`，一起传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)、[登记](../../pubrel/README.md#只用已发布的成品拼包)以后，发版链从那里取。源码树单独检出，不和[编窗口程序](../README.md)的那份共用。
 
 第一次编按这个顺序：[准备独立源码树](#准备独立源码树)，[一条命令编出来](#一条命令编出来)。出错先看[常见问题](#常见问题)。
 

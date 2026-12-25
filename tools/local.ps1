@@ -45,6 +45,24 @@ function Test-Inside([string]$Path, [string[]]$Roots) {
     return $null
 }
 
+# package_inputs.py 按 config\package-inputs.json 取到 $Inputs 的文件，写成 release.ps1 和 release-chain.ps1 的参数名。
+# WindowReusePackage 只在窗口是更早的版本编的时才有（window-package\ 里那一版发布的整包）。
+function Get-PackageInputPaths([string]$Inputs) {
+    $paths = @{
+        NextEngine = Join-Path $Inputs 'engine\sdk-repo-windows-emulator-developer.zip'
+        NextEngineManifest = Join-Path $Inputs 'engine\build-next-manifest.json'
+        WindowArchive = Join-Path $Inputs 'window\window-win-x64.zip'
+        WindowManifest = Join-Path $Inputs 'window\window-runtime-manifest.json'
+        WindowSource = Join-Path $Inputs 'window-source'
+        NextSharedRuntime = Join-Path $Inputs 'shared\ModAVD-0.53.0-win-x64.zip'
+        NextSharedSources = Join-Path $Inputs 'shared\ModAVD-0.53.0-sources.zip'
+    }
+    $built = (Get-Content -LiteralPath $paths.WindowManifest -Raw -Encoding utf8 | ConvertFrom-Json).version
+    $package = Join-Path $Inputs "window-package\ModAVD-$built-win-x64.zip"
+    if (Test-Path -LiteralPath $package -PathType Leaf) { $paths.WindowReusePackage = $package }
+    $paths
+}
+
 function Assert-WindowOutputInputs([string]$Output, [string]$Archive, [string]$Manifest, [string]$Source, [string]$ReusePackage) {
     # Use the same output boundary as the other -Force inputs. release_tools.py
     # also checks resolved filesystem paths and rejects links before using them.

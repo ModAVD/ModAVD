@@ -60,11 +60,36 @@ class Pins(unittest.TestCase):
             broken.append(data)
         missing = pins()
         del missing["win-x64"]["window"]
-        for data in broken + [missing, pins(schema=2), pins(version="1.2.4")]:
+        for data in broken + [missing, pins(schema=2), pins(version="1.2.4"), pins(version="1.10.0"), pins(version=None)]:
             with self.subTest(data=data), self.assertRaises(ValueError):
                 inputs.load_pins(json.dumps(data), "1.2.3", "win-x64")
         with self.assertRaises(ValueError):
             inputs.load_pins(json.dumps(pins()), "1.2.3", "linux-x64")
+
+    def test_windows_builds_that_were_not_made_again_stay_registered(self):
+        for version in ("1.2.3", "1.2.4", "1.10.0", "2.0.0"):
+            inputs.load_pins(json.dumps(pins()), version, "win-x64")
+
+    def linux(self, version="1.2.3", **groups):
+        names = [f"ModAVD-1.2.3-linux-x64{kind}.tar.gz" for kind in ("", "-sources")]
+        package = {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-v1.2.3", "files": {n: "0" * 64 for n in names}}
+        return pins(version="1.0.0", **{"linux-x64": {"version": version, "package": package, **groups}})
+
+    def test_linux_section_is_for_one_version(self):
+        entry = {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "v1.0.0", "files": {"ui.tar.gz": "1" * 64}}
+        _, parts = inputs.load_pins(json.dumps(self.linux(flutterui=entry)), "1.2.3", "linux-x64")
+        self.assertEqual(set(parts), {"package", "flutterui"})
+        # Windows does not see it.
+        self.assertEqual(set(inputs.load_pins(json.dumps(self.linux()), "1.2.3", "win-x64")[1]), set(inputs.PARTS))
+        wrong_name = self.linux()
+        files = wrong_name["linux-x64"]["package"]["files"]
+        files["ModAVD-1.2.3-linux-x64.zip"] = files.pop("ModAVD-1.2.3-linux-x64.tar.gz")
+        for data in (self.linux(version="1.2.2"), self.linux(version="1.2.4"), self.linux(version=None), self.linux(package=None),
+                     self.linux(package={**entry, "files": {}}), self.linux(flutterui={**entry, "repo": "someone/else"}),
+                     self.linux(flutterui={**entry, "files": {"ui.tar.gz": "1"}}), self.linux(**{"../x": entry}), wrong_name,
+                     pins(**{"linux-x64": {"version": "1.2.3"}})):
+            with self.subTest(data=data["linux-x64"]), self.assertRaises(ValueError):
+                inputs.load_pins(json.dumps(data), "1.2.3", "linux-x64")
 
 
 class Files(unittest.TestCase):
@@ -152,6 +177,53 @@ class Files(unittest.TestCase):
         # As the registration check reads it: offline
         self.assertEqual(inputs.window_source.git_bytes(dest, "cat-file", "blob", f"{locked}:COPYING"), b"license\n")
         self.assertEqual([p.name for p in dest.iterdir()], [".git"])
+
+    def run_main(self, data, *options):
+        """package_inputs.py on this table; {folder it downloads to: files}"""
+        table, seen = self.dir / "table.json", {}
+        table.write_text(json.dumps(data), encoding="utf-8")
+        with mock.patch.object(inputs, "PINS", table), mock.patch.object(sys, "argv", ["x", "--output", str(self.dir / "out"), *options]), \
+                mock.patch.object(inputs, "download", side_effect=lambda parts, root: seen.update(parts)), \
+                mock.patch.object(inputs, "window_proof") as proof, mock.patch.object(inputs, "take_members") as members, \
+                mock.patch("sys.stderr", io.StringIO()):
+            inputs.main()
+        self.assertFalse(members.called)
+        return set(seen), [call.args[1] for call in proof.call_args_list]
+
+    def test_parts_are_taken_alone(self):
+        self.assertEqual(self.run_main(pins(), "--version", "1.2.4", "--parts", "engine,shared"), ({"engine", "shared"}, []))
+        self.assertEqual(self.run_main(pins(), "--version", "1.2.4", "--parts", "window-source", "--content", "x"), (set(), ["1.2.4"]))
+        entry = {"repo": "ModAVD/ModAVDPrebuilts", "tag": "window-linux-x64-v1.2.3", "files": {"window.tar.gz": "1" * 64}}
+        data = Pins.linux(None, window=entry)
+        linux = ("--version", "1.2.3", "--platform", "linux-x64")
+        # The author's inputs are everything but the finished package; the release takes that alone.
+        self.assertEqual(self.run_main(data, *linux), ({"window"}, []))
+        self.assertEqual(self.run_main(data, *linux, "--parts", "package"), ({"package"}, []))
+        for options in (("--version", "1.2.3", "--parts", "engine,other"), ("--version", "1.2.3", "--parts", "window-source"),
+                        ("--version", "1.2.3"), (*linux, "--parts", "window-source")):
+            with self.subTest(options=options), self.assertRaises(SystemExit):
+                self.run_main(data, *options)
+
+    def test_window_of_an_earlier_release_brings_its_package(self):
+        content = self.dir / "content"
+        content.mkdir()
+        git(content, "init", "-q")
+        (content / "release").mkdir()
+        (content / "release/1.2.0.SHA256SUMS.txt").write_text("a" * 64 + "  ModAVD-1.2.0-win-x64.zip\n", encoding="utf-8")
+        git(content, "add", "-A")
+        git(content, "commit", "-qm", "release")
+        git(content, "tag", "v1.2.0")
+        out = self.dir / "out"
+        (out / "window").mkdir(parents=True)
+
+        def proof(built, version):
+            (out / "window/window-runtime-manifest.json").write_text(json.dumps({"version": built}), encoding="utf-8")
+            with mock.patch.object(inputs, "window_objects") as objects, mock.patch.object(inputs, "fetch") as fetch:
+                inputs.window_proof(content, version, out)
+            return objects.call_args.args[1], [(c.args[0].rsplit("/", 2)[1:], c.args[2]) for c in fetch.call_args_list]
+        self.assertEqual(proof("1.2.3", "1.2.3"), ("1.2.3", []))
+        # The lock on the branch still names the release the window was built for.
+        self.assertEqual(proof("1.2.0", "1.2.3"), ("1.2.0", [(["v1.2.0", "ModAVD-1.2.0-win-x64.zip"], "a" * 64)]))
 
     def test_comparison_names_every_difference(self):
         old = compare.members(bundle(self.dir / "old.zip", [("same", b"1"), ("changed", b"2"), ("gone", b"3")]))
@@ -273,6 +345,9 @@ class Files(unittest.TestCase):
                          {"ModAVD-0.59.0-win-x64-full.zip": True, "ModAVD-0.59.0-sources.zip": False})
         self.assertEqual(published("0.60.0", "win-x64-full", "win-x64", "sources"),
                          {f"ModAVD-0.60.0-{k}.zip": False for k in ("win-x64-full", "win-x64", "sources")})
+        # Another platform's files are not assembled here.
+        self.assertEqual(set(published("0.60.0", "win-x64-full", "win-x64", "sources", "linux-x64")),
+                         {f"ModAVD-0.60.0-{k}.zip" for k in ("win-x64-full", "win-x64", "sources")})
         # One package that differs fails the workflow, also when the ones after it are the same.
         published("0.60.0", "win-x64-full", "win-x64", "sources", broken="ModAVD-0.60.0-win-x64.zip")
 

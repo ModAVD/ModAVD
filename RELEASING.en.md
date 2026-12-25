@@ -1,4 +1,4 @@
-# Releasing the ModAVD Windows package
+# Releasing the ModAVD package
 
 [简体中文](RELEASING.md) | **English**
 
@@ -7,7 +7,7 @@ The package assembles binaries; it does not build, sign or publish components. T
 ## Prepare components and build inputs
 
 1. Confirm that the components have published Releases with the required attachments and sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. The chain selects the latest stable releases at the start. To hold one back, set a `tag` in the [component policy](tools/pubrel/config/components.json). Do not substitute branch heads or local builds. Windows Next packages require ModAVDDigitalis. Test it before publishing the component. Online builds check both the ZIP and `SHA256SUMS.txt` against the SHA-256 digests from GitHub, including cached copies. Preflight also checks the [size limits and files required by the manager](tools/pubrel/README.en.md). If the selected manager commit still declares `DigitalisDigest`, the digest of the inner `SHA256SUMS` must match it.
-2. Check the [new engine](tools/build/next/README.en.md) and [independent window](tools/build/README.en.md) binaries, source locks and selected patch groups. Have the published 0.53.0 package and sources ZIP ready: `qemu-img.exe`, the other shared files and their sources are taken from them. If the upstream base commit of a patch group changes, or another upstream project is patched, update "MODIFIED SOFTWARE" in [NOTICE.txt](package/LICENSES/NOTICE.txt) too. When nothing about the independent window changed, `-WindowReusePackage <published ModAVD-W-win-x64.zip>` ships the window released in W unchanged, with no lock rotation, rebuild, window source branch or tag; see the [build notes](tools/build/README.en.md#reusing-a-released-window-no-lock-rotation) for the conditions and checks.
+2. Check the [new engine](tools/build/next/README.en.md) and [independent window](tools/build/README.en.md) binaries, source locks and selected patch groups. Whatever was rebuilt goes into a Release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) first and is then registered in [`package-inputs.json`](tools/pubrel/config/package-inputs.json) with a pull request, where `keep_incoming` lists the topics that stay in `incoming/` this time; leave the rest alone. The chain takes the engine, the window and the package and sources ZIP of 0.53.0 (`qemu-img.exe`, the other shared files and their sources come from them) only from that table. If the upstream base commit of a patch group changes, or another upstream project is patched, update "MODIFIED SOFTWARE" in [NOTICE.txt](package/LICENSES/NOTICE.txt) too. When nothing about the independent window changed, leave the window of release W in the table: it ships unchanged, with no lock rotation, rebuild, window source branch or tag, and the chain fetches the published package of W itself to check it; see the [build notes](tools/build/README.en.md#reusing-a-released-window-no-lock-rotation) for the conditions and checks.
 3. Set up the source baseline, build sources, replay copies, output directory, Python, 7-Zip and local privacy rules. No private local component or license directory is necessary; the reviewed license texts are in `package/LICENSES/`. See the [tool reference](tools/pubrel/README.en.md).
 
 ## Package version number
@@ -25,11 +25,12 @@ Run this from an up-to-date `main` checkout:
 
 ```powershell
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z> `
-  -NextOnly -MinUpdater 0.54.0 `
-  -NextEngine <new engine ZIP> -NextEngineManifest <build-next-manifest.json> `
-  -WindowArchive <window archive ZIP> -WindowManifest <window manifest JSON> -WindowSource <slim window checkout> `
-  -NextSharedRuntime <ModAVD-0.53.0-win-x64.zip> -NextSharedSources <ModAVD-0.53.0-sources.zip>
+  -NextOnly -MinUpdater 0.54.0
 ```
+
+A version with a release PR can be packaged on GitHub instead of locally: run the command with `-Until changelog` first, push the commit and start `package-windows.yml` with the two commands it prints, and when that is done, go on without `-Until changelog` and with `-PackageRun <run number>`. See [Continuing with a package from GitHub](tools/pubrel/README.en.md#continuing-with-a-package-from-github) for what is checked and for the versions that cannot do this.
+
+Whether the release has a Linux package depends on the `linux-x64` section of the table; the preflight says so. See [Linux package](tools/pubrel/README.en.md#linux-package) for who builds it and how it is registered.
 
 `-Build` is the build number of the classic engine that the shared files belong to; it stays 0.53. `-MinUpdater` is the oldest version that can update straight to this one. It has to be a published package that carries both engines, currently 0.54.0. The caller supplies the tools and component policy. Package inputs come from `release/<X>.<Y>`. Tool updates need no merge into the release line.
 
@@ -39,14 +40,28 @@ The tools come from main, but the release notes come only from the release branc
 
 | Stage | What it does |
 | --- | --- |
-| `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. |
-| `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. |
+| `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. With a release PR, commits the notes and the component table together. |
+| `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. With `-PackageRun` it takes in the package made on GitHub and repeats these checks. The Linux package is added last. |
 | `replay` | Replays rebuilt sources and verifies their trees against the build. Carried sources only check their old tags. |
 | `issues` | A component fix ships only when its PR's merge is an ancestor of the pinned tag. Unshipped fixes remain pending. |
 | `release-commit` | Generates the same records for both paths. For a PR, resolve BASE.md placeholders and commit. Otherwise the chain saves records under `release/` in the work directory and finishes with the publish plan. |
 | `pr` | For a release PR only. Pushes the fork branch, opens the release PR and records the maintainer's publish plan. |
 
 `-Until` stops after the chosen stage. Fix the problem and resume with the same command; the selection stays fixed unless `-RefreshComponents` is used. A changed input requires a new package and regression. Use `-ComponentsDir` for offline fixture assembly. `-DryRun` prevents remote writes, not all network accesses; see the tool reference.
+
+## A version without Windows
+
+All platforms share the version number. When only Linux has something to release, a version can leave Windows out:
+
+```powershell
+pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z> -WithoutWindows `
+  -Note <what this version brings, in Chinese> -NoteEn <the same in English> [-IssuesFile <issues to close>]
+```
+
+- Only the third number goes up, and the release branch must have no package changes since the previous release. That way this version does not use up Windows fixes that are not released yet, or their notes.
+- The release records are attachments, the tag is on the release branch's existing commit, and the component table is the previous one.
+- It is not marked as latest: older managers look only at the latest release and would find no update there. The two MirrorChyan workflows skip it. The workflows that run are those of the tagged commit, so release lines up to 0.59 cannot do this, and the chain stops there.
+- Only the issues in `-IssuesFile` are closed, each with a `Note` and without `Prs`. Issues with a fixing PR wait for the next version with Windows. The other way round, issues fixed only in the Linux package stay open in a version without Linux.
 
 ## Regress, merge and publish
 

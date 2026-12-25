@@ -1,6 +1,7 @@
 """Focused failure-path checks. Run with --work pointing to a new task temp dir."""
 import argparse
 import contextlib
+import gzip
 import hashlib
 import importlib
 import io
@@ -104,7 +105,7 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/config/package-inputs.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
                  "tools/pubrel/digitalis_component.py", "tools/pubrel/next_engine_notices.py",
                  "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
@@ -1197,11 +1198,11 @@ class ReleaseChecks(unittest.TestCase):
         (path / "source/SHA256SUMS.txt").write_text(self.sums_line("a.tar", b"source"), encoding="utf-8")
         (path / "ModAVD-0.33.0-sources.zip").write_bytes(b"sources")
         self.write_zip(path / "ModAVD-0.33.0-win-x64.zip", tree, "")
-        with self.assertRaisesRegex(ValueError, "exactly these ZIPs: .*-win-x64-full.zip"):
+        with self.assertRaisesRegex(ValueError, "exactly these packages and sources: .*-win-x64-full.zip"):
             release.sums(args)
         self.write_full_zip(path)
         (path / "ModAVD-0.33.0-linux-x64.zip").write_bytes(b"not in the list")
-        with self.assertRaisesRegex(ValueError, "exactly these ZIPs"):
+        with self.assertRaisesRegex(ValueError, "exactly these packages"):
             release.sums(args)
         (path / "ModAVD-0.33.0-linux-x64.zip").unlink()
         release.sums(args)
@@ -1221,6 +1222,134 @@ class ReleaseChecks(unittest.TestCase):
         # An updater before ModAVDManager 1.1.0 (package 0.56.0) deletes them with the old manifest's other files.
         self.assertIn("从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除", text)
         self.assertNotIn("full 包", text.split(checks.SEPARATOR)[0])
+
+    def platform_output(self, windows):
+        """An output folder up to its announcement, the two Linux files in a folder of their own, and the arguments."""
+        path = self.folder() / ("windows" if windows else "linux")
+        out, assets = path / "out", path / "assets"
+        assets.mkdir(parents=True)
+        repo = path / "repo"
+        self.commit_files(repo, {"patches/series.json": b"[]\n", "patches/BASE.md": self.next_engine_base(
+            path, "| 0.32.0 | 0.32.0 | " + "0" * 64 + " | next/goldfish/1 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |").read_bytes(),
+                                 "release/0.32.0.engine-sources.json": b'{"tag": "v0.31.0"}\n'}, "v0.32.0")
+        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), desktop_assets=str(assets), build="0.53.0", version="0.33.0",
+                               patch=0, repository=str(repo), resolved_components=str(HERE / "fixtures/components.resolved.fixture.json"))
+        release.save(args.changelog, [{"version": "v0.33.0", "build": 33 if windows else "0.53.0",
+                                       "min_automas": "5.7.0" if windows else "5.9.0-beta.1",
+                                       "changes": {"修复": ["一处"]}, "changes_en": {"Fixed": ["one"]}}])
+        if windows:
+            tree = self.package(out)
+            (out / "source").mkdir()
+            (out / "source/a.txt").write_bytes(b"source")
+            (out / "source/SHA256SUMS.txt").write_text(self.sums_line("a.txt", b"source"), encoding="utf-8")
+            (out / "ModAVD-0.33.0-sources.zip").write_bytes(b"sources")
+            self.write_zip(out / "ModAVD-0.33.0-win-x64.zip", tree, "")
+            self.write_full_zip(out)
+            release.sums(args)
+            release.notes(args)
+        root = "ModAVD-0.33.0-linux-x64"
+        for name, files in ((f"{root}.tar.gz", {f"{root}/modavd-manifest.json": b'{"version": "0.33.0", "platform": "linux-x64"}', f"{root}/modavd": b"x"}),
+                            (f"{root}-sources.tar.gz", {"./README": b"x"})):
+            with tarfile.open(assets / name, "w:gz") as tar:
+                for member, data in files.items():
+                    info = tarfile.TarInfo(member)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+        return out, assets, args
+
+    @contextlib.contextmanager
+    def linux_notes(self, text="解压后运行 `./modavd-gui`。\n\nUnpack it and run `./modavd-gui`.\n"):
+        import desktop_package
+        path = self.folder_file("RELEASE-NOTES.md", text)
+        with mock.patch.object(desktop_package, "REPO", path.parent), mock.patch.object(desktop_package, "NOTES", path.name), \
+                mock.patch.object(privacy, "scan_files", return_value={"failures": []}):
+            yield path
+
+    def folder_file(self, name, text):
+        path = WORK / f"{self._testMethodName}-{name}" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_linux_package_joins_the_windows_ones_and_leaves_again(self):
+        out, assets, args = self.platform_output(True)
+        published = ("SHA256SUMS.txt", "release-assets.json", "release-notes.md")
+
+        def state():
+            return {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        windows = state()
+        with self.linux_notes():
+            release.platforms(args)
+            both = state()
+            release.platforms(args)
+            self.assertEqual(state(), both)
+            files = [*(p["file"] for p in release.release_records.release_packages("0.33.0")), "ModAVD-0.33.0-sources.zip",
+                     "ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
+            text = both["release-notes.md"].decode("utf-8")
+            self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), files)
+            self.assertEqual(set(release.read_sums(out / "SHA256SUMS.txt")), set(files))
+            records = json.loads(both["release-assets.json"])
+            self.assertEqual([p["file"] for p in release.release_records.recorded_packages("0.33.0", records)], files[:2] + files[3:4])
+            self.assertNotIn("platform", records[files[4]])
+            self.assertIn("### Linux x64\n\n解压后运行 `./modavd-gui`。", text.replace("\r\n", "\n"))
+            self.assertNotIn("Linux", text.split(checks.SEPARATOR)[0])
+            for name in windows.keys() - {*published, "snapshot.json"}:
+                self.assertEqual(both[name], windows[name])
+            # Another build of the Linux package replaces the first one.
+            package = assets / files[3]
+            with gzip.open(package) as f:
+                data = f.read()
+            with gzip.open(package, "wb", 1) as f:
+                f.write(data)
+            release.platforms(args)
+            self.assertEqual((out / files[3]).read_bytes(), package.read_bytes())
+            args.desktop_assets = None
+            release.platforms(args)
+            self.assertEqual(state(), windows)   # byte for byte what a release for Windows alone publishes
+            args.desktop_assets = str(assets)
+            package.write_bytes(b"damaged")
+            with self.assertRaisesRegex(ValueError, "does not read to its end"):
+                release.platforms(args)
+            self.assertEqual(state(), windows)
+
+    def test_release_without_windows(self):
+        out, assets, args = self.platform_output(False)
+        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.linux_notes():
+            release.platforms_only(args)
+            data = release.load(out / "snapshot.json")
+            self.assertEqual((data["packages"], data["upstream"], data["component_resolution_sha256"]),
+                             ([], "0.32.0", release.sha(args.resolved_components)))
+            self.assertEqual((out / "patches/series.json").read_bytes(), b"[]\n")
+            self.assertEqual(release.load(out / "source/engine-sources.json"), {"tag": "v0.31.0"})
+            args.desktop_assets = None
+            with self.assertRaisesRegex(ValueError, "needs --desktop-assets"):
+                release.platforms(args)
+            args.desktop_assets = str(assets)
+            release.platforms(args)
+        text = (out / "release-notes.md").read_text(encoding="utf-8")
+        files = ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
+        self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), files)
+        self.assertEqual(list(release.read_sums(out / "SHA256SUMS.txt")), sorted(files))
+        for absent in ("win-x64", "Mirror酱", ".zip", "右键"):
+            self.assertNotIn(absent, text)
+        self.assertIn("没有 Windows 的更新", text)
+        self.assertEqual(checks.check_announcement(text, "v0.33.0", "0.53.0")["upstream"], "0.32.0")
+
+    def test_other_platforms_are_scanned_with_the_release(self):
+        out, assets, args = self.platform_output(True)
+        (out / "patches").mkdir()
+        with self.linux_notes():
+            release.platforms(args)
+        with self.private_rules() as rules:
+            args.private_rules = str(rules)
+            release.privacy_release(args)
+            with tarfile.open(out / "ModAVD-0.33.0-linux-x64-sources.tar.gz", "w:gz") as tar:
+                info = tarfile.TarInfo("AUTHORS")
+                info.size = 8
+                tar.addfile(info, io.BytesIO(b"Plon" + b"kett"))
+            with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                release.privacy_release(args)
+        self.assertEqual(release.load(out / "logs/privacy.json")["failures"][0]["file"], "ModAVD-0.33.0-linux-x64-sources.tar.gz!AUTHORS")
 
     def test_privacy_scan_reads_the_community_files(self):
         path = self.folder()
@@ -2558,7 +2687,12 @@ class ReleaseChecks(unittest.TestCase):
                    "-Build", "1.0", "-Version", "1.0.0", "-WorkRoot", str(work)]
         for flags, problem in [
                 (["-NextOnly"], "requires -MinUpdater"),
-                (["-NextOnly", "-MinUpdater", "0.99.0"], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-MinUpdater", "0.99.0", "-NextEngine", str(root / "engine.zip")], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-PackageRun", "7", "-MinUpdater", "0.99.0", "-WindowSource", str(root)], "requires Next engine and window archive pairs"),
+                (["-WithoutWindows", "-NextOnly"], "-WithoutWindows"),
+                (["-WithoutWindows", "-PackageRun", "7"], "-WithoutWindows"),
+                (["-WithoutWindows", "-Note", "x"], "-NoteEn"),
+                (["-DesktopAssets", str(root)], "-DryRun"),
                 (["-NextOnly", "-MinUpdater", "v0.53.0"], "must be newer than 0.53.0"),
                 (["-NextOnly", "-MinUpdater", "1.0.0"], "must be strictly older"),
                 (["-NextOnly", "-Sdk", str(root)], "does not use a Classic"),
@@ -7004,7 +7138,10 @@ Invoke-Git $Wt add -- tools/example
                     merged = release.git(wt, "rev-parse", "HEAD")
                     code, resumed = self.run_script(root, env, exe, *args)
                     self.assertEqual(code, 0, resumed)
-                    self.assertEqual(release.git(wt, "rev-parse", "HEAD"), merged)
+                    # Only the component table is committed: a package is assembled from it on GitHub.
+                    self.assertEqual(release.git(wt, "rev-parse", "HEAD^"), merged)
+                    self.assertEqual(release.git(wt, "diff", "--name-only", "HEAD^", "HEAD"), "release/1.0.0.components.json")
+                    self.assertEqual((wt / "release/1.0.0.components.json").read_bytes(), (work / "components.resolved.json").read_bytes())
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
                 if mode == "stale-resume":

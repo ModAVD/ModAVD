@@ -25,7 +25,8 @@ concurrency:
 
 jobs:
   close:
-    if: ${{ github.repository_owner == 'ModAVD' }}
+    # A finished package may be released here under a tag of its own (package-linux-x64-v1.2.3); that closes nothing.
+    if: ${{ github.repository_owner == 'ModAVD' && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

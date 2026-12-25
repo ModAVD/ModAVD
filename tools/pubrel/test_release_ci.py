@@ -783,12 +783,15 @@ class VerifyRelease(unittest.TestCase):
             return s
         full, main = "ModAVD-0.60.0-win-x64-full.zip", "ModAVD-0.60.0-win-x64.zip"
         for change, error in ((lambda a: a.pop(full), f"does not list {full}"),
-                              (lambda a: a.pop(main), "without its standard package"),
-                              (lambda a: [a[n].pop(k) for n in (full, main) for k in ("platform", "full")], "does not list"),
+                              (lambda a: a.pop(main), f"does not list {main}"),
+                              (lambda a: [a[n].pop(k) for n in (full, main) for k in ("platform", "full")], "lists no package"),
+                              (lambda a: a[full].update(platform="macos-arm64"), "is not named after"),
                               (lambda a: a[full].update(platform="linux-x64"), "is not named after"),
                               (lambda a: a[full].update(full=False), "is not named after"),
                               (lambda a: a[full].pop("full"), "is not named after"),
                               (lambda a: a.update({"ModAVD-0.60.0-linux-x64.zip": {**a[main], "platform": "linux-x64"}}),
+                               "is not named after"),
+                              (lambda a: a.update({"ModAVD-0.60.0-linux-x64.tar.gz": {**a[main], "platform": "linux-x64"}}),
                                "应该正好列"),
                               (lambda a: a[full].update(sha256="0" * 64), "哈希和校验表不一样")):
             with self.subTest(error=error):
@@ -806,6 +809,77 @@ class VerifyRelease(unittest.TestCase):
                     s.files[name] = body
                 s.release["assets"] = [{"name": n, "digest": None} for n in s.files]
                 self.check(s, error)
+
+    def test_release_with_the_platforms_it_declares(self):
+        """Every platform may miss a release. The files are the packages that assets.json lists plus the sources of each."""
+        linux = {f"ModAVD-0.60.0-linux-x64{kind}.tar.gz": f"linux{kind}".encode() for kind in ("", "-sources")}
+
+        def scenario(windows):
+            s = VerifyScenario(version="0.60.0")
+            if not windows:
+                s.assets.clear()
+                s.files = {}
+            s.files.update(linux)
+            for name, data in linux.items():
+                s.assets[name] = {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                                  **({"platform": "linux-x64", "full": False} if "sources" not in name else {})}
+            sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(s.files.items()) if n != "SHA256SUMS.txt").encode()
+            s.files["SHA256SUMS.txt"] = sums
+            s.gh.files[(REPO, "release/0.60.0.SHA256SUMS.txt", s.rel)] = sums
+            s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)] = json.dumps(s.assets).encode()
+            s.release["assets"] = [{"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()} for n, b in s.files.items()]
+            return s
+        self.assertFalse([line for line in self.check(scenario(True)) if "make_latest" in line])
+        self.assertTrue([line for line in self.check(scenario(False)) if "make_latest=false" in line])
+        for windows in (True, False):
+            for name in linux:
+                s = scenario(windows)
+                del s.files[name]
+                s.release["assets"] = [a for a in s.release["assets"] if a["name"] != name]
+                self.check(s, "附件应该正好是")
+        s = scenario(False)   # sources that no package goes with
+        del s.assets["ModAVD-0.60.0-linux-x64.tar.gz"]
+        s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)] = json.dumps(s.assets).encode()
+        self.check(s, "lists no package")
+
+    def test_a_release_without_windows_closes_no_issue_by_its_pr(self):
+        s = Scenario()
+        linux = {"ModAVD-0.60.0-linux-x64.tar.gz": {"platform": "linux-x64", "full": False}}
+        windows = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in release_records.release_packages("0.60.0")}
+        tag, version = "v0.60.0", "0.60.0"
+        s.gh.releases[(REPO, tag)] = {"tag_name": tag, "draft": False}
+        s.gh.refs[(REPO, f"tags/{tag}")] = s.rel
+        s.gh.refs[(MGR, f"tags/{tag}")] = s.gtag
+        s.gh.files[(REPO, f"release/{version}.issues.json", s.rel)] = ci.dump_issues(
+            {"version": version, "manager": version, "issues": s.entries}).encode("utf-8")
+
+        def actions(assets):
+            s.gh.files[(REPO, f"release/{version}.assets.json", s.rel)] = json.dumps(assets).encode()
+            code, lines = ci.close_issues(s.gh, REPO, tag, dry_run=True)
+            self.assertEqual(code, 0, lines)
+            return {int(line.split()[1][1:]): line for line in lines if line.startswith("| #")}
+        self.assertIn("关掉", actions({**windows, **linux})[201])
+        only = actions(linux)
+        self.assertEqual([n for n, line in only.items() if "关掉" in line], [206])   # the entry without a PR
+        self.assertIn("不带 Windows", only[201])
+        s.gh.files[(REPO, f"release/{version}.assets.json", s.rel)] = b"{}"
+        self.assertEqual(ci.close_issues(s.gh, REPO, tag)[0], 1)
+        self.assertEqual(s.gh.calls, [])
+
+    def test_workflows_skip_a_release_without_a_windows_package(self):
+        folder = HERE.parents[1] / ".github/workflows"
+        for name in ("mirrorchyan_release.yml", "mirrorchyan_release_note.yml"):
+            text = (folder / name).read_text(encoding="utf-8")
+            pattern, = re.findall(r'test\("(.+)"\)', text)
+            rule = re.compile(pattern.replace("\\\\", "\\"))
+            names = [*release_records.release_files("1.2.3", release_records.release_packages("1.2.3")), "ModAVD-37.2.10-mas32.zip",
+                     *release_records.release_files("1.2.3", [release_records.platform_package("1.2.3", "linux-x64")]), "window-win-x64.zip"]
+            self.assertEqual([n for n in names if rule.search(n)], ["ModAVD-1.2.3-win-x64.zip", "ModAVD-37.2.10-mas32.zip"])
+            steps = re.split(r"(?m)^      - ", text)[1:]
+            self.assertIn("id: windows-package", steps[0])
+            for step in steps[1:]:
+                self.assertIn("if: ${{ steps.windows-package.outputs.found == 'true' }}", step)
+        self.assertIn("startsWith(github.event.release.tag_name, 'v')", (folder / "close-released-issues.yml").read_text(encoding="utf-8"))
 
     def test_published_records_read_as_one_package(self):
         """Every release so far: one package, no list; the same check has to go on reading them."""

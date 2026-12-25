@@ -30,7 +30,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
-from release_records import REQUIRED, archive_name, read_archive, recorded_packages
+from release_records import REQUIRED, archive_name, has_windows, read_archive, recorded_packages, release_files
 
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -332,9 +332,10 @@ def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
     return ""   # a tool repository: not shipped in the package, merged is enough
 
 
-def plan_issues(gh, repo, data, tag, release_commit, notes, *, resolution=None):
+def plan_issues(gh, repo, data, tag, release_commit, notes, *, resolution=None, windows=True):
     """What to do with each issue now. action: close / comment / done (the release link is already in a comment and
-    nothing else is left) / skip (why says why). label: 0-pending-release is still on it and is to be removed."""
+    nothing else is left) / skip (why says why). label: 0-pending-release is still on it and is to be removed.
+    windows: the release has Windows packages; without them a PR on the release commit says nothing about being shipped."""
     url = release_url(repo, tag)
     tags = component_tags(gh, data, resolution)
     def fixing_refs(issue):
@@ -353,7 +354,9 @@ def plan_issues(gh, repo, data, tag, release_commit, notes, *, resolution=None):
                          "posted": posted, "label": False})
             continue
         refs = fixing_refs(e)
-        if refs:
+        if e["prs"] and not windows:
+            why = "这一版不带 Windows，写了 PR 的不关，等带 Windows 的版本再核"
+        elif refs:
             why = "；".join(pr_why[k] for k in refs if pr_why[k])
         elif e["prs"]:
             why = "只有社区界面或 InstallerX 的引用，没有可核对的修复提交"
@@ -468,17 +471,20 @@ def close_issues(gh, repo, tag, dry_run=False):
             return 1, [f"{tag}（{commit[:12]}）上没有 release/{version}.issues.json：发版 PR 要带上它（tools/pubrel/release-pr.ps1 生成）"]
         data = load_issues(json.loads(raw.decode("utf-8")), version)
         resolution = release_component_record(gh, repo, version, commit, data, read)
-    except (ValueError, UnicodeDecodeError) as e:
-        return 1, [f"release/{version}.issues.json 或组件记录不对：{e}"]
+        # The first releases have no list of files; every one of them was for Windows.
+        recorded = read(f"{version}.assets.json")
+        windows = recorded is None or has_windows(recorded_packages(version, json.loads(recorded)))
+    except (ValueError, UnicodeDecodeError, AttributeError) as e:
+        return 1, [f"release/{version}.issues.json、assets.json 或组件记录不对：{e}"]
     notes = []
-    plan = plan_issues(gh, repo, data, tag, commit, notes, resolution=resolution)
+    plan = plan_issues(gh, repo, data, tag, commit, notes, resolution=resolution, windows=windows)
     lines = [f"## 关 issue：ModAVD {tag}", "", f"发版提交 `{commit}`，管理器 v{data['manager']}，发布页 {release_url(repo, tag)}", ""]
     lines += [f"- 注意：{md(n)}" for n in notes]
     lines += ["", "### 这次要做的", ""] + issue_table(plan)
     if dry_run:
         return 0, lines + ["", "（--dry-run：什么都没改）"]
     failures = apply_plan(gh, repo, plan, tag)
-    after = plan_issues(gh, repo, data, tag, commit, [], resolution=resolution)
+    after = plan_issues(gh, repo, data, tag, commit, [], resolution=resolution, windows=windows)
     left = [x for x in after if x["action"] in ("close", "comment") or x["label"]]
     skipped = [x for x in after if x["action"] == "skip"]
     lines += ["", "### 做完以后", ""] + issue_table(after)
@@ -536,8 +542,7 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     m = VERSION_RE.fullmatch(version or "")
     if not m:
         return [f"版本号不是 X.Y.Z：{version!r}"], []
-    tag, branch = f"v{version}", f"release/{m[1]}.{m[2]}"
-    src_zip, sums_name = f"ModAVD-{version}-sources.zip", "SHA256SUMS.txt"
+    tag, branch, sums_name = f"v{version}", f"release/{m[1]}.{m[2]}", "SHA256SUMS.txt"
     problems, info = [], []
     if release.get("tag_name") != tag:
         problems.append(f"Release 的 tag 是 {release.get('tag_name')!r}，不是 {tag}")
@@ -617,11 +622,14 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     listed = parse_sums(sums_bytes.decode("utf-8"))
     try:
         recorded = json.loads(read_record("assets.json") or b"{}")
-        zips = [p["file"] for p in recorded_packages(version, recorded)] + [src_zip]
+        packages = recorded_packages(version, recorded)
+        zips = release_files(version, packages)
         if wrong := [name for name in zips if name in recorded and recorded[name]["sha256"] != listed.get(name)]:
             problems.append(f"release/{version}.assets.json 里 {', '.join(wrong)} 的哈希和校验表不一样")
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
         return problems + [f"这一版的包列表不对：{exc}"], info
+    if not has_windows(packages):
+        info.append("这一版不带 Windows 包：发布时要设 make_latest=false，旧管理器只看 Latest")
     if sorted(listed) != sorted(zips):
         problems.append(f"release/{version}.SHA256SUMS.txt 应该正好列 {'、'.join(zips)}：{', '.join(listed) or '一行都没有'}")
     # the SHA256SUMS.txt asset is the packaging output's (CRLF), the committed one is LF: compare the lines

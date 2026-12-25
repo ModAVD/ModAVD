@@ -38,7 +38,9 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
-    'Confirm-WindowRegistration')
+    'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
+    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-LinuxPlan', 'Test-LinuxOnly', 'Get-PlatformIssues',
+    'Save-PreviousComponents', 'Assert-WithoutWindows')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -952,6 +954,265 @@ Write-Host '== Repackage after automatic changelog commits'
     $calls.edit = $false; $calls.interleave = $true
     Check-Throws { Run-To changelog '五' } '汇总提交和预期不符' 'reject an intervening commit even when the config diff matches'
     Check ((Read-Package).data.worktree -ceq $pending.data.worktree) 'failed checks do not update the saved worktree key'
+}
+
+# ================= 用 GitHub 上拼好的包
+Write-Host '== Package from GitHub'
+& {
+    $WorkRoot = Join-Path $OwnRoot 'ci'
+    $Wt = $Repository = New-Repo (Join-Path $WorkRoot 'ModAVD')
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.60.0'; $Build = '0.53'; $BuildFull = '0.53.0'; $MinUpdater = '0.54.0'; $NextOnly = $true; $PackageRun = '77'
+    $OutputRoot = Join-Path $WorkRoot 'package'; $Output = Join-Path $OutputRoot "$BuildFull-v$Version"
+    $StatePath = Join-Path $WorkRoot 'state.json'; $State = @{ stages = @{} }
+    $PrivateRules = Join-Path $WorkRoot 'rules.json'
+    Write-Lf $PrivateRules '{}'
+    $NextSharedRuntime = $NextSharedSources = $NextEngine = $NextEngineManifest = $WindowArchive = $WindowManifest = $PrivateRules
+    $KeepIncoming = @('later')
+    Add-Commit $Wt 'patches/BASE.md' "old`n" 'base' | Out-Null
+    Add-Commit $Wt 'patches/series.json' "[]`n" 'series' | Out-Null
+    Add-Commit $Wt 'incoming/topic/a.patch' 'patch' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/later/a.patch' 'patch' 'later' | Out-Null
+    $Changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
+    $before = Add-Commit $Wt 'package/one' 'one' 'before'
+    $content = Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'notes'
+    $CiPackage = @{ run = '77'; attempt = '1'; digest = 'sha256:1'; content = $content; tools = 'f' * 40; path = 'a.zip' }
+
+    # 从主流程取 package 阶段的语句，导入换成假的：只写输出、数次数
+    $stage = ''
+    $steps = foreach ($s in $ast.EndBlock.Statements[-1].Body.Statements) {
+        if ($s.Left.VariablePath.UserPath -eq 'script:CurrentStage') { $stage = $s.Right.Extent.Text.Trim("'") }
+        if ($stage -ceq 'package') { $s.Extent.Text }
+    }
+    $packageStage = [scriptblock]::Create($steps -join "`n")
+    $calls = @{ imports = 0 }
+    $realImport = ${function:Import-CiPackage}
+    function Import-CiPackage {
+        $calls.imports++
+        New-Item -ItemType Directory -Force (Join-Path $Output 'patches') | Out-Null
+        Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
+        Write-Packages
+        [IO.File]::WriteAllText((Join-Path $Output 'patches/BASE.md'), "old`r`nrow`r`n")
+        Write-Lf (Join-Path $Output 'patches/series.json') "[]`n"
+        Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+    }
+    function Step {}
+    function Check-PackageOwn {}
+    function Test-PackageReuse($pk, $fp) { $pk.data.fingerprint -ceq $fp.hash -and -not $pk.data.repack -and (Test-PackageWorktree $pk) }
+    $toolCalls = [Collections.Generic.List[string]]::new()
+    $Python = { $toolCalls.Add("$args"); $global:LASTEXITCODE = 0 }
+    function Run-Stage { $Until = 'package'; . $packageStage | Out-Null }
+    $toolTree = 'first'
+    function Try-Git { if ($args[0] -eq $PSScriptRoot -or $args[0] -eq $ToolRoot) { return $toolTree }; $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest 2>$null; if ($LASTEXITCODE) { return $null }; $o }
+
+    Run-Stage
+    Check ($calls.imports -eq 1 -and $State.stages.package.data.worktree) 'the package of a run is taken in once'
+    # 发版链自己的两个提交，和 main 上工具的变化，都不用重来
+    Invoke-Git $Wt commit -q -m 'packaging changes' | Out-Null
+    Add-Commit $Wt 'patches/BASE.md' "old`nrow`n" 'records' | Out-Null
+    Add-Commit $Wt "release/$Version.md" 'notes' 'records' | Out-Null
+    $State.stages.package.data.worktree = Get-PackageWorktreeKey $false
+    $toolTree = 'second'
+    Run-Stage
+    Check ($calls.imports -eq 1 -and @($toolCalls | Where-Object { $_ -match 'verify-zip' }).Count -eq 1) 'committing the records and newer tools do not take it in again; it is verified again'
+    $records = Invoke-Git $Wt rev-parse HEAD
+    # 换一次运行就重新接收；同一次运行、同一份 artifact 不会
+    $CiPackage.run = '78'; $CiPackage.digest = 'sha256:2'
+    Check ((Get-PackageFingerprint).hash -cne $State.stages.package.data.fingerprint) 'another run is another package'
+    $CiPackage.run = '77'; $CiPackage.digest = 'sha256:1'
+    Check ((Get-PackageFingerprint).hash -ceq $State.stages.package.data.fingerprint) 'the fingerprint of a run stays'
+    $CiPackage = $null
+    Check ((Get-PackageFingerprint).inputs.Contains('modavd:tools/pubrel') -and (Get-PackageFingerprint).inputs.Contains('modavd:patches/BASE.md')) 'a package made here still follows the tools and the registrations'
+    $CiPackage = @{ run = '77'; attempt = '1'; digest = 'sha256:1'; content = $content; tools = 'f' * 40; path = 'a.zip' }
+
+    foreach ($case in @(@('package/one', 'two', '别的改动'), @('patches/new/1.patch', 'x', '别的改动'), @('incoming/new/1.patch', 'x', '别的改动'),
+            @('tools/pubrel/config/changelog.json', '[1]', '别的改动'), @('release/0.61.0.md', 'x', '别的改动'), @('patches/BASE.md', "old`nother`n", 'BASE\.md 和包里导出的不一样'))) {
+        Add-Commit $Wt $case[0] $case[1] 'something else' | Out-Null
+        Check-Throws { Assert-CiContent $CiPackage; Assert-CiPatchRecords $CiPackage } $case[2] "content after the run: $($case[0])"
+        Invoke-Git $Wt checkout -q --detach $records
+    }
+    Check-Throws { Assert-CiContent @{ content = 'f' * 40 } } '不在 .* 的历史里' 'a run of another commit'
+    Assert-CiContent @{ content = $content }
+
+    # 工具：运行用的提交要在 main 的历史里，三处都没变
+    & {
+        $root = New-Repo (Join-Path $WorkRoot 'tools-checkout')
+        $ToolRoot = Join-Path $root 'tools/pubrel'
+        Add-Commit $root 'scripts/a' 'a' 'scripts' | Out-Null
+        Add-Commit $root 'tools/local.ps1' 'a' 'local' | Out-Null
+        $used = Add-Commit $root 'tools/pubrel/tool' 'a' 'tool'
+        Add-Commit $root 'docs/a' 'a' 'docs' | Out-Null
+        Assert-CiTools @{ tools = $used }
+        Check-Throws { Assert-CiTools @{ tools = 'f' * 40 } } '不在本机工具检出的历史里' 'a run of tools that are not on main'
+        foreach ($file in 'scripts/a', 'tools/local.ps1', 'tools/pubrel/tool') {
+            Add-Commit $root $file 'b' 'newer' | Out-Null
+            Check-Throws { Assert-CiTools @{ tools = $used } } "$(($file -replace '/(a|tool)$')) 在运行 77 之后变了" "tools changed since the run: $file"
+            Invoke-Git $root reset -q --hard HEAD~1
+        }
+    }
+
+    # 真的 Import-CiPackage：每一步都要跑，重做的校验表、公告和 incoming 结果要和运行里的一样
+    ${function:Import-CiPackage} = $realImport
+    Invoke-Git $Wt checkout -q --detach $content
+    $ComponentCache = Join-Path $WorkRoot 'cache'
+    function Use-Local { $null }
+    $entries = @(@{ topic = 'later'; kept = $true }, @{ topic = 'topic'; patch = 'a.patch'; in = 'next/x/1'; matched_by = 'patch-id' })
+    $fake = @{ changes = ''; incoming = $entries }
+    $Python = {
+        $global:LASTEXITCODE = 0
+        $words = @($args)
+        $at = [Array]::FindIndex([object[]]$words, [Predicate[object]] { "$($args[0])" -match '(release_tools|ci_package)\.py$' })
+        $command = $words[$at + 1]
+        $toolCalls.Add("$command $($words[($at + 2)..($words.Count - 1)])")
+        switch ($command) {
+            'import' {
+                New-Item -ItemType Directory -Force (Join-Path $Output 'logs') | Out-Null
+                foreach ($n in 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md') { Write-Lf (Join-Path $Output $n) $n }
+                Write-Lf (Join-Path $Output 'logs/incoming.json') (ConvertTo-Json $entries)
+            }
+            { $_ -in 'sums', 'notes' } { if ($fake.changes) { Write-Lf (Join-Path $Output $fake.changes) 'other' } }
+            'incoming' { Write-Lf (Join-Path $Output 'logs/incoming.json') (ConvertTo-Json @($fake.incoming)) }
+        }
+    }
+    function Run-Import { $toolCalls.Clear(); Import-CiPackage | Out-Null }
+    Remove-Item -LiteralPath $Output -Recurse
+    Run-Import
+    Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import verify-zip sums notes incoming privacy-release') 'taking a package in repeats every check, the private rules last'
+    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming later') -and $toolCalls[5].Contains("--private-rules $PrivateRules")) 'with this release''s content, holds and private rules'
+    Run-Import
+    Check (($toolCalls[0] -split ' ')[0] -ceq 'check-owned') 'an earlier output is removed only when it is ours'
+    foreach ($name in 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md') {
+        $fake.changes = $name
+        Check-Throws { Run-Import } "$([regex]::Escape($name)) 重做出来和运行 77 里的不一样" "written again differently: $name"
+    }
+    $fake.changes = ''
+    $fake.incoming = @($entries[0])
+    Check-Throws { Run-Import } '收录或扣下的 incoming 补丁和拼包时不同' 'other incoming patches than in the run'
+    Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+    Run-Import
+    Check ((Get-Content (Join-Path $Output 'logs/incoming.json') -Raw).Contains('a.patch')) 'topics already removed by the release commit are not compared, the run''s own list is kept'
+
+    $Route = @{ Attachments = $true }
+    Check-Throws { Get-CiPackage } '-RequireReleasePr' 'a release without a release commit cannot come from GitHub'
+}
+
+# ================= 登记的成品、别的平台的包
+Write-Host '== Registered inputs and platforms'
+& {
+    $WorkRoot = Join-Path $OwnRoot 'platforms'
+    New-Item -ItemType Directory -Path $WorkRoot | Out-Null
+    $Utf8 = [Text.UTF8Encoding]::new($false)
+    $Version = '0.60.0'; $StatePath = Join-Path $WorkRoot 'state.json'; $State = @{ stages = @{} }
+    $InputTable = Join-Path $WorkRoot 'package-inputs.json'
+    $files = @{}
+    foreach ($name in 'NextEngine', 'NextEngineManifest', 'WindowArchive', 'WindowManifest', 'NextSharedRuntime', 'NextSharedSources') {
+        $files[$name] = Join-Path $WorkRoot $name
+        Write-Lf $files[$name] $name
+    }
+    function Save-Table($linux) {
+        $table = @{ version = '0.59.0'; 'win-x64' = @{ engine = @{ files = @{ a = Sha $files.NextEngine; b = Sha $files.NextEngineManifest } }
+                window = @{ files = @{ a = Sha $files.WindowArchive; b = Sha $files.WindowManifest } }
+                shared = @{ files = @{ a = Sha $files.NextSharedRuntime; b = Sha $files.NextSharedSources } } } }
+        if ($linux) { $table['linux-x64'] = $linux }
+        Write-Lf $InputTable ($table | ConvertTo-Json -Depth 6)
+    }
+    Save-Table
+    foreach ($name in $files.Keys) { Set-Variable -Scope Script -Name $name -Value $files[$name] }
+    try {
+        Assert-RegisteredInputs
+        Check $true 'paths with the registered files are fine'
+        foreach ($name in $files.Keys) {
+            Set-Variable -Scope Script -Name $name -Value $InputTable
+            Check-Throws { Assert-RegisteredInputs } "-$name 不是登记的成品" "a real release refuses another file: $name"
+            Set-Variable -Scope Script -Name $name -Value $files[$name]
+        }
+    } finally { foreach ($name in $files.Keys) { Remove-Variable -Scope Script -Name $name } }
+
+    $package = @{ repo = 'ModAVD/ModAVDPrebuilts'; tag = 'package-linux-x64-v0.60.0' }
+    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '没有 Linux') 'no Linux section: not in this release'
+    Save-Table @{ version = '0.59.9'; package = $package }
+    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '0\.59\.9') 'a package of another version: not in this release'
+    Save-Table @{ version = '0.60.0'; flutterui = $package }
+    Check (-not (Get-LinuxPlan).Included) 'inputs without a finished package: not in this release'
+    Save-Table @{ version = '0.60.0'; package = $package }
+    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match 'ModAVDPrebuilts package-linux-x64-v0\.60\.0') 'the plan names the release the Linux package is from'
+    $DesktopAssets = 'folder'
+    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '只能试包') 'a folder is for a trial'
+    $DesktopAssets = ''
+
+    # 放进输出：没有 Linux 也没放过时一步都不跑；扫过才记下
+    $Output = Join-Path $WorkRoot 'out'; $Wt = $WorkRoot; $Changelog = 'changelog'; $PrivateRules = 'rules'; $OutputRoot = $WorkRoot
+    New-Item -ItemType Directory -Path $Output | Out-Null
+    Write-Packages
+    foreach ($n in 'SHA256SUMS.txt', 'release-notes.md') { Write-Lf (Join-Path $Output $n) $n }
+    $seen = [Collections.Generic.List[string]]::new()
+    $scan = @{ fails = $false }
+    function Invoke-Tool { $seen.Add("$args"); if ($args[0] -ceq 'privacy-release' -and $scan.fails) { throw 'private name' } }
+    function Use-Local { $null }
+    $LinuxAssets = $null
+    Sync-PlatformPackages
+    Check ($seen.Count -eq 0) 'a release for Windows alone goes on as before'
+    $LinuxAssets = 'assets'
+    $scan.fails = $true
+    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the Linux package stop the chain'
+    $scan.fails = $false; $seen.Clear()
+    Sync-PlatformPackages
+    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].Contains('--desktop-assets assets') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
+    $seen.Clear()
+    Sync-PlatformPackages
+    Check ($seen.Count -eq 1) 'an unchanged one is not scanned again'
+    $LinuxAssets = $null; $seen.Clear()
+    $snapshot = Get-Content (Join-Path $Output 'snapshot.json') -Raw | ConvertFrom-Json -AsHashtable
+    $snapshot.packages += @{ file = 'ModAVD-0.60.0-linux-x64.tar.gz'; platform = 'linux-x64'; full = $false }
+    Write-Lf (Join-Path $Output 'snapshot.json') ($snapshot | ConvertTo-Json -Depth 4)
+    Sync-PlatformPackages
+    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a Linux package that is no longer wanted is taken out'
+
+    # issue：只改了 Linux 那边的 PR，不带 Linux 时留着
+    Check (Test-LinuxOnly @('ports/linux/package.py', 'tests/linux/test_package.py', 'changelog.d/linux.feat.md', 'docs/a.md', 'README.md', 'tools/pubrel/config/package-inputs.json')) 'a PR for the Linux package'
+    foreach ($other in @('ports/linux/a', 'package/a'), @('changelog.d/a.fix.md'), @('tools/pubrel/config/package-inputs.json'), @('ports/macos/a')) {
+        Check (-not (Test-LinuxOnly $other)) "not one: $($other -join ', ')"
+    }
+    $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py') }
+    function Get-PreviousEngineRegistration {}
+    function Get-PreviousPublishedSeries {}
+    function Get-IssuePatchText { '' }
+    function Read-ReleaseComponents { @{ components = @{} } }
+    function Invoke-GhRead { 'ModAVD/ModAVD#8' }
+    function Get-GhJson {
+        if ($args[0] -ceq 'issue') { return [pscustomobject]@{ state = 'OPEN'; title = 't' } }
+        [pscustomobject]@{ headRefName = 'feat/x'; baseRefName = 'main'; mergeCommit = [pscustomobject]@{ oid = 'a' * 40 }
+            files = @($changed.files | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
+    }
+    $got = Find-Issues @()
+    Check ($got[0].Kind -ceq 'hold' -and $got[0].Note -match '不带 Linux') 'a Linux fix stays pending in a release without Linux'
+    $LinuxAssets = 'assets'
+    Check ((Find-Issues @())[0].Kind -ceq 'close') 'with the Linux package it is closed'
+    $LinuxAssets = $null; $changed.files += 'package/a'
+    Check ((Find-Issues @())[0].Kind -ceq 'close') 'a PR that also changes the Windows package is closed'
+
+    # 不带 Windows 的版本
+    $Repository = New-Repo (Join-Path $WorkRoot 'repo')
+    Add-Commit $Repository 'release/0.59.0.components.json' '{"schema":1,"version":"0.59.0","components":{"manager":{"tag":"v1.5.0"}},"sources":{"classic":"v0.53.0"}}' 'table' | Out-Null
+    Invoke-Git $Repository tag 'v0.59.0'
+    $PreviousDir = Join-Path $WorkRoot 'history'
+    $table = Get-Content (Save-PreviousComponents) -Raw | ConvertFrom-Json
+    Check ($table.version -ceq '0.60.0' -and $table.components.manager.tag -ceq 'v1.5.0') 'the component table is the previous one with this version'
+    $Route = @{ Attachments = $false }
+    Check-Throws { Assert-WithoutWindows } '先发 Windows' 'unreleased changes to the Windows package come first'
+    $Route = @{ Attachments = $true; Head = 'HEAD' }
+    Check-Throws { Assert-WithoutWindows } 'mirrorchyan_release\.yml 还不会跳过' 'the workflows on the release branch must know such a release'
+    foreach ($n in 'mirrorchyan_release.yml', 'mirrorchyan_release_note.yml') { Add-Commit $Repository ".github/workflows/$n" 'id: windows-package' $n | Out-Null }
+    Assert-WithoutWindows
+    $Version = '0.59.0'
+    Check-Throws { Assert-WithoutWindows } '应该带 Windows' 'a version whose engine is registered has Windows packages'
+    $IssuesFile = Join-Path $WorkRoot 'issues.psd1'
+    Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 9; Prs = @(); Kind = 'close'; Note = 'text' }) }"
+    Check (@(Get-PlatformIssues)[0].Issue -eq 9) 'issues of such a release come from the list alone'
+    foreach ($entry in "Prs = @('ModAVD#1'); Kind = 'close'; Note = 'text'", "Prs = @(); Kind = 'close'; Note = ' '") {
+        Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 9; $entry }) }"
+        Check-Throws { Get-PlatformIssues } '#9 不能写 Prs' "refused there: $entry"
+    }
 }
 
 # ================= Test-NextEngineShipped

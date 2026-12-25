@@ -5541,16 +5541,16 @@ def annotated_manifest(template, expected, build, series, upstream, published_se
 
 
 def release_assets(out):
-    """The packages (no top-level folder) and the source bundle, in table order."""
+    """The packages (no top-level folder in the Windows ones) and the source bundles, in table order."""
     data = load(Path(out) / "snapshot.json")
-    return [Path(out) / name for name in [*(p["file"] for p in data["packages"]), f"ModAVD-{data['version']}-sources.zip"]]
+    return [Path(out) / name for name in release_records.release_files(data["version"], data["packages"])]
 
 
 def sums(args):
     out = Path(args.output)
     assets = release_assets(out)
-    if sorted(out.glob("ModAVD-*.zip")) != sorted(assets):
-        raise ValueError("Expected exactly these ZIPs: " + ", ".join(p.name for p in assets))
+    if sorted(p for p in out.glob("ModAVD-*") if p.is_file()) != sorted(assets):
+        raise ValueError("Expected exactly these packages and sources: " + ", ".join(p.name for p in assets))
     text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
     (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
@@ -5562,6 +5562,13 @@ def sums(args):
     save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p), **packages.get(p.name, {})}
                                        for p in [*assets, *files]})
     print(f"Checksums: {len(assets)} outer assets, {len(files)} inner source files")
+
+
+def sync_manifests(source, repo):
+    for p in Path(source).glob("manifest-*.xml"):
+        target = Path(repo) / "manifests" / p.name
+        if not target.exists() or sha(target) != sha(p):
+            copy(p, target)
 
 
 def bundle(args):
@@ -5603,11 +5610,7 @@ def bundle(args):
                 got[e.filename[len(name)+1:]] = hashlib.file_digest(f, "sha256").hexdigest()
     if got != map_files(source):
         raise ValueError("Source bundle members differ")
-    repo = release_repository(args.repository, args.protect)
-    for p in source.glob("manifest-*.xml"):
-        target = repo / "manifests" / p.name
-        if not target.exists() or sha(target) != sha(p):
-            copy(p, target)
+    sync_manifests(source, release_repository(args.repository, args.protect))
     print(f"Stored source bundle: {len(files)} source files + internal SHA256SUMS.txt; manifests synchronized")
 
 
@@ -5739,9 +5742,10 @@ def text_fields(version, number, upstream, changelog, *, log=None):
             "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
-def render_notes(fields):
-    text = (HERE / "release-notes.template.md").read_text(encoding="utf-8")
-    for key, value in fields.items():
+def render_notes(fields, *, windows=True):
+    name = "release-notes.template.md" if windows else "release-notes.platforms.template.md"
+    text = (HERE / name).read_text(encoding="utf-8")
+    for key, value in {"PLATFORM_NOTES": "", **fields}.items():
         text = text.replace("{{" + key + "}}", value)
     if "{{" in text:
         raise ValueError("Unfilled template variable")
@@ -5750,7 +5754,7 @@ def render_notes(fields):
 
 # A rendered asset row is this long whatever the file: name, size and hash all sit below the separator.
 SAMPLE_ASSETS = {"PACKAGE_ROWS": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
-                 "BUNDLE_ROW": "| `ModAVD-0.0.0-sources.zip` | 1 字节 | `" + "0" * 64 + "` |", "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
+                 "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
 
 
 def notes_budget(version, number, upstream, changelog):
@@ -5791,6 +5795,19 @@ def notes_budget_command(args):
           + ("" if args.sdk else "; upstream version assumed 99.99.99 (pass --sdk for the real one)"))
 
 
+def platform_notes(version, packages):
+    """The Linux part of the announcement, which ports/linux writes itself; nothing in a release without that package."""
+    if all(p["platform"] == release_records.WINDOWS for p in packages):
+        return ""
+    import desktop_package as desktop
+    sources, = release_records.source_files(version, [release_records.platform_package(version, desktop.PLATFORM)])
+    text = f"\n### Linux x64\n\n{desktop.release_notes()}\n\n"
+    if release_records.has_windows(packages):
+        return text + (f"Linux 包的源码在 `{sources}`；本页其余的包内容和源码说明针对 Windows 的包。\n"
+                       f"The sources of the Linux package are in `{sources}`; the other descriptions here are about the Windows packages.\n")
+    return text + f"源码 / Sources: `{sources}`\n"
+
+
 def notes(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
@@ -5802,18 +5819,72 @@ def notes(args):
             raise ValueError("Release notes update policy differs from the Next-only package")
     else:
         require_dual_engine_policy(log[0], data)
-    *packages, archive = release_assets(out)
+    files, windows = release_assets(out), release_records.has_windows(data["packages"])
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "PACKAGE_ROWS": "\n".join(map(row, packages)), "BUNDLE_ROW": row(archive),
+              "PACKAGE_ROWS": "\n".join(map(row, files)), "PLATFORM_NOTES": platform_notes(version, data["packages"]),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
-    text = render_notes(fields)
+    text = render_notes(fields, windows=windows)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [*packages, archive]})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in files})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
+
+
+def platforms(args):
+    """Put the finished Linux package into this release's output, or take an earlier one out again when --desktop-assets is
+    not given, then write the checksums and the announcement anew. The Windows packages are not touched."""
+    import desktop_package as desktop
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
+    packages, hashes = list(windows), {}
+    if args.desktop_assets:
+        hashes = desktop.check(version, args.desktop_assets)
+        packages.append(release_records.platform_package(version, desktop.PLATFORM))
+    if not packages:
+        raise ValueError("A release without a Windows package needs --desktop-assets")
+    # What an earlier run put here: whatever is neither a Windows file nor in the new package's place already.
+    wanted = {*release_records.release_files(version, windows), *hashes} if windows else set(hashes)
+    for path in out.glob("ModAVD-*"):
+        if path.is_file() and path.name not in wanted:
+            path.unlink()
+    for name, digest in hashes.items():
+        if not (out / name).is_file() or sha(out / name) != digest:
+            copy(Path(args.desktop_assets) / name, out / name)
+            if sha(out / name) != digest:
+                raise ValueError(f"{name} changed while it was copied")
+    save(out / "snapshot.json", {**data, "packages": packages})
+    sums(args)
+    notes(args)
+
+
+def platforms_only(args):
+    """The output folder of a release without a Windows package, up to its packages, which `platforms` adds. Nothing of
+    what the Windows packages are made from may have changed since the previous release (release-chain.ps1 checks it), so
+    the patch records are the release branch's own, and what the previous one recorded about its engine is carried on."""
+    out, repo = Path(args.output), Path(args.repository)
+    version = public_version(args)
+    rows = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+    if not rows:
+        raise ValueError("patches/BASE.md has no new engine to name in the machine-readable line")
+    for name in ("series.json", "BASE.md"):
+        copy(repo / "patches" / name, out / "patches" / name)
+    save(out / "logs/patch-dirs.json", {})
+    source, previous = out / "source", previous_release_tag(repo, version)
+    source.mkdir()
+    (source / "SOURCES.txt").write_text(f"ModAVD {version}: every package of this release has its sources in the archive "
+                                        "of the same name ending in -sources.tar.gz.\n", encoding="utf-8")
+    record = f"{previous.removeprefix('v')}.engine-sources.json"
+    if (attached := HISTORY / previous / record).is_file():
+        copy(attached, source / "engine-sources.json")
+    elif git(repo, "ls-tree", previous, "--", f"release/{record}"):
+        (source / "engine-sources.json").write_bytes(run("git", "-C", repo, "show", f"{previous}:release/{record}"))
+    (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in sorted(source.iterdir())), encoding="utf-8")
+    save(out / "snapshot.json", {"build": args.build, "version": version, "upstream": rows[0][1], "packages": [],
+                                 "component_resolution_sha256": sha(args.resolved_components)})
 
 
 def privacy_release(args):
@@ -5836,6 +5907,8 @@ def privacy_release(args):
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
+    # The packages of other platforms have no folder in release/: their archives are read as they are.
+    files += [(p, p.name) for p in sorted(out.glob("ModAVD-*.tar.gz"))]
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
     if cache:
@@ -6057,11 +6130,12 @@ def main():
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
-                                            "next-only-incoming-plan", "fetch-components", "resolve-components"])
+                                            "next-only-incoming-plan", "fetch-components", "resolve-components",
+                                            "platforms", "platforms-only"])
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
-                 "window-reuse-package",
+                 "window-reuse-package", "desktop-assets",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
@@ -6121,7 +6195,8 @@ def main():
                 "next-reuse-plan": next_reuse_plan,
                 "sync-next-engine": sync_next_engine, "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
-                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan}
+                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan,
+                "platforms": platforms, "platforms-only": platforms_only}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:

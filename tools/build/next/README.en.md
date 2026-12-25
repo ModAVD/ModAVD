@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-The new engine in the Windows package is built here. `build-next.ps1` replays the patches in [`patches/next/`](../../../patches/next/) onto an `emu-main-next` source tree, builds it with Bazel, runs the unit tests and packs the result: a product ZIP and `build-next-manifest.json`, which go to [`release-chain.ps1`](../../pubrel/README.en.md) together. Use a separate checkout, not the one for [building the window program](../README.en.md).
+The new engine in the Windows package is built here. `build-next.ps1` replays the patches in [`patches/next/`](../../../patches/next/) onto an `emu-main-next` source tree, builds it with Bazel, runs the unit tests and packs the result: a product ZIP and `build-next-manifest.json`. Both are uploaded to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) and [registered](../../pubrel/README.en.md#assembling-from-published-builds-only); the release chain takes them from there. Use a separate checkout, not the one for [building the window program](../README.en.md).
 
 For a first build: [prepare a separate checkout](#prepare-a-separate-checkout), then [build it with one command](#build-it-with-one-command). If it fails, see [common problems](#common-problems).
 
