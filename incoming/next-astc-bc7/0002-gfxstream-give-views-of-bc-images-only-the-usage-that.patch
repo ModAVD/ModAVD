@@ -1,0 +1,124 @@
+From 9aa3c67421b1d70c1b09d44bc92658105719be4a Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:19 +0100
+Subject: [PATCH] gfxstream: give views of BC images only the usage that the
+ guest asked for
+
+An image that ANDROID_EMU_VK_ASTC_BC3=2 stores as BC3 has the storage usage,
+because the shader writes it through a view of another format. The view that
+the guest samples inherited this usage, which the BC formats don't support
+(VUID-VkImageViewCreateInfo-usage-02275). Chain the guest's own usage to it,
+unless the guest already did. Views of RGBA8 images stay as they are.
+
+The validation layer reports this for the restoration tests in mode 2, if
+Lavapipe is made to run them (see the previous commit). With this change it
+doesn't.
+---
+ host/vulkan/cereal/common/vk_struct_id.h         |  1 +
+ .../emulated_textures/compressed_image_info.h    |  4 +++-
+ ...omputePipelineRestoration_integrationtest.cpp | 16 ++++++++++++++++
+ host/vulkan/vk_decoder_global_state.cpp          | 12 ++++++++++++
+ 4 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/host/vulkan/cereal/common/vk_struct_id.h b/host/vulkan/cereal/common/vk_struct_id.h
+index d29d5d2..7b348b4 100644
+--- a/host/vulkan/cereal/common/vk_struct_id.h
++++ b/host/vulkan/cereal/common/vk_struct_id.h
+@@ -61,6 +61,7 @@ REGISTER_VK_STRUCT_ID(VkSamplerYcbcrConversionCreateInfo,
+                       VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO);
+ REGISTER_VK_STRUCT_ID(VkImportColorBufferGOOGLE, VK_STRUCTURE_TYPE_IMPORT_COLOR_BUFFER_GOOGLE);
+ REGISTER_VK_STRUCT_ID(VkImageViewCreateInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO);
++REGISTER_VK_STRUCT_ID(VkImageViewUsageCreateInfo, VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO);
+ REGISTER_VK_STRUCT_ID(VkSamplerCreateInfo, VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO);
+ REGISTER_VK_STRUCT_ID(VkSamplerCustomBorderColorCreateInfoEXT,
+                       VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT);
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index 60e0068..7927ec7 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -153,6 +153,8 @@ class CompressedImageInfo {
+         return getOutputFormat(viewFormat, mAstcBc3.bc3);
+     }
+     const AstcBc3Decision& astcBc3Decision() const { return mAstcBc3; }
++    // The usage that the guest asked for. The output image has more, see getOutputCreateInfo().
++    VkImageUsageFlags guestUsage() const { return mGuestUsage; }
+     void setOutputImage(VkImage image) { mOutputImage = image; }
+     bool canDecompressOnCpu() { return mAstcTexture != nullptr; }
+     bool successfullyDecompressedOnCpu() const {
+@@ -216,7 +218,7 @@ class CompressedImageInfo {
+     AstcBc3Decision mAstcBc3;
+     AstcDecoder mAstcDecoder = AstcDecoder::NewRgb;
+     AstcBc3StatsEntry mAstcBc3Stats;
+-    // The guest's usage and flags, for the log line.
++    // The guest's usage and flags.
+     VkImageUsageFlags mGuestUsage = 0;
+     VkImageCreateFlags mGuestFlags = 0;
+     // The format that we decompressed the image to. E.g.: VK_FORMAT_R8G8B8A8_UINT
+diff --git a/host/vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp b/host/vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp
+index 5b05644..bad26f3 100644
+--- a/host/vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp
++++ b/host/vulkan/emulated_textures/testing/ComputePipelineRestoration_integrationtest.cpp
+@@ -207,6 +207,7 @@ class ComputePipelineRestorationAstcModeTest
+     }
+ 
+     void TearDown() override {
++        if (view != VK_NULL_HANDLE) vk->vkDestroyImageView(device, view, nullptr);
+         ComputePipelineRestorationTest::TearDown();
+         gfxstream::base::setEnvironmentVariable(kModeVariable, "");
+     }
+@@ -215,7 +216,22 @@ class ComputePipelineRestorationAstcModeTest
+         ComputePipelineRestorationTest::createImage(GetParam().format);
+         const auto mode = GpuDecompressionPipelineManager::astcBc3Mode();
+         ASSERT_EQ(decideAstcBc3(mode, imageDesc).bc3, mode != AstcBc3Mode::Off);
++
++        // The guest samples the image through a view of the ASTC format. If a validation layer is
++        // installed, it checks that the host's view is valid.
++        VkImageViewCreateInfo viewInfo = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
++            .image = unbox_VkImage(Boxed<VkImage>(image)),
++            .viewType = VK_IMAGE_VIEW_TYPE_2D,
++            .format = GetParam().format,
++            .subresourceRange = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                 .levelCount = 1,
++                                 .layerCount = 1},
++        };
++        VK_CHECK(vk->vkCreateImageView(device, &viewInfo, nullptr, &view));
+     }
++
++    VkImageView view = VK_NULL_HANDLE;
+ };
+ 
+ INSTANTIATE_TEST_SUITE_P(
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 5c93827..12f9c60 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -4966,6 +4966,7 @@ class VkDecoderGlobalState::Impl {
+         auto* imageInfo = gfxstream::base::find(mImageInfo, originalImage);
+         if (!deviceInfo || !imageInfo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+         VkImageViewCreateInfo createInfo;
++        VkImageViewUsageCreateInfo usageInfo;  // createInfo may point to it
+         bool needEmulatedAlpha = false;
+         if (deviceInfo->needEmulatedDecompression(pCreateInfo->format)) {
+             if (imageInfo->compressInfo && imageInfo->compressInfo->outputImage()) {
+@@ -4974,6 +4975,17 @@ class VkDecoderGlobalState::Impl {
+                     imageInfo->compressInfo->getOutputFormatForView(pCreateInfo->format);
+                 needEmulatedAlpha = CompressedImageInfo::needEmulatedAlpha(pCreateInfo->format);
+                 createInfo.image = imageInfo->compressInfo->outputImage();
++                // The transcoder needs the storage usage on the output image, for its own views.
++                // This view would inherit it, but BC formats don't support it.
++                if (imageInfo->compressInfo->astcBc3Decision().bc3 &&
++                    !vk_find_struct<VkImageViewUsageCreateInfo>(pCreateInfo)) {
++                    usageInfo = {
++                        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
++                        .pNext = createInfo.pNext,
++                        .usage = imageInfo->compressInfo->guestUsage(),
++                    };
++                    createInfo.pNext = &usageInfo;
++                }
+                 pCreateInfo = &createInfo;
+             }
+         } else if (imageInfo->compressInfo) {
+-- 
+2.56.1.windows.2
+
