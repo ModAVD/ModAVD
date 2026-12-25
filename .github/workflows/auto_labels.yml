@@ -37,7 +37,6 @@ jobs:
             管理器和命令行*) label=area:manager ;;
             宿主输入法*) label=area:hostime ;;
             文档站*) label=area:docs ;;
-            "发版前回归（ModAVDE2E）"*) label=area:e2e ;;
             *) echo "no area label for this component"; exit 0 ;;
           esac
           gh api --silent -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE/labels" -f "labels[]=$label"
