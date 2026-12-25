@@ -1,14 +1,24 @@
 # macOS ARM64 打包
 
-本目录提供 macOS 构建与装配工具。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入。装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入。显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建。运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+## Next 原生管理器 DMG
 
-打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。
+Apple Silicon 版使用 [ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI)。按[磁盘映像发行指南](../../docs/macos/RELEASE.md#mac-ui-disk-image)编译 [NextDisplay](next-display/README.md)，由 Mac-UI 的 `build.py --identity` 将窗口和 Go CLI 装入 `ModAVD.app` 并签名，再用 [dmg.py](dmg.py) 制作 DMG。目标系统为 macOS 13 及以上。
+
+本地预演产物名以 `-preview.dmg` 结尾。正式公证前，把 `MODAVD_PRIVATE_RULES` 指向仓库外的私有的隐私扫描规则文件，显式传入 `--notary-profile` 才会将签名后的 DMG 提交给 Apple。两种模式均要求 Developer ID 发行签名，不接受 `--local-session` 开发包。
+
+将应用拖入“应用程序”，启动后按 ⌘O 选择已有的可写 Next 工作区。DMG 不带 Android 组件。便携测试根里的 `sdk/emulator` 和 `sdk/engine-next` 必须同级，原生工作区从外部绑定这两个程序目录。macOS 上的 `components fetch --engine next` 只能补齐 adb 和 Android 17 ARM64 镜像，SDK 工具和 N11 引擎需另行准备。换版前正常关闭所有工作区的实例，退出全部窗口和管理器，再拖入新版应用并选择替换，保留原工作区。
+
+## 旧版整包与 ZIP 更新
+
+以下步骤适用于旧版管理器及其更新器。管理器来自指定的干净 ModAVDManager 提交，SDK 与核心来自明确选择的本地输入。装配不启动模拟器、不接受许可，也不覆盖已有包。默认本地输入。显式选择独立组件时可复用在线缓存，离线使用 `--components-dir`。构建和复制期间保留至少 20 GiB 可用空间。Python 3.11+、Manager 的 go.mod 所钉工具链和 macOS SDK 用于构建。运行包中的组件、诊断和问题包功能直接使用 Go CLI，不需要 Python。
+
+打包完成后，按[旧版发行指南](../../docs/macos/RELEASE.md#legacy-update-zip)生成更新归档并验证离线更新。
 
 Apple Silicon 上的 Next 无头验证请使用[独立装配入口](../../docs/macos/NextHeadless.md)（[English](../../docs/macos/NextHeadless.en.md)）。这个入口只用经核对并明确接受许可的本机归档，测试包限本机使用，未接入发布流程。另见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
 
 新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
 
-[NextDisplay 原生窗口原型](next-display/README.md)用于本地验证 Next 的显示与输入协议，独立构建，不参与发行装配。
+旧版整包不包含 NextDisplay，ZIP 更新器无法安装 Mac-UI 的 DMG。
 
 ## 选择管理器输入
 

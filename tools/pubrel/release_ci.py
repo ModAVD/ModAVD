@@ -29,7 +29,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
-from release_records import REQUIRED, archive_name, read_archive
+from release_records import REQUIRED, archive_name, desktop_asset_names, read_archive
 
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -614,13 +614,18 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     if sums_bytes is None or notes_bytes is None:
         return problems + [f"{commit[:12]} 上没有 release/{version}.SHA256SUMS.txt 或 release/{version}.md"], info
     listed = parse_sums(sums_bytes.decode("utf-8"))
-    if sorted(listed) != sorted([main_zip, src_zip]):
-        problems.append(f"release/{version}.SHA256SUMS.txt 应该正好列 {main_zip} 和 {src_zip}：{', '.join(listed) or '一行都没有'}")
+    if not {main_zip, src_zip} <= listed.keys():
+        problems.append(f"release/{version}.SHA256SUMS.txt 应该正好列 {main_zip}、{src_zip} 和已选平台附件：{', '.join(listed) or '一行都没有'}")
+    try:
+        desktop = desktop_asset_names(version, listed.keys() - {main_zip, src_zip})
+    except ValueError as exc:
+        return problems + [str(exc)], info
     # the SHA256SUMS.txt asset is the packaging output's (CRLF), the committed one is LF: compare the lines
     if sums_asset is None or parse_sums(sums_asset.decode("utf-8", "replace")) != listed:
         problems.append(f"附件 SHA256SUMS.txt 的内容和 {commit[:12]} 上的 release/{version}.SHA256SUMS.txt 不一样")
     expected = {main_zip: listed.get(main_zip), src_zip: listed.get(src_zip),
                 sums_name: hashlib.sha256(sums_asset).hexdigest() if sums_asset is not None else None}
+    expected.update({name: listed[name] for name in desktop})
     if compact:
         expected[archive] = hashlib.sha256(packed).hexdigest()
     elif attached:
@@ -637,7 +642,7 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
             where = "下载下来的 SHA256SUMS.txt 文件" if name == sums_name else "提交上的校验表"
             problems.append(f"附件 {name} 下载下来是 {got[name]}，{where}是 {expected[name] or '（没有）'}")
         digest = assets[name].get("digest")
-        if (digest or (compact and name == archive)) and digest != f"sha256:{got[name]}":
+        if (digest or name in desktop or (compact and name == archive)) and digest != f"sha256:{got[name]}":
             problems.append(f"附件 {name} 的 GitHub 摘要 {digest} 和下载下来的 {got[name]} 不一样")
         info.append(f"`{got[name]}`  {name}")
     if norm(release.get("body") or "") != norm(notes_bytes.decode("utf-8")):

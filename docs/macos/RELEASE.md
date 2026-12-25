@@ -1,8 +1,109 @@
 # macOS ARM64 release packaging
 
-This is a local, explicit release procedure. It does not change GitHub Actions,
-upload assets, create tags or publish a release. Stage 13 supplies `package.py`
-and the Manager builder; the Manager native updater must already be integrated.
+Use the [Mac-UI disk image](#mac-ui-disk-image) for the Next desktop app.
+The [legacy update ZIP](#legacy-update-zip) uses a different layout and updater.
+Both procedures run locally from the ModAVD repository root. Neither creates a
+Git tag nor publishes a GitHub release.
+
+## Mac-UI disk image
+
+The DMG installs [ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI)
+on Apple Silicon (deployment target macOS 13). The app contains the Rust
+desktop manager, the Go CLI and NextDisplay. It needs an existing writable
+Next workspace outside the app. Keep Android components, local license
+receipts, instances and development bindings out of the disk image.
+
+### Build the signed app
+
+Use clean checkouts pinned to reviewed commits. Set `MAC_UI` and `MANAGER` to
+the absolute paths of ModAVD-Mac-UI and ModAVDManager. Follow the
+[Mac-UI build instructions](https://github.com/ModAVD/ModAVD-Mac-UI/blob/main/README.en.md)
+for compatible revisions and toolchains. Set `ND_ARCHIVES` and `ND_PROTO` to
+the [offline NextDisplay inputs](../../ports/macos/next-display/README.md).
+Set `IDENTITY` to the full Developer ID Application identity including the
+parenthesized Team ID. Build natively on Apple Silicon with Python 3.11+.
+
+```sh
+umask 077
+WORK=$(mktemp -d)
+cmake -S ports/macos/next-display -B "$WORK/display" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+  -DND_ARCHIVES="$ND_ARCHIVES" -DND_PROTO="$ND_PROTO" \
+  -DND_TESTING=OFF -DND_EXPERIMENTAL_CLIPBOARD=OFF
+cmake --build "$WORK/display" --target NextDisplay
+python3 -B "$MAC_UI/build.py" --manager-source "$MANAGER" \
+  --display-build "$WORK/display" --output "$WORK/app" --identity "$IDENTITY"
+APP="$WORK/app/ModAVD.app"
+```
+
+The Mac-UI builder signs the CLI and NextDisplay under `Contents/MacOS` and
+then signs the outer app. Keep these signatures intact. Builds made with
+`--local-session` and the ad-hoc Manager component cannot be packaged here.
+
+### Create the disk image
+
+Set `VERSION` to the ModAVD release version `X.Y.Z` without a leading `v`.
+The app's internal version follows the bundled Manager and may differ.
+For a local rehearsal, omit `--notary-profile` and use the preview filename.
+The rehearsal scans the staged app using the public privacy rules and any
+configured private rules, signs the DMG without a timestamp and skips
+submission to Apple. Keep this file out of release assets.
+
+```sh
+python3 -B -I ports/macos/dmg.py --app "$APP" --version "$VERSION" \
+  --identity "$IDENTITY" --output "$WORK/ModAVD-$VERSION-macos-arm64-preview.dmg"
+```
+
+For distribution, set `ASSETS` to the release asset directory and
+`NOTARY_PROFILE` to an existing notarytool keychain profile. Export
+`MODAVD_PRIVATE_RULES` with the path of the private rules file used by the
+privacy scanner. Keep this file outside the checkout and release assets.
+The command below **submits the signed DMG to Apple**. It stops before
+creating the image if the private rules are missing or a file in the
+staged signed app fails the [privacy scan](../../scripts/privacy.py).
+
+```sh
+DMG="$ASSETS/ModAVD-$VERSION-macos-arm64.dmg"
+python3 -B -I ports/macos/dmg.py --app "$APP" --version "$VERSION" \
+  --identity "$IDENTITY" --output "$DMG" --notary-profile "$NOTARY_PROFILE"
+shasum -a 256 "$DMG"
+```
+
+The tool copies only the app, adds an Applications link and signs the
+compressed read-only image. It follows [Apple's distribution procedure](https://developer.apple.com/documentation/xcode/packaging-mac-software-for-distribution)
+to notarize the outer image and staple the ticket. It checks the ticket,
+Gatekeeper assessment and disk image before creating the requested file.
+Existing files are never overwritten. Keep the JSON receipt locally and
+check that `privacy.privateRules` is true. Verify the final byte count and
+SHA-256 against the [release assets](../../RELEASING.en.md).
+
+### Install, test and upgrade
+
+1. Test the actual downloaded DMG on an Apple Silicon Mac with download
+   quarantine intact. Drag `ModAVD.app` to Applications, eject the image
+   and launch the installed copy in Finder.
+2. Press ⌘O and choose a trusted, writable Next workspace with private
+   ports. The [Manager engine guide](https://github.com/ModAVD/ModAVDManager/blob/main/internal/engine/README.en.md)
+   describes the supported layouts. In a portable test root,
+   `sdk/emulator` (SDK tools 37.3.10) and `sdk/engine-next` (N11 37.1.11,
+   build 17204250) are siblings. Native workspaces bind these program
+   directories externally. On macOS, `components fetch --engine next`
+   only supplies adb and the Android 17 Google Play ARM64 system image.
+   Prepare the tools and engine separately. Never distribute a
+   [local test root](NextHeadless.en.md).
+3. With a disposable instance, test HVF boot, window attachment, input,
+   detaching, reconnecting and a synchronized shutdown. Confirm the
+   instance is offline. Record the OS version and results outside the tree.
+4. For upgrades, shut down all instances in every workspace, then quit
+   all display windows and the manager. Drag the new app to Applications
+   and choose Replace. Reopen the original workspace and verify that the
+   instances, settings and SDK components are still present. The ZIP
+   updater below cannot install a DMG.
+
+## Legacy update ZIP
+
+Stage 13 supplies `package.py` and the Manager builder. The Manager native
+updater must already be integrated.
 
 Run the commands below from the ModAVD repository root. Use the exact Manager
 revision listed in the [packaging guide](../../ports/macos/README.md) and the pinned Go
@@ -13,7 +114,7 @@ the real `free-page-reporting` implementation. The assembler's `official-validat
 profile is for local SDK acceptance only; it cannot produce a release update.
 Never edit the official SDK's properties to impersonate a custom core.
 
-## Local update archive
+### Local update archive
 
 Finish all signing before assembly records file digests. Keep the entire package
 directory together, including its inventory and provenance. Choose a new output
@@ -45,7 +146,7 @@ The default archive has local development signing requirements. Ad hoc signature
 check integrity; they provide no publisher identity or notarization assurance.
 Treat it as a local development artifact, not a public distribution.
 
-## Public distribution
+### Public distribution
 
 The [independent Manager component](../../ports/macos/manager/COMPONENT.en.md) is ad-hoc signed, without Developer ID or notarization. Its original bytes may be reused in local packages but do not meet the requirements below. Never re-sign the frozen component in assembly or submit its ZIP as an emulator update. The following identity-signed path is for the legacy local Manager builder, not the independent release job.
 
@@ -88,7 +189,7 @@ independent trusted channel for local `--package` users. Keep Windows assets and
 their release process unchanged. A missing macOS asset remains
 `update_unavailable` and must never select a Windows package.
 
-## Local cross-repository smoke test
+### Local cross-repository smoke test
 
 Run from the ModAVD checkout on Apple Silicon with Python 3.11+ and the pinned
 Go toolchain on `PATH`. Populate and verify the module cache from the selected

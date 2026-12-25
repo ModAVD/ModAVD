@@ -4,6 +4,22 @@
 
 See [RELEASING.en.md](../../RELEASING.en.md) for the full release checklist. These tools assemble and verify the package and prepare the release PR; they do not publish components.
 
+## Optional desktop downloads
+
+Build and test the [Linux FlutterUI package](../../ports/linux/README.md) and
+[Mac-UI disk image](../../docs/macos/RELEASE.md#mac-ui-disk-image) on their respective hosts.
+Pass `-DesktopAssets <directory>` to release-chain.ps1 or release.ps1. Use a separate flat
+directory containing one or both of the following pairs for the same release version X.Y.Z.
+Omit this option for the usual Windows release.
+
+- `ModAVD-X.Y.Z-linux-x64.tar.gz` and `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`
+- `ModAVD-X.Y.Z-macos-arm64.dmg` and `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz`
+
+Review each source archive against the components, dependencies and build scripts that produced its
+binary. Scan the signed Mac app before creating the image. The release tools check the pairs and
+hashes and include them in the release notes and SHA256SUMS.txt. Check that the external publishing
+script uploads every listed asset and compare the GitHub digests before publishing the draft.
+
 ## Tools and release records
 
 Run the chain from main. The caller supplies PowerShell, Python, the scanner, component policy and templates. Preflight requires clean `tools/` and `scripts/` directories there. Outside `-DryRun`, HEAD must match `upstream/main`. The release worktree supplies `package/` (including LICENSE and LICENSES), `patches/` (including BASE.md and series.json), `incoming/`, `changelog.d/`, `manifests/`, the window source lock and the runtime inventory. On an existing line, `git diff --quiet <previous-tag> <branch-head> -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt` determines whether a PR is needed. Preview with `-DryRun -Until plan` before creating a worktree.

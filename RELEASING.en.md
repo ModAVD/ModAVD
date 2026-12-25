@@ -4,6 +4,22 @@
 
 The package assembles binaries; it does not build, sign or publish components. The manager is versioned independently. Several bundle versions (B) can ship the same manager (M). Do not publish a manager just to build a bundle: use a published component and verify its frozen repository, tag, commit and assets. Only the maintainer creates the first independent tag, after three-platform previews and bundle and local-tool checks pass. The capture library, host IME, KernelSU modules, launcher, bridge and Digitalis translator are independently versioned. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. Release each component from its own main branch after CI independently of the bundle release.
 
+## Optional desktop downloads
+
+Build and test the [Linux FlutterUI package](ports/linux/README.md) and
+[Mac-UI disk image](docs/macos/RELEASE.md#mac-ui-disk-image) on their respective hosts.
+Pass `-DesktopAssets <directory>` to release-chain.ps1 or release.ps1. Use a separate flat
+directory containing one or both of the following pairs for the same release version X.Y.Z.
+Omit this option for the usual Windows release.
+
+- `ModAVD-X.Y.Z-linux-x64.tar.gz` and `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`
+- `ModAVD-X.Y.Z-macos-arm64.dmg` and `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz`
+
+Review each source archive against the components, dependencies and build scripts that produced its
+binary. Scan the signed Mac app before creating the image. The release tools check the pairs and
+hashes and include them in the release notes and SHA256SUMS.txt. Check that the external publishing
+script uploads every listed asset and compare the GitHub digests before publishing the draft.
+
 ## Prepare components and build inputs
 
 1. Confirm that the components have published Releases with the required attachments and sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. The chain selects the latest stable releases at the start. To hold one back, set a `tag` in the [component policy](tools/pubrel/config/components.json). Do not substitute branch heads or local builds. Windows Next packages require ModAVDDigitalis. Test it before publishing the component. Online builds check both the ZIP and `SHA256SUMS.txt` against the SHA-256 digests from GitHub, including cached copies. Preflight also checks the [size limits and files required by the manager](tools/pubrel/README.en.md). If the selected manager commit still declares `DigitalisDigest`, the digest of the inner `SHA256SUMS` must match it.

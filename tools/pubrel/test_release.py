@@ -952,6 +952,84 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaises(ValueError):
                 checks.check_notes(notes, sums, {"main.zip": 1024})
 
+    def test_desktop_assets_follow_the_release_and_privacy_checks(self):
+        root = self.folder()
+        out, source = root / "output", root / "desktop"
+        args = SimpleNamespace(output=out, desktop_assets=source, version="0.54.0", changelog=root / "changes.json")
+        release.save(out / "snapshot.json", {"version": args.version, "build": args.version, "upstream": "37.2.10"})
+        release.save(args.changelog, [{"version": "v0.54.0", "build": args.version, "min_automas": "5.9.0-beta.1",
+                                      "changes": {"修复": ["修好一处"]}, "changes_en": {"Fixed": ["Fixed an issue"]}}])
+        (out / "source").mkdir()
+        (out / "source/SOURCES.txt").write_bytes(b"source")
+        (out / "source/SHA256SUMS.txt").write_text(release.sha(out / "source/SOURCES.txt") + "  SOURCES.txt\n")
+        for p in release.release_assets(out):
+            p.write_bytes(b"Windows fixture")
+        source.mkdir()
+        (source / "ModAVD-0.54.0-macos-arm64.dmg").write_bytes(b"Mac fixture")
+        for suffix in ["linux-x64", "linux-x64-sources", "macos-arm64-sources"]:
+            with tarfile.open(source / f"ModAVD-0.54.0-{suffix}.tar.gz", "w:gz") as tar:
+                member = tarfile.TarInfo("NOTICE")
+                member.size = 8
+                tar.addfile(member, io.BytesIO(b"Plonkett"))
+        with contextlib.redirect_stdout(io.StringIO()) as inputs:
+            release.desktop_assets_command(args)
+        release.sums(args)
+        args.desktop_assets = None
+        with contextlib.redirect_stdout(io.StringIO()) as staged:
+            release.desktop_assets_command(args)
+        self.assertEqual(inputs.getvalue(), staged.getvalue())
+        release.notes(args)
+        text = (out / "release-notes.md").read_text(encoding="utf-8")
+        self.assertIn("./modavd-gui", text)
+        self.assertIn("⌘O", text)
+        self.assertIn("适用于 Windows", text)
+        self.assertEqual(len(release.read_sums(out / "SHA256SUMS.txt")), 6)
+        with self.assertRaisesRegex(ValueError, "already in the output"):
+            release.sums(args)
+        with self.private_rules() as args.private_rules, self.assertRaisesRegex(ValueError, "Privacy failures"):
+            release.privacy_release(args)
+        failures = release.load(out / "logs/privacy.json")["failures"]
+        self.assertEqual({e["file"] for e in failures}, {p.name + "!NOTICE" for p in source.glob("*.tar.gz")})
+        (out / "ModAVD-0.54.0-macos-arm64.dmg").write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "release records"):
+            release.desktop_assets_command(args)
+
+    def test_desktop_inputs_must_be_separate_complete_regular_files(self):
+        root = self.folder()
+        out, source = root / "out", root / "chosen"
+        source.mkdir()
+        def selected():
+            return release.desktop_files(out, "1.0.0", source)
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            selected()
+        binary = source / "ModAVD-1.0.0-linux-x64.tar.gz"
+        sources = source / "ModAVD-1.0.0-linux-x64-sources.tar.gz"
+        binary.write_bytes(b"binary")
+        with self.assertRaisesRegex(ValueError, "matching desktop"):
+            selected()
+        sources.write_bytes(b"source")
+        self.assertEqual(selected(), [binary, sources])
+        self.assertNotIn("macOS", release.desktop_notes(selected()))
+        self.assertEqual(release.desktop_notes([]), "")
+        with self.assertRaisesRegex(ValueError, "separate"):
+            release.desktop_files(source / "nested", "1.0.0", source)
+        with self.assertRaisesRegex(ValueError, "matching desktop"):
+            release.desktop_files(out, "1.0.1", source)
+        extra = source / "unexpected.txt"
+        extra.write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "matching desktop"):
+            selected()
+        sources.unlink()
+        extra.rename(root / "extra")
+        os.link(root / "extra", sources)
+        with self.assertRaisesRegex(ValueError, "without links"):
+            selected()
+        if os.name != "nt":
+            sources.unlink()
+            sources.symlink_to(root / "extra")
+            with self.assertRaisesRegex(RuntimeError, "linked"):
+                selected()
+
     def test_scoped_allowlist_allows_only_same_upstream_line(self):
         path = self.folder()
         allow = path / "allow.json"

@@ -4,6 +4,20 @@
 
 整包只组装，不编译、签名或发布组件。管理器独立编号：整包 B 可以重复使用同一管理器 M。无需为了发整包而先发布管理器，选已经发布的正式组件，用冻结记录核对仓库、tag、提交与附件。管理器首个独立 tag 只能在三端预演及主仓和本机检查通过后由维护者创建。截图库、输入法、KernelSU 模块、桌面、执行桥和 Digitalis 转译层仍独立编号。组件有新增或移除进第二位，只有修复或变更进第三位，第一位只在维护者要求时调整。各仓库核过自己的 CI 再从 main 触发其 `release.yml`，与整包发版分开。
 
+## 可选桌面附件
+
+在各自平台打包并验收 [Linux FlutterUI 桌面包](ports/linux/README.md)和
+[Mac-UI 磁盘映像](docs/macos/RELEASE.md#mac-ui-disk-image)。运行 release-chain.ps1 或
+release.ps1 时加 `-DesktopAssets <目录>`。用单独的平铺目录，只放本版的一组或两组附件。
+省略参数时沿用 Windows 发版流程。
+
+- `ModAVD-X.Y.Z-linux-x64.tar.gz` 和 `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`
+- `ModAVD-X.Y.Z-macos-arm64.dmg` 和 `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz`
+
+逐一核对源码包与实际使用的组件、依赖和构建脚本。macOS 应用签名后、制作磁盘映像前先做隐私扫描。
+发版工具检查附件配对和摘要，纳入发布说明和 SHA256SUMS.txt。发布草稿前确认仓库外的发布脚本
+上传了清单里全部附件，并逐一核对 GitHub 记录的摘要。
+
 ## 准备组件和构建输入
 
 1. 确认组件已有可用的正式 Release。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。发版开始时取最新正式 Release，要暂缓就在[组件配置](tools/pubrel/config/components.json)里写 `tag`。不以分支头或本机重编件代替附件。Windows 新引擎必带 ModAVDDigitalis，组件发布前就要测好。在线打包时，ZIP 和 `SHA256SUMS.txt` 都要匹配 GitHub 公布的 SHA-256，缓存也一样。预检还会核对[管理器要求的大小上限和必备文件](tools/pubrel/README.md)。若选中的管理器提交仍声明 `DigitalisDigest`，内层 `SHA256SUMS` 的摘要必须与它一致。
