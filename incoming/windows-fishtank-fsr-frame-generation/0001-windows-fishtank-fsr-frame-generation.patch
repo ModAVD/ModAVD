@@ -6,6 +6,10 @@ Subject: [PATCH] Windows Fishtank: add host frame generation and super
 
 
 Rebased Qt presentation and FPS accessors on the locked 0.59.0 window. Preserve rotated input coordinates and paint the Qt frame until the native window is presenting.
+RGB-only FSR split/swapchain, XeSS and legacy DLSS are compatibility
+presenters: flat display-plane depth and zero motion do not describe a game
+scene. Do not use their SDK output or FPS as evidence of native inputs.
+The authenticated W3 consumer is a separate path; see tests/README.md.
 ---
 diff --git a/android/android-ui/apps/fishtank/main.cpp b/android/android-ui/apps/fishtank/main.cpp
 index 1845f4f0..5eb1fba8 100644
@@ -203,7 +207,7 @@ index 00000000..0207c934
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 new file mode 100644
-index 00000000..58c41ffa
+index 00000000..757e51dd
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
 @@ -0,0 +1,558 @@
@@ -518,7 +522,7 @@ index 00000000..58c41ffa
 +  fprintf(stderr,"HOST_DLSS motion=static_host_plane (no game depth/motion supplied)\n");
 +  // Static vectors exist only when the optional hardware path was not opened.
 +    motion=texture(DXGI_FORMAT_R32G32_FLOAT);
-+  std::vector<float> z(size_t(W)*H,.5f); // Host display plane, not guest geometry.
++  std::vector<float> z(size_t(W)*H,.5f); // RGB compatibility resources only. Never substitute these for authenticated renderer input.
 +  std::vector<uint8_t> alpha(size_t(W)*H,0);
 +  begin(alloc.Get());upload(depth,z.data(),W*4);
 +  if(motion.image){std::vector<float> mv(size_t(W)*H*2,0.f);upload(motion,mv.data(),W*8);}
@@ -1009,10 +1013,10 @@ index a7c20df102..9526bb6d1c 100644
      void setPaused(bool paused) {
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
 new file mode 100644
-index 00000000..09b4b6fc
+index 00000000..1f90ded2
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-split-presenter.cpp
-@@ -0,0 +1,638 @@
+@@ -0,0 +1,639 @@
 +// SPDX-License-Identifier: MIT
 +// Experimental decoupled GPU-only FSR generation and presentation.
 +#include "fsr-split-presenter.h"
@@ -1296,6 +1300,7 @@ index 00000000..09b4b6fc
 +        motion=dx->image(DXGI_FORMAT_R32G32_FLOAT,D3D12_RESOURCE_FLAG_NONE,SourceState);
 +        depthUpload=dx->transfer(depth.Get(),D3D12_HEAP_TYPE_UPLOAD);
 +        motionUpload=dx->transfer(motion.Get(),D3D12_HEAP_TYPE_UPLOAD);
++        std::fprintf(stderr,"HOST_FG_INPUT provider=fsr_split mode=rgb_compat depth=constant_0.5 motion=zero game_inputs=0\n");
 +        std::vector<float> dep(size_t(w)*h,.5f),mv(size_t(w)*h*2,0.f);
 +        dx->upload(depth.Get(),depthUpload,dep.data(),w*4,SourceState);
 +        dx->upload(motion.Get(),motionUpload,mv.data(),w*8,SourceState);dx->submit();
@@ -1708,10 +1713,10 @@ index 00000000..8703172d
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp
 new file mode 100644
-index 00000000..9f5ae078
+index 00000000..167a3fb4
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fsr-swapchain.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,226 @@
 +// SPDX-License-Identifier: MIT
 +// Reusable host-only FSR display-plane provider. No guest or process injection. Official SDK swapchain presentation; no CPU readback.
 +#include "fsr-swapchain.h"
@@ -1886,6 +1891,7 @@ index 00000000..9f5ae078
 +  depth=dx->image(DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_FLAG_NONE,readState);
 +  motion=dx->image(DXGI_FORMAT_R32G32_FLOAT,D3D12_RESOURCE_FLAG_NONE,readState);
 +  depthUpload=dx->transfer(depth.Get(),D3D12_HEAP_TYPE_UPLOAD);motionUpload=dx->transfer(motion.Get(),D3D12_HEAP_TYPE_UPLOAD);
++  std::fprintf(stderr,"HOST_FG_INPUT provider=fsr_swapchain mode=rgb_compat depth=constant_0.5 motion=zero game_inputs=0\n");
 +  std::vector<float> dep(size_t(w)*h,.5f),mv(size_t(w)*h*2,0.f);
 +  dx->upload(depth.Get(),depthUpload,dep.data(),w*4,readState);dx->upload(motion.Get(),motionUpload,mv.data(),w*8,readState);dx->submit();
 + }
@@ -3883,7 +3889,7 @@ index 00000000..4b8a56e8
 +}  // namespace android::skin
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 new file mode 100644
-index 00000000..095f6d43
+index 00000000..94414ede
 --- /dev/null
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/xess-host-presenter.h
 @@ -0,0 +1,230 @@
@@ -4008,7 +4014,7 @@ index 00000000..095f6d43
 +        if(!modavd::xessMultiplierSupported(multiplier,maxMultiplier))
 +            throw std::runtime_error("XeSS multiplier "+std::to_string(multiplier)+
 +                                     " is unsupported (available maximum "+std::to_string(maxMultiplier)+")");
-+        fprintf(stderr,"XeSS selected multiplier=%u maximum=%u\n",multiplier,maxMultiplier);
++        fprintf(stderr,"XeSS selected multiplier=%u maximum=%u input=rgb_compat depth=constant_0.5 motion=zero game_inputs=0\n",multiplier,maxMultiplier);
 +#ifdef MODAVD_HOST_SUPER_RESOLUTION
 +        if(outputWidth>w&&outputHeight>h){
 +            spatial=std::make_unique<modavd::HostFsr1SpatialPass>();
