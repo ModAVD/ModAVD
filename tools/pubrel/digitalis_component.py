@@ -16,13 +16,21 @@ METADATA = {"SHA256SUMS", "LICENSE", "NOTICE", "MANIFEST.txt", "SOURCES.json"}
 MANAGER_SOURCE = "internal/emu/ksu/digitalis.go"
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_METADATA = 1 << 20
+# Keep these limits and required paths in sync with the manager's internal/emu/ksu/digitalis.go.
+MAX_SUMS = 16 << 10
+MAX_SYSTEM = 32 << 20
+REQUIRED_SYSTEM = {"system/lib64/libberberis_arm64.so", "system/bin/berberis_program_runner_binfmt_misc_arm64"}
 
 
 def manager_digest(source):
-    values = re.findall(r'^[ \t]*(?:const[ \t]+)?DigitalisDigest[ \t]*=[ \t]*"([0-9a-f]{64})"[ \t]*(?://[^\n]*)?$', source, re.M)
-    if len(values) != 1:
+    declarations = [line.strip() for line in source.splitlines()
+                    if re.match(r'\s*(?:(?:const|var)\b\s*\(?\s*)?DigitalisDigest\b', line)]
+    if not declarations:
+        return None
+    value = re.fullmatch(r'(?:const\s+)?DigitalisDigest\s*=\s*"([0-9a-f]{64})"\s*(?://.*)?', declarations[0])
+    if len(declarations) != 1 or not value:
         raise ValueError(f"Digitalis: selected manager must declare exactly one literal DigitalisDigest in {MANAGER_SOURCE}")
-    return values[0]
+    return value[1]
 
 
 def check_pair(actual, wanted):
@@ -89,9 +97,12 @@ def inspect(archive, wanted):
         folded.add(key)
     if not METADATA <= entries.keys() or any(entries[n].file_size > MAX_METADATA for n in METADATA):
         raise ValueError("Digitalis ZIP: missing or oversized metadata")
+    if entries["SHA256SUMS"].file_size > MAX_SUMS:
+        raise ValueError("Digitalis SHA256SUMS exceeds 16 KiB")
     raw = archive.read("SHA256SUMS")
     actual = hashlib.sha256(raw).hexdigest()
-    check_pair(actual, wanted)
+    if wanted is not None:
+        check_pair(actual, wanted)
     rows = {}
     if not raw.endswith(b"\n"):
         raise ValueError("Digitalis SHA256SUMS must end with LF")
@@ -102,6 +113,10 @@ def inspect(archive, wanted):
         rows[match[2]] = match[1]
     if not rows or rows.keys() | METADATA != entries.keys():
         raise ValueError("Digitalis ZIP file set differs from SHA256SUMS and required metadata")
+    if missing := REQUIRED_SYSTEM - rows.keys():
+        raise ValueError(f"Digitalis SHA256SUMS missing required files: {sorted(missing)}")
+    if sum(entries[name].file_size for name in rows) > MAX_SYSTEM:
+        raise ValueError("Digitalis system files exceed 32 MiB uncompressed")
     files = {}
     for name in sorted(entries):
         with archive.open(entries[name]) as stream:
@@ -145,7 +160,10 @@ def verify_tree(tree, profile, wanted=None):
         if path.is_file():
             with path.open("rb") as stream:
                 actual[path.relative_to(target).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-    check_pair(actual.get("SHA256SUMS"), wanted)
+    if actual.get("SHA256SUMS") != profile["digest"]:
+        raise ValueError("Digitalis staged SHA256SUMS differs from preflight")
+    if wanted is not None:
+        check_pair(profile["digest"], wanted)
     if actual != profile["files"]:
         raise ValueError("Digitalis staged files differ from the verified component")
 

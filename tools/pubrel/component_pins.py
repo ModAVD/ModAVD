@@ -352,10 +352,12 @@ def check_path(path):
     return path
 
 
-def published_assets(repo, tag):
+def published_assets(repo, tag, *, with_digests=False):
     release = json.loads(run("gh", "api", "--hostname", "github.com", f"repos/{repo}/releases/tags/{tag}"))
     if release["tag_name"] != tag or release["draft"] or (repo in {"ModAVD/ModAVDManager", "ModAVD/ModAVDDigitalis"} and release.get("prerelease")):
         raise ValueError(f"{repo} {tag}: expected an exact published release")
+    if with_digests:
+        return {entry["name"]: entry.get("digest") for entry in release["assets"]}
     return {entry["name"] for entry in release["assets"]}
 
 
@@ -368,14 +370,24 @@ def ensure_assets(root, name, pin, *, dynamic=(), offline=False):
     folder = check_path(Path(root) / name / tag)
     if name == "digitalis":
         names = required_names(name, tag)
-        listed = None if offline else published_assets(repo, tag)
-        if listed is not None and listed != set(names):
-            raise ValueError(f"{repo} {tag}: expected exactly {names}")
+        listed = None
+        if not offline:
+            digests = published_assets(repo, tag, with_digests=True)
+            listed = set(digests)
+            if listed != set(names):
+                raise ValueError(f"{repo} {tag}: expected exactly {names}")
+            for asset, value in digests.items():
+                if not isinstance(value, str) or not re.fullmatch(r"sha256:[0-9a-fA-F]{64}", value):
+                    raise ValueError(f"Digitalis {asset}: missing or invalid GitHub digest. Delete the cache for {tag} and retry.")
         files = _named_assets(root, name, pin, names, offline=offline, listed=listed)
+        actual = {}
+        for asset in names[:1] if offline else names:
+            with files[asset].open("rb") as stream:
+                actual[asset] = hashlib.file_digest(stream, "sha256").hexdigest()
+            if not offline and digests[asset].lower() != "sha256:" + actual[asset]:
+                raise ValueError(f"Digitalis {asset}: GitHub digest mismatch. Delete the cache for {tag} and retry.")
         expected = digitalis_outer_sum(files[names[1]], names[0])
-        with files[names[0]].open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest != expected:
+        if actual[names[0]] != expected:
             raise ValueError(f"Digitalis SHA256SUMS.txt: expected the exact ZIP name and SHA-256 for {tag}")
         return files
     if not dynamic and name in {"launcher", "installerx"}:

@@ -2002,7 +2002,7 @@ def validate_tagged_apk(record, apk, version_code):
 def selected_digitalis_digest(manager):
     repo, commit = manager
     if not git(repo, "ls-tree", commit, "--", digitalis.MANAGER_SOURCE):
-        raise ValueError(f"Digitalis: selected manager {commit} lacks {digitalis.MANAGER_SOURCE} and its DigitalisDigest")
+        return None
     return digitalis.manager_digest(git(repo, "show", f"{commit}:{digitalis.MANAGER_SOURCE}"))
 
 
@@ -2388,7 +2388,7 @@ def engine_members(archive):
                 raise ValueError(f"new engine ZIP: entry outside emulator/: {path}")
             rel = path[len("emulator/"):]
             if rel.split("/")[0].rstrip(" .").casefold() == "digitalis":
-                raise ValueError("new engine ZIP: digitalis is reserved for its manager-pinned component")
+                raise ValueError("new engine ZIP: digitalis is reserved for its bundled component")
             if not rel or e.is_dir():
                 continue
             rel = safe_rel(rel)

@@ -563,6 +563,9 @@ def check_component_manifest(components, files):
         if (not isinstance(entry, dict) or entry.get("repo") != "ModAVD/ModAVDDigitalis"
                 or not isinstance(entry.get("files"), dict) or set(entry["files"]) != payload):
             raise ValueError("Manifest Digitalis component must own exactly its package directory")
+        sums = entry["files"].get(prefix + "SHA256SUMS")
+        if not isinstance(sums, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(sums.get("sha256"))):
+            raise ValueError("Manifest Digitalis component requires the SHA256SUMS hash")
     if set(components) != expected:
         raise ValueError("Manifest component names differ from the Windows component schema")
     seen = set()
