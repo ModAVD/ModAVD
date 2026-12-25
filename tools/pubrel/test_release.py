@@ -23,6 +23,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 sys.path.insert(0, str(HERE))
 import checks
+import next_engine_notices as engine_notices
 import next_source_closure as next_sources
 import privacy
 import window_source
@@ -104,7 +105,7 @@ def synthetic_window_source_baseline(root):
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
                  "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
-                 "tools/pubrel/digitalis_component.py",
+                 "tools/pubrel/digitalis_component.py", "tools/pubrel/next_engine_notices.py",
                  "scripts/window_source.py",
                  "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
@@ -515,7 +516,13 @@ class ReleaseChecks(unittest.TestCase):
         (engine / "lib/qemu/goldfish.dll").write_bytes(b"synthetic module")
         for rel in ("bios.bin", "efi-virtio.rom"):
             (engine / "share/qemu" / rel).write_bytes(b"synthetic ROM")
-        (engine / "notice.md").write_text("Original license notices\n", encoding="utf-8")
+        libraries = engine_notices.load_registry()
+        for rel in {f for entry in libraries["libraries"] for f in entry["files"]}:
+            (engine / rel).parent.mkdir(parents=True, exist_ok=True)
+            if not (engine / rel).exists():
+                (engine / rel).write_bytes(b"synthetic program")
+        (engine / "notice.md").write_text("Original license notices\n\n" + "".join(
+            f"## {h}\n\n" for h in sorted(set(libraries["covered"].values()))), encoding="utf-8")
         text, rows = release.next_distribution_notices(root)
         codec = text[:text.index("The notices is included for the library: SeaBIOS")]
         self.assertIn("./engine-next/lib/qemu/goldfish.dll\n", codec)
@@ -533,6 +540,72 @@ class ReleaseChecks(unittest.TestCase):
         self.assertIn("Original license notices", notice)
         self.assertIn("### Windows Next QEMU (FFmpeg and x264 linked)\n\nFiles: `lib/qemu/goldfish.dll`.\n", notice)
         self.assertIn("Files: `share/qemu/bios.bin`.", notice)
+
+    def test_engine_library_notices_cover_every_program_and_linked_library(self):
+        root = self.folder()
+        texts, engine = root / "texts", root / "engine"
+        (texts / "alpha").mkdir(parents=True)
+        (texts / "beta").mkdir()
+        (texts / "alpha/LICENSE").write_bytes(b"Shared text\r\n```inner```\r\n")
+        (texts / "beta/COPYING").write_bytes(b"Shared text\r\n```inner```\r\n")
+        (texts / "beta/NOTICE").write_bytes(b"Beta notice\n")
+        digest = lambda rel: hashlib.sha256((texts / rel).read_bytes()).hexdigest()
+        alpha = {"name": "Alpha", "repo": "alpha", "license": "MIT", "source": "https://example.org/alpha",
+                 "files": ["emulator.exe"], "texts": {"alpha/LICENSE": digest("alpha/LICENSE")}}
+        beta = {"name": "beta", "repo": "beta", "license": "Apache-2.0", "source": "https://example.org/beta", "note": "Prebuilt.",
+                "files": ["lib64/beta.dll"], "texts": {t: digest(t) for t in ("beta/COPYING", "beta/NOTICE")}}
+        data = {"schema": 1, "built": ["emulator.exe", "lib64/emulator.exe"], "covered": {"zlib": "zlib+", "png": "libpng"},
+                "toolchain": {"rules": "Bazel rules"}, "libraries": [beta, alpha],
+                "prebuilt": {"lib64/beta.dll": hashlib.sha256(b"beta").hexdigest()}}
+
+        def load(**changes):
+            release.save(root / "registry.json", {**data, **changes})
+            return engine_notices.load_registry(root / "registry.json", texts)
+        registry = load()
+        for broken, message in (
+                ({"schema": 2}, "schema 2"), ({"built": ["../emulator.exe"]}, "built is not a list"),
+                ({"libraries": []}, "needs exactly"), ({"libraries": [alpha, alpha, beta]}, "registered twice"),
+                ({"covered": {"alpha": "alpha"}}, "registered twice"),
+                ({"libraries": [alpha], "prebuilt": {}}, "Unregistered license texts: beta/COPYING, beta/NOTICE"),
+                ({"libraries": [beta, {**alpha, "texts": {"alpha/LICENSE": "0" * 64}}]}, "differs from its registered"),
+                ({"libraries": [beta, {**alpha, "texts": {"alpha/gone": "0" * 64}}]}, "alpha/gone is missing"),
+                ({"prebuilt": {"lib64/beta.dll": "0"}}, "prebuilt is not"), ({"prebuilt": {"new.dll": "0" * 64}}, "prebuilt is not"),
+                ({"libraries": [beta, {**alpha, "source": "http://example.org"}]}, "an https source")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                load(**broken)
+
+        engine_notices.check_programs(["emulator.exe", "lib64/Beta.dll", "notice.md"], registry)
+        with self.assertRaisesRegex(ValueError, "without a registered license notice: lib64/new.dll"):
+            engine_notices.check_programs(["emulator.exe", "lib64/new.dll"], registry)
+        # lib64/emulator.exe is a copy: one record is enough for both
+        members = ["Emulator.exe", "lib64/emulator.exe", "lib64/beta.dll"]
+        engine_notices.check_linked({"emulator.exe": ["alpha", "rules", "zlib"]}, members, registry)
+        for linked, message in (({"emulator.exe": ["gamma"]}, "gamma in emulator.exe"), ({"emulator.exe": ["beta"]}, "beta in emulator.exe"),
+                                ({"other.exe": ["zlib"]}, "does not have Emulator.exe, lib64/emulator.exe"),
+                                ({"emulator.exe": []}, "no repositories"), ([], "rebuild the engine"), (None, "rebuild the engine")):
+            with self.subTest(linked=linked), self.assertRaisesRegex(ValueError, message):
+                engine_notices.check_linked(linked, members, registry)
+
+        original = "# Notices\n\n## zlib+\r\n\ntext\n"
+        engine_notices.check_notice(original, {"emulator.exe": ["zlib", "alpha"]}, registry)  # png is not linked
+        with self.assertRaisesRegex(ValueError, "links png, but its notice.md no longer has the section"):
+            engine_notices.check_notice(original, {"emulator.exe": ["zlib", "png"]}, registry)
+        engine.mkdir()
+        (engine / "emulator.exe").write_bytes(b"program")
+        section = engine_notices.render(original, engine, registry, texts)
+        self.assertIn("### Alpha", section)
+        self.assertNotIn("beta", section)  # this engine does not have beta.dll
+        (engine / "lib64").mkdir()
+        (engine / "lib64/beta.dll").write_bytes(b"program")
+        section = engine_notices.render(original, engine, registry, texts)
+        self.assertLess(section.index("### Alpha"), section.index("### beta"))
+        self.assertIn("Files: `lib64/beta.dll`.\n\nLicense: Apache-2.0. Texts: beta/COPYING, beta/NOTICE.\n\nSource: https://example.org/beta\n\nPrebuilt.\n", section)
+        self.assertIn("#### alpha/LICENSE, beta/COPYING\n\n````text\nShared text\n```inner```\n````\n", section)
+        self.assertEqual(section.count("Shared text"), 1)
+        both = load(libraries=[alpha, {**beta, "texts": {**beta["texts"], **alpha["texts"]}}])
+        self.assertIn("#### alpha/LICENSE, beta/COPYING\n", engine_notices.render(original, engine, both, texts))  # each name once
+        with self.assertRaisesRegex(ValueError, "already has the section"):
+            engine_notices.render(original + section, engine, registry, texts)
 
     def test_privacy_ascii_fallback_keeps_odd_length_usernames(self):
         path = self.folder()
@@ -1065,7 +1138,7 @@ class ReleaseChecks(unittest.TestCase):
         (schema 2: each group's head and the upstream commits). Its groups are this checkout's planned next/
         series unless `groups` gives others."""
         files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
-                 "lib/extra.dll": b"extra"} if files is None else dict(files)
+                 "lib/qemu/gfxstream_backend.dll": b"extra"} if files is None else dict(files)
         if groups is None:
             groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
         if marker is None:
@@ -1073,6 +1146,8 @@ class ReleaseChecks(unittest.TestCase):
             marker = {"version": version, "base_commit": base,
                       "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items() if n in release.ENGINE_MARKER_FILES}}
         entries = dict(files)
+        libraries = engine_notices.load_registry()
+        entries.setdefault("notice.md", "".join(f"## {h}\n" for h in sorted(set(libraries["covered"].values()))).encode())
         if with_marker:
             entries[release.ENGINE_MARKER] = json.dumps(marker).encode()
         zip_name = "sdk-repo-windows-emulator-developer.zip"
@@ -1085,7 +1160,7 @@ class ReleaseChecks(unittest.TestCase):
                         {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()},
                         *self.libslirp_upstream()]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
-                    "upstream": upstream,
+                    "upstream": upstream, "linkedLibraries": {f: ["zlib"] for f in libraries["built"] if f in files},
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
                                  "removedEntries": ["bin/android.exe"],
                                  "marker": {"path": "emulator/" + release.ENGINE_MARKER, "version": version}}}
@@ -2658,6 +2733,31 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual((target / "bin/qemu-system-x86_64.exe").read_bytes(), b"next-qemu")
         self.assertTrue((target / release.ENGINE_MARKER).is_file())
 
+    def test_new_engine_programs_and_linked_libraries_need_license_notices(self):
+        root = self.folder()
+        programs = {"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q"}
+        archive, manifest = self.engine_artifact(root, files={**programs, "lib64/new.dll": b"n"})
+        with self.assertRaisesRegex(ValueError, "without a registered license notice: lib64/new.dll"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files={**programs, "notice.md": b"# Notices\n"})
+        with self.assertRaisesRegex(ValueError, "links zlib, but its notice.md no longer has the section"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files={**programs, "bin/netsimd.exe": b"another build"})
+        with self.assertRaisesRegex(ValueError, "other builds of bin/netsimd.exe"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files=programs)
+        release.next_engine_info(archive, manifest, "0.50.0")
+        data = release.load(manifest)
+        for linked, message in (({**data["linkedLibraries"], "emulator.exe": ["grpc", "newlib"]}, "newlib in emulator.exe"),
+                                ({"emulator.exe": ["zlib"]}, "does not have bin/qemu-system-x86_64.exe"), (None, "rebuild the engine")):
+            release.save(manifest, {**data, "linkedLibraries": linked})
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        del data["linkedLibraries"]
+        release.save(manifest, {**data, "linkedlibraries": {}})
+        with self.assertRaisesRegex(ValueError, "noncanonical field 'linkedlibraries'"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
     def test_new_engine_zip_hash_must_match_the_manifest(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)
@@ -2734,6 +2834,11 @@ class ReleaseChecks(unittest.TestCase):
 
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         self.assertEqual((info["version"], info["artifact"]["sha256"]), ("0.49.0", digest))
+        # its licenses were checked when it was released: a manifest without linkedLibraries is fine here
+        data = release.load(manifest)
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         # the table has no row for that build
         with self.assertRaisesRegex(ValueError, "no row for an engine built as 0.49.0"):
             release.next_engine_info(archive, manifest, "0.50.0",
@@ -6591,6 +6696,8 @@ Invoke-Git $Wt add -- tools/example
         descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
         release.save(manifest, descriptor)
         (fixture / "tools/pubrel/config/components.json").write_bytes(release.pins.PIN_PATH.read_bytes())
+        shutil.copyfile(engine_notices.REGISTRY, fixture / "tools/pubrel/config" / engine_notices.REGISTRY.name)
+        shutil.copytree(engine_notices.TEXTS, fixture / "tools/pubrel/config" / engine_notices.TEXTS.name)
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
             "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")

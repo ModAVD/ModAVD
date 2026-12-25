@@ -46,7 +46,7 @@
       "upstream_commit": "e5431fa6f5505e385c6f9367260717e9c47dc2ee"
     },
     "glib": {
-      "description": "GLib/GModule 2.82.2 for Windows Next QEMU, with the reviewed AOSP Bazel overlay and three patches. Reuse the original pair already carried by the v0.53.0 source offer.",
+      "description": "GLib/GModule 2.82.2 for Windows Next QEMU and for the prebuilt netsimd.exe, with the reviewed AOSP Bazel overlay and three patches. Reuse the original pair already carried by the v0.53.0 source offer.",
       "spdx": "LGPL-2.1-or-later (follow upstream file-specific notices)",
       "version": "2.82.2.bcr.5.aemu",
       "shared_release": "0.53.0",

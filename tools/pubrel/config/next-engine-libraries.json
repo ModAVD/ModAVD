@@ -1,0 +1,931 @@
+{
+  "schema": 1,
+  "built": [
+    "emulator.exe",
+    "emulator-check.exe",
+    "mksdcard.exe",
+    "bin/crashpad_handler.exe",
+    "bin/crashreport.exe",
+    "bin/img2simg.exe",
+    "bin/qemu-system-x86_64.exe",
+    "lib/qemu/gfxstream_backend.dll",
+    "lib/qemu/goldfish.dll",
+    "lib64/libvulkan_lvp.dll",
+    "lib64/vulkan/libvulkan_lvp.dll"
+  ],
+  "covered": {
+    "aemu": "aemu",
+    "aom": "aom",
+    "boringssl": "BoringSSL",
+    "crashpad": "crashpad",
+    "dav1d": "dav1d",
+    "dtc": "libfdt",
+    "ffmpeg": "ffmpeg",
+    "gfxstream": "gfxstream",
+    "glib": "glib",
+    "goldfish": "emulator",
+    "libjpeg_turbo": "libjpeg_turbo",
+    "libpng": "libpng",
+    "libsrtp2": "libsrtp2",
+    "libvpx": "libvpx",
+    "pixman": "pixman",
+    "protobuf": "protobuf",
+    "qemu": "qemu",
+    "rnnoise": "rnnoise",
+    "tinygltf": "tinygltf",
+    "x264": "x264",
+    "zlib": "zlib"
+  },
+  "toolchain": {
+    "goldfish_build++toolchain+dism_adk": "Windows ADK import library",
+    "goldfish_build++toolchain+vctools": "Microsoft Visual C++ libraries",
+    "goldfish_build++toolchain+windows_sdk": "Windows SDK import libraries",
+    "rules_cc": "Bazel runfiles library; no program takes code from it"
+  },
+  "prebuilt": {
+    "bin/netsim.exe": "5703df64bac31101e73d712891d021a5c8bbad1b728361d5173afb377b3d1938",
+    "bin/netsimd.exe": "1ab9a919c3088aab83ee45dac7f122672ddfecf2566aaad80f895935a8e39356",
+    "lib64/d3dcompiler_47.dll": "7353f25dc5cf84d09894e3e0461cef0e56799adbc617fce37620ca67240b547d",
+    "lib64/libEGL.dll": "6b6393b70f38d2106aec1f307c3199146853df4534d9ddb8973de04d1b2b8d37",
+    "lib64/libGLESv2.dll": "d10ff7f32a06c15cd0d52dce4c4d999d68faf00589c4173bb2f73e3c83ecec7b",
+    "lib64/libshadertranslator.dll": "67177e1a6c5b3a4f20af4a349ad459c570fe75e9bc57ac8b9ef3bf7df6bb0d91",
+    "lib64/vulkan-1.dll": "bd930cb6aeba6eadb4417413c2760b4d45697400b68fef182510389976d7baad",
+    "lib64/vulkan/vulkan-1.dll": "bd930cb6aeba6eadb4417413c2760b4d45697400b68fef182510389976d7baad"
+  },
+  "libraries": [
+    {
+      "name": "Abseil C++",
+      "repo": "abseil-cpp",
+      "license": "Apache-2.0",
+      "source": "https://github.com/abseil/abseil-cpp",
+      "files": [
+        "bin/crashpad_handler.exe",
+        "bin/crashreport.exe",
+        "emulator-check.exe",
+        "emulator.exe",
+        "lib/qemu/gfxstream_backend.dll",
+        "lib/qemu/goldfish.dll",
+        "mksdcard.exe"
+      ],
+      "texts": {
+        "abseil-cpp/LICENSE": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747"
+      },
+      "note": "bin/crashpad_handler.exe has Abseil on its link command, but the linker takes no object file from it."
+    },
+    {
+      "name": "address_sorting (in gRPC)",
+      "repo": "grpc-address_sorting",
+      "license": "BSD-3-Clause",
+      "source": "https://github.com/grpc/grpc/tree/master/third_party/address_sorting",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "grpc-address_sorting/LICENSE": "be1227afc73a4d58af895a0f95eb21f67697e0a6a0c5b1a3e17436280e9158a6"
+      }
+    },
+    {
+      "name": "Android Emulator files under other licenses",
+      "repo": "goldfish-files",
+      "license": "GPL-2.0-only AND GPL-2.0-or-later AND BSD-3-Clause",
+      "source": "https://android.googlesource.com/platform/hardware/generic/goldfish/",
+      "files": [
+        "bin/crashreport.exe",
+        "emulator-check.exe",
+        "emulator.exe",
+        "lib/qemu/goldfish.dll",
+        "mksdcard.exe"
+      ],
+      "texts": {
+        "goldfish-files/mksdcard.cc": "05dd28715ada673d3e4927051f37a7e58f3bd58d78a98d99a554bf8897f244b2",
+        "chromium/LICENSE": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b"
+      },
+      "note": "The emulator section above names Apache-2.0, the license of most of its files. Others have a GPL-2.0 header (text: license-gpl-2-0 above) and are in all of these programs; mksdcard.exe also has BSD-3-Clause code, and goldfish.dll has keyboard tables from Chromium and VP9 frame parsing code from libvpx (text: license-libvpx above), both BSD-3-Clause."
+    },
+    {
+      "name": "Android Studio statistics protocol definitions",
+      "repo": "goldfish++new_local_repository+studio_stats",
+      "license": "Apache-2.0",
+      "source": "https://android.googlesource.com/platform/tools/analytics-library/",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "studio_stats/NOTICE": "70d1184d29fd5fc91cf943d4517674cc9f9aa6394b3647e7fec6570c65b6b651"
+      }
+    },
+    {
+      "name": "ANGLE",
+      "repo": "angle",
+      "license": "BSD-3-Clause AND BSD-2-Clause AND Apache-2.0 AND Apache-2.0 WITH LLVM-exception AND MIT AND Zlib",
+      "source": "https://chromium.googlesource.com/angle/angle/+/533fa5cedc61",
+      "files": [
+        "lib64/libEGL.dll",
+        "lib64/libGLESv2.dll",
+        "lib64/libshadertranslator.dll"
+      ],
+      "texts": {
+        "angle/LICENSE": "54aff7276217df9f6b5181613999d208c9e40d2b1d51bf55217837e6871a4a63",
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "abseil-cpp/LICENSE": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747",
+        "angle/astc-encoder/LICENSE": "494accc32e50eb523a0e384d0ae6d4b702db867a89d6971216760e92b240ee12",
+        "chromium/LICENSE": "368cca1106be99d39ecd32a38d8305585d802a475effb66380b91ffc9bcf709b",
+        "angle/etc_decoder/LICENSE": "118be5792e5126839694ca2209c62c71d2d7cd49e7bbb43bbdee9b016fb06094",
+        "angle/ffx_spd/LICENSE": "09a7c3fbc0b4ae6a9ccc4ffdcbfa511c14b8647a24f24783838862cf6c226d4e",
+        "angle/libcxx/LICENSE.TXT": "539dd7aed86e8a4f12cbdd0e6c50c189c7d74847e4fecc64ce2c6ee3a01da38b",
+        "angle/spirv-headers/LICENSE": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613",
+        "angle/volk/LICENSE.md": "336f505f8d5aa73ea40b4d798dde86953e9c1f6525757f1d7f18120fea09bb1d",
+        "angle/vulkan_memory_allocator/LICENSE.txt": "cdb520614db3ec62e667ece01e64e6afa21948fa51e85e748b1494597a7be907",
+        "angle/xxhash/LICENSE": "86ec6953794503942b70fcd4f35b565d44f63f703b7037ce44dad965c4aaae91",
+        "angle/zlib/LICENSE": "e1cfcc55c325b3f78cf55df9664abaa066e2271dffe8213347d9fccdfbac8f2c",
+        "angle/ArrayBoundsClamper/LICENSE": "a08ba10adec47027ef8078848729837b1c5a42f140718d7afd65c23f1eeec392"
+      },
+      "note": "ANGLE itself is BSD-3-Clause; libEGL.dll and libGLESv2.dll (ANGLE 2.1.22762, commit 533fa5cedc61) also contain Abseil (Apache-2.0) and LLVM libc++ (Apache-2.0 WITH LLVM-exception); libGLESv2.dll also contains SPIRV-Tools, astc-encoder and glyph images of the Roboto Mono font (Apache-2.0), SPIRV-Headers, Vulkan Memory Allocator, volk, AMD FidelityFX SPD and the ETC decoder of Granite (MIT), xxHash (BSD-2-Clause), zlib (Zlib) and Chromium code (BSD-3-Clause); libshadertranslator.dll is an older build and also contains ArrayBoundsClamper (BSD-2-Clause, Copyright (C) 2012 Apple Inc.)."
+    },
+    {
+      "name": "Breakpad",
+      "repo": "breakpad",
+      "license": "BSD-3-Clause AND ClArtistic",
+      "source": "https://chromium.googlesource.com/breakpad/breakpad",
+      "files": [
+        "bin/crashreport.exe"
+      ],
+      "texts": {
+        "breakpad/LICENSE": "69b3d80c19a460e09716910d54d1ada5d800716e2b73751bebac44352590f646"
+      },
+      "note": "The program contains the minidump processor (BSD-3-Clause) and libdisasm (Clarified Artistic License); the other licenses in the file belong to parts of Breakpad that are not in it."
+    },
+    {
+      "name": "c-ares",
+      "repo": "c-ares",
+      "license": "MIT AND BSD-3-Clause AND ISC",
+      "source": "https://github.com/c-ares/c-ares",
+      "files": [
+        "bin/crashreport.exe",
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "c-ares/LICENSE.md": "460f5e768fda3752ca2169a95df062578a10fb126bfd65f3b9b1a1bed2f84807",
+        "c-ares/ares_sortaddrinfo.c": "d1b80352510e330313383ac68d5eb0acc338e74628e556fe0486e7a7abe7df0c",
+        "c-ares/inet_net_pton.c": "3e57f883076347a62636e848ae65fe80d44e6797bc6aed97da60ee0db1b22da3",
+        "c-ares/inet_ntop.c": "d589bd6e15d72b62e666d02e806531b4860df18fb09f90e2a395283ab9416592"
+      }
+    },
+    {
+      "name": "curl (libcurl)",
+      "repo": "curl",
+      "license": "curl",
+      "source": "https://github.com/curl/curl",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "curl/COPYING": "e18f1989333b70044b2adfb7dc2f905d0119dbdcac3bc9f4bc9d540e3a29de5b"
+      },
+      "note": "The curl section above is about the curl headers in Breakpad. emulator.exe has libcurl on its link command, but the linker takes no object file from it."
+    },
+    {
+      "name": "dav1d: copyright holders",
+      "repo": "dav1d-files",
+      "license": "BSD-2-Clause",
+      "source": "https://code.videolan.org/videolan/dav1d",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "dav1d-files/COPYRIGHTS.txt": "0e0929d3e9f2813ad4cf8789fc8e92d9ded5538733655f175c937a4ceaa74cdf"
+      },
+      "note": "The dav1d section above names only the VideoLAN and dav1d authors."
+    },
+    {
+      "name": "Direct3D shader compiler (d3dcompiler_47.dll)",
+      "repo": "d3dcompiler",
+      "license": "LicenseRef-Microsoft-Windows-SDK-Distributable-Code",
+      "source": "https://go.microsoft.com/fwlink/?LinkId=524842",
+      "files": [
+        "lib64/d3dcompiler_47.dll"
+      ],
+      "texts": {
+        "d3dcompiler/NOTICE.txt": "1bc27c0a95d3ae1be2ec7eec0cca2a520737002d30a18708cf17f4bc5aa458dc"
+      },
+      "note": "This is a Microsoft file from the Windows SDK, not a part of ANGLE."
+    },
+    {
+      "name": "FAST corner detector (in libaom)",
+      "repo": "aom-fastfeat",
+      "license": "BSD-3-Clause",
+      "source": "https://github.com/edrosten/fast-C-src",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "aom-fastfeat/LICENSE": "043dcfd059386f9facd376351b2bd79325778744aa442177390cdfcca54babed"
+      }
+    },
+    {
+      "name": "FFmpeg files under other licenses",
+      "repo": "ffmpeg-files",
+      "license": "MIT AND BSD-2-Clause AND IJG",
+      "source": "https://www.ffmpeg.org",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "ffmpeg-files/vc1dsp_mmx.c": "42e74ffbb940b1e53a30d47a6b6cbab08442861f073a016b00a3be4163a4863c",
+        "ffmpeg-files/oggparsevorbis.c": "99212592ca5b2f24d7316895d97f53f9de7b765483a1808c163a6aa34837172f",
+        "ffmpeg-files/nvEncodeAPI.h": "d16e880f3cb8cad439b6d9d3ee898f4e588a5078ec2e3267806e13b1f7ea995b",
+        "ffmpeg-files/aom_film_grain_template.c": "d4e899dc8009ad31a5d36e5eece57643314be1ddea73e1e55a2101222bd69f12",
+        "ffmpeg-files/jrevdct.c": "c5d96aa8ff9e78b9214a1bec3d2dd5d65e3196eae08fa7c6ba7466a5a793ba0f",
+        "ffmpeg-files/avsscanf.c": "42a19ec5a465065a01311bfeffa2482e93a54e936deba11e43400f6a05c6b8ce"
+      },
+      "note": "The ffmpeg section above names GPL-2.0, the license of this FFmpeg build as a whole. These are the notices of its source files under other licenses."
+    },
+    {
+      "name": "fiat-crypto (in BoringSSL)",
+      "repo": "boringssl-fiat",
+      "license": "Apache-2.0",
+      "source": "https://github.com/mit-plv/fiat-crypto",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "boringssl-fiat/LICENSE": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f"
+      }
+    },
+    {
+      "name": "G.711 from SpanDSP (in WebRTC)",
+      "repo": "webrtc-g711",
+      "license": "LicenseRef-Public-Domain-SpanDSP",
+      "source": "https://www.soft-switch.org/downloads/spandsp/",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc-g711/LICENSE": "b29c8f13f91feb2dab7d6655444369fa9f29c0d7121a52dab90ff97e40343a85"
+      }
+    },
+    {
+      "name": "G.722 from SpanDSP (in WebRTC)",
+      "repo": "webrtc-g722",
+      "license": "LicenseRef-Public-Domain-SpanDSP",
+      "source": "https://www.soft-switch.org/downloads/spandsp/",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc-g722/LICENSE": "61862327fd00d6a4deb2c1276577782c2500f4fe103e072018fc369d8e37e876"
+      },
+      "note": "Steve Underwood's part is in the public domain; for the codec it is based on (Copyright (c) CMU 1993) the file states no terms."
+    },
+    {
+      "name": "Google APIs protocol definitions",
+      "repo": "googleapis",
+      "license": "Apache-2.0",
+      "source": "https://github.com/googleapis/googleapis",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    },
+    {
+      "name": "gRPC",
+      "repo": "grpc",
+      "license": "Apache-2.0",
+      "source": "https://github.com/grpc/grpc",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "grpc/LICENSE": "58c86a3f2b5cca0ebdf9ed3e7f4e6dc38e3b38796d8c3dc92064c62a4e39d0dd",
+        "grpc/NOTICE.txt": "693ff28ec216d5112ac1bbfe64ef539005867d1c7bd427b57d579683293b947f"
+      },
+      "note": "The BSD-3-Clause and MPL-2.0 sections of the license file cover podspec files and etc/roots.pem, which are not in the engine."
+    },
+    {
+      "name": "ICU UTF macros (in mini_chromium)",
+      "repo": "crashpad-icu_utf",
+      "license": "Unicode-DFS-2016 AND ICU",
+      "source": "https://chromium.googlesource.com/chromium/mini_chromium/",
+      "files": [
+        "bin/crashpad_handler.exe",
+        "bin/crashreport.exe",
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "crashpad-icu_utf/LICENSE": "5d85142a5609ad177a2d7a2e7cae060b886b8b42f25c5b9803cf0cb5ee04ad2f"
+      }
+    },
+    {
+      "name": "Independent JPEG Group code (in libjpeg-turbo and FFmpeg)",
+      "repo": "libjpeg_turbo-ijg",
+      "license": "IJG",
+      "source": "https://github.com/libjpeg-turbo/libjpeg-turbo",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "libjpeg_turbo-ijg/README.ijg": "75815e3bf6484201a3c3d17a1bbf10f2e8e3237f84df10a2357ea896db2a81d6"
+      },
+      "note": "This software is based in part on the work of the Independent JPEG Group."
+    },
+    {
+      "name": "JSON for Modern C++",
+      "repo": "nlohmann_json",
+      "license": "MIT",
+      "source": "https://github.com/nlohmann/json",
+      "files": [
+        "bin/crashreport.exe",
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "nlohmann_json/LICENSE.MIT": "46a65cffd1ea955132d95a8dd921640714a8d6b537d2e4e482d31145ae95b603"
+      },
+      "note": "Header-only; json.hpp also names Björn Hoehrmann (2008-2009) and Florian Loitsch (2009) as copyright holders of parts under the same MIT license."
+    },
+    {
+      "name": "JsonCpp",
+      "repo": "jsoncpp",
+      "license": "LicenseRef-Public-Domain OR MIT",
+      "source": "https://github.com/open-source-parsers/jsoncpp",
+      "files": [
+        "emulator.exe"
+      ],
+      "texts": {
+        "jsoncpp/LICENSE": "cec0db5f6d7ed6b3a72647bd50aed02e13c3377fd44382b96dc2915534c042ad"
+      }
+    },
+    {
+      "name": "libaom patent license",
+      "repo": "aom-patents",
+      "license": "LicenseRef-AOM-Patent-License-1.0",
+      "source": "https://aomedia.googlesource.com/aom",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "aom-patents/PATENTS": "661fb8e504744e95587b556b94a58343448300606a41bea8c7a9b97125696e61"
+      }
+    },
+    {
+      "name": "libslirp",
+      "repo": "libslirp",
+      "license": "BSD-3-Clause AND MIT",
+      "source": "https://gitlab.freedesktop.org/slirp/libslirp",
+      "files": [
+        "bin/qemu-system-x86_64.exe"
+      ],
+      "texts": {
+        "libslirp/COPYRIGHT": "b28aecf4796a6a22054167f0a976de13d9db335669d37afd2dc7ea4c335e1e13",
+        "libslirp/arp_table.c": "7e713152f5224a2a3a158ece42f6731e45338773b64d21122b03ba78becc62fb",
+        "libslirp/dhcpv6.c": "a4487c548f93c16015e4ebafdcd3faf8e3e1ae8cb6bdd522036e84305bb241e2",
+        "libslirp/dnssearch.c": "76252ea579b72c7f00e9dec6ae8e35dd7a57e09fcb2eedc1f8badfba12fc9083",
+        "libslirp/ip_output.c": "5caa51833b212d6901be74e571d79f712860cce916c153d70e836b936b472c4a",
+        "libslirp/ncsi.c": "52e57d73ab729e258725cca30e8c85c4b0e03404ad3d032dea8d8234f929644a",
+        "libslirp/ndp_table.c": "a527fb0afbb8db855c37dfa5bcd6b713b67b4210dfc35bedaeb6a4ef64a864f2",
+        "libslirp/tftp.c": "9e471d854019e4f06b3dde102a3cbc1b08357eaa56a4694754208b9712477131",
+        "libslirp/util.h": "e9f5eebc15ffb0f46f56cb1fca3e443bb13d1202f6c09cc8eb727d579a736f90",
+        "libslirp/vmstate.c": "6eb80ada2becac9f5b5deebeb0f06459b0856f4d40cae2b6edc2a1e1284ea460"
+      },
+      "note": "COPYRIGHT refers to the notices at the top of the source files; one notice of each copyright holder is included."
+    },
+    {
+      "name": "libuv",
+      "repo": "libuv",
+      "license": "MIT AND ISC AND BSD-2-Clause",
+      "source": "https://github.com/libuv/libuv",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "libuv/LICENSE": "16de0c32b265cb7d46a6d3bd614f259dd4d693a5e26b3407b04aae8d73041f0c",
+        "libuv/LICENSE-extra": "262c44bd2cdba037e6d2a82fba15f5800d292bc993a6f5d6b6ea487744d02836",
+        "libuv/tree.h": "05504284dee75c47d712644e7b06c6c1b1ebbaee5d03dd660646716c8be3e5c3",
+        "libuv/idna.c": "ef62837e0fb961e65ba68beed0e64e74f3b83ce581847fc4f63cde1e7c651a70",
+        "libuv/inet.c": "94c9ea5ff8756fbd01e307e0a3d44f2a0369df9d7ddc86abb278790e4a63ba0d",
+        "libuv/queue.h": "c7a790f4b3207009cb45e8fa35fe6f352f0f100e7ce0b48625ddaec2b7c23919"
+      }
+    },
+    {
+      "name": "libvpx patent grant",
+      "repo": "libvpx-patents",
+      "license": "LicenseRef-WebM-Patent-Grant",
+      "source": "https://chromium.googlesource.com/webm/libvpx",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "libvpx-patents/PATENTS": "cc3273e0694ea5896145e0677699b53471b03ea43021ddc50e7923fbb9f5023c"
+      }
+    },
+    {
+      "name": "libyuv",
+      "repo": "libyuv",
+      "license": "BSD-3-Clause",
+      "source": "https://chromium.googlesource.com/libyuv/libyuv",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "libyuv/LICENSE": "2b2cc1180c7e6988328ad2033b04b80117419db9c4c584918bbb3cfec7e9364f",
+        "libyuv/PATENTS": "4da84211f947c6f9f7dd8fbce513e1522e01833407ae732b8c9a2bbb75fed495"
+      }
+    },
+    {
+      "name": "LLVM",
+      "repo": "llvm-project",
+      "license": "Apache-2.0 WITH LLVM-exception AND BSD-2-Clause AND BSD-3-Clause AND ISC AND Spencer-94 AND Unicode-DFS-2015 AND (CC0-1.0 OR Apache-2.0)",
+      "source": "https://github.com/llvm/llvm-project",
+      "files": [
+        "lib64/libvulkan_lvp.dll",
+        "lib64/vulkan/libvulkan_lvp.dll"
+      ],
+      "texts": {
+        "llvm-project/LICENSE.TXT": "8d85c1057d742e597985c7d4e6320b015a9139385cff4cbae06ffc0ebe89afee",
+        "llvm-project/BLAKE3/LICENSE": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e",
+        "llvm-project/COPYRIGHT.regex": "0424e57d4303164dc59a8509c20dae0518b853692e5c2b0e98b11816fdbc97c7",
+        "llvm-project/ConvertUTF.h": "f8743177a49b4c48b126e25f888ae561b9e6c0e383be792ac7b5d3fc308ecf74",
+        "llvm-project/regstrlcpy.c": "f9c6f4386edbba118287f5c7689aaf63eb4e407c3011314731348052c67d255e",
+        "llvm-project/xxhash.h": "001776dad6befeffb1bbba9c69c77432c4b8d7e3c7ea5f5e9f4420bff3f6f676"
+      },
+      "note": "The licenses other than Apache-2.0 WITH LLVM-exception cover the regular expression code, xxHash (Copyright (C) 2012-2023, Yann Collet), BLAKE3 and the UTF conversion in llvm/lib/Support."
+    },
+    {
+      "name": "Mesa (llvmpipe and lavapipe)",
+      "repo": "mesa3d",
+      "license": "MIT AND BSD-2-Clause AND BSD-3-Clause AND BSL-1.0 AND (CC0-1.0 OR Apache-2.0)",
+      "source": "https://gitlab.freedesktop.org/mesa/mesa",
+      "files": [
+        "lib64/libvulkan_lvp.dll",
+        "lib64/vulkan/libvulkan_lvp.dll"
+      ],
+      "texts": {
+        "mesa3d/LICENSE": "e3fc82324e3b87f0cb8ae5763c4874c7add7c6e0521e563a62aff978071da704",
+        "mesa3d/BSL-1.0": "9b9fea7520a816107fcac2598b7c0155222f16bc430e989706b22f4367f1df7d",
+        "mesa3d/softfloat.h": "c88f227a1b55c0df0995a61470298439ab8aac628888459183a7b2bcadbae1b5",
+        "llvm-project/BLAKE3/LICENSE": "6a94bedb8b707ed97f6e310d0d015ab14e0683ffa0a612b02958581b9cc9fc0e",
+        "llvm-project/xxhash.h": "001776dad6befeffb1bbba9c69c77432c4b8d7e3c7ea5f5e9f4420bff3f6f676",
+        "mesa3d/COPYRIGHTS.txt": "5c318918299714908abcb97f8efa2856eb8b047fa883a0156364dddefd2849e2"
+      },
+      "note": "Mesa is under MIT except for the C11 threads code (BSL-1.0), SoftFloat (BSD-3-Clause), BLAKE3 (CC0-1.0 or Apache-2.0) and xxHash (BSD-2-Clause, Copyright (C) 2012-2023 Yann Collet)."
+    },
+    {
+      "name": "Microsoft Visual C++ 2022 runtime",
+      "repo": "msvc-runtime",
+      "license": "LicenseRef-Microsoft-Visual-Studio-Distributable-Code",
+      "source": "https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution",
+      "files": [
+        "bin/msvcp140.dll",
+        "bin/msvcp140_atomic_wait.dll",
+        "bin/vcruntime140.dll",
+        "bin/vcruntime140_1.dll",
+        "msvcp140.dll",
+        "msvcp140_atomic_wait.dll",
+        "vcruntime140.dll",
+        "vcruntime140_1.dll"
+      ],
+      "texts": {
+        "msvc-runtime/NOTICE.txt": "99766b5c31273c405ba4b66050fbdf72c43eae43444598a3de3f809fa6dbffde"
+      }
+    },
+    {
+      "name": "mman-win32 (in the Android Emulator)",
+      "repo": "goldfish-mman",
+      "license": "MIT",
+      "source": "https://code.google.com/archive/p/mman-win32/",
+      "files": [
+        "bin/img2simg.exe",
+        "emulator.exe"
+      ],
+      "texts": {
+        "goldfish-mman/LICENSE": "508a77d2e7b51d98adeed32648ad124b7b30241a8e70b2e72c99f92d8e5874d1"
+      },
+      "note": "The source files carry no copyright line and the build of this engine declares no license for them; this is the MIT text that the build of the Classic engine declares for the same files."
+    },
+    {
+      "name": "netsim",
+      "repo": "netsim",
+      "license": "Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause AND MIT AND ISC AND Zlib",
+      "source": "https://android.googlesource.com/platform/tools/netsim",
+      "files": [
+        "bin/netsim.exe",
+        "bin/netsimd.exe"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "abseil-cpp/LICENSE": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747",
+        "netsim/boringssl/LICENSE": "827c8d8fc207c2392794eef9e00fe246f9f61fdcc132556c275be3dd8c3cd97f",
+        "boringssl-fiat/LICENSE": "9eacbcb81be660840c714a560a9d65ba07913db98dd4baf969f78dd499fdd60f",
+        "c-ares/LICENSE.md": "460f5e768fda3752ca2169a95df062578a10fb126bfd65f3b9b1a1bed2f84807",
+        "c-ares/ares_sortaddrinfo.c": "d1b80352510e330313383ac68d5eb0acc338e74628e556fe0486e7a7abe7df0c",
+        "c-ares/inet_net_pton.c": "3e57f883076347a62636e848ae65fe80d44e6797bc6aed97da60ee0db1b22da3",
+        "c-ares/inet_ntop.c": "d589bd6e15d72b62e666d02e806531b4860df18fb09f90e2a395283ab9416592",
+        "netsim/fmt/LICENSE": "07580f2a3b35709ce703d523f447b242f6dfec7582a8c0df102c7fa2849375f8",
+        "grpc/LICENSE": "58c86a3f2b5cca0ebdf9ed3e7f4e6dc38e3b38796d8c3dc92064c62a4e39d0dd",
+        "grpc/NOTICE.txt": "693ff28ec216d5112ac1bbfe64ef539005867d1c7bd427b57d579683293b947f",
+        "grpc-address_sorting/LICENSE": "be1227afc73a4d58af895a0f95eb21f67697e0a6a0c5b1a3e17436280e9158a6",
+        "grpc-xxhash/LICENSE": "553d0035773ddd1590045f8fdc3a4c6ead31e36336721aeca8421e88ed1c9f80",
+        "libslirp/COPYRIGHT": "b28aecf4796a6a22054167f0a976de13d9db335669d37afd2dc7ea4c335e1e13",
+        "libslirp/arp_table.c": "7e713152f5224a2a3a158ece42f6731e45338773b64d21122b03ba78becc62fb",
+        "libslirp/dhcpv6.c": "a4487c548f93c16015e4ebafdcd3faf8e3e1ae8cb6bdd522036e84305bb241e2",
+        "libslirp/dnssearch.c": "76252ea579b72c7f00e9dec6ae8e35dd7a57e09fcb2eedc1f8badfba12fc9083",
+        "libslirp/ip_output.c": "5caa51833b212d6901be74e571d79f712860cce916c153d70e836b936b472c4a",
+        "libslirp/ncsi.c": "52e57d73ab729e258725cca30e8c85c4b0e03404ad3d032dea8d8234f929644a",
+        "libslirp/ndp_table.c": "a527fb0afbb8db855c37dfa5bcd6b713b67b4210dfc35bedaeb6a4ef64a864f2",
+        "libslirp/tftp.c": "9e471d854019e4f06b3dde102a3cbc1b08357eaa56a4694754208b9712477131",
+        "libslirp/util.h": "e9f5eebc15ffb0f46f56cb1fca3e443bb13d1202f6c09cc8eb727d579a736f90",
+        "libslirp/vmstate.c": "6eb80ada2becac9f5b5deebeb0f06459b0856f4d40cae2b6edc2a1e1284ea460",
+        "netsim/protobuf/LICENSE": "6e5e117324afd944dcf67f36cf329843bc1a92229a8cd9bb573d7a83130fea7d",
+        "netsim/protobuf/third_party/utf8_range/LICENSE": "02de69b64fc36d9e938f418e52723e42f0b2b226d58a9cb3c8dcbdf7059f5074",
+        "netsim/zlib/LICENSE": "845efc77857d485d91fb3e0b884aaa929368c717ae8186b66fe1ed2495753243"
+      },
+      "note": "netsim itself is Apache-2.0; both programs also contain gRPC, Abseil and message tables generated from the googleapis and xDS definitions (Apache-2.0), protobuf and address_sorting (BSD-3-Clause), utf8_range (MIT), c-ares (MIT, BSD-3-Clause and ISC), xxHash (BSD-2-Clause) and zlib (Zlib), and netsimd.exe also contains RootCanal and BoringSSL (Apache-2.0), {fmt} (MIT) and libslirp (BSD-3-Clause and MIT). netsimd.exe reports version 1.0.34+17018400; Google does not record the source commit of these prebuilt files."
+    },
+    {
+      "name": "netsim and RootCanal protocol definitions",
+      "repo": "goldfish_prebuilts_common",
+      "license": "Apache-2.0",
+      "source": "https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    },
+    {
+      "name": "netsim: GLib",
+      "repo": "netsim-glib",
+      "license": "LGPL-2.1-or-later",
+      "source": "https://download.gnome.org/sources/glib/2.82/glib-2.82.2.tar.xz",
+      "files": [
+        "bin/netsimd.exe"
+      ],
+      "texts": {
+        "netsim-glib/COPYING": "fa6f36630bb1e0c571d34b2bbdf188d08495c9dbf58f28cac112f303fc1f58fb"
+      },
+      "note": "GLib 2.82.2 is linked statically into netsimd.exe; its source and the build files and patches used for it are `glib-2.82.2.tar.xz` and `build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz` in `ModAVD-<version>-sources.zip` of the release."
+    },
+    {
+      "name": "netsim: Rust crates",
+      "repo": "netsim-crates",
+      "license": "Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND ISC AND OpenSSL AND Unicode-3.0 AND Unicode-DFS-2016 AND Zlib",
+      "source": "https://android.googlesource.com/platform/external/rust/android-crates-io",
+      "files": [
+        "bin/netsim.exe",
+        "bin/netsimd.exe"
+      ],
+      "texts": {
+        "netsim-crates/CRATES.txt": "2d077cafaec9784760466a89b9c365bac829cc45ae888ca896b7d6d76a9f5dec"
+      },
+      "note": "This entry is a set of 138 crates; CRATES.txt lists the version, license and source of each one. 73 of them left source paths in the programs, the others are inferred from the declared dependencies."
+    },
+    {
+      "name": "Ooura FFT (in WebRTC)",
+      "repo": "webrtc-ooura",
+      "license": "LicenseRef-takuya-ooura",
+      "source": "https://webrtc.googlesource.com/src/+/refs/heads/main/common_audio/third_party/ooura",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc-ooura/LICENSE": "25b7731b70c77ecd5f3bb19303fbaa99be18860f81d44f71da670fdcd04829db"
+      }
+    },
+    {
+      "name": "OpenGL Mathematics (GLM, in gfxstream)",
+      "repo": "gfxstream-glm",
+      "license": "LicenseRef-Happy-Bunny AND MIT",
+      "source": "https://github.com/g-truc/glm",
+      "files": [
+        "lib/qemu/gfxstream_backend.dll",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "gfxstream-glm/LICENSE": "1a915bfb7a431ac6191a6f232e2ff9b990b4fe783d8c8daeb10b0eb107e4876f"
+      },
+      "note": "Header-only."
+    },
+    {
+      "name": "Opus",
+      "repo": "opus",
+      "license": "BSD-3-Clause AND BSD-2-Clause",
+      "source": "https://gitlab.xiph.org/xiph/opus",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "opus/COPYING": "01e1167d54a096d123cf6dfbbeb19587278845c6481d2d66d545669846079551",
+        "opus/LICENSE_PLEASE_READ.txt": "7efb4989e0cd1b256229bdf2f09300c5d14e35db0e7476bfb87fac243498273d",
+        "opus/COPYRIGHTS.txt": "d2e5d4c705c3c1ed201367bd81ac51bcdc5ccad8f2d97c99e0cc62adf74118b4"
+      },
+      "note": "The celt, src and a few silk files leave out the third condition (BSD-2-Clause); the patent licenses are published at the IETF addresses in these files, and the source tree has no copy of them."
+    },
+    {
+      "name": "PCRE2",
+      "repo": "pcre2",
+      "license": "BSD-3-Clause WITH PCRE2-exception",
+      "source": "https://github.com/PCRE2Project/pcre2",
+      "files": [
+        "bin/qemu-system-x86_64.exe"
+      ],
+      "texts": {
+        "pcre2/LICENCE.md": "197d8a73ffee0d6b09adba2f9c677b5f5aede24edf89258a68e48248d010d811"
+      },
+      "note": "PCRE2 is on the link command through GLib, but the linker takes no object file from it."
+    },
+    {
+      "name": "PFFFT",
+      "repo": "pffft",
+      "license": "LicenseRef-FFTPACK",
+      "source": "https://github.com/source-archive/pffft",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "pffft/LICENSE": "a46200592eb193853527250da098e6bb0c75424e7a2c7db8da526c4f301c3d88"
+      },
+      "note": "The pffft section above names Apache-2.0; the license of PFFFT is the FFTPACK license given here."
+    },
+    {
+      "name": "pixman: notices of the source files",
+      "repo": "pixman-files",
+      "license": "HPND-sell-variant AND HPND AND MIT-open-group AND MIT",
+      "source": "https://www.pixman.org/",
+      "files": [
+        "bin/qemu-system-x86_64.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "pixman-files/pixman-access.c": "efa3bc8e9a6494dd2f6782d2a06eecdc2e705ffb581ca08d27535370af3c64be",
+        "pixman-files/pixman-solid-fill.c": "0b2d0f6a3a47b0ad5a09777057cbe9e19332aaec58ee753d2762aaf5edcf49c3",
+        "pixman-files/pixman-region.c": "44e69d207da201608b8db761d8b5cd6ffae6da46e11e88bc3452ec5b0074cada",
+        "pixman-files/pixman-combine-float.c": "346ec6598732c31ededc3651bcfc432c628037d6cc805bc862ae18366e1d78c0",
+        "pixman-files/COPYRIGHTS.txt": "1a4e0eb499bd3c93ea6e152440190a3627930acb32c0da8a0f3e42d9bbb0c0b7"
+      },
+      "note": "Most pixman files have the notice in pixman-access.c instead of the MIT text in the pixman section above."
+    },
+    {
+      "name": "protoc-gen-validate",
+      "repo": "protoc-gen-validate",
+      "license": "Apache-2.0",
+      "source": "https://github.com/bufbuild/protoc-gen-validate",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "note": "It is on the link commands through the xDS definitions, but the linker takes no object file from it."
+    },
+    {
+      "name": "QEMU files under other licenses",
+      "repo": "qemu-files",
+      "license": "MIT AND BSD-3-Clause AND BSD-2-Clause AND LicenseRef-SoftFloat-2a AND LicenseRef-Lance-Norskog-And-Sundry-Contributors AND Apache-2.0",
+      "source": "https://android.googlesource.com/platform/external/qemu/",
+      "files": [
+        "bin/qemu-system-x86_64.exe"
+      ],
+      "texts": {
+        "qemu-files/COPYRIGHTS.txt": "b803bac8a66abd5434109baabb1669e71a150b4d9b1ac8cd2d2647ff88971787",
+        "qemu-files/tcg.c": "7ae12027e922e1f3613ab988d92da1d392177350d93f825d0833169b5206a9f7",
+        "qemu-files/softfloat.c": "af44d15ef231833ea3a8fdb7f7a6e01cb56be5f36cce37ba5005a4b9ac443d88",
+        "qemu-files/sd.c": "61277b25e0ddf4c1a5e1b8f70b79ce41c769813f1b6f7b96c01552dc29507334",
+        "qemu-files/vnc-enc-zywrle.h": "ca1c651cffe54e57f3868b54a9af8d803994b7034b774e3352df24592aa44c19",
+        "qemu-files/virtio_ring.h": "8a7b391eb723251feb277cad09ca4fabe6c827662c2515ceddc86d0a881b5ac4",
+        "qemu-files/exit-with-parent.c": "82600f236d79ad760cdc48bf97ac23d4bb3a9be40f2124ef6ca250aabee5e8e6",
+        "qemu-files/spdm-socket.c": "781afecc1c6caae2e01f0e090804a3d66a2fb33719f89de409cc9904ad0ab4df",
+        "qemu-files/xxhash.h": "5e05c5ea37eeb146ea56ade4b1835dcab7577fabe7142452b3e6a0e4a5094b62",
+        "qemu-files/queue.h": "dc7f5257972144832e5b03c1d7d23f7b2e15e43aaf9bcfac1eb17db9ba1c3a5f",
+        "qemu-files/mpi.h": "2dff32974d9449fbed2a1d2e671bec6699910716ca86f62e6cae790f9396f983",
+        "qemu-files/mfi.h": "079392d8037e8099ce012abf88f3175aced90da1e8887487112ebedee6b54494",
+        "qemu-files/mixeng.c": "62803d1a69aa5cab31fb5c2bf05b4d34582c874ba20cd5be2cbb445f992c7b13",
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "note": "The qemu section above names GPL-2.0, the license of QEMU as a whole. These are the notices of its source files under other licenses."
+    },
+    {
+      "name": "RE2",
+      "repo": "re2",
+      "license": "BSD-3-Clause AND LicenseRef-Lucent",
+      "source": "https://github.com/google/re2",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "re2/LICENSE": "6040cda75d90b1738292a631d89934c411ef7ffd543c4d6a1b7edfc8edf29449",
+        "re2/utf.h": "83f19cd9ac132b4c534cbea9fd4d35fdc89ee5ac4c4e21b2cfbe50e1f709ab81"
+      },
+      "note": "util/utf.h carries the Lucent Technologies notice that also covers util/rune.cc."
+    },
+    {
+      "name": "RNNoise activation functions",
+      "repo": "rnnoise-files",
+      "license": "BSD-2-Clause",
+      "source": "https://gitlab.xiph.org/xiph/rnnoise",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "rnnoise-files/rnn_activations.h": "db4473368a5266b22f93aa5be6daa61bcf58a371e18060d7a223345718b65bdc"
+      }
+    },
+    {
+      "name": "SFrame (in WebRTC)",
+      "repo": "webrtc-sframe",
+      "license": "BSD-2-Clause AND MIT",
+      "source": "https://github.com/cisco/sframe",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc-sframe/LICENSE": "55942e3b6ebf4df940d32e2fc8ce7ba59cdd4b32babcf479c1a9b5bb45bbad40"
+      },
+      "note": "The MIT part is gsl-lite, a header that SFrame includes."
+    },
+    {
+      "name": "spl_sqrt_floor (in WebRTC)",
+      "repo": "webrtc-spl_sqrt_floor",
+      "license": "LicenseRef-SPL-SQRT-FLOOR",
+      "source": "https://webrtc.googlesource.com/src/+/refs/heads/main/common_audio/third_party/spl_sqrt_floor",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc-spl_sqrt_floor/LICENSE": "41d791701e3e1c1073470403de7e342442d1e6a2af72681023b13a2f45f2125c"
+      },
+      "note": "The author states in the license file that the routine is in the public domain."
+    },
+    {
+      "name": "stb_image and stb_image_write",
+      "repo": "stb",
+      "license": "MIT OR Unlicense",
+      "source": "https://github.com/nothings/stb",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "stb/LICENSE": "bebfe904b14301657e4e5d655c811d51fd31b97c455b9cc2d8600d6bac6cff63"
+      },
+      "note": "Header-only; tinygltf compiles its own copies of the two headers, which end with this same license text."
+    },
+    {
+      "name": "Tink C++",
+      "repo": "tink_cc",
+      "license": "Apache-2.0",
+      "source": "https://github.com/tink-crypto/tink-cc",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    },
+    {
+      "name": "tinyobjloader",
+      "repo": "tinyobjloader",
+      "license": "MIT",
+      "source": "https://github.com/tinyobjloader/tinyobjloader",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "tinyobjloader/LICENSE": "bd091988e6a48690919a6c38b53752ecea7d206040dd0496df6c3314a63947fa"
+      }
+    },
+    {
+      "name": "TinyXML-2",
+      "repo": "tinyxml2",
+      "license": "Zlib",
+      "source": "https://github.com/leethomason/tinyxml2",
+      "files": [
+        "emulator.exe"
+      ],
+      "texts": {
+        "tinyxml2/LICENSE.txt": "9332252e9b9e46db8285d4a3f0bf25f139bf1dca6781b956d57f2302efca6432"
+      }
+    },
+    {
+      "name": "utf8proc",
+      "repo": "utf8proc",
+      "license": "MIT",
+      "source": "https://github.com/JuliaStrings/utf8proc",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "utf8proc/LICENSE.md": "3b510150d34f248a221bb88e1d811238d6c6c18b51231822c42974c39bb07256"
+      },
+      "note": "The Unicode terms in the file cover the data tables of utf8proc, which are not in goldfish.dll; it contains only the function that decodes UTF-8."
+    },
+    {
+      "name": "vector (in libaom)",
+      "repo": "aom-vector",
+      "license": "MIT",
+      "source": "https://github.com/goldsborough/vector",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "aom-vector/LICENSE": "ff6c857ce2708e87701323078aef115c1872a1f80a9649f86dc899b48083bc60"
+      }
+    },
+    {
+      "name": "Vulkan Loader",
+      "repo": "vulkan-loader",
+      "license": "Apache-2.0 AND MIT AND HPND-Kevlin-Henney",
+      "source": "https://github.com/KhronosGroup/Vulkan-Loader/tree/bac41319cafb4527a2a959237b17611dd08bfe11",
+      "files": [
+        "lib64/vulkan-1.dll",
+        "lib64/vulkan/vulkan-1.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "vulkan-loader/HPND-Kevlin-Henney.txt": "9c73641270f020fce60e4b6aa93f56754763916517cd72d21a73527696ccd3ed",
+        "vulkan-loader/VulkanRT-License.txt": "cd980c984ab93374eae195d533990d6af57b81f4dffbb3f602f4390977e8dd54"
+      },
+      "note": "Vulkan-Loader 1.4.344 is Apache-2.0; the cJSON code in it is MIT, and its file dirent_on_windows.c is HPND-Kevlin-Henney."
+    },
+    {
+      "name": "WebRTC",
+      "repo": "webrtc",
+      "license": "BSD-3-Clause",
+      "source": "https://webrtc.googlesource.com/src",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "webrtc/LICENSE": "ab00a482b6a3902e40211b43c5d0441962ea99b6cc7c25c0f243fa270b78d482",
+        "webrtc/PATENTS": "01462e2068d1a04c2274f3389773014c14ed9bc3446b28303543bd3e3c064145"
+      }
+    },
+    {
+      "name": "x86inc.asm (in libaom, libvpx, dav1d and FFmpeg)",
+      "repo": "x86inc",
+      "license": "ISC",
+      "source": "https://code.videolan.org/videolan/x86inc.asm",
+      "files": [
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "x86inc/LICENSE": "719d8fa235f2068e0ae6d6a7dceb0a7720d7840f0f0ebed29957989e6ded3cd8"
+      },
+      "note": "The macros that the x86 assembly files of these codecs include."
+    },
+    {
+      "name": "xDS protocol definitions",
+      "repo": "xds",
+      "license": "Apache-2.0",
+      "source": "https://github.com/cncf/xds",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "Apache-2.0.txt": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      }
+    },
+    {
+      "name": "xxHash (in gRPC)",
+      "repo": "grpc-xxhash",
+      "license": "BSD-2-Clause",
+      "source": "https://github.com/Cyan4973/xxHash",
+      "files": [
+        "emulator.exe",
+        "lib/qemu/goldfish.dll"
+      ],
+      "texts": {
+        "grpc-xxhash/LICENSE": "553d0035773ddd1590045f8fdc3a4c6ead31e36336721aeca8421e88ed1c9f80"
+      }
+    },
+    {
+      "name": "Zstandard",
+      "repo": "zstd",
+      "license": "BSD-3-Clause OR GPL-2.0-only",
+      "source": "https://github.com/facebook/zstd",
+      "files": [
+        "lib64/libvulkan_lvp.dll",
+        "lib64/vulkan/libvulkan_lvp.dll"
+      ],
+      "texts": {
+        "zstd/LICENSE": "7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8"
+      },
+      "note": "The included text is the BSD license; Zstandard is on the link command, but the linker takes no object file from it."
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+These files are Microsoft software, redistributed unmodified:
+
+  - Microsoft Visual C++ 2022 runtime, version 14.44.35229
+    (msvcp140, msvcp140_atomic_wait, vcruntime140, vcruntime140_1),
+    "Distributable Code" under the Microsoft Visual Studio license terms. See
+    https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution
+
+These files remain subject to Microsoft's license terms; they are not covered
+by the Apache License or any open source license in this package.

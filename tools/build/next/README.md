@@ -88,6 +88,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 成品路径由 `bazel cquery --output=files` 给出，不写死配置目录名；编译日志里的 `up-to-date:` 行用来核对。
 同目录的 `build-next-manifest.json`（`schema` 2）记着基准提交、每组补丁的目录、仓库、基准、实际构建用的提交（`head`）、补丁数和回放后的树，以及公开上游基准（`upstream`，每项 `{name, path, commit}`：QEMU 在源码树的 `third_party/qemu`（AOSP 项目名是 `platform/external/qemu`，不是同一个东西）、gfxstream 在 `hardware/google/gfxstream`；目录不存在或取不到提交就停下并点名是哪一项）、成品文件名、
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
+`linkedLibraries` 记着每个程序的链接命令里有哪些第三方仓库，打包时据此核对许可证声明（见[新引擎的第三方源码](../../pubrel/NEXT-SOURCE-OFFER.md#引擎里多了库或程序)）。
 
 `upstream` 中的 QEMU 提交取 `next/qemu/` 组的 `base`，不用打过补丁的本机提交。
 

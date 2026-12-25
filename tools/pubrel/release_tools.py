@@ -35,6 +35,7 @@ import window_source
 sys.path.insert(0, str(HERE))
 import component_pins as pins
 import digitalis_component as digitalis
+import next_engine_notices as engine_notices
 
 IDENTITY = checks.MAINTAINER
 
@@ -2415,7 +2416,8 @@ def load_next_build_manifest(path):
         names = set()
         for key, value in pairs:
             folded = key.casefold()
-            if folded in names or (folded == "thirdpartyinputs" and key != "thirdPartyInputs"):
+            if folded in names or key != {"thirdpartyinputs": "thirdPartyInputs",
+                                          "linkedlibraries": "linkedLibraries"}.get(folded, key):
                 raise ValueError(f"new engine manifest: duplicate or noncanonical field {key!r}")
             names.add(folded)
             result[key] = value
@@ -2536,6 +2538,8 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
+    if marker_key == package_key:  # a reused engine was checked when it was released
+        engine_notices.check_engine(archive, members, manifest, engine_notices.load_registry())
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:
         raise ValueError("new engine marker: base_commit does not match the goldfish base")
@@ -3931,7 +3935,8 @@ def next_distribution_notices(dest):
     heading = "## ModAVD Windows Next distribution"
     if heading in original:
         raise ValueError("Next engine notice already contains the package distribution section")
-    notice.write_text(original.rstrip() + "\n\n" + heading + "\n\n" + "\n".join(md), encoding="utf-8")
+    libraries = engine_notices.render(original, engine, engine_notices.load_registry())
+    notice.write_text(original.rstrip() + "\n\n" + heading + "\n\n" + "\n".join(md) + "\n" + libraries, encoding="utf-8")
     return "\n".join(txt) + "\n", rows
 
 

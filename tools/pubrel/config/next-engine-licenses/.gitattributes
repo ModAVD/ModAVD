@@ -1,0 +1,5 @@
+# Upstream license texts, kept byte for byte: their SHA-256 is registered in ../next-engine-libraries.json.
+# A text named after a source file is the notice in that file. COPYRIGHTS.txt lists the copyright lines of the source
+# files that are compiled into the engine.
+* -text -whitespace
+.gitattributes text eol=lf
