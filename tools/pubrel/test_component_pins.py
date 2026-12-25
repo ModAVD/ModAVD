@@ -645,7 +645,7 @@ class Pins(unittest.TestCase):
                 archive.writestr(n, data)
         save_file(folder, check, f"{release.sha(folder / name)}  {name}\n".encode())
         assets["digitalis"] = pins.ensure_assets(cache, "digitalis", selected, offline=True)
-        with mock.patch.object(release, "git", return_value=f'DigitalisDigest = "{hashlib.sha256(sums).hexdigest()}"'):
+        with mock.patch.object(release, "git", return_value="package ksu"):
             own["digitalis"] = {**release.inspect_digitalis(assets["digitalis"], selected, ("fixture-manager", "e" * 40)),
                                 "tag": selected["tag"]}
         release.stage_component_files(SimpleNamespace(next_only=False), own, tree, assets)
@@ -664,6 +664,17 @@ class Pins(unittest.TestCase):
         self.assertEqual(manifest["components"]["ime"]["files"]["components/modavd-ime.apk"],
                          manifest["files"]["components/modavd-ime.apk"])
         release.checks.check_manifest(tree)
+        digitalis = manifest["components"]["digitalis"]
+        sums_path = release.digitalis.DIRECTORY + "/SHA256SUMS"
+        self.assertEqual(digitalis["version"], selected["tag"].removeprefix("v"))
+        self.assertEqual(digitalis["files"][sums_path]["sha256"], hashlib.sha256(sums).hexdigest())
+        missing = dict(digitalis["files"])
+        del missing[sums_path]
+        package = dict(manifest["files"])
+        del package[sums_path]
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS hash"):
+            release.checks.check_component_manifest(
+                {**manifest["components"], "digitalis": {**digitalis, "files": missing}}, package)
         bad = dict(manifest["components"])
         del bad["digitalis"]
         with self.assertRaisesRegex(ValueError, "must own exactly"):

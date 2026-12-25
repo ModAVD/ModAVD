@@ -19,10 +19,14 @@ MAX_METADATA = 1 << 20
 
 
 def manager_digest(source):
-    values = re.findall(r'^[ \t]*(?:const[ \t]+)?DigitalisDigest[ \t]*=[ \t]*"([0-9a-f]{64})"[ \t]*(?://[^\n]*)?$', source, re.M)
-    if len(values) != 1:
+    declarations = [line.strip() for line in source.splitlines()
+                    if re.match(r'\s*(?:(?:const|var)\b\s*\(?\s*)?DigitalisDigest\b', line)]
+    if not declarations:
+        return None
+    value = re.fullmatch(r'(?:const\s+)?DigitalisDigest\s*=\s*"([0-9a-f]{64})"\s*(?://.*)?', declarations[0])
+    if len(declarations) != 1 or not value:
         raise ValueError(f"Digitalis: selected manager must declare exactly one literal DigitalisDigest in {MANAGER_SOURCE}")
-    return values[0]
+    return value[1]
 
 
 def check_pair(actual, wanted):
@@ -91,7 +95,8 @@ def inspect(archive, wanted):
         raise ValueError("Digitalis ZIP: missing or oversized metadata")
     raw = archive.read("SHA256SUMS")
     actual = hashlib.sha256(raw).hexdigest()
-    check_pair(actual, wanted)
+    if wanted is not None:
+        check_pair(actual, wanted)
     rows = {}
     if not raw.endswith(b"\n"):
         raise ValueError("Digitalis SHA256SUMS must end with LF")
@@ -145,7 +150,10 @@ def verify_tree(tree, profile, wanted=None):
         if path.is_file():
             with path.open("rb") as stream:
                 actual[path.relative_to(target).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-    check_pair(actual.get("SHA256SUMS"), wanted)
+    if actual.get("SHA256SUMS") != profile["digest"]:
+        raise ValueError("Digitalis staged SHA256SUMS differs from preflight")
+    if wanted is not None:
+        check_pair(profile["digest"], wanted)
     if actual != profile["files"]:
         raise ValueError("Digitalis staged files differ from the verified component")
 
