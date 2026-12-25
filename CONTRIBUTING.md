@@ -16,7 +16,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
 
 - ModAVD 只有一个维护者，回复可能要几天。大一点的改动请先开 issue 商量，没商量过的大 PR 可能不合。
 - 动手前在 issue 里说一声；issue 已经指派给谁，就是有人在做。
-- 最需要的是在你的电脑上试，尤其是 Intel CPU、AMD 或 Intel 显卡、Windows 10、16 GB 内存的电脑。装好跑一轮日常，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue，附上「复制配置信息」的输出（管理器「问题反馈」，或 `tools\modavd.exe report-config`）。见[游戏实测和兼容性报告](https://modavd.github.io/develop/testing)。
+- 最需要的是在你的电脑上试，尤其是 Intel CPU、AMD 或 Intel 显卡、Windows 10、16 GB 内存的电脑。装好跑一轮日常，用「[游戏和应用兼容性](https://github.com/ModAVD/ModAVD/issues/new?template=02-compat.yml)」模板新开 issue，把「复制配置信息」的输出（管理器「问题反馈」，或 `tools\modavd.exe report-config`）贴到「配置信息」一栏。见[游戏实测和兼容性报告](https://modavd.github.io/develop/testing)。
 
 ## 报问题
 
@@ -77,7 +77,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
 
 ## 自己测试时
 
-- 关实例尽量在 AUTO-MAS 或管理器里关。自己写脚本时，先 `adb -s <设备> shell sync`，再 `adb -s <设备> emu kill`：不先 sync，游戏刚写的文件可能变成 0 字节。
+- 关实例尽量在 AUTO-MAS 或管理器里关。自己写脚本时用 `tools\modavd.exe stop <编号>`；要直接用 adb，就先 `adb -P <端口> -s <设备> shell sync`，再 `adb -P <端口> -s <设备> emu kill`：不先 sync，游戏刚写的文件可能变成 0 字节。
 - 强杀测试用新建的实例和测试账号，不用登着主力账号的实例。
 - 不要用默认 5037 端口上的 adb；端口看 `mas-avd.json` 里的 `scriptAdbServerPort`（默认 20049）。
 

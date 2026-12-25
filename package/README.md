@@ -19,7 +19,7 @@ Release 主包里自带的脚本和许可证文本。包里的 `modavd-bridge.ps
 | --- | --- | --- |
 | 补全组件：先选下载源、显示 Google《Android 软件开发套件许可协议》，同意后下载 adb 和系统镜像，校验后装进 `sdk\`；能断点续传 | 缺组件时，顶栏「组件」页里的「下载组件」 | `tools\modavd.exe components fetch` |
 | 收集问题信息：在桌面生成问题包。哪些能公开贴见文档站的[反馈问题](https://modavd.github.io/guide/feedback) | 顶栏「问题反馈」→「导出日志」 | `tools\modavd.exe collect-info` |
-| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时附上 | 顶栏「问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
+| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时贴到「配置信息」一栏 | 顶栏「问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
 
 ## 写法上的规矩
 
