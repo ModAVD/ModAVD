@@ -1,10 +1,14 @@
 """Compare a package built again with the one that was published, file by file.
 
-The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256.
+The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The license
+and source texts are written by the packaging tools and change with them. Their differences are listed and do not fail
+the comparison; every program file has to be the same.
 """
 import argparse
 import hashlib
+import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import zipfile
@@ -13,6 +17,11 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from package_inputs import MODAVD, fetch
 from release_tools import read_sums
+
+
+MANIFEST = "modavd-manifest.json"
+GENERATED = re.compile(r"(LICENSES|sdk/emulator)/NOTICE\.(txt|csv)|sdk/emulator/engine-next/notice\.md"
+                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|modavd-src\.tar\.xz)")
 
 
 def members(path):
@@ -37,6 +46,26 @@ def differences(built, published):
     return lines
 
 
+def manifest_without_texts(path):
+    """The package manifest minus the records of the generated texts, or None for the source bundle."""
+    with zipfile.ZipFile(path) as z:
+        if MANIFEST not in z.namelist():
+            return None
+        data = json.loads(z.read(MANIFEST))
+    data["files"] = {n: r for n, r in data["files"].items() if not GENERATED.fullmatch(n)}
+    return data
+
+
+def compare(built, published):
+    """(failures, differences of generated texts only)"""
+    old, new = members(published), members(built)
+    lines = differences(new, old)
+    texts = [x for x in lines if x.startswith("different") and GENERATED.fullmatch(x.split(None, 1)[1])]
+    if f"different  {MANIFEST}" in lines and manifest_without_texts(built) == manifest_without_texts(published):
+        texts.append(f"different  {MANIFEST}")
+    return [x for x in lines if x not in texts], texts, len(old)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True)
@@ -48,11 +77,11 @@ def main():
         for name, digest in read_sums(args.sums).items():
             published = Path(folder) / name
             fetch(f"{MODAVD}/releases/download/v{args.version}/{name}", published, digest)
-            old, new = members(published), members(args.built / name)
-            lines = differences(new, old)
-            failed |= bool(lines)
-            print(f"{name}: " + (f"{len(lines)} of {len(old)} files differ" if lines else f"all {len(old)} files are identical"))
-            print("".join(f"  {line}\n" for line in lines), end="", flush=True)
+            failures, texts, count = compare(args.built / name, published)
+            failed |= bool(failures)
+            print(f"{name}: {count} files, {len(failures)} unexpected differences, {len(texts)} in generated texts")
+            print("".join(f"  {line}\n" for line in failures), end="")
+            print("".join(f"  {line}  (generated text)\n" for line in texts), end="", flush=True)
     return 1 if failed else 0
 
 

@@ -128,6 +128,21 @@ class Files(unittest.TestCase):
         with self.assertRaises(ValueError):
             compare.members(bundle(self.dir / "empty.zip", []))
 
+    def test_comparison_only_excuses_generated_texts(self):
+        def package(name, notice, program, extra=None):
+            files = {"LICENSES/NOTICE.txt": notice, "ModAVD.exe": program, **(extra or {})}
+            manifest = {"version": "1.2.3", "files": {n: {"size": len(d), "sha256": sha(d)} for n, d in files.items()}}
+            return bundle(self.dir / name, [*files.items(), ("modavd-manifest.json", json.dumps(manifest))])
+        published = package("published.zip", b"old text", b"program")
+        self.assertEqual(compare.compare(package("same.zip", b"old text", b"program"), published), ([], [], 3))
+        self.assertEqual(compare.compare(package("text.zip", b"new text", b"program"), published),
+                         ([], ["different  LICENSES/NOTICE.txt", "different  modavd-manifest.json"], 3))
+        failures, _, _ = compare.compare(package("program.zip", b"new text", b"changed"), published)
+        self.assertEqual(failures, ["different  ModAVD.exe", "different  modavd-manifest.json"])
+        # A generated text that is gone or new is not excused.
+        failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
+        self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)
+
     def test_public_rules_scan_says_so(self):
         out = self.dir / "package"
         for name in ("release/a.txt", "patches/a.patch", "source/a.txt", "SHA256SUMS.txt", "release-assets.json",
