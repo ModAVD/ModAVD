@@ -41,9 +41,9 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 
 ## 只用已发布的成品拼包
 
-引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。之后拼 Windows 整包不需要本机源码树：
+引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。没重编的不用重新登记，后面的版本接着用旧 tag。之后拼 Windows 整包不需要本机源码树，发版链也按这份登记表取引擎、窗口和共享文件，不用给路径：
 
-- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；整包、源码包和记录放在这次运行的 artifact 里，留 7 天，下载后照常回归。
+- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；整包、源码包和记录放在这次运行的 artifact 里，留 7 天。发版链用 `-PackageRun` [接收](#接着用-github-上拼好的包)。
 - **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。重拼已发布的版本来比对时加 `-Rebuild`，工作流里是勾选 `compare`。
 
 各样输入从哪来：
@@ -54,18 +54,109 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 | 新引擎、窗口 | ModAVDPrebuilts 的 Release |
 | `qemu-img.exe` 等共享文件 | v0.53.0 的整包和源码包 |
 | 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希；标着 `git-archive` 的从登记的公开提交生成 |
-| 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码 |
+| 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码。窗口清单里的版本比这一版早，就是沿用，再取那一版发布的整包来比 |
 
-隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**。
+隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**，`-PackageRun` 接收时会扫。
+
+`release-chain.ps1` 的 `-NextEngine`、`-WindowArchive` 这些路径参数留给离线测试和试包。正式发版时给了路径，文件的哈希必须和登记的一致。
 
 PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼一遍，和已发布的整包逐个文件比：程序文件必须全部相同，`modavd-src.tar.xz` 里的源码也逐个文件比；许可和源码说明由工具生成，有差异只列出来；发布后才登记进 `next-source-lock.json` 的源码文件也只列出来。0.59.0 及以前只有一个带社区界面的包，拿它和重拼的 full 包比：清单不再登记社区界面、多一份 `LICENSES/ModAVD-community-NOTICE.txt` 是预期的，社区界面的文件照样逐个比。`content` 填那一版组包时用的发版提交；还没发布的版本先不写 `content`，PR 上就不拼。
 
 只有走发版 PR 的版本能这样拼。发版记录挂在 Release 附件上的版本没有一个提交带着汇总好的更新内容和组件表，`content` 没有可填的：不登记它，登记表留着上一个能重拼的版本。
 
+## 接着用 GitHub 上拼好的包
+
+发版链可以不在本机打包，接着 `package-windows.yml` 拼好的往下走。一版跑一次工作流：
+
+1. 跑发版链，加 `-Until changelog`。它用私有规则扫过汇总好的更新内容和选定的组件表，提交到发版分支上，再打印两条命令。
+2. 跑这两条命令：把提交推到自己的 fork，再触发工作流。GitHub 从主仓的地址取得到 fork 上的提交，不用先开 PR。
+3. 工作流跑完，用第 1 步的命令去掉 `-Until changelog`，加 `-PackageRun <运行号>` 接着往下。续跑不用再给；要改回本机打包，就换一个 `-WorkRoot`。
+
+接收时核对这些，任何一项不对就停：
+
+- **来源**：GitHub 记录的是主仓的 `package-windows.yml`、在 main 上手动触发、成功跑完；artifact 的 SHA-256 和 GitHub 给的相同；用的工具和现在 main 上的相同。
+- **做包的输入**：版本、内容提交、新引擎、窗口、组件表和扣下的补丁都是这一版选定的。组件在本机从各自的 Release 重新核一遍。
+- **成品**：`verify-zip`、校验表和公告在本机重做，要和工作流里的逐字节相同；最后用私有规则全扫，连同 Linux 的包。以后续跑时，私有规则或扫描器变了会再扫一次。
+
+接收以后不再重打。发版分支上再提交补丁登记和发版文件，包也不变，所以回归测的和最后发布的是同一份 ZIP。发版分支上进了别的改动，就要用新的提交再跑一次工作流。下载的 artifact 留在 `<WorkRoot>/ci/`，GitHub 上过期以后也能重新接收。
+
+进包内容没变、发版记录挂附件的版本，和给了 `-MinorReason`、`-MajorReason`、`-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。
+
+## Linux 整包
+
+Linux x64 的包由 `ports/linux/` 打好，发版工具只接收：放进同一份草稿、校验表、公告、隐私扫描和发布后的核对。每版带不带 Linux，看 [`config/package-inputs.json`](config/package-inputs.json) 里 `linux-x64` 一节：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，Windows 照常发。发版链的预检会写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
+
+### 交什么
+
+目录里正好两个文件：
+
+- `ModAVD-X.Y.Z-linux-x64.tar.gz`：整包。所有文件都在 `ModAVD-X.Y.Z-linux-x64/` 下，里面有 `modavd-manifest.json`，`version` 是 `X.Y.Z`（不带 v），`platform` 是 `linux-x64`。
+- `ModAVD-X.Y.Z-linux-x64-sources.tar.gz`：对应的源码。
+
+还要有 `ports/linux/RELEASE-NOTES.md`：公告里 Linux 那一段，写怎么安装、要另外准备什么。中文在前，英文在后，不超过 2000 字，标题只用四级和以下，不写 HTML 注释和哈希。发版时原样放进公告。
+
+### 自查
+
+```sh
+python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
+```
+
+只要 Python 3.12 和这个仓库，Linux、Windows 都能跑。它和发版时用同一段代码，通过就能收，并打印两个文件的 SHA-256。核对这些：
+
+- 文件名、普通文件、不为空、小于 2 GiB，两个 tar.gz 能完整读到底；
+- 成员路径安全，没有重复；整包里只有目录、普通文件和指向包内的相对链接；
+- 清单里的版本和平台；清单的其他字段和包里有哪些文件都不看，由 `ports/linux/` 自己核；
+- 上面那段公告；
+- 公开规则的隐私扫描。源码包里的 `.tar`、`.tar.gz`、`.tar.xz`、`.tar.bz2` 会再展开一层扫；
+- 主目录路径。整包里不能有 `/home/<名字>/`，`runner` 和上游 FFmpeg 带的 `user`、`usr` 除外。源码包里上游文件本来就有很多人名，只查运行这条命令的用户自己的主目录，所以**在自己机器上编的，就在那台机器上自查**。
+
+发版时会用私有规则再扫一遍，但私有规则不认识打包的人，认不出他的主目录，要靠这里查。上游自带、确认能留的，在 [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json) 加一条：`path` 是包里的路径（不带最外层目录），`rule` 和 `string_sha256` 照报错里写的填。
+
+### 取输入
+
+打包要用的成品也登记在同一节，名字自己定：
+
+```json
+"linux-x64": {
+  "version": "X.Y.Z",
+  "flutterui": {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "<tag>", "files": {"<文件名>": "<SHA-256>"}},
+  "window": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "window-linux-x64-vX.Y.Z", "files": {"<文件名>": "<SHA-256>"}}
+}
+```
+
+```sh
+python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform linux-x64 --output <目录>
+```
+
+每一项下载并核对到 `<目录>/<名字>/`，打包脚本直接从那里读。GitHub 的机器编不了的成品，不管哪个平台，一律放 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)；编得了的，在 ModAVD 的哪个公开仓库出由做的人定。
+
+### 出包和登记
+
+从哪里出包由打包的人定，两条路都从自查开始、到登记结束：
+
+- **GitHub Actions 能打**：工作流放在主仓或 FlutterUI 仓库，在主仓就叫 `.github/workflows/package-linux.yml`：手动触发，输入 `version`，只有读权限，先跑上面两条命令取输入、自查，再传 artifact `ModAVD-X.Y.Z-linux-x64`，里面就是那两个文件。下载下来，发到那个仓库的 Release。
+- **只能在自己的机器上打**：打好、自查，发到 ModAVDPrebuilts 的 Release，说明里写清系统、工具链版本和完整命令。
+
+然后：
+
+1. Release 的 tag 用 `package-linux-x64-vX.Y.Z`。先建草稿，两个文件传齐、核过哈希再发布，不标 Latest。放在主仓时标成 Pre-release，免得应用内更新提前看到它。
+2. 在 `linux-x64` 一节加上 `package`，`version` 写要跟着发的整包版本，开 PR。介绍这个包的 `changelog.d` 说明也放进来：
+
+   ```json
+   "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-vX.Y.Z", "files": {
+     "ModAVD-X.Y.Z-linux-x64.tar.gz": "<SHA-256>", "ModAVD-X.Y.Z-linux-x64-sources.tar.gz": "<SHA-256>"}}
+   ```
+
+3. PR 合进 main 以后，发这一版时就会带上。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。
+
+某一版不带 Linux 时，只和 Linux 有关的改动（`ports/linux/`、`tests/linux/`、登记表里 Linux 那一节）的更新说明会自动扣下，留给下一个带 Linux 的版本。这是按加入说明的那个提交改了哪些文件判断的，所以说明要和它讲的改动放在同一个 PR，也别和其他平台的改动混在一起。
+
+发版链的 `-DesktopAssets <目录>` 不看登记表，直接用目录里的两个文件，只能和 `-DryRun` 一起用来试。
+
 ## 组装和核验
 
 - 发版只组仅新引擎的包：`release.ps1 -Build 0.53 -Version <整包版本> -NextOnly`，再给 `-NextEngine` 与 `-NextEngineManifest`，独立窗口的 `-WindowArchive`、`-WindowManifest`、`-WindowSource`，以及 `-NextSharedRuntime`、`-NextSharedSources`；原样沿用较早版本发布的窗口时再加 `-WindowReusePackage <该版正式整包 ZIP>`（见 [编译说明](../build/README.md#沿用已发布的窗口不换锁)）。带 `-Sdk` 的双引擎组包不再用于发版。
-- 每版 Windows 出两个包，列在 `snapshot.json` 的 `packages` 里（`release_records.py` 的 `release_packages`），校验表、公告和发布核对都按这份列表：
+- 每版有哪些包列在 `snapshot.json` 的 `packages` 里，校验表、公告和发布核对都按这份列表。规则在 `release_records.py`：带 Windows 就必须是下面两个，别的平台各一个，可以缺，但不能一个平台都没有。包名和扩展名在那里的 `EXTENSIONS`；发版链、`desktop_package.py` 和维护者的发布工具现在只接 Linux x64，加平台时要一起改。Windows 的两个包：
   - `ModAVD-<版本>-win-x64.zip`：标准包，只带官方管理器，给 Mirror 酱、更新器和 GitHub。
   - `ModAVD-<版本>-win-x64-full.zip`：标准包原样加上社区界面，只在 GitHub。两个包的 `modavd-manifest.json` 逐字节相同，不登记社区界面。
 - full 包在核对过的标准包副本上追加文件做成。追加的文件在输出目录的 `release/ModAVD-<版本>-win-x64-full/`，只有登记过的那几样和 `LICENSES/ModAVD-community-NOTICE.txt`。`verify-zip` 核对：标准包里没有社区界面的任何痕迹，full 包去掉这些文件后和标准包逐文件相同，这些文件的哈希等于选定的 Release。
@@ -73,7 +164,7 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 - `collect-changelog.ps1` 比较前后两版整包的组件版本。公告将变化的组件及其 changelog 条目统一放在末尾的「组件更新」，机读注释仍包含全部条目。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
 - 只有 InstallerX 或社区仓库引用的 issue 不会自动关闭。补上能证明修复随包发出的自有 PR 或提交引用；修复只在外部仓库时，人工核实后关闭。
 - `release-chain.ps1 -Until package` 先解析、汇总再组装，可按 `replay`、`issues`、`release-commit`、`pr` 继续生成发版文件与 PR。改了本轮组件解析结果或其他组包输入须重新组装。
-- `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，仅 Next 对正式过渡版的现有只读验证仍然执行。
+- `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，还要给齐引擎、窗口和共享文件的路径，不给就会联网下载登记的成品（约 1.7 GB，下过的不重下）。仅 Next 对正式过渡版的现有只读验证仍然执行。
 - 源码包从所选组件 tag 的确切提交归档，InstallerX 用同 Release 的对应源码。`modavd-manifest.json.components` 记录标准包里各组件的仓库、版本、APK 版本码（仅 APK）和实际文件 `size`/`sha256`。发布计划与 issue 清单保留实际 tag。
 
 ### 沿用已发的新引擎成品

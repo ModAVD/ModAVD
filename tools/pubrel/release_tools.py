@@ -264,6 +264,7 @@ AUTO_HELD = "_auto_modavd"
 # although the previous version held them; without it a rerun would carry the hold over again
 UNHELD = "_unheld"
 NEXT_BRIDGE_FRAGMENT = "576-next-bridge-release.feat.md"
+PACKAGE_INPUTS = "tools/pubrel/config/package-inputs.json"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
@@ -692,13 +693,37 @@ def kept_topics(paths, keep):
     return sorted(topics)
 
 
+def linux_only(repo, commit, paths):
+    """Whether a ModAVD change (its squash merge `commit` and the paths it changed) concerns the Linux package alone, so
+    that it is out only with a release that has that package. In the table of registered files only the Linux section
+    counts as Linux. A commit that is not in `repo` leaves the table undecided: not Linux alone."""
+    def table(ref):
+        try:
+            return json.loads(git(repo, "show", f"{ref}:{PACKAGE_INPUTS}"))
+        except RuntimeError:
+            return {}
+    linux = False
+    for path in paths:
+        if path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/")) or ("/" not in path and path.endswith(".md")):
+            continue
+        if path == PACKAGE_INPUTS:
+            before, after = table(f"{commit}^"), table(commit)
+            if before.pop("linux-x64", None) == after.pop("linux-x64", None) or before != after:
+                return False
+        elif not path.startswith(("ports/linux/", "tests/linux/")):
+            return False
+        linux = True
+    return linux
+
+
 def incoming_pr_command(args):
     """Find-Issues sends one JSON array of changed paths per page, including both sides of renames."""
     paths = [path for line in sys.stdin for path in json.loads(line)]
     if not paths:
         raise ValueError("No changed paths returned for the PR")
     print(json.dumps({"only_notes": all(p.startswith(checks.FRAGMENT_DIR + "/") for p in paths),
-                      "topics": kept_topics(paths, args.keep_incoming)}))
+                      "topics": kept_topics(paths, args.keep_incoming),
+                      "linux": bool(args.commit) and linux_only(args.repository, args.commit, paths)}))
 
 
 def fragment_add_history(commit, name):
@@ -707,7 +732,7 @@ def fragment_add_history(commit, name):
 
 
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
-                  hold_next_bridge=False, auto_held=None, previous_pin=...):
+                  hold_next_bridge=False, auto_held=None, previous_pin=..., without_linux=False):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -716,7 +741,8 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
-    With keep_incoming or hold_next_bridge, omit the corresponding new files and record them in auto_held.
+    With keep_incoming, hold_next_bridge or without_linux (this release has no Linux package), omit the corresponding
+    new files and record them in auto_held.
     held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
@@ -749,11 +775,13 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
         history = fragment_add_history(commit, name)
-        if keep_incoming:
+        if keep_incoming or without_linux:
             added = git(repo, "log", "-1", "--format=%H", *history)
-            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
-            if topics := kept_topics(paths.rstrip("\0").split("\0"), keep_incoming):
-                print(f"ModAVD: automatically held back {name} for {hold_for}: incoming/" + ", incoming/".join(topics))
+            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added).rstrip("\0").split("\0")
+            topics = kept_topics(paths, keep_incoming)
+            if topics or without_linux and linux_only(repo, added, paths):
+                print(f"ModAVD: automatically held back {name} for {hold_for}: "
+                      + (", ".join(f"incoming/{t}" for t in topics) or "this release has no Linux package"))
                 if auto_held is not None:
                     auto_held.add(name)
                 continue
@@ -1007,7 +1035,7 @@ def collect_command(args):
                 holding["ModAVD"] = manual
     # A file the previous release held by hand and still has not announced stays held (ModAVD 0.54.1: the manager's
     # 576-next-keymap-live.fix.md, held in v0.54.0, came back unless held again). Files held only automatically
-    # (-KeepIncoming, -NoNextBridge) are worked out again from this run's options instead. --unhold lets one go; that is
+    # (-KeepIncoming, -NoNextBridge, -WithoutLinux) are worked out again from this run's options instead. --unhold lets one go; that is
     # recorded under this version (UNHELD) so a rerun does not carry it over again. "none" holds nothing at all.
     unheld = set() if clear else (unhold | {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}) - explicit
     carried = {}
@@ -1079,7 +1107,8 @@ def collect_command(args):
         items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
-                                     auto_held=automatic, previous_pin=previous_pin)
+                                     auto_held=automatic, previous_pin=previous_pin,
+                                     without_linux=name == "ModAVD" and "none" not in given and getattr(args, "without_linux", False))
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
@@ -5541,16 +5570,16 @@ def annotated_manifest(template, expected, build, series, upstream, published_se
 
 
 def release_assets(out):
-    """The packages (no top-level folder) and the source bundle, in table order."""
+    """The packages (no top-level folder in the Windows ones) and the source bundles, in table order."""
     data = load(Path(out) / "snapshot.json")
-    return [Path(out) / name for name in [*(p["file"] for p in data["packages"]), f"ModAVD-{data['version']}-sources.zip"]]
+    return [Path(out) / name for name in release_records.release_files(data["version"], data["packages"])]
 
 
 def sums(args):
     out = Path(args.output)
     assets = release_assets(out)
-    if sorted(out.glob("ModAVD-*.zip")) != sorted(assets):
-        raise ValueError("Expected exactly these ZIPs: " + ", ".join(p.name for p in assets))
+    if sorted(p for p in out.glob("ModAVD-*") if p.is_file()) != sorted(assets):
+        raise ValueError("Expected exactly these packages and sources: " + ", ".join(p.name for p in assets))
     text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
     (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
@@ -5562,6 +5591,13 @@ def sums(args):
     save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p), **packages.get(p.name, {})}
                                        for p in [*assets, *files]})
     print(f"Checksums: {len(assets)} outer assets, {len(files)} inner source files")
+
+
+def sync_manifests(source, repo):
+    for p in Path(source).glob("manifest-*.xml"):
+        target = Path(repo) / "manifests" / p.name
+        if not target.exists() or sha(target) != sha(p):
+            copy(p, target)
 
 
 def bundle(args):
@@ -5603,11 +5639,7 @@ def bundle(args):
                 got[e.filename[len(name)+1:]] = hashlib.file_digest(f, "sha256").hexdigest()
     if got != map_files(source):
         raise ValueError("Source bundle members differ")
-    repo = release_repository(args.repository, args.protect)
-    for p in source.glob("manifest-*.xml"):
-        target = repo / "manifests" / p.name
-        if not target.exists() or sha(target) != sha(p):
-            copy(p, target)
+    sync_manifests(source, release_repository(args.repository, args.protect))
     print(f"Stored source bundle: {len(files)} source files + internal SHA256SUMS.txt; manifests synchronized")
 
 
@@ -5739,9 +5771,10 @@ def text_fields(version, number, upstream, changelog, *, log=None):
             "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
-def render_notes(fields):
-    text = (HERE / "release-notes.template.md").read_text(encoding="utf-8")
-    for key, value in fields.items():
+def render_notes(fields, *, windows=True):
+    name = "release-notes.template.md" if windows else "release-notes.platforms.template.md"
+    text = (HERE / name).read_text(encoding="utf-8")
+    for key, value in {"PLATFORM_NOTES": "", **fields}.items():
         text = text.replace("{{" + key + "}}", value)
     if "{{" in text:
         raise ValueError("Unfilled template variable")
@@ -5750,7 +5783,7 @@ def render_notes(fields):
 
 # A rendered asset row is this long whatever the file: name, size and hash all sit below the separator.
 SAMPLE_ASSETS = {"PACKAGE_ROWS": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
-                 "BUNDLE_ROW": "| `ModAVD-0.0.0-sources.zip` | 1 字节 | `" + "0" * 64 + "` |", "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
+                 "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
 
 
 def notes_budget(version, number, upstream, changelog):
@@ -5791,6 +5824,19 @@ def notes_budget_command(args):
           + ("" if args.sdk else "; upstream version assumed 99.99.99 (pass --sdk for the real one)"))
 
 
+def platform_notes(version, packages):
+    """The Linux part of the announcement, which ports/linux writes itself; nothing in a release without that package."""
+    if all(p["platform"] == release_records.WINDOWS for p in packages):
+        return ""
+    import desktop_package as desktop
+    sources, = release_records.source_files(version, [release_records.platform_package(version, desktop.PLATFORM)])
+    text = f"\n### Linux x64\n\n{desktop.release_notes()}\n\n"
+    if release_records.has_windows(packages):
+        return text + (f"Linux 包的源码在 `{sources}`；本页其余的包内容和源码说明针对 Windows 的包。\n"
+                       f"The sources of the Linux package are in `{sources}`; the other descriptions here are about the Windows packages.\n")
+    return text + f"源码 / Sources: `{sources}`\n"
+
+
 def notes(args):
     out = Path(args.output)
     data = load(out / "snapshot.json")
@@ -5802,18 +5848,72 @@ def notes(args):
             raise ValueError("Release notes update policy differs from the Next-only package")
     else:
         require_dual_engine_policy(log[0], data)
-    *packages, archive = release_assets(out)
+    files, windows = release_assets(out), release_records.has_windows(data["packages"])
     assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
     def row(p):
         return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "PACKAGE_ROWS": "\n".join(map(row, packages)), "BUNDLE_ROW": row(archive),
+              "PACKAGE_ROWS": "\n".join(map(row, files)), "PLATFORM_NOTES": platform_notes(version, data["packages"]),
               "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
-    text = render_notes(fields)
+    text = render_notes(fields, windows=windows)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [*packages, archive]})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in files})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
+
+
+def platforms(args):
+    """Put the finished Linux package into this release's output, or take an earlier one out again when --desktop-assets is
+    not given, then write the checksums and the announcement anew. The Windows packages are not touched."""
+    import desktop_package as desktop
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
+    packages, hashes = list(windows), {}
+    if args.desktop_assets:
+        hashes = desktop.check(version, args.desktop_assets)
+        packages.append(release_records.platform_package(version, desktop.PLATFORM))
+    if not packages:
+        raise ValueError("A release without a Windows package needs --desktop-assets")
+    # What an earlier run put here: whatever is neither a Windows file nor in the new package's place already.
+    wanted = {*release_records.release_files(version, windows), *hashes} if windows else set(hashes)
+    for path in out.glob("ModAVD-*"):
+        if path.is_file() and path.name not in wanted:
+            path.unlink()
+    for name, digest in hashes.items():
+        if not (out / name).is_file() or sha(out / name) != digest:
+            copy(Path(args.desktop_assets) / name, out / name)
+            if sha(out / name) != digest:
+                raise ValueError(f"{name} changed while it was copied")
+    save(out / "snapshot.json", {**data, "packages": packages})
+    sums(args)
+    notes(args)
+
+
+def platforms_only(args):
+    """The output folder of a release without a Windows package, up to its packages, which `platforms` adds. Nothing of
+    what the Windows packages are made from may have changed since the previous release (release-chain.ps1 checks it), so
+    the patch records are the release branch's own, and what the previous one recorded about its engine is carried on."""
+    out, repo = Path(args.output), Path(args.repository)
+    version = public_version(args)
+    rows = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+    if not rows:
+        raise ValueError("patches/BASE.md has no new engine to name in the machine-readable line")
+    for name in ("series.json", "BASE.md"):
+        copy(repo / "patches" / name, out / "patches" / name)
+    save(out / "logs/patch-dirs.json", {})
+    source, previous = out / "source", previous_release_tag(repo, version)
+    source.mkdir()
+    (source / "SOURCES.txt").write_text(f"ModAVD {version}: every package of this release has its sources in the archive "
+                                        "of the same name ending in -sources.tar.gz.\n", encoding="utf-8")
+    record = f"{previous.removeprefix('v')}.engine-sources.json"
+    if (attached := HISTORY / previous / record).is_file():
+        copy(attached, source / "engine-sources.json")
+    elif git(repo, "ls-tree", previous, "--", f"release/{record}"):
+        (source / "engine-sources.json").write_bytes(run("git", "-C", repo, "show", f"{previous}:release/{record}"))
+    (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in sorted(source.iterdir())), encoding="utf-8")
+    save(out / "snapshot.json", {"build": args.build, "version": version, "upstream": rows[0][1], "packages": [],
+                                 "component_resolution_sha256": sha(args.resolved_components)})
 
 
 def privacy_release(args):
@@ -5836,6 +5936,8 @@ def privacy_release(args):
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
+    # The packages of other platforms have no folder in release/: their archives are read as they are.
+    files += [(p, p.name) for p in sorted(out.glob("ModAVD-*.tar.gz"))]
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
     if cache:
@@ -6057,11 +6159,12 @@ def main():
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
-                                            "next-only-incoming-plan", "fetch-components", "resolve-components"])
+                                            "next-only-incoming-plan", "fetch-components", "resolve-components",
+                                            "platforms", "platforms-only"])
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
-                 "window-reuse-package",
+                 "window-reuse-package", "desktop-assets",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
@@ -6072,6 +6175,8 @@ def main():
     parser.add_argument("--attachment-release", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
+    parser.add_argument("--without-linux", action="store_true", help="changelog-collect: hold the notes that only concern the Linux package")
+    parser.add_argument("--commit", help="incoming-pr: the PR's merge commit, to read what it registers")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order
@@ -6121,7 +6226,8 @@ def main():
                 "next-reuse-plan": next_reuse_plan,
                 "sync-next-engine": sync_next_engine, "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
-                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan}
+                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan,
+                "platforms": platforms, "platforms-only": platforms_only}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:

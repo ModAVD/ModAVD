@@ -1,6 +1,5 @@
 """What a release publishes: its list of packages, and its record archive, read without extracting it to disk."""
 from io import BytesIO
-import re
 from zipfile import BadZipFile, ZipFile
 from zlib import error as ZlibError
 
@@ -14,11 +13,62 @@ LIMIT = 16 * 1024 * 1024
 LAST_SINGLE_PACKAGE = (0, 59, 0)
 
 
+WINDOWS = "win-x64"
+# The package of every platform a release may carry, by extension. Only Linux x64 has a check (desktop_package.py) and a
+# way into a release (release-chain.ps1, the maintainer's publish script) so far: another platform needs its own there.
+EXTENSIONS = {WINDOWS: ".zip", "linux-x64": ".tar.gz"}
+
+
 def release_packages(version):
-    """The packages of a new release, standard ones first. Every step after assembly reads this list from snapshot.json,
-    later ones from assets.json. full: the standard package plus the community interfaces, on GitHub only."""
-    return [{"file": f"ModAVD-{version}-win-x64{'-full' if full else ''}.zip", "platform": "win-x64", "full": full}
+    """The Windows packages of a new release, standard ones first. Every step after assembly reads the package list from
+    snapshot.json, later ones from assets.json. full: the standard package plus the community interfaces, on GitHub only."""
+    return [{"file": f"ModAVD-{version}-win-x64{'-full' if full else ''}.zip", "platform": WINDOWS, "full": full}
             for full in (False, True)]
+
+
+def platform_package(version, platform):
+    """The one package of a platform other than Windows. It is built elsewhere and only taken in here."""
+    if platform == WINDOWS or platform not in EXTENSIONS:
+        raise ValueError(f"No single package for platform {platform!r}")
+    return {"file": f"ModAVD-{version}-{platform}{EXTENSIONS[platform]}", "platform": platform, "full": False}
+
+
+def has_windows(packages):
+    return any(p["platform"] == WINDOWS for p in packages)
+
+
+def source_files(version, packages):
+    """The source bundles that go with `packages`: one for the Windows packages, one for each other platform."""
+    return [f"ModAVD-{version}-sources.zip"] * has_windows(packages) + [
+        f"ModAVD-{version}-{p['platform']}-sources.tar.gz" for p in packages if p["platform"] != WINDOWS]
+
+
+def release_files(version, packages):
+    """Everything SHA256SUMS.txt lists, in table order: Windows with its sources, then each other platform with its own."""
+    windows = [p for p in packages if p["platform"] == WINDOWS]
+    names = [p["file"] for p in windows] + source_files(version, windows)
+    for p in packages:
+        if p["platform"] != WINDOWS:
+            names += [p["file"], *source_files(version, [p])]
+    return names
+
+
+def check_packages(version, packages, where):
+    """`packages` as a release after LAST_SINGLE_PACKAGE may have them: at least one platform; Windows always as the
+    standard and the full package; any other platform with one package. Returns them in table order."""
+    if not packages:
+        raise ValueError(f"{where} lists no package")
+    names = [p["file"] for p in packages]
+    expected = []
+    for platform in EXTENSIONS:
+        if any(p["platform"] == platform for p in packages):
+            expected += release_packages(version) if platform == WINDOWS else [platform_package(version, platform)]
+    for p in packages:
+        if type(p["full"]) is not bool or p not in expected or names.count(p["file"]) != 1:
+            raise ValueError(f"{where}: {p['file']} is not named after its platform and kind")
+    if missing := [p["file"] for p in expected if p not in packages]:
+        raise ValueError(f"{where} does not list {', '.join(missing)}")
+    return expected
 
 
 def recorded_packages(version, assets):
@@ -28,17 +78,7 @@ def recorded_packages(version, assets):
                 for name, record in assets.items() if {"platform", "full"} & set(record)]
     if single and not packages:
         return release_packages(version)[:1]
-    for p in packages:
-        if (not re.fullmatch(r"(win|linux|macos)-(x64|arm64)", str(p["platform"])) or type(p["full"]) is not bool
-                or p["file"] != f"ModAVD-{version}-{p['platform']}{'-full' if p['full'] else ''}.zip"):
-            raise ValueError(f"{version}.assets.json: {p['file']} is not named after its platform and kind")
-        if p["full"] and not any(q["platform"] == p["platform"] and not q["full"] for q in packages):
-            raise ValueError(f"{version}.assets.json: {p['file']} without its standard package")
-    # Another platform may miss a release; Windows always has both.
-    if missing := [p["file"] for p in release_packages(version) if p["platform"] == "win-x64" and p not in packages]:
-        raise ValueError(f"{version}.assets.json does not list {', '.join(missing)}")
-    return sorted(packages, key=lambda p: (p["platform"], p["full"]))
-
+    return check_packages(version, packages, f"{version}.assets.json")
 
 def archive_name(version):
     return f"ModAVD-{version}-release-record.zip"

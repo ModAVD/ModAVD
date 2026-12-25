@@ -5,6 +5,7 @@ exact upstream file path. New strings still fail; no surname-wide exemption.
 """
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -154,6 +155,11 @@ MAX_TAR_MEMBER_BYTES = 512 * 1024 * 1024
 MAX_TAR_TOTAL_BYTES = 16 * 1024 * 1024 * 1024
 
 
+# The source bundle of a package built elsewhere (linux-x64): it holds the archives of its projects as they are, so what
+# is in those is scanned too, one level deep.
+PLATFORM_SOURCES = re.compile(r"ModAVD-[0-9.]+-[a-z0-9-]+-sources\.tar\.gz")
+
+
 def is_source_archive(name):
     return name.endswith(ARCHIVE_SUFFIXES)
 
@@ -216,13 +222,30 @@ def scan_files(files, allowlist):
     rules = read_allowlist(allowlist)
     names_with_archive_exceptions = {name for name, *_ in rules[2]}
     report = {"files_scanned": 0, "failures": [], "allowed": []}
+    def archive(stream, name, shown, nested):
+        """The members of an archive called `name`, reported as `shown`!member."""
+        archive_sha = None
+        if name in names_with_archive_exceptions:
+            # Hash the original bytes of the same opened input before awarding
+            # any member exception. A modified or renamed archive is still scanned.
+            archive_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            stream.seek(0)
+        with tarfile.open(fileobj=stream, mode="r|*") as source:
+            for member, data in safe_archive_members(source):
+                blob(shown + "!" + member, data, name, archive_sha, member)
+                if nested and is_source_archive(member):
+                    try:
+                        archive(io.BytesIO(data), member.rsplit("/", 1)[-1], shown + "!" + member, False)
+                    except (tarfile.TarError, OSError, EOFError, ValueError) as exc:
+                        # Upstream tests carry broken archives. Its bytes as they are were scanned above.
+                        print(f"Not read as an archive: {shown}!{member}: {exc}", flush=True)
     def blob(name, data, archive_name=None, archive_sha=None, archive_member=None):
         report["files_scanned"] += 1
         lower = data.lower()
         if not any(needle in lower for needle in NEEDLES):
             return
         file_sha = None
-        logical_path = name.split("!", 1)[-1]
+        logical_path = archive_member or name.split("!", 1)[-1]
         if logical_path.startswith("ModAVD-") and "/" in logical_path:
             logical_path = logical_path.split("/", 1)[1]
         seen = set()
@@ -252,15 +275,7 @@ def scan_files(files, allowlist):
         if is_source_archive(name):
             print(f"Scanning source members: {name}", flush=True)
             with path.open("rb") as source:
-                archive_sha = None
-                if name in names_with_archive_exceptions:
-                    # Hash the original bytes of the same opened input before awarding
-                    # any member exception. A modified or renamed archive is still scanned.
-                    archive_sha = hashlib.file_digest(source, "sha256").hexdigest()
-                    source.seek(0)
-                with tarfile.open(fileobj=source, mode="r|*") as archive:
-                    for member, data in safe_archive_members(archive):
-                        blob(name + "!" + member, data, name, archive_sha, member)
+                archive(source, name, name, bool(PLATFORM_SOURCES.fullmatch(name)))
         else:
             blob(name, path.read_bytes())
     return report

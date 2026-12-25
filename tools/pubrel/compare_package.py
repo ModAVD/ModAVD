@@ -24,7 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 import next_source_closure as next_sources
 from package_inputs import MODAVD, fetch
-from release_records import release_packages
+from release_records import release_files, release_packages
 from release_tools import COMMUNITY_NOTICE, OWN_SOURCES_NAME, read_sums
 
 
@@ -126,7 +126,9 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         sums = read_sums(args.sums)
         standard, full = (p["file"] for p in release_packages(args.version))
-        for name, digest in sums.items():
+        windows = release_files(args.version, release_packages(args.version))
+        # Packages of other platforms are not made here, so there is nothing to compare them with.
+        for name, digest in ((n, d) for n, d in sums.items() if n in windows):
             published = Path(folder) / name
             fetch(f"{MODAVD}/releases/download/v{args.version}/{name}", published, digest)
             single = name == standard and full not in sums
