@@ -39,6 +39,8 @@ def load_pins(raw, version, platform):
     if data.get("version") != version:
         raise ValueError(f"package-inputs.json is for {data.get('version')!r}, not {version}; "
                          "register this version's inputs first")
+    if "content" in data and not re.fullmatch(r"[0-9a-f]{40}", str(data["content"])):
+        raise ValueError("package-inputs.json: content is a full commit SHA; leave it out until the version is published")
     parts = data.get(platform)
     if not isinstance(parts, dict) or set(parts) != set(PARTS):
         raise ValueError(f"package-inputs.json: {platform} needs exactly {', '.join(PARTS)}")
@@ -61,7 +63,8 @@ def digest_of(path):
 
 
 def fetch(url, target, expected, attempts=3):
-    """Download to a .part file and rename it once its hash is right. A file that is already right is kept."""
+    """Download to a .part file and rename it once its hash is right. A file that is already right is kept.
+    A connection that breaks off can end like a complete download, so a wrong hash is tried again too."""
     if target.is_file() and digest_of(target) == expected:
         return
     part = target.with_name(target.name + ".part")
@@ -69,15 +72,14 @@ def fetch(url, target, expected, attempts=3):
         try:
             with urllib.request.urlopen(url, timeout=60) as source, part.open("wb") as out:
                 shutil.copyfileobj(source, out, 1 << 20)
+            if (actual := digest_of(part)) != expected:
+                raise OSError(f"SHA-256 is {actual}, expected {expected}")
             break
         except OSError as exc:
             if attempt == attempts:
+                part.unlink(missing_ok=True)
                 raise RuntimeError(f"Cannot download {url}: {exc}") from exc
             time.sleep(5 * attempt)
-    actual = digest_of(part)
-    if actual != expected:
-        part.unlink()
-        raise ValueError(f"{url}: SHA-256 is {actual}, package-inputs.json has {expected}")
     part.replace(target)
 
 

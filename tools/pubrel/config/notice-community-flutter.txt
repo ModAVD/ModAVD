@@ -1,18 +1,18 @@
 ===========================================================
 Notices for file(s):
-{{FLUTTER_FILES}}
-The notices is included for the library: ModAVD-FlutterUI community manager {{FLUTTER_TAG}} (ModAVD-FlutterUI(beta).exe)
+{{FILES}}
+The notices is included for the library: ModAVD-FlutterUI community manager {{TAG}} (ModAVD-FlutterUI(beta).exe)
 
 ===========================================================
 [ModAVD]
 ModAVD-FlutterUI(beta).exe 和 ui/flutter/ 由社区维护，并非官方管理器。
-主程序来自以下仓库的 {{FLUTTER_TAG}}，只改了文件名，未改内容。原始声明见
+主程序来自以下仓库的 {{TAG}}，只改了文件名，未改内容。原始声明见
 LICENSES\ModAVD-FlutterUI-NOTICE.txt。下列运行库和字体适用各自的许可。
 
 ModAVD-FlutterUI(beta).exe and ui/flutter/ are maintained by the community,
 not by the ModAVD project. The program is the unmodified ModAVD.exe of the
 release below, renamed. Source and build instructions:
-https://github.com/ModAVD/ModAVD-FlutterUI/tree/{{FLUTTER_TAG}}
+https://github.com/ModAVD/ModAVD-FlutterUI/tree/{{TAG}}
 AGPL-3.0-or-later, without warranty; see LICENSES\AGPL-3.0.txt and the
 original LICENSES\ModAVD-FlutterUI-NOTICE.txt for copyright and exceptions.
 

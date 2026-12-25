@@ -1,7 +1,8 @@
 """Release steps that run on GitHub Actions (ModAVD/ModAVD#134). Standard library only.
 
   verify-release  .github/workflows/verify-release.yml: the (draft) release's downloaded assets against
-                  release/<version>.SHA256SUMS.txt on the release commit, the release notes against release/<version>.md,
+                  release/<version>.SHA256SUMS.txt on the release commit (which packages there have to be:
+                  release/<version>.assets.json), the release notes against release/<version>.md,
                   the release commit on release/<X>.<Y>, and the release PR's merge commit having the same tree as the
                   head its body names on the Reviewed-Head line.
   close-issues    .github/workflows/close-released-issues.yml: after a release is published, go through
@@ -29,7 +30,7 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import component_pins as pins
-from release_records import REQUIRED, archive_name, read_archive
+from release_records import REQUIRED, archive_name, read_archive, recorded_packages
 
 OWNER = "ModAVD"
 VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -536,7 +537,7 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     if not m:
         return [f"版本号不是 X.Y.Z：{version!r}"], []
     tag, branch = f"v{version}", f"release/{m[1]}.{m[2]}"
-    main_zip, src_zip, sums_name = f"ModAVD-{version}-win-x64.zip", f"ModAVD-{version}-sources.zip", "SHA256SUMS.txt"
+    src_zip, sums_name = f"ModAVD-{version}-sources.zip", "SHA256SUMS.txt"
     problems, info = [], []
     if release.get("tag_name") != tag:
         problems.append(f"Release 的 tag 是 {release.get('tag_name')!r}，不是 {tag}")
@@ -614,12 +615,19 @@ def verify_release(gh, repo, version, release, downloaded, sums_asset, records=N
     if sums_bytes is None or notes_bytes is None:
         return problems + [f"{commit[:12]} 上没有 release/{version}.SHA256SUMS.txt 或 release/{version}.md"], info
     listed = parse_sums(sums_bytes.decode("utf-8"))
-    if sorted(listed) != sorted([main_zip, src_zip]):
-        problems.append(f"release/{version}.SHA256SUMS.txt 应该正好列 {main_zip} 和 {src_zip}：{', '.join(listed) or '一行都没有'}")
+    try:
+        recorded = json.loads(read_record("assets.json") or b"{}")
+        zips = [p["file"] for p in recorded_packages(version, recorded)] + [src_zip]
+        if wrong := [name for name in zips if name in recorded and recorded[name]["sha256"] != listed.get(name)]:
+            problems.append(f"release/{version}.assets.json 里 {', '.join(wrong)} 的哈希和校验表不一样")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        return problems + [f"这一版的包列表不对：{exc}"], info
+    if sorted(listed) != sorted(zips):
+        problems.append(f"release/{version}.SHA256SUMS.txt 应该正好列 {'、'.join(zips)}：{', '.join(listed) or '一行都没有'}")
     # the SHA256SUMS.txt asset is the packaging output's (CRLF), the committed one is LF: compare the lines
     if sums_asset is None or parse_sums(sums_asset.decode("utf-8", "replace")) != listed:
         problems.append(f"附件 SHA256SUMS.txt 的内容和 {commit[:12]} 上的 release/{version}.SHA256SUMS.txt 不一样")
-    expected = {main_zip: listed.get(main_zip), src_zip: listed.get(src_zip),
+    expected = {**{name: listed.get(name) for name in zips},
                 sums_name: hashlib.sha256(sums_asset).hexdigest() if sums_asset is not None else None}
     if compact:
         expected[archive] = hashlib.sha256(packed).hexdigest()

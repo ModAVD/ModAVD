@@ -51,6 +51,12 @@ foreach ($bad in '1.0', '01.0.0', '1.00.0', '1.0.0-rc') {
     Check-Throws { Get-ReleaseVersionLine $bad } 'X\.Y\.Z' "release branch: rejects $bad"
 }
 
+# ---- 组包输出里的两个包和列着它们的 snapshot.json
+function Write-Packages {
+    $packages = @(foreach ($full in $false, $true) { @{ file = "ModAVD-$Version-win-x64$(if ($full) { '-full' }).zip"; platform = 'win-x64'; full = $full } })
+    [IO.File]::WriteAllText((Join-Path $Output 'snapshot.json'), (@{ packages = $packages } | ConvertTo-Json -Depth 4))
+    foreach ($p in $packages) { [IO.File]::WriteAllText((Join-Path $Output $p.file), 'bundle') }
+}
 # ---- 发版链里的辅助函数：真的 git 版本，输出/stub 版本
 function Ok([string]$m) { Write-Host "   ok  $m" }
 function Note([string]$m) { Write-Host "   $m" }
@@ -368,8 +374,16 @@ Write-Host '== MinorReason'
     $MajorReason = ''
     $MinorReason = $savedMinorReason
     New-Item -ItemType Directory -Path $Output | Out-Null
-    New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json'), (Join-Path $Output "ModAVD-$Version-win-x64.zip") | Out-Null
+    New-Item -ItemType File -Path (Join-Path $Output '.modavd-release.json') | Out-Null
+    Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) 'an output without a snapshot is packaged again'
+    Write-Packages
     Check (Test-PackageReuse $pk (Get-PackageFingerprint $files)) 'same reason reuses the package'
+    foreach ($suffix in '', '-full') {
+        $kept = Join-Path $Output "ModAVD-$Version-win-x64$suffix.zip"
+        Remove-Item -LiteralPath $kept
+        Check (-not (Test-PackageReuse $pk (Get-PackageFingerprint $files))) "not reused without $(Split-Path $kept -Leaf)"
+        Write-Packages
+    }
     $stamp = [IO.File]::GetLastWriteTimeUtc($engine)
     [IO.File]::WriteAllText($engine, 'other')
     [IO.File]::SetLastWriteTimeUtc($engine, $stamp)
@@ -451,7 +465,8 @@ Write-Host '== Package resume'
     }
     Write-Lf (Join-Path $Output 'patches/BASE.md') '`qemu/new` 发布前填写'
     Write-Lf (Join-Path $Output 'patches/series.json') '[{"dir":"qemu/new"}]'
-    foreach ($file in '.modavd-release.json', "ModAVD-$Version-win-x64.zip", 'patches/qemu/new/1.patch',
+    Write-Packages
+    foreach ($file in '.modavd-release.json', 'patches/qemu/new/1.patch',
             'release-notes.md', 'SHA256SUMS.txt', 'release-assets.json', 'source/SHA256SUMS.txt') {
         Write-Lf (Join-Path $Output $file) 'generated'
     }
@@ -860,7 +875,7 @@ Write-Host '== Repackage after automatic changelog commits'
                 Write-Lf $manifest 'generated'
                 New-Item -ItemType Directory -Force $Output | Out-Null
                 Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
-                Write-Lf (Join-Path $Output "ModAVD-$Version-win-x64.zip") 'bundle'
+                Write-Packages
             }
             default { throw "unexpected command: $($args[2])" }
         }

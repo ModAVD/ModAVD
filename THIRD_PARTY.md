@@ -79,7 +79,7 @@ FFmpeg、x264、GLib、7-Zip、SeaBIOS、iPXE 和 netsim 的确切版本、来�
 
 ## 随包组件
 
-各组件的版本见主包的 `modavd-manifest.json`，源码仓库和提交见 [`release/`](release/) 下每版的 `<版本>.components.json`。
+各组件的版本见包里的 `modavd-manifest.json`（社区版管理器不在里面，见 `<版本>.components.json`），源码仓库和提交见 [`release/`](release/) 下每版的 `<版本>.components.json`。
 
 | 文件 | 许可证 |
 |---|---|
@@ -91,7 +91,7 @@ FFmpeg、x264、GLib、7-Zip、SeaBIOS、iPXE 和 netsim 的确切版本、来�
 | `components\installerx-revived.apk`（InstallerX Revived） | GPL-3.0-only，上游原包。上游仓库是 [wxxsfxyzm/InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)，对应源码归档在同一个 Release 的源码包里 |
 | `extras\modavd_extras.dll`（截图库）、`mumu-shim\shell\sdk\external_renderer_ipc.dll`（MuMu 兼容外壳） | LGPL-3.0-or-later；静态链接 Microsoft 的 C 运行库。源码在 [ModAVDExtras](https://github.com/ModAVD/ModAVDExtras) |
 | `sdk\emulator\resources\modavd\modavd-prefetch`（启动预读）、`sdk\emulator\engine-next\bridge-next\`、`tools\modavd-bridge.ps1`（[执行桥](https://modavd.github.io/archive/bridge)，已停止开发） | AGPL-3.0-or-later；执行桥的库静态链接 Android NDK 的 libc++（Apache-2.0 WITH LLVM-exception）。源码在 [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge)，脚本在 [`package/`](package/) |
-| `ModAVD-NuxtUI(beta).exe`、`ModAVD-FlutterUI(beta).exe`、`ui\flutter\`（社区版管理器） | 见 `LICENSES\ModAVD-NuxtUI-NOTICE.txt`、`LICENSES\ModAVD-FlutterUI-NOTICE.txt` |
+| `ModAVD-NuxtUI(beta).exe`、`ModAVD-FlutterUI(beta).exe`、`ui\flutter\`（社区版管理器，只在 full 包里） | 见 `LICENSES\ModAVD-community-NOTICE.txt`、`LICENSES\ModAVD-NuxtUI-NOTICE.txt`、`LICENSES\ModAVD-FlutterUI-NOTICE.txt` |
 
 ModAVD 自己的程序、Digitalis 和 KernelSU 模块仓库的源码归档都在源码包的 `modavd-src.tar.xz` 里。本仓库各部分的许可证见 README 的[许可证与源码](README.md#许可证与源码)。
 

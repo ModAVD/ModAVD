@@ -615,6 +615,39 @@ class Pins(unittest.TestCase):
         self.assertEqual(fields["COMPONENT_UPDATES"], "")
         self.assertEqual(fields["COMPONENT_UPDATES_EN"], "")
 
+    def test_community_updates_say_they_are_only_in_the_full_package(self):
+        dest = self.root / "changelog.json"
+        release.save(dest, [])
+        updates = {"launcher": {"from": "v1.2.0", "to": "v1.7.8", "items": {}},
+                   "community_flutter": {"from": "v0.55.0-flutterui.4", "to": "v0.60.0-flutterui.1", "items": {}}}
+        release.collect_changelog(dest, "1.0.0", 41, {"修复": [("主仓修复", "Product fix")]}, component_updates=updates)
+        text = release.render_notes({**release.text_fields("1.0.0", 41, "37.2.10", dest), **release.SAMPLE_ASSETS})
+        machine, upper = text.split(release.checks.SEPARATOR)[0].split("\n", 1)
+        self.assertRegex(upper, r"- \*\*社区 FlutterUI v0\.55\.0-flutterui\.4 → \[v0\.60\.0-flutterui\.1\]\(\S+\)\*\*（只在 full 包里）\n")
+        self.assertRegex(text, r"- \*\*Community FlutterUI .*\*\* \(only in the -full package\)\n")
+        self.assertEqual(text.count("（只在 full 包里）"), 1)
+        self.assertNotIn("full", machine)
+        release.checks.check_announcement(text, "v1.0.0", 41)
+
+    def test_community_registry(self):
+        """What the other tools rely on: release-chain.ps1 knows them by the prefix, the archive names by the repository."""
+        self.assertLessEqual(pins.FIRST_COMMUNITY, set(pins.COMMUNITY))
+        targets = [n for ui in pins.COMMUNITY.values() for n in ui["files"]]
+        self.assertEqual(len(targets), len(set(targets)))
+        for name, ui in pins.COMMUNITY.items():
+            self.assertTrue(name.startswith("community_"))
+            self.assertIn(f"LICENSES/{ui['repository']}-NOTICE.txt", ui["files"])
+            self.assertTrue((Path(__file__).with_name("config") / f"notice-{name.replace('_', '-')}.txt").is_file())
+        self.assertEqual(pins.required_names("community_nuxtui", "v0.45.0-nuxtui.3"), ("ModAVD-NuxtUI-0.45.0-nuxtui.3-win-x64.zip",))
+        with mock.patch.dict(pins.COMMUNITY, community_third=pins.COMMUNITY["community_nuxtui"]), \
+                mock.patch.dict(pins.REPOSITORIES, community_third="ModAVD-ThirdUI"):
+            pins.parse_resolved(self.data)   # frozen before the third one was registered
+            with self.assertRaisesRegex(ValueError, "components.json: missing community_third"):
+                pins.load_pins()
+            del self.data["components"]["community_nuxtui"]
+            with self.assertRaisesRegex(ValueError, "missing or unknown names"):
+                pins.parse_resolved(self.data, historical=True)
+
     def test_tag_archive_is_from_pin_not_dirty_worktree(self):
         source = self.root / "archive-repo"
         init(source)
@@ -656,8 +689,8 @@ class Pins(unittest.TestCase):
         tree = self.root / "package"
         own = {"launcher": {"filename": "com.modavd.applist_4.apk", "version_code": 4},
                "installer": {"asset": "InstallerX-Revived-online-26.09.apk", "version_code": 91},
-               "ime": {"version_code": 10100}, "bridge_next": {}, "community_flutter": {"files": {"ui/flutter/data/app.so": "x"}}}
-        for path in (*release.MODAVD_FILES.values(), release.COMMUNITY_EXE, release.COMMUNITY_NOTICE, "ui/flutter/data/app.so"):
+               "ime": {"version_code": 10100}, "bridge_next": {}}
+        for path in release.MODAVD_FILES.values():
             save_file(tree, path, path.encode())
         # The same entry point stages a previously authenticated Digitalis ZIP in Windows Next packages.
         meta = {"manifest": {"url": "https://github.com/DigitalisX64/manifest", "commit": "a" * 40},
@@ -685,6 +718,9 @@ class Pins(unittest.TestCase):
         self.assertFalse((tree / release.NEXT_BRIDGE_DIR).exists())
         self.assertTrue((tree / "sdk/emulator/resources/modavd/modavd-prefetch").is_file())
         components = release.component_manifest(tree, own, records)
+        # Selected and frozen like the others, but not a part of the package (ModAVD#781).
+        self.assertLess(pins.FIRST_COMMUNITY, set(records))
+        self.assertEqual(set(records) - set(components), {"kernelsu", *pins.FIRST_COMMUNITY})
         self.assertEqual(len(components["digitalis"]["files"]), 7)
         self.assertEqual(components["digitalis"]["files"][release.digitalis.DIRECTORY + "/" + member]["sha256"],
                          hashlib.sha256(content).hexdigest())
@@ -711,6 +747,17 @@ class Pins(unittest.TestCase):
         del bad["digitalis"]
         with self.assertRaisesRegex(ValueError, "must own exactly"):
             release.checks.check_component_manifest(bad, manifest["files"])
+        # Up to 0.59.0 the one package listed both community interfaces; that form still passes, no other does.
+        def listed(*names):
+            files = {f"{n}.exe": {"size": 1, "sha256": "0" * 64} for n in names}
+            release.checks.check_component_manifest(
+                {**manifest["components"], **{n: {"repo": "ModAVD/ModAVD-UI", "version": "0.55.0-flutterui.4",
+                                                  "files": {f"{n}.exe": files[f"{n}.exe"]}} for n in names}},
+                {**manifest["files"], **files})
+        listed("community_nuxtui", "community_flutter")
+        for names in (["community_nuxtui"], ["community_flutter"], ["community_nuxtui", "community_flutter", "community_third"]):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "component names differ"):
+                listed(*names)
         manifest["components"]["launcher"]["files"]["components/modavd-ime.apk"] = manifest["files"]["components/modavd-ime.apk"]
         release.save(tree / release.MANIFEST, manifest)
         with self.assertRaisesRegex(ValueError, "component payload differs"):

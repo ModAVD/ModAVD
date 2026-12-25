@@ -831,12 +831,14 @@ function Check-PackageOwn {
     if ($LASTEXITCODE) { Stop-Chain "$Output 不是 release.ps1 建的输出" }
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
 }
-# 能不能沿用上一轮的整包：指纹相同、输出标记和主包还在。带新引擎时再把成品清单和当前 patches/series.json 的
+# 能不能沿用上一轮的整包：指纹相同、输出标记和 snapshot.json 里列的每个包都还在。带新引擎时再把成品清单和当前 patches/series.json 的
 # next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
-              (Test-Path -LiteralPath (Join-Path $Output "ModAVD-$Version-win-x64.zip")))) { return $false }
+              (Test-Path -LiteralPath (Join-Path $Output 'snapshot.json')))) { return $false }
+    $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages | Where-Object { $_ })
+    if (-not $packages -or @($packages | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Output $_.file)) })) { return $false }
     if (-not (Test-PackageWorktree $pk)) { return $false }
     if (-not $NextEngine) { return $true }
     $required = @(if ($RequireRebuiltEngine) { "--require-rebuilt-engine" })
@@ -1403,8 +1405,9 @@ function Find-Issues([object[]]$sources) {
     $prevSeries = @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
     $patchText = Get-IssuePatchText $sources $prevSeries
     $tags = @{}
-    foreach ($pin in (Read-ReleaseComponents).components.Values) {
-        if ($pin.repo -notin @('ModAVD/ModAVDInstallerX', 'ModAVD/ModAVD-NuxtUI', 'ModAVD/ModAVD-FlutterUI')) { $tags[$pin.repo] = $pin.commit }
+    foreach ($pin in (Read-ReleaseComponents).components.GetEnumerator()) {
+        # 不是自己维护的：安装器镜像和社区界面（登记在 component_pins.py，名字都以 community_ 开头）
+        if ($pin.Key -ne 'installerx' -and $pin.Key -notlike 'community_*') { $tags[$pin.Value.repo] = $pin.Value.commit }
     }
     $prFiles = @{}
     $deferred = @($script:EngineReusePlan.omitted | Where-Object { $_ })
@@ -1719,6 +1722,8 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $snap = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json
         $own = $snap.own
         $engine = $snap.engine_next
+        $community = @((Read-ReleaseComponents).components.GetEnumerator() | Where-Object Key -Like 'community_*' | Sort-Object Key |
+                ForEach-Object { "$(Split-Path $_.Value.repo -Leaf) $($_.Value.tag)" })
         $sums = Parse-Sums ([IO.File]::ReadAllText((Join-Path $Output 'SHA256SUMS.txt'), $Utf8))
         $base = if (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch") { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
         $commits = @(Invoke-Git $Wt log --reverse --format='- %s' "$base..HEAD")
@@ -1730,7 +1735,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         }
         $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
-            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })$(if ($own.community) { "；社区版 NuxtUI $($own.community.tag)" })$(if ($own.community_flutter) { "；社区版 FlutterUI $($own.community_flutter.tag)" })。",
+            "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or $_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
@@ -1937,7 +1942,7 @@ try {
     }
     Check-PackageOwn
     if ($have) {
-        # 沿用时没有跑 release.ps1 的第 3 步，仍须复核包内 KernelSU、FlutterUI 和许可证。
+        # 沿用时没有跑 release.ps1 的第 3 步，仍须复核标准包和 full 包的内容、KernelSU 和许可证。
         & $Python -I -X utf8 $Tool verify-zip --output $Output --repository $Wt
         if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
     }

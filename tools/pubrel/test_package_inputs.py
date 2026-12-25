@@ -1,5 +1,6 @@
 """Assembling from published releases: pins, downloads, source archives, Git objects, comparison. No network."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -44,13 +45,14 @@ def git(repo, *args):
 class Pins(unittest.TestCase):
     def test_registered_file_is_valid(self):
         raw = inputs.PINS.read_text(encoding="utf-8")
-        data, parts = inputs.load_pins(raw, json.loads(raw)["version"], "win-x64")
-        self.assertRegex(data["content"], r"^[0-9a-f]{40}$")
+        _, parts = inputs.load_pins(raw, json.loads(raw)["version"], "win-x64")
         self.assertEqual(set(parts), set(inputs.PARTS))
 
     def test_refuses_what_is_not_pinned_exactly(self):
-        inputs.load_pins(json.dumps(pins()), "1.2.3", "win-x64")
-        broken = []
+        # Without `content` until that version is published
+        for data in (pins(), pins(content="0" * 40)):
+            inputs.load_pins(json.dumps(data), "1.2.3", "win-x64")
+        broken = [pins(content=value) for value in ("main", "0" * 39, None, "")]
         for key, value in (("repo", "someone/else"), ("repo", "ModAVD/../x"), ("tag", "a/b"), ("tag", ""), ("files", {}),
                            ("files", {"../a.zip": "0" * 64}), ("files", {"a.zip": "0" * 63}), ("files", {"a.zip": None})):
             data = pins()
@@ -75,7 +77,8 @@ class Files(unittest.TestCase):
         source = self.dir / "source"
         source.write_bytes(b"published")
         target = self.dir / "target"
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
+        with mock.patch.object(inputs.time, "sleep"), \
+                self.assertRaisesRegex(RuntimeError, f"SHA-256 is {sha(b'published')}, expected {sha(b'something else')}"):
             inputs.fetch(source.as_uri(), target, sha(b"something else"))
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["source"])
         inputs.fetch(source.as_uri(), target, sha(b"published"))
@@ -92,6 +95,13 @@ class Files(unittest.TestCase):
                 mock.patch.object(inputs.time, "sleep"), self.assertRaisesRegex(RuntimeError, "offline"):
             inputs.fetch("https://example.invalid/a.zip", self.dir / "a.zip", "0" * 64)
         self.assertEqual(asked.call_count, 3)
+
+    def test_download_that_breaks_off_is_tried_again(self):
+        # http.client ends a body that is shorter than its Content-Length without an error.
+        with mock.patch.object(inputs.urllib.request, "urlopen", side_effect=[io.BytesIO(b"publ"), io.BytesIO(b"published")]), \
+                mock.patch.object(inputs.time, "sleep"):
+            inputs.fetch("https://example.invalid/a.zip", self.dir / "a.zip", sha(b"published"))
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, {"a.zip": b"published"})
 
     def test_source_archives_come_out_by_name_and_hash(self):
         first = bundle(self.dir / "1.zip", [("top/a.tar", b"old a"), ("top/b.tar", b"b"), ("top/extra", b"x")])
@@ -173,6 +183,108 @@ class Files(unittest.TestCase):
         # A generated text that is gone or new is not excused.
         failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
         self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)
+
+    def test_comparison_reads_the_archive_of_own_sources(self):
+        def sources(name, files, link="a.txt"):
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:xz") as tar:
+                for path, data in files.items():
+                    info = tarfile.TarInfo("modavd-src/" + path)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                info = tarfile.TarInfo("modavd-src/link")
+                info.type, info.linkname = tarfile.SYMTYPE, link
+                tar.addfile(info)
+            top = "ModAVD-1.2.3-sources/"
+            return bundle(self.dir / name, [(top + "SHA256SUMS.txt", sha(raw.getvalue())), (top + "modavd-src.tar.xz", raw.getvalue())])
+        inside = "ModAVD-1.2.3-sources/modavd-src.tar.xz/modavd-src/"
+        files = {"NOTICE": b"old", "ModAVD-NuxtUI/a.txt": b"a", "ModAVDManager/b.txt": b"b"}
+        published = sources("published.zip", files)
+        self.assertEqual(compare.compare(sources("text.zip", {**files, "NOTICE": b"new"}), published),
+                         ([], ["different  ModAVD-1.2.3-sources/SHA256SUMS.txt", f"different  {inside}NOTICE"], 5))
+        for built, expected in ((sources("gone.zip", {n: d for n, d in files.items() if "NuxtUI" not in n}), "missing    " + inside + "ModAVD-NuxtUI/a.txt"),
+                                (sources("changed.zip", {**files, "ModAVDManager/b.txt": b"x"}), "different  " + inside + "ModAVDManager/b.txt"),
+                                (sources("link.zip", files, "b.txt"), "different  " + inside + "link")):
+            self.assertEqual(compare.compare(built, published)[0], [expected])
+
+    def test_single_package_of_an_old_release_compares_with_the_full_one(self):
+        """Up to 0.59.0 the only package had the community interfaces and listed them; now the full one has the same files,
+        a notice of its own for them and the standard manifest. Only that is expected, not one changed file."""
+        ui = {"community_nuxtui": {"ModAVD-NuxtUI(beta).exe": b"nuxt", "LICENSES/ModAVD-NuxtUI-NOTICE.txt": b"n"},
+              "community_flutter": {"ModAVD-FlutterUI(beta).exe": b"flutter", "ui/flutter/a.dll": b"a"}}
+        community = {n: d for files in ui.values() for n, d in files.items()}
+
+        def record(files):
+            return {n: {"size": len(d), "sha256": sha(d)} for n, d in files.items()}
+
+        def package(name, files, listed, components, **manifest):
+            data = {"version": "0.59.0", "files": record(listed), "components": components, **manifest}
+            return bundle(self.dir / name, [*files.items(), ("modavd-manifest.json", json.dumps(data))])
+        program = {"ModAVD.exe": b"program"}
+        manager = {"manager": {"files": record(program)}}
+        old_files = {**program, **community, "LICENSES/NOTICE.txt": b"everything"}
+        old_components = {**manager, **{k: {"files": record(v)} for k, v in ui.items()}}
+        old = package("old.zip", old_files, old_files, old_components)
+        standard = {**program, "LICENSES/NOTICE.txt": b"standard"}
+        notice = {"LICENSES/ModAVD-community-NOTICE.txt": b"community"}
+        full = package("full.zip", {**standard, **community, **notice}, standard, manager)
+        expected = ["different  LICENSES/NOTICE.txt", "extra      LICENSES/ModAVD-community-NOTICE.txt", "different  modavd-manifest.json"]
+        self.assertEqual(compare.compare(full, old, single=True), ([], expected, 7))
+        # Between two releases that both have two packages, none of that is expected.
+        self.assertEqual(compare.compare(full, old)[0], ["extra      LICENSES/ModAVD-community-NOTICE.txt", "different  modavd-manifest.json"])
+
+        def failures(files, listed=standard, components=manager, published=old, **manifest):
+            return compare.compare(package("bad.zip", files, listed, components, **manifest), published, single=True)[0]
+        good = {**standard, **community, **notice}
+        self.assertEqual(failures({**good, "ui/flutter/a.dll": b"b"}), ["different  ui/flutter/a.dll"])
+        self.assertEqual(failures({n: d for n, d in good.items() if n != "ui/flutter/a.dll"}), ["missing    ui/flutter/a.dll"])
+        self.assertEqual(failures({**good, "ui/flutter/new.dll": b"x"}), ["extra      ui/flutter/new.dll"])
+        self.assertEqual(failures({**standard, **notice}), [f"missing    {n}" for n in sorted(community)])
+        changed = {**standard, "ModAVD.exe": b"changed"}
+        self.assertEqual(failures({**good, **changed}, changed, {"manager": {"files": record({"ModAVD.exe": b"changed"})}}),
+                         ["different  ModAVD.exe", "different  modavd-manifest.json"])
+        # The manifest is only excused for the interfaces' own records.
+        self.assertEqual(failures(good, min_updater="v0.1.0"), ["different  modavd-manifest.json"])
+        self.assertEqual(failures(good, {**standard, "ModAVD-NuxtUI(beta).exe": b"nuxt"}), ["different  modavd-manifest.json"])
+        self.assertEqual(failures(good, components={}), ["different  modavd-manifest.json"])
+        wrong = package("wrong.zip", {**old_files, "ui/flutter/a.dll": b"b"}, old_files, old_components)
+        with self.assertRaisesRegex(ValueError, "ui/flutter/a.dll is not registered as shipped"):
+            failures({**good, "ui/flutter/a.dll": b"b"}, published=wrong)
+
+    def test_comparison_picks_the_package_by_the_published_checksums(self):
+        built = self.dir / "built"
+        built.mkdir()
+        names = {}
+
+        def published(version, *kinds, broken=None):
+            sums = self.dir / f"{version}.SHA256SUMS.txt"
+            sums.write_text("".join(f"{'0' * 64}  ModAVD-{version}-{k}.zip\n" for k in kinds), encoding="utf-8")
+            names.clear()
+
+            def one(path, _, single):
+                names[path.name] = single
+                return ["different  x"] if path.name == broken else [], [], 1
+            with mock.patch.object(compare, "fetch"), mock.patch.object(compare, "compare", side_effect=one), \
+                    mock.patch.object(sys, "argv", ["x", "--version", version, "--built", str(built), "--sums", str(sums)]), \
+                    mock.patch("builtins.print"):
+                self.assertEqual(compare.main(), 1 if broken else 0)
+            return dict(names)
+        self.assertEqual(published("0.59.0", "win-x64", "sources"),
+                         {"ModAVD-0.59.0-win-x64-full.zip": True, "ModAVD-0.59.0-sources.zip": False})
+        self.assertEqual(published("0.60.0", "win-x64-full", "win-x64", "sources"),
+                         {f"ModAVD-0.60.0-{k}.zip": False for k in ("win-x64-full", "win-x64", "sources")})
+        # One package that differs fails the workflow, also when the ones after it are the same.
+        published("0.60.0", "win-x64-full", "win-x64", "sources", broken="ModAVD-0.60.0-win-x64.zip")
+
+    def test_source_lock_text_is_excused_but_not_the_sources_it_names(self):
+        top = "ModAVD-1.2.3-sources/"
+        def sources(name, lock, archive):
+            return bundle(self.dir / name, [(top + "next-source-lock.json", lock), (top + "ffmpeg-8.0.tar.xz", archive)])
+        published = sources("published.zip", b"old description", b"source")
+        self.assertEqual(compare.compare(sources("lock.zip", b"new description", b"source"), published),
+                         ([], [f"different  {top}next-source-lock.json"], 2))
+        failures, _, _ = compare.compare(sources("changed.zip", b"new description", b"other source"), published)
+        self.assertEqual(failures, [f"different  {top}ffmpeg-8.0.tar.xz"])
 
     def test_public_rules_scan_says_so(self):
         out = self.dir / "package"
