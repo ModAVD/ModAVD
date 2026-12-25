@@ -540,12 +540,12 @@ function Find-Pr([string]$full, [string]$head, [string]$base, [string]$owner) {
     @(Get-GhJson pr list --repo $full --head $head --base $base --state all --json 'number,state,headRepositoryOwner,url' |
         Where-Object { $_.headRepositoryOwner.login -eq $owner -and $_.state -ne 'CLOSED' }) | Select-Object -First 1
 }
-# 要发出去的 PR 正文：私有规则扫过 0 失败才用
+# 要发出去的文字（PR 正文、要先推上去的更新内容）：私有规则扫过 0 失败才用
 $Scanner = Join-Path $PSScriptRoot '..\..\scripts'
 function Test-Privacy([string[]]$files) {
     $code = "import os, sys; os.environ['MODAVD_PRIVATE_RULES'] = sys.argv[1]; sys.path.insert(0, sys.argv[2]); import privacy as p; assert p.PRIVATE_RULES_LOADED; r = p.scan_files([(f, f) for f in sys.argv[3:]], p.Path(p.__file__).with_name('privacy-allowlist.json')); print(len(r['failures']), 'failures'); [print(x['file'], x['rule']) for x in r['failures']]; sys.exit(1 if r['failures'] else 0)"
     $o = & $Python -I -X utf8 -c $code $PrivateRules (Resolve-Path $Scanner).Path @files
-    if ($LASTEXITCODE) { Stop-Chain "PR 正文没过私有规则扫描：$($o -join '；')" }
+    if ($LASTEXITCODE) { Stop-Chain "要发出去的文字没过私有规则扫描：$($o -join '；')" }
 }
 # 组件 PR 的正文
 function New-BodyFile([string]$name, [string]$text) {
@@ -940,7 +940,8 @@ function Import-CiPackage {
         Stop-Chain "收录或扣下的 incoming 补丁和拼包时不同：核对 -KeepIncoming 和 config\package-inputs.json 里的 keep_incoming"
     }
     [IO.File]::WriteAllText($log, $text)
-    Invoke-PrivacyScan
+    # 私有规则在放进别的平台的包以后一起扫（Sync-PlatformPackages）；重新接收的一定重扫
+    $State.Remove('platformScan')
 }
 # 私有规则全扫打包输出，按缓存跳过没变过的文件（release.ps1 第 8 步同样的缓存）
 function Invoke-PrivacyScan {
@@ -948,19 +949,24 @@ function Invoke-PrivacyScan {
     if (-not $cache) { $cache = Join-Path $OutputRoot 'privacy-cache.json' }
     Invoke-Tool privacy-release --private-rules $PrivateRules --repository $Wt --privacy-cache $cache --output $Output | Out-Host
 }
-# 把 Linux 包放进这一版的输出（这一版不带了就拿掉上次放的），重写校验表和公告。Windows 的包不重打
+# 把 Linux 包放进这一版的输出（这一版不带了就拿掉上次放的），重写校验表和公告。Windows 的包不重打。
+# 不是 release.ps1 打的（GitHub 上拼的、别的平台的）在这里用私有规则扫
 function Sync-PlatformPackages {
     $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
-    if (-not $LinuxAssets -and -not @($packages | Where-Object platform -CNE 'win-x64')) { return }
-    $options = @(if ($LinuxAssets) { '--desktop-assets', $LinuxAssets })
-    Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
-    # 扫过才记下：中途停了，重跑还会再扫
-    $key = "$(Sha (Join-Path $Output 'SHA256SUMS.txt')) $(Sha (Join-Path $Output 'release-notes.md'))"
+    $changed = $LinuxAssets -or @($packages | Where-Object platform -CNE 'win-x64')
+    if (-not $changed -and -not $CiPackage) { return }
+    if ($changed) {
+        $options = @(if ($LinuxAssets) { '--desktop-assets', $LinuxAssets })
+        Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
+    }
+    # 扫过才记下：中途停了，重跑还会再扫。包、公告、私有规则、扫描器和白名单，哪个变了都重扫
+    $key = @((Sha (Join-Path $Output 'SHA256SUMS.txt')), (Sha (Join-Path $Output 'release-notes.md')), (Sha $PrivateRules),
+        "$(Invoke-Git $ToolRoot rev-parse 'HEAD:scripts')".Trim()) -join ' '
     if ($State.platformScan -cne $key) {
         Invoke-PrivacyScan
         $State.platformScan = $key; Save-State
     }
-    Ok "平台：$(if ($LinuxAssets) { 'Linux x64 的包和源码已放进这一版' } else { '上次放进来的 Linux 包已拿掉' })"
+    if ($changed) { Ok "平台：$(if ($LinuxAssets) { 'Linux x64 的包和源码已放进这一版' } else { '上次放进来的 Linux 包已拿掉' })" }
 }
 # 不带 Windows 的版本：输出里只有别的平台的包，记录沿用发版分支上的
 function Invoke-PlatformsOnly {
@@ -1593,29 +1599,28 @@ function Get-IncomingIssueRefs([string]$Body) {
     }
 }
 
-# 逐页取完整的文件名（改名的两端都算），交给汇总更新说明用的同一套组包规则判断。
-function Get-IncomingPr([string]$repo, [int]$num) {
-    $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
+# 改过的文件（每行一个 JSON 数组）交给汇总更新说明用的同一套规则：留在 incoming/ 的主题；是不是只和 Linux 包有关，
+# 这样的修复随 Linux 包发，不带 Linux 的版本里还没发出去
+function Get-PrRules([string]$ref, [string[]]$paths, [string]$merge) {
     $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
-    $result = $paths | & $Python -I -X utf8 $Tool incoming-pr @opts
-    if ($LASTEXITCODE) { Stop-Chain "判断 $repo#$num 是否留在 incoming/ 时出错" }
-    $pr = $result | ConvertFrom-Json
+    $result = $paths | & $Python -I -X utf8 $Tool incoming-pr --repository $Repository "--commit=$merge" @opts
+    if ($LASTEXITCODE) { Stop-Chain "判断 $ref 改了什么时出错" }
+    $result | ConvertFrom-Json
+}
+# 逐页取完整的文件名，改名的两端都算
+function Get-IncomingPr([string]$repo, [int]$num, [string]$merge) {
+    $paths = Invoke-GhRead api "repos/$repo/pulls/$num/files" --paginate --jq '[.[] | .filename, (.previous_filename // empty)] | @json'
+    $pr = Get-PrRules "$repo#$num" $paths $merge
     $refs = @(if ($pr.topics) {
         Get-IncomingIssueRefs (Get-GhJson pr view $num --repo $repo --json body).body
     })
-    $files = @($paths | ForEach-Object { $_ | ConvertFrom-Json })
-    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; linux = Test-LinuxOnly $files }
-}
-# 只改了 Linux 那边的 PR：它的修复随 Linux 包发，不带 Linux 的版本里还没发出去
-function Test-LinuxOnly([string[]]$files) {
-    $code = @($files | Where-Object { $_ -cnotmatch '^(changelog\.d|docs|\.github)/|^[^/]+\.md$|^tools/pubrel/config/package-inputs\.json$' })
-    [bool]$code.Count -and -not @($code | Where-Object { $_ -cnotmatch '^(ports|tests)/linux/' }).Count
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; linux = $pr.linux }
 }
 
 # 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
 function Get-IssuePr([string]$repo, [int]$num) {
     $incoming = $KeepIncoming -and $repo -eq "$Org/ModAVD"
-    $fields = if ($incoming) { 'headRefName,baseRefName' } else { 'headRefName,baseRefName,files,mergeCommit' }
+    $fields = if ($incoming) { 'headRefName,baseRefName,mergeCommit' } else { 'headRefName,baseRefName,files,mergeCommit' }
     $pr = Get-GhJson pr view $num --repo $repo --json $fields
     if (-not $pr.headRefName -or -not $pr.baseRefName) { Stop-Chain "查不到 $repo#$num 的来源或目标分支" }
     if ($pr.baseRefName -cmatch '^release/(\d+\.\d+)$') {
@@ -1623,9 +1628,12 @@ function Get-IssuePr([string]$repo, [int]$num) {
         if ($pr.headRefName -cmatch "^(rel/$v(-prep)?|release-prep/$v|release-files/$v(-\d+)?)$") { return }
     }
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
-    if ($incoming) { return Get-IncomingPr $repo $num }
+    if ($incoming) { return Get-IncomingPr $repo $num $pr.mergeCommit.oid }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
-    if ($code.Count) { return @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; linux = $repo -ceq "$Org/ModAVD" -and (Test-LinuxOnly $pr.files.path) } }
+    if (-not $code.Count) { return }
+    $linux = $repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/linux/|^tools/pubrel/config/package-inputs\.json$').Count -and
+        (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).linux
+    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; linux = $linux }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1646,7 +1654,7 @@ function Find-Issues([object[]]$sources) {
     }
     $prFiles = @{}
     $deferred = @($script:EngineReusePlan.omitted | Where-Object { $_ })
-    $out = @(); $missing = @()
+    $out = @(); $missing = @(); $inLinux = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
         if (@($deferred | Where-Object { $n -in $_.issues }).Count) {
@@ -1658,7 +1666,7 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $unshippedLinux = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $linuxFixes = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
@@ -1671,8 +1679,8 @@ function Find-Issues([object[]]$sources) {
                     $pr = $prFiles[$ref]
                     if ($pr -and $pr.topics) {
                         if ($n -in $pr.refs) { $kept += $pr.topics }
-                    } elseif ($pr -and $pr.linux -and -not $LinuxAssets) {
-                        $unshippedLinux += "$short#$num"
+                    } elseif ($pr -and $pr.linux) {
+                        $linuxFixes += "$short#$num"
                     } elseif ($pr -and -not $pr.only_notes) {
                         if ($tags.ContainsKey($repo)) {
                             if ($pr.merge -notmatch '^[0-9a-f]{40}$') { Stop-Chain "$ref 缺少合并提交" }
@@ -1700,8 +1708,9 @@ function Find-Issues([object[]]$sources) {
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
-        if ($unshippedLinux) {
-            $reason = "修复在 Linux 包里（$($unshippedLinux -join '、')），这一版不带 Linux。"
+        if ($linuxFixes) {
+            if ($LinuxAssets) { $inLinux += "#$n $($issue.title)（$($linuxFixes -join '、')）"; continue }
+            $reason = "修复在 Linux 包里（$($linuxFixes -join '、')），这一版不带 Linux。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
@@ -1716,6 +1725,10 @@ function Find-Issues([object[]]$sources) {
             Note "#$n：模拟器源码补丁（$kind）"; continue
         }
         $missing += "#$n $($issue.title)"
+    }
+    if ($inLinux) {
+        # Linux 包是另外打的，和发版提交没有关系，从这里看不出它含不含这些修复
+        Stop-Chain "这几个 issue 的修复在 Linux 包里：$($inLinux -join '；')。核对包里有没有，写进 -IssuesFile 再跑：有就用 Kind = 'close'，在 Note 里写明修复随 Linux 包发出、不写 Prs；没有就用 'hold'"
     }
     if ($missing) {
         Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs；这一版只修了一部分用 'keep'，评论、不关、去标签；修复还没进这一版用 'hold'，不评论、留标签下一版再核）再跑"
@@ -2151,6 +2164,7 @@ try {
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
+    if (-not $LinuxAssets) { $ccl += '-WithoutLinux' }
     $engineHolds = @($script:EngineReusePlan.omitted | ForEach-Object { $_.fragments } | Sort-Object -Unique)
     if ($WithoutWindows) {
         # 上一版自动扣下的说明（补丁还没进引擎之类）接着扣，下一个 Windows 版本再重新算
@@ -2168,6 +2182,8 @@ try {
         $table = "release/$Version.components.json"
         New-Item -ItemType Directory -Force (Join-Path $Wt 'release') | Out-Null
         Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt $table) -Force
+        # 里面有手写的说明，这个提交又可能先于整包推出去。提交之前就扫：提交过的，改掉以后还留在历史里
+        Test-Privacy @($Changelog, (Join-Path $config 'changelog-held.json'), (Join-Path $Wt $table) | Where-Object { Test-Path -LiteralPath $_ })
         $notePaths = 'tools/pubrel/config', $table
         Invoke-Git $Wt add -A '--' @notePaths | Out-Null
         # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。

@@ -30,7 +30,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
 
-这一版带不带 Linux，看登记表里 `linux-x64` 一节，预检会写明。由谁打包、怎么登记见 [Linux 整包](tools/pubrel/README.md#linux-整包)。
+这一版带不带 Linux，看登记表里 `linux-x64` 一节，预检会写明。不带时，只和 Linux 有关的更新说明自动扣下，留给下一个带 Linux 的版本。带的时候，发版链看不出 Linux 包里有没有某个修复，遇到只改 Linux 的修复 PR 会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 整包](tools/pubrel/README.md#linux-整包)。
 
 `-Build` 是共享文件所属的经典引擎构建号，固定写 0.53。`-MinUpdater` 是能直接升级到本版的最低版本，要填已经正式发布、带两个引擎的整包，现在是 0.54.0。发版工具和组件配置跟随调用方，进包文件取自 `release/<X>.<Y>`。不用为更新工具把 main 并进发版线。
 
@@ -62,10 +62,11 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 - 发版记录挂在 Release 附件上，tag 打在发版分支原来的提交上，组件表照抄上一版。
 - 发布时不标 Latest：旧管理器只看 Latest，会查不到更新包。Mirror 酱的两个工作流会跳过它。发布时跑的是 tag 上的工作流，所以从 0.59 及以前的发版线上不能这样发，发版链会停。
 - issue 只关 `-IssuesFile` 里列的，每条写明 `Note`、不写 `Prs`。带着修复 PR 的 issue 等下一个带 Windows 的版本。反过来，修复只在 Linux 包里的 issue，在不带 Linux 的版本里也会留着。
+- 更新内容是 `-Note` 手写的，`main` 上对应的说明文件没有用掉。以后发带 Linux 的 Windows 版时，用 `-Hold ModAVD:<文件名>` 扣下已经公布过的。
 
 ## 合并、回归和发布
 
-- 每版有两个 Windows 包：标准包 `ModAVD-<版本>-win-x64.zip` 给 Mirror 酱、更新器和 GitHub，`-win-x64-full.zip` 是标准包原样加上社区界面，只在 GitHub。回归用实际候选的标准包，full 包另外解压一次，确认两款社区界面都能打开。至少核 Android 17 新建、独立窗口、按键映射、登录后的游戏主流程，以及版本要求的升级路径。输入法版本码应升级，桌面应是包里的版本，预读应正常运行。
+- 带 Windows 的版本有两个 Windows 包：标准包 `ModAVD-<版本>-win-x64.zip` 给 Mirror 酱、更新器和 GitHub，`-win-x64-full.zip` 是标准包原样加上社区界面，只在 GitHub。回归用实际候选的标准包，full 包另外解压一次，确认两款社区界面都能打开。至少核 Android 17 新建、独立窗口、按键映射、登录后的游戏主流程，以及版本要求的升级路径。输入法版本码应升级，桌面应是包里的版本，预读应正常运行。
 - 确认标准包、full 包和源码包、摘要和发版说明完全对应。回归后用 `-ReviewedHead` 指定 PR 头或附件路径的发版分支头重跑。换头或重打包后重新回归。只由维护者合并并发布。
 - 查询预检、明确上机结果和隐私扫描通过后，再走维护者发布工具。只有本版重编的源码才推进新分支/tag。检查目标 issue 后按计划发布，组件不在这一步重发。没有 PR 时，发布工具会复核上一版、进包差异、回归头和每份附件的摘要。
 - 发布后在[文档站仓库](https://github.com/ModAVD/modavd.github.io)开一个 PR，中英文一起更新 `docs/develop/` 下的测试结果（`test-results.md`）、已实测的游戏（`testing.md`）、包内容（`architecture.md`）和各平台状态（`platforms.md`）。补丁条数和组件版本不写数字，链接到 [`patches/series.json`](patches/series.json) 和 `release/<版本>.components.json`。

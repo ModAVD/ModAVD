@@ -14,7 +14,8 @@ LAST_SINGLE_PACKAGE = (0, 59, 0)
 
 
 WINDOWS = "win-x64"
-# The package of every platform a release may carry, by extension. A platform is added here and nowhere else.
+# The package of every platform a release may carry, by extension. Only Linux x64 has a check (desktop_package.py) and a
+# way into a release (release-chain.ps1, the maintainer's publish script) so far: another platform needs its own there.
 EXTENSIONS = {WINDOWS: ".zip", "linux-x64": ".tar.gz"}
 
 

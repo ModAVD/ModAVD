@@ -5,14 +5,16 @@
 The folder holds exactly ModAVD-X.Y.Z-linux-x64.tar.gz and ModAVD-X.Y.Z-linux-x64-sources.tar.gz. Checked: both files are
 regular and read to their end, every path in them is safe, everything in the package is below ModAVD-X.Y.Z-linux-x64/,
 modavd-manifest.json there names this version and platform, ports/linux/RELEASE-NOTES.md can go into the announcement, and
-the privacy scan finds nothing. What files the package has is up to ports/linux/. Standard library only; nothing is
-unpacked. Prints the SHA-256 of both files.
+the privacy scan finds nothing. Home folders count as private here: any in the package, in the sources (upstream files name
+many) only the one of the user who runs this, so run it where the package was built. What files the package has is up to
+ports/linux/. Standard library only; nothing is unpacked. Prints the SHA-256 of both files.
 """
 import argparse
 import contextlib
 import gzip
 import hashlib
 import json
+import os
 from pathlib import Path
 import posixpath
 import re
@@ -31,6 +33,8 @@ NOTES = "ports/linux/RELEASE-NOTES.md"
 MAX_BYTES = 2 * 1024 ** 3   # what a GitHub Release takes
 MAX_MANIFEST = 16 * 1024 ** 2
 MAX_NOTES = 2000
+# Home folders that name nobody: GitHub's machines, and what the prebuilt FFmpeg and Qt in the window carry.
+HOME = r"(?<!www\.quad9\.net)/home/(?!(?:runner|user|usr)/)[^/\s\"'<>|:]+/"
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 
 
@@ -120,6 +124,27 @@ def release_notes(path=None):
     return text
 
 
+def scan(path, home):
+    """The privacy scan of one of the files, with home folders matching `home` as one more rule. Not one of the scanner's
+    own: Windows packages have reviewed upstream files that name some."""
+    public = privacy.PUBLIC_RULES
+    try:
+        if home:
+            privacy.PUBLIC_RULES = {**public, "home-path": (home, ["/home/"])}
+        privacy.use_rules(privacy.PRIVATE_RULES_FILE)
+        with contextlib.redirect_stdout(sys.stderr):   # its progress; stdout has the hashes only
+            return privacy.scan_files([(path, path.name)], REPO / "scripts/privacy-allowlist.json")["failures"]
+    finally:
+        privacy.PUBLIC_RULES = public
+        privacy.use_rules(privacy.PRIVATE_RULES_FILE)
+
+
+def own_home():
+    """The home folder of whoever runs this, as a pattern; None when it names nobody."""
+    home = os.path.expanduser("~").rstrip("/") + "/"
+    return re.escape(home) if home.isascii() and re.fullmatch(HOME, home) else None
+
+
 def check(version, directory, notes=None):
     """{file name: SHA-256} of the two files, or a ValueError that says what is wrong."""
     if not re.fullmatch(VERSION, version or ""):
@@ -139,10 +164,8 @@ def check(version, directory, notes=None):
     check_manifest(check_archive(directory / package, package.removesuffix(".tar.gz")), version, package)
     check_archive(directory / sources)
     release_notes(notes)
-    with contextlib.redirect_stdout(sys.stderr):   # its progress; stdout has the hashes only
-        report = privacy.scan_files([(directory / name, name) for name in names], REPO / "scripts/privacy-allowlist.json")
-    if report["failures"]:
-        found = sorted({f"{e['file']} ({e['rule']})" for e in report["failures"]})
+    if failures := scan(directory / package, HOME) + scan(directory / sources, own_home()):
+        found = sorted({f"{e['file']} ({e['rule']}, string_sha256 {e['string_sha256']})" for e in failures})
         raise ValueError(f"The privacy scan found {len(found)} files with private names or paths: {', '.join(found[:20])}")
     return hashes
 

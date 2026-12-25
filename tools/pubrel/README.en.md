@@ -66,7 +66,7 @@ This works only for versions released through a release PR. A version whose rele
 
 Instead of assembling the package locally, the release chain can go on with the one that `package-windows.yml` made. The workflow runs once per release:
 
-1. Run the release chain with `-Until changelog`. It commits the collected release notes and the selected component table on the release branch and prints two commands.
+1. Run the release chain with `-Until changelog`. It scans the collected release notes and the selected component table with the private rules, commits them on the release branch and prints two commands.
 2. Run them: they push the commit to your fork and start the workflow. GitHub serves a fork's commit under the main repository's address too, so no pull request is needed yet.
 3. When the workflow is done, run the command of step 1 again without `-Until changelog` and with `-PackageRun <run number>`. Later runs do not need it again. To go back to assembling locally, use a new `-WorkRoot`.
 
@@ -74,7 +74,7 @@ This is checked when the package is taken in, and anything that does not match s
 
 - **Origin**: GitHub says that it was `package-windows.yml` of the main repository, started by hand on main and finished successfully; the artifact has the SHA-256 that GitHub gives; the tools are the same as on main now.
 - **Inputs**: the version, the content commit, the new engine, the window, the component table and the held patches are the ones selected for this release. The components are verified again locally from their own releases.
-- **Result**: `verify-zip` runs again, the checksums and the announcement are written again and have to be the same byte for byte, and the private rules scan everything.
+- **Result**: `verify-zip` runs again, the checksums and the announcement are written again and have to be the same byte for byte, and the private rules scan everything, the Linux package included. Later runs scan again when the private rules or the scanner have changed.
 
 The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded artifact stays in `<WorkRoot>/ci/` and can be taken in again after it has expired on GitHub.
 
@@ -105,7 +105,10 @@ It needs only Python 3.12 and this repository, on Linux or Windows. A release ru
 - that the paths in them are safe and not repeated, and that the package has only folders, regular files and relative links that stay in it;
 - the version and the platform in the manifest. Its other fields and the list of files are up to `ports/linux/`;
 - the announcement text above;
-- the privacy scan with the public rules. The release scans again with the private ones, so leave no user name or home folder of the build machine in the package.
+- the privacy scan with the public rules. A `.tar`, `.tar.gz`, `.tar.xz` or `.tar.bz2` in the sources is opened too, one level deep;
+- home folders. The package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.
+
+The release scans again with the private rules, but those do not know who built the package and will not recognise that home folder. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package without the outermost folder, and `rule` and `string_sha256` are as the error says.
 
 ### Fetch the inputs
 
@@ -135,7 +138,7 @@ Whoever builds the package decides where. Both ways start with the check above a
 Then:
 
 1. Tag the release `package-linux-x64-vX.Y.Z`. Make a draft first, publish it when both files are uploaded and their hashes are right, and do not mark it as latest. In the main repository, mark it as a pre-release so that the in-app update does not see it early.
-2. Add `package` to the `linux-x64` section, set `version` to the ModAVD version it goes with, and open a pull request:
+2. Add `package` to the `linux-x64` section, set `version` to the ModAVD version it goes with, and open a pull request. The `changelog.d` note that announces the package belongs in it too:
 
    ```json
    "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-vX.Y.Z", "files": {
@@ -144,19 +147,21 @@ Then:
 
 3. Once that is on main, that version is released with the Linux package. For another build, use another tag and register it again; the files of a registered release must not change.
 
+In a version without the Linux package, the notes of changes that concern only Linux (`ports/linux/`, `tests/linux/`, the Linux section of the table) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms.
+
 `-DesktopAssets <folder>` makes the release chain take the two files from a folder instead of the table. It only works with `-DryRun`, for trials.
 
 ## Assemble and verify
 
 - Releases are Next-only packages: `release.ps1 -Build 0.53 -Version <package version> -NextOnly` with `-NextEngine` and `-NextEngineManifest`, the independent window's `-WindowArchive`, `-WindowManifest` and `-WindowSource`, and `-NextSharedRuntime` and `-NextSharedSources`; to ship a window released by an earlier version unchanged, add `-WindowReusePackage <that release's published bundle ZIP>` (see the [build notes](../build/README.en.md#reusing-a-released-window-no-lock-rotation)). Dual-engine packages with `-Sdk` are no longer released.
-- `packages` in `snapshot.json` lists the packages of a release, and the checksums, the announcement and the release checks follow that list. The rules are in `release_records.py`: Windows always has the two below, every other platform has one; a platform may be missing, but not all of them. To add a platform, change `EXTENSIONS` there. The two Windows packages:
+- `packages` in `snapshot.json` lists the packages of a release, and the checksums, the announcement and the release checks follow that list. The rules are in `release_records.py`: Windows always has the two below, every other platform has one; a platform may be missing, but not all of them. File names and extensions are in `EXTENSIONS` there. The release chain, `desktop_package.py` and the maintainer's publish tools only take Linux x64 so far, so another platform needs changes in those too. The two Windows packages:
   - `ModAVD-<version>-win-x64.zip`: the standard package with the official manager only, for MirrorChyan, the updater and GitHub.
   - `ModAVD-<version>-win-x64-full.zip`: the standard package unchanged plus the community UIs, on GitHub only. Both have the same `modavd-manifest.json`, byte for byte, which does not register the community UIs.
 - The full package is a copy of the verified standard one with files added to it. Those are in `release/ModAVD-<version>-win-x64-full/` of the output: only the registered ones and `LICENSES/ModAVD-community-NOTICE.txt`. `verify-zip` checks that the standard package has no trace of a community UI, that the full package without these files equals the standard one, and that their hashes are those of the selected releases.
 - To add a community UI: an entry in `COMMUNITY` in [`component_pins.py`](component_pins.py), its repository in [`config/components.json`](config/components.json), and `config/notice-community-<name>.txt` with its license and where its source is. Its release needs `<repository>-<version>-win-x64.zip` with a NOTICE and the AGPL-3.0 full text as LICENSE.
 - `collect-changelog.ps1` compares the previous package selection with the current one and groups changed components and their fragments at the end of the announcement. The machine comment retains all items. Manual holds carry forward until explicitly released. InstallerX or community-only issue refs do not prove that the fix ships: add a matching first-party fix reference or verify and close it manually.
 - `release-chain.ps1 -Until package` resolves components and collects notes before assembly. Resume with `replay`, `issues`, `release-commit` or `pr`; changed inputs require a new package.
-- `-DryRun` does not write remotely, but may read official release data, download published inputs or query issues. Offline preparation uses `-NoFetch -ComponentsDir ... -Until package`; the existing read-only official transition-release check still applies to Next-only.
+- `-DryRun` does not write remotely, but may read official release data, download published inputs or query issues. Offline preparation uses `-NoFetch -ComponentsDir ... -Until package` together with the paths of the engine, the window and the shared files. Without those paths the registered files are downloaded (about 1.7 GB, once). The existing read-only official transition-release check still applies to Next-only.
 - Source archives use the exact commits behind selected component tags; InstallerX uses the corresponding-source attachment of its own release. `modavd-manifest.json.components` records repository, version, APK-only version code, and actual `size`/`sha256` for each file of the components in the standard package. The publish plan and issues file record the exact selected tags.
 
 ### Reuse an already released Next engine build

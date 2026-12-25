@@ -108,7 +108,7 @@ def synthetic_window_source_baseline(root):
                  "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/config/package-inputs.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
                  "tools/pubrel/digitalis_component.py", "tools/pubrel/next_engine_notices.py",
                  "scripts/window_source.py",
-                 "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
+                 "scripts/checks.py", "scripts/privacy.py", "scripts/privacy-allowlist.json", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1349,7 +1349,27 @@ class ReleaseChecks(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(b"Plon" + b"kett"))
             with self.assertRaisesRegex(ValueError, "Privacy failures"):
                 release.privacy_release(args)
-        self.assertEqual(release.load(out / "logs/privacy.json")["failures"][0]["file"], "ModAVD-0.33.0-linux-x64-sources.tar.gz!AUTHORS")
+            self.assertEqual(release.load(out / "logs/privacy.json")["failures"][0]["file"], "ModAVD-0.33.0-linux-x64-sources.tar.gz!AUTHORS")
+            # An archive in the sources is read too, and what may stay in it is recognised as in an archive of its own.
+            data = io.BytesIO()
+            with tarfile.open(fileobj=data, mode="w:xz") as tar:
+                info = tarfile.TarInfo("up/AUTHORS")
+                info.size = 8
+                tar.addfile(info, io.BytesIO(b"Plon" + b"kett"))
+            with tarfile.open(out / "ModAVD-0.33.0-linux-x64-sources.tar.gz", "w:gz") as tar:
+                info = tarfile.TarInfo("src/up.tar.xz")
+                info.size = len(data.getvalue())
+                tar.addfile(info, io.BytesIO(data.getvalue()))
+            with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                release.privacy_release(args)
+            entry = release.load(out / "logs/privacy.json")["failures"][0]
+            self.assertEqual((entry["file"], entry["path"]), ("ModAVD-0.33.0-linux-x64-sources.tar.gz!src/up.tar.xz!up/AUTHORS", "up/AUTHORS"))
+            allow, cache = out.parent / "nested-allow.json", out.parent / "nested-cache.json"
+            release.save(allow, {"exceptions": [{k: entry[k] for k in ("path", "rule", "string_sha256")}]})
+            files = [(p, p.name) for p in out.glob("ModAVD-*-sources.tar.gz")]
+            for hits in (0, 1):
+                report = release.cached_privacy_scan(privacy, files, allow, cache)
+                self.assertEqual((report["failures"], len(report["allowed"]), report["files_scanned"], report["cache"]["hits"]), ([], 1, 2, hits))
 
     def test_privacy_scan_reads_the_community_files(self):
         path = self.folder()
@@ -5947,6 +5967,58 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0"),
                          ([("修复", "拖动 (#549)", "Drag a tap (#549)")], "v0.51.1"))
 
+    def test_linux_notes_wait_for_a_linux_package(self):
+        pub = self.folder() / "pub"
+        table = "tools/pubrel/config/package-inputs.json"
+        self.commit_files(pub, {"changelog.d/README.md": b"notes", table: b'{"version": "0.59.0", "win-x64": {"a": 1}}'}, "v0.60.0")
+        pin = lambda windows, linux: json.dumps({"version": "0.59.0", "win-x64": {"a": windows}, "linux-x64": {"version": linux}}).encode()
+        for name, files, message in (
+                ("update", {"ports/linux/update.py": b"x", "tests/linux/test_update.py": b"x", ".github/workflows/check.yml": b"x"}, "更新 (#8)"),
+                ("package", {table: pin(1, "0.61.0"), "docs/linux.md": b"x"}, "登记 (#9)"),
+                ("both", {"ports/linux/update.py": b"y", "package/a": b"x"}, "两边 (#10)"),
+                ("engine", {table: pin(2, "0.61.0")}, "引擎 (#11)"),
+                ("pins", {table: pin(3, "0.61.1"), "ports/linux/update.py": b"z"}, "都登记 (#12)"),
+                ("docs", {"docs/a.md": b"x"}, "只有文档 (#13)")):
+            self.commit_files(pub, {**files, f"changelog.d/{name}.fix.md": f"{name} 的说明\n{name}".encode()}, message=message)
+        held = set()
+        items = lambda **more: [zh.split()[0] for _, zh, _ in release.new_fragments(pub, "HEAD", "", "0.61.0", **more)[0]]
+        self.assertEqual(items(without_linux=True, auto_held=held), ["both", "docs", "engine", "pins"])
+        self.assertEqual(held, {"update.fix.md", "package.fix.md"})
+        self.assertEqual(items(), ["both", "docs", "engine", "package", "pins", "update"])
+
+        # Held by the release without the package, announced by the next one with it.
+        log = pub.parent / "changelog.json"
+        release.save(log, [{"version": "v0.60.0", "build": "0.51.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["旧版"]}}])
+
+        def collect(version, without_linux, hold=()):
+            collect_fixture(SimpleNamespace(build="0.51", version=version, changelog=str(log), repository=str(pub), note=[],
+                                            min_automas=None, hold=hold, without_linux=without_linux))
+            return {zh.split()[0] for zh in release.load(log)[0]["changes"]["修复"]}
+
+        self.assertEqual(collect("0.61.0", True), {"both", "docs", "engine", "pins"})
+        self.assertEqual(collect("0.61.0", True, ["none"]), {"both", "docs", "engine", "package", "pins", "update"})
+        collect("0.61.0", True)
+        release.git(pub, "tag", "v0.61.0")
+        self.commit_files(pub, {"package/b": b"x"})
+        self.assertEqual(collect("0.61.1", False), {"package", "update"})
+
+    def test_incoming_pr_says_when_only_linux_is_concerned(self):
+        pub = self.folder() / "pub"
+        table = "tools/pubrel/config/package-inputs.json"
+        self.commit_files(pub, {"README.md": b"x"})
+        self.commit_files(pub, {table: b'{"linux-x64": {}}'})
+        head = release.git(pub, "rev-parse", "HEAD")
+
+        def ask(paths, commit=head):
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(paths))), contextlib.redirect_stdout(io.StringIO()) as printed:
+                release.incoming_pr_command(SimpleNamespace(keep_incoming=[], repository=str(pub), commit=commit))
+            return json.loads(printed.getvalue())["linux"]
+        self.assertTrue(ask([table, "changelog.d/a.feat.md"]))
+        self.assertTrue(ask(["ports/linux/a", "docs/a.md", "README.md"]))
+        self.assertFalse(ask([table], "f" * 40))
+        for paths in (["changelog.d/a.fix.md"], ["ports/linux/a", "package/a"], ["ports/macos/a"]):
+            self.assertFalse(ask(paths), paths)
+
     def test_keep_incoming_changelog(self):
         root = self.folder()
         pub, log = root / "pub", root / "changelog.json"
@@ -7050,6 +7122,7 @@ Invoke-Git $Wt add -- tools/example
                                     "tools/build/window-runtime-files.txt": b"wrong\n"})
         next_src = root / "next-source"
         next_src.mkdir()
+        release.save(root / "rules.json", TEST_RULES)
         exe = fixture / "tools/pubrel/release-chain.ps1"
         modes = {
             "old-new": "独立窗口锁已用实际发版 worktree 核验",

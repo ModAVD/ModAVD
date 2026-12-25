@@ -10,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
@@ -145,6 +146,43 @@ class DesktopPackage(unittest.TestCase):
         pack(self.dir / PACKAGE, self.package())
         pack(self.dir / SOURCES, [file("AUTHORS", b"Plonkett")])
         self.refuse("privacy scan found 1 files.*AUTHORS")
+
+    def test_home_folders(self):
+        built = b"-I/home/%s/aosp/external/x.h"
+        pack(self.dir / PACKAGE, self.package(file(f"{ROOT}/a", b"\n".join(built % n for n in (b"runner", b"user", b"usr")) + b"\nhttps://www.quad9.net/home/privacy/")))
+        # Upstream sources name the homes of many people; only the packager's own is refused there.
+        pack(self.dir / SOURCES, [file("src/ChangeLog", built % b"upstream")])
+        with mock.patch.object(desktop.os.path, "expanduser", return_value="/home/packager"):
+            self.check()
+            pack(self.dir / SOURCES, [file("src/config.log", built % b"packager")])
+            self.refuse("privacy scan found 1 files.*config.log \\(home-path, string_sha256 [0-9a-f]{64}")
+            pack(self.dir / SOURCES, [file("src/window.tar", self.tar(file("config.log", built % b"packager")))])
+            self.refuse("window.tar!config.log")
+        for home in ("/home/runner", "/root", "~", "C:" + chr(92) + "somewhere"):
+            with mock.patch.object(desktop.os.path, "expanduser", return_value=home):
+                self.check()
+        # Whoever checks it, the package itself names nobody's.
+        pack(self.dir / PACKAGE, self.package(file(f"{ROOT}/fishtank", b"\0" + built % b"someone" + b"\0")))
+        self.refuse("privacy scan found 1 files.*fishtank .home-path")
+        self.assertNotIn("home-path", privacy.RULE_SPECS)
+
+    @staticmethod
+    def tar(*entries, mode="w:xz"):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode=mode) as tar:
+            for info, content in entries:
+                tar.addfile(info, content)
+        return data.getvalue()
+
+    def test_archives_in_the_sources_are_read(self):
+        path = ("C:" + chr(92) + "Users" + chr(92) + "somebody" + chr(92) + "src").encode()
+        broken = lambda: file("src/tests/broken.tar.gz", b"no archive")
+        for name, mode in (("manager.tar", "w"), ("manager.tar.gz", "w:gz"), ("manager.tar.xz", "w:xz"), ("manager.tar.bz2", "w:bz2")):
+            pack(self.dir / SOURCES, [broken(), file(f"src/{name}", self.tar(file("a.txt", b"fine"), mode=mode))])
+            with self.subTest(name=name):
+                self.check()
+                pack(self.dir / SOURCES, [broken(), file(f"src/{name}", self.tar(file("a.txt", path), mode=mode))])
+                self.refuse(f"found [12] files.*src/{name}!a.txt .user-path")
 
     def test_command_needs_nothing_but_python(self):
         """As the packager runs it: a copy of the few scripts, no configuration, no private rules."""
