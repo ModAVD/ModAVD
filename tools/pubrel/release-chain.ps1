@@ -32,7 +32,7 @@ param(
     [string]$SrcRoot,
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
     # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot (gfxstream-next\ and libslirp\ only for a declared
-    # next/gfxstream or next/libslirp series)
+    # engine/gfxstream or engine/libslirp series)
     [string]$NextSrc,
     # collect-changelog.ps1; -Hold and -Unhold take several <repository>:<file name> (an array or comma-separated) and are
     # handed over as one comma-joined argument (pwsh -File binds only the first of separate ones)
@@ -652,12 +652,12 @@ function Get-TreeHash([string]$dir) {
     $keys = [string[]]@($byRel.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
     @($keys | ForEach-Object { "$_=$(Sha $byRel[$_])" }) -join ';'
 }
-# patches/series.json 里 next/ 各组（目录、仓库、基线提交、补丁数、回放后的树）：新引擎照这些组编，计划变了就不能沿用旧包。
+# patches/series.json 里 engine/ 各组（目录、仓库、基线提交、补丁数、回放后的树）：新引擎照这些组编，计划变了就不能沿用旧包。
 # 读不出来时给一个正常值里不会出现的标记；真正的错误由打包时的 release_tools.py 报。
 function Get-NextSeriesKey([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'missing' }
     try { $rows = @(Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json) } catch { return 'invalid' }
-    $keys = [string[]]@($rows | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) } |
+    $keys = [string[]]@($rows | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' } |
         ForEach-Object { "$($_.dir)|$($_.repo)|$($_.base)|$($_.count)|$($_.tree)" })
     if (-not $keys.Count) { return 'none' }
     [Array]::Sort($keys, [StringComparer]::Ordinal)
@@ -733,7 +733,7 @@ function Get-PackageFingerprint {
         }
     }
     if ($KernelsuNextDir) { $in['kernelsu-next'] = Get-TreeHash $KernelsuNextDir }
-    # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
+    # 新引擎的补丁计划（patches/series.json 的 engine/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
     # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
     if (-not $NextOnly) {
@@ -844,7 +844,9 @@ function Restore-PackageDirs($pk) {
     foreach ($line in $left) {
         $status = $line.Substring(0, 2); $path = $line.Substring(3).Trim('"')
         if ($path -cmatch '^incoming/') {
-            $topic = ($path -split '/')[1]
+            # 分 engine\、window\ 以前的发版分支，主题直接在 incoming\ 下
+            $parts = $path -split '/'
+            $topic = if ($parts[1] -cin 'engine', 'window') { $parts[1..2] -join '/' } else { $parts[1] }
             if ($status -cne 'D ' -or -not $topics.ContainsKey($topic)) { $bad = $true; break }
             continue
         }
@@ -1067,7 +1069,7 @@ function Check-PackageOwn {
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
 }
 # 能不能沿用上一轮的整包：指纹相同、输出标记和 snapshot.json 里列的每个包都还在。带新引擎时再把成品清单和当前 patches/series.json 的
-# next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
+# engine/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
@@ -1244,7 +1246,7 @@ function Invoke-ReplayWindow {
 
 # 新引擎 goldfish 的回放：<SrcRoot>\goldfish 是没有 remote 的完整克隆。上一版的补丁系列里已经有这个组，就从上一版
 # 的分支头（$PrevBranch，跨次版本时和这一版的 release/<X>.<Y> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
-# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
+# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\engine\（组包只导出经典三组）。
 # 分支 release/<X>.<Y>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
 # 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
 
@@ -1260,10 +1262,17 @@ function Get-PreviousEngineRegistration {
     }
 }
 
+# 引擎补丁的目录到 0.59 为止叫 next\，后来叫 engine\。旧标签、旧成品和 release/0.59 分支里还是老名字：比对时换成现在的，
+# 找文件时照原样用
+function ConvertTo-EngineDir([string]$dir) { $dir -creplace '^next/', 'engine/' }
+
 function Get-PreviousPublishedSeries($Registration) {
     $series = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    foreach ($s in $series) { $s.dir = ConvertTo-EngineDir $s.dir }
     if (-not $Registration) { return $series }
-    @($series | Where-Object dir -cnotlike 'next/*') + @($Registration.series)
+    $registered = @($Registration.series | ForEach-Object { $_.PSObject.Copy() })
+    foreach ($s in $registered) { $s.dir = ConvertTo-EngineDir $s.dir }
+    @($series | Where-Object dir -cnotlike 'engine/*') + $registered
 }
 
 function Get-RegisteredSourceTagHead([string]$Repo, [string]$Tag, [string]$Base, [string]$Tree, [int]$Count) {
@@ -1300,11 +1309,11 @@ function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $previousEngine = Get-PreviousEngineRegistration
     $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
-    # QEMU / gfxstream / libslirp 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
-    $other = @($series | Where-Object { "$($_.dir)" -clike 'next/*' -and "$($_.dir)" -cnotmatch '^next/(qemu|gfxstream|libslirp)/' -and $_.repo -ne 'hardware/generic/goldfish' })
-    if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
-    $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
-    if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
+    # QEMU / gfxstream / libslirp 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 engine/ 组发版链不认识就停
+    $other = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and "$($_.dir)" -cnotmatch '^(engine|next)/(qemu|gfxstream|libslirp)/' -and $_.repo -ne 'hardware/generic/goldfish' })
+    if ($other) { Stop-Chain "这些 engine/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
+    $groups = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and $_.repo -eq 'hardware/generic/goldfish' })
+    if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 engine/ 组" }
     $r = Join-Path $SrcRoot 'goldfish'
     $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
     # 构建清单里每组的头就是构建时源码树里的提交（series.json 的头是同一次回放的记录，没给清单时用它）
@@ -1319,7 +1328,7 @@ function Invoke-ReplayNextGoldfish {
     $sources = @()
     foreach ($s in $groups) {
         $dir = $s.dir
-        $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
+        $prev = $prevSeries | Where-Object dir -eq (ConvertTo-EngineDir $dir) | Select-Object -First 1
         $prevHead = ''
         if ($prev -and $previousEngine) {
             $prevHead = Get-RegisteredSourceTagHead $r $previousEngine.tag $prev.base $prev.tree $prev.count
@@ -1354,7 +1363,7 @@ function Invoke-ReplayNextGoldfish {
         $headTree = "$(Invoke-Git $r rev-parse "$ReleaseBranch^{tree}")".Trim()
         if ($headTree -ne $s.tree) { Stop-Chain "goldfish：$ReleaseBranch 的树 $headTree 不是 series.json 记的 $($s.tree)" }
         # 逐提交核树：回放的每个提交对构建时源码树里对应的提交
-        $built = $builtGroups | Where-Object dir -eq $dir | Select-Object -First 1
+        $built = $builtGroups | Where-Object { (ConvertTo-EngineDir $_.dir) -ceq (ConvertTo-EngineDir $dir) } | Select-Object -First 1
         $origHead = if ($built -and $built.head) { "$($built.head)".Trim() } else { $s.head }
         $ours = @(Invoke-Git $r log --reverse --format=%T "$($s.base)..$ReleaseBranch")
         $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$($s.base)..$origHead")
@@ -1393,9 +1402,9 @@ function Invoke-ReplayNextLibslirp([bool]$FirstNext) {
 }
 
 function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string]$SourcePath, [string]$Name, [string]$PublishRepo, [string]$DisplayName, [switch]$Optional) {
-    $prefix = "next/$Project"
+    $prefix = "engine/$Project"
     $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches/series.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $groups = @($declared | Where-Object { $_.dir -clike "$prefix/*" })
+    $groups = @($declared | Where-Object { (ConvertTo-EngineDir $_.dir) -clike "$prefix/*" })
     $bm = if ($NextEngineManifest) { Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json }
     $built = @($bm.groups | Where-Object { $_.repo -ceq $SourcePath })
     if ($groups.Count -gt 1) { Stop-Chain "发现多个 $prefix 补丁组" }
@@ -1415,7 +1424,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $group = $null
     if ($groups.Count) {
         $group = $groups[0]
-        if ($group.dir -cnotmatch "^${prefix}/[A-Za-z0-9][A-Za-z0-9_.-]*$" -or
+        if ((ConvertTo-EngineDir $group.dir) -cnotmatch "^${prefix}/[A-Za-z0-9][A-Za-z0-9_.-]*$" -or
             $group.dir.Contains('..') -or $group.repo -cne $SourcePath -or
             $q[0].path -cne $group.repo -or $group.base -cne $commit -or
             $group.tree -cnotmatch '^[0-9a-f]{40}$') {
@@ -1427,7 +1436,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $previousEngine = Get-PreviousEngineRegistration
     $prevHead = ''
-    # 可选的组（gfxstream、libslirp）：上一版发布的 next/ 组里没有它，就按第一次发
+    # 可选的组（gfxstream、libslirp）：上一版发布的引擎补丁组里没有它，就按第一次发
     if ($Optional -and -not $FirstNext) {
         $previousPublished = @(Get-PreviousPublishedSeries $previousEngine)
         $FirstNext = -not @($previousPublished | Where-Object { $_.dir -clike "$prefix/*" }).Count
@@ -1449,7 +1458,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $head = $commit
     if ($group) {
         $g = $built[0]
-        if ($g.dir -cne $group.dir -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
+        if ((ConvertTo-EngineDir $g.dir) -cne (ConvertTo-EngineDir $group.dir) -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
             $g.patches -ne $group.count -or $g.replayed -isnot [bool] -or -not $g.replayed -or
             $g.head -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "构建清单与 $($group.dir) 不匹配或没有有效的构建提交" }
         $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $group.dir) -Filter *.patch -File |
@@ -1466,7 +1475,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
         $start = $commit; $skip = 0
         if ($prevHead) {
             $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
-            $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq $group.dir }) | Select-Object -First 1
+            $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq (ConvertTo-EngineDir $group.dir) }) | Select-Object -First 1
             if ($prevGroup -and $prevGroup.repo -ceq $group.repo -and $prevGroup.base -ceq $commit) {
                 $prevCount = [int]$prevGroup.count
                 if ($prevCount -lt 1 -or $prevCount -gt $patches.Count) { Stop-Chain "${DisplayName}：上一版 $($group.dir) 记 $($prevGroup.count) 个补丁，这一版只有 $($patches.Count) 个" }
@@ -1508,9 +1517,9 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
 }
 
 # 这次打包导出的一个补丁目录：新目录在 patches\ 下；发版分支里已经有的（比如提交以后重打包）release.ps1 导出到 work\patches-reused\。
-# 新引擎的组（next/ 开头）打包不导出：补丁本来就在这次发版 worktree 的 patches\ 下，series.json 和构建清单已经核对过它们
+# 新引擎的组（engine/ 开头）打包不导出：补丁本来就在这次发版 worktree 的 patches\ 下，series.json 和构建清单已经核对过它们
 function Get-PatchExport([string]$dir) {
-    if ($dir.StartsWith('next/', [StringComparison]::Ordinal)) {
+    if ($dir -cmatch '^(engine|next)/') {
         $p = Join-Path $Wt "patches\$dir"
         if (Test-Path -LiteralPath $p -PathType Container) { return $p }
         Stop-Chain "发版 worktree $Wt 里没有 $dir 的补丁（patches\ 下）"
@@ -1528,7 +1537,7 @@ function Get-PatchId([string]$file) {
 
 # 这一版新增补丁的提交说明：新目录的全部补丁；目录上一版就有的（比如 goldfish 接着打）只算新增的那几个
 function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
-    $text = (@($sources | Where-Object { -not $_.Reused -and $_.Dir -notlike 'next/*' -and $_.Dir -notlike 'window/*' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
+    $text = (@($sources | Where-Object { -not $_.Reused -and $_.Dir -notmatch '^(engine|next|window)/' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
                 Get-ChildItem -LiteralPath (Get-PatchExport $_.Dir) -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
     # 窗口补丁组里有经典引擎和以前的窗口组已经发过的同一批提交：只看那些都没有的补丁。按 git patch-id 比（只看改动、
     # 不看序号和顺序），两版之间窗口提交重排、rebase 过也不会漏看或多看（ModAVD#667 审查 P3-5）
@@ -1537,7 +1546,7 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
     foreach ($s in $windowNew) {
         $repoOf = ($logSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1).repo
         $known = @{}
-        $olderDirs = @(@($logSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -notlike 'window/*' -and $_.dir -notlike 'next/*' } | ForEach-Object dir) +
+        $olderDirs = @(@($logSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -notmatch '^(engine|next|window)/' } | ForEach-Object dir) +
             @($prevSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -like 'window/*' } | ForEach-Object dir))
         foreach ($d in $olderDirs) {
             $where = @((Join-Path $Output "patches\$d"), (Join-Path $Output "work\patches-reused\$d"), (Join-Path $Wt "patches\$d")) |
@@ -1548,8 +1557,8 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
                 Where-Object { -not $known.ContainsKey("$(Get-PatchId $_.FullName)") } | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
     }
-    foreach ($s in @($sources | Where-Object { -not $_.Reused -and $_.Dir -like 'next/*' })) {
-        $prev = $prevSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1
+    foreach ($s in @($sources | Where-Object { -not $_.Reused -and $_.Dir -match '^(engine|next)/' })) {
+        $prev = $prevSeries | Where-Object dir -eq (ConvertTo-EngineDir $s.Dir) | Select-Object -First 1
         $skip = if ($prev) { [int]$prev.count } else { 0 }
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
                 Select-Object -Skip $skip | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
@@ -1982,7 +1991,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $sums = Parse-Sums ([IO.File]::ReadAllText((Join-Path $Output 'SHA256SUMS.txt'), $Utf8))
         $base = if (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch") { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
         $commits = @(Invoke-Git $Wt log --reverse --format='- %s' "$base..HEAD")
-        $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object dir)
+        $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object { ConvertTo-EngineDir $_.dir })
         $engineLine = if ($NextEngine) { Get-EngineSummaryLine $engine } else { @() }
         if ($own.kernelsu_next) {
             $ko = $own.kernelsu_next.files.'kernelsu.ko'
@@ -1992,7 +2001,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
-            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or $_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
+            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or (ConvertTo-EngineDir $_.Dir) -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +

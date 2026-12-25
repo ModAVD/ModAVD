@@ -970,7 +970,7 @@
   },
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
-    "dir": "next/goldfish/17124834",
+    "dir": "engine/goldfish/17124834",
     "head": "ac76c03f0fe1cd4cbc2b940247ba35fc9a0c0c18",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
@@ -1065,7 +1065,7 @@
   },
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
-    "dir": "next/qemu/17124834",
+    "dir": "engine/qemu/17124834",
     "head": "fbd417a1247c98be529f0ace10b505cd29b1f86f",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
@@ -1121,7 +1121,7 @@
   },
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
-    "dir": "next/gfxstream/17124834",
+    "dir": "engine/gfxstream/17124834",
     "head": "c9b5981b88c0994f9f3edde03fd0092057b77e64",
     "repo": "hardware/google/gfxstream",
     "upstream": "platform/hardware/google/gfxstream",
@@ -1204,7 +1204,7 @@
   },
   {
     "base": "aca0267c92fed933999178c601435759e69c027e",
-    "dir": "next/libslirp/17124834",
+    "dir": "engine/libslirp/17124834",
     "head": "eec8fbe6f118dc3ce0bf1207ece9636b0ca50eaa",
     "repo": "third_party/libslirp",
     "upstream": "trusty/external/qemu-libslirp",

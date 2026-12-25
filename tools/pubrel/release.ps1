@@ -34,12 +34,12 @@ param(
     [string]$ResolvedComponents,
     [switch]$RefreshComponents, # refresh this saved online selection, never an explicit/offline table
     # ModAVD release checkout: the bundled scripts (package/) are taken from its HEAD,
-    # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
+    # its manifests/manifest-*.xml are synced and the incoming/ topics this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,
     [string]$History,
     [switch]$AttachmentRelease,
-    # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
+    # merged incoming/ topics held for a later release, named engine/<topic> or window/<topic>; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
     [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
