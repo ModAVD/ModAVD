@@ -7078,7 +7078,7 @@ Invoke-Git $Wt add -- tools/example
         shutil.copyfile(engine_notices.REGISTRY, fixture / "tools/pubrel/config" / engine_notices.REGISTRY.name)
         shutil.copytree(engine_notices.TEXTS, fixture / "tools/pubrel/config" / engine_notices.TEXTS.name)
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
-            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History)\n"
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History, [switch]$WithoutLinux)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:
