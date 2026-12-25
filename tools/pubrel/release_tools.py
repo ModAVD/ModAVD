@@ -3923,7 +3923,7 @@ def next_distribution_notices(dest):
         references = " ".join(f"LICENSES/{n}" for n in license_files)
         txt.extend(["", "Notices for file(s):", *file_list, f"The notices is included for the library: {name}",
                     f"License: {license_name}; full texts: {references}.", f"Source: {source}", note, ""])
-        md.extend([f"### {name}", "", note, "", "License texts: " +
+        md.extend([f"### {name}", "", "Files: " + ", ".join(f"`{n}`" for n in files) + ".", "", note, "", "License texts: " +
                    ", ".join(f"[{n}](../../../LICENSES/{n})" for n in license_files) + ".", "", f"Source: {source}", ""])
         rows.append([name, link, license_name, " ".join(file_list), source, f"{note} Full texts: {references}."])
     notice = engine / "notice.md"

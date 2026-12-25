@@ -531,6 +531,8 @@ class ReleaseChecks(unittest.TestCase):
             self.assertIn("../../../LICENSES/" + name, notice)
             self.assertEqual(release.sha(license_root / name), pinned["sha256"])
         self.assertIn("Original license notices", notice)
+        self.assertIn("### Windows Next QEMU (FFmpeg and x264 linked)\n\nFiles: `lib/qemu/goldfish.dll`.\n", notice)
+        self.assertIn("Files: `share/qemu/bios.bin`.", notice)
 
     def test_privacy_ascii_fallback_keeps_odd_length_usernames(self):
         path = self.folder()
