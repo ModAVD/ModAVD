@@ -32,7 +32,7 @@ function Git-Checked([string]$Directory,[string[]]$Arguments) {
     return @($result)
 }
 function Assert-Clean([string]$Directory,[string]$Expected) {
-    $head = (Git-Checked $Directory @('rev-parse','HEAD'))[-1].Trim()
+    $head = @(Git-Checked $Directory @('rev-parse','HEAD'))[-1].Trim()
     if ($head -cne $Expected) { throw "$Directory has unexpected base $head" }
     if (@(Git-Checked $Directory @('status','--porcelain')).Count -ne 0) { throw "Use an isolated clean source checkout: $Directory" }
 }
@@ -74,7 +74,11 @@ $jobs=$paths.jobs
 $check=Join-Path $repo 'tools/build/next/check-layout.ps1'
 & $check -SourceRoot $next | Out-Null
 Invoke-PatchReplay -SourceRoot $next -SeriesFile $series -PatchesRoot (Join-Path $repo 'patches') | Out-Null
-foreach ($source in $lock.next_sources) { Apply-Incoming (Join-Path $next $source.project) $source.patches }
+foreach ($source in $lock.next_sources) {
+    $project = Join-Path $next $source.project
+    Apply-Incoming $project $source.patches
+    if ($CaptureDiagnostics) { Apply-Incoming $project $source.capture_qa_patches }
+}
 $nextOut=Join-Path $dest 'next-build'
 $userRoot=Join-Path $nextOut 'bazel-user-root'
 $outputBase=Join-Path $nextOut 'output-base'

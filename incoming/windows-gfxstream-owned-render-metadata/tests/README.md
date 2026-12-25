@@ -22,3 +22,5 @@
 ## 宿主默认构建与诊断构建
 
 同一份锁可构建两种宿主。运行 `build-host-present-companions.ps1` 时不传附加开关，默认不设置七项采集诊断 Bazel define。只有显式传 `-CaptureDiagnostics` 才为专用 QA 构建开启。构建回执中的 `capture_diagnostics` 区分两者。普通模拟器启动参数不会打开这些编译期开关。
+
+默认 Gfxstream 链保留 0001–0006 的显式渲染、共享输入和退役围栏；不应用 `capture-v3-diagnostics.patch`。后者和 QEMU/Goldfish 的两份私有管道启动补丁仅由 QA 锁组加载，故生产解码器中没有这些采集钩子、标记文件检查或候选纹理解码。QA 的 V3 深度和候选向量即使已跨进程复制，也不构成同帧认证的运动向量。窗口端 `qa-059-dlss-v3-fresh-pair.patch` 仍是 0005 的构建前置，不能单独删除；最终 0005 不把这些候选提交给 SDK。

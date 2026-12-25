@@ -1,21 +1,15 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Sat, 26 Dec 2026 04:00:00 +0800
-Subject: [PATCH] gfxstream: recover Windows native V3 GPU pair capture and transport
+Subject: [PATCH] QA only: capture and inspect unverified V2/V3 inputs
 
-Apply after the 17124834 next Gfxstream series and this topic 0001-0006.
-Fold the original depth recorder, V2 private transport, paired V3 export,
-GPU decode, single-flight bounded/continuous sessions and QA telemetry into
-one re-applicable source delta. Keep the renderer retirement provenance fix.
-The actual producer and consumer use GPU fences, not presumed retirement.
-
-Capture supplies an observed depth plane and a motion candidate, not a
-claim of verified per-pixel motion semantics. Raw recovery inputs and
-original tests remain in the companion tests directory. No device-name
-override or local build artifacts are included.
+Optional source overlay on the maintained Gfxstream tree + production patches
+0001-0006. This adds diagnostic hooks, GPU copy/retirement and motion candidate
+decoding; it does not certify motion semantics or authorize an SDK submit.
+Apply only in a dedicated CaptureDiagnostics build. The historical increments
+are preserved in ModAVD commit 6136ad9c7f9e2f283003b677a309b6eb1e9e00d0.
 
 ---
- 36 files changed, 10629 insertions(+), 65 deletions(-)
 
 diff --git a/build_variables.bzl b/build_variables.bzl
 index ab6ecf96a602..2794e73876dd 100644

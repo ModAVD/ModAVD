@@ -31,10 +31,12 @@
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0006-windows-gfxstream-renderer-timeline-provenance.patch",
           "sha256": "3fd1213362a88e3af6e22014e8a10f6f692d767135d3b6cfa91f4f0f8c434bda"
-        },
+        }
+      ],
+      "capture_qa_patches": [
         {
-          "file": "incoming/windows-gfxstream-owned-render-metadata/0007-windows-gfxstream-v3-native-capture.patch",
-          "sha256": "bc05c884e4c77c1a2f5f66992ea93b2bf1fd0d5f1b6667de809b98d40f84aad9"
+          "file": "incoming/windows-gfxstream-owned-render-metadata/tests/capture-v3-diagnostics.patch",
+          "sha256": "5ca9926b045cb0646b8bbb82c366c27c7dcf43493c30aee94f8a72117afa8ecc"
         }
       ]
     },
@@ -49,7 +51,9 @@
         {
           "file": "incoming/windows-next-qemu-present/0002-windows-qemu-explicit-present-transport.patch",
           "sha256": "fcaca87e26f146dd594d9883b712ec00998d5178b0e054c4008795039a625c6c"
-        },
+        }
+      ],
+      "capture_qa_patches": [
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/tests/stage-a-capture-v2-qemu-startup.patch",
           "sha256": "2b1e4f0fa1359f4b27b105372bae849a5d6de10d5bc5f178f3b11b3ddbf497be"
@@ -67,7 +71,9 @@
         {
           "file": "incoming/windows-next-goldfish-present/0002-windows-goldfish-explicit-present-transport.patch",
           "sha256": "7ab40e694cb8467fd9c047ad2cdf37d13705cb65ace5b677b682426c8b518ee3"
-        },
+        }
+      ],
+      "capture_qa_patches": [
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/tests/stage-a-capture-v2-goldfish-launcher.patch",
           "sha256": "9e77d9f778f1b9be155e26a9dec1d4b7ed55cde7088188f474810a7986dc431a"
