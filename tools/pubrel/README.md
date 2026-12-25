@@ -43,7 +43,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。之后拼 Windows 整包不需要本机源码树：
 
 - **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；整包、源码包和记录放在这次运行的 artifact 里，留 7 天，下载后照常回归。
-- **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。
+- **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。重拼已发布的版本来比对时加 `-Rebuild`，工作流里是勾选 `compare`。
 
 各样输入从哪来：
 

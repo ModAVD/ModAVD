@@ -41,7 +41,7 @@ Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unl
 Build the engine and the window locally, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). After that, the Windows package is assembled without a local source tree:
 
 - **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The package, the source bundle and the records are an artifact of that run, kept for 7 days; download it for the usual regression.
-- **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same.
+- **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same. Add `-Rebuild` to assemble a published version again for comparison; in the workflow, tick `compare`.
 
 Where each input comes from:
 

@@ -80,7 +80,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.pick.outputs.version }}
           CONTENT: ${{ steps.pick.outputs.content }}
-        run: ./tools/pubrel/package-from-releases.ps1 -Version $env:VERSION -Content $env:CONTENT -WorkRoot (Join-Path $env:RUNNER_TEMP 'pkg')
+          REBUILD: ${{ steps.pick.outputs.compare }}
+        run: ./tools/pubrel/package-from-releases.ps1 -Version $env:VERSION -Content $env:CONTENT -WorkRoot (Join-Path $env:RUNNER_TEMP 'pkg') -Rebuild:($env:REBUILD -eq 'true')
 
       - name: Compare with the published release
         if: ${{ steps.pick.outputs.run == 'true' && steps.pick.outputs.compare == 'true' }}
