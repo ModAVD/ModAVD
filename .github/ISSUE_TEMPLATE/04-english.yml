@@ -53,4 +53,4 @@ body:
       label: Problem report
       description: |
         Before closing the emulator, open **Problem reports**, select the affected instance and click **Export logs**, or run `tools\modavd.exe collect-info`.
-        **Attachments are public.** Delete the `crash` folder from the ZIP and check the screenshots and logs for private details. Email the full report with crash dumps as described in the [reporting guide](https://modavd.github.io/en/guide/feedback).
+        **Attachments are public.** Delete the `crash` folder from the ZIP, and any `logs\mas_<number>-crashdumps` folder if diagnostics mode was on. Check the screenshots and logs for private details. Email the full report with crash dumps as described in the [reporting guide](https://modavd.github.io/en/guide/feedback).

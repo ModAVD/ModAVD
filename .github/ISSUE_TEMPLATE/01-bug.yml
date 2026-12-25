@@ -6,6 +6,7 @@ body:
     attributes:
       value: |
         提之前先搜一下有没有人报过。某个游戏或应用打不开、玩不了，请用「游戏和应用兼容性」模板。
+        AUTO-MAS 的界面、任务、调度问题请到 [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues) 提。
         安全问题不要公开发，请发邮件到 qiyinxi@foxmail.com。
   - type: dropdown
     id: component
@@ -47,4 +48,4 @@ body:
       label: 问题包
       description: |
         先别关模拟器。在「问题反馈」里勾选出问题的实例，点「导出日志」，或运行 `tools\modavd.exe collect-info`。
-        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。
+        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，开过诊断模式的再删掉 `logs` 里的 `mas_<编号>-crashdumps` 文件夹，并检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。

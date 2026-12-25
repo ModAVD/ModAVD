@@ -24,7 +24,7 @@ body:
     id: details
     attributes:
       label: 测了什么
-      description: 手动玩还是用脚本（写明脚本名字）、玩了哪些内容、流不流畅。有问题的写清楚卡在哪一步，并贴上截图。
+      description: 手动玩还是用脚本（写明脚本名字和版本）、玩了哪些内容、流不流畅。有问题的写清楚卡在哪一步，并贴上截图。
     validations:
       required: true
   - type: textarea
@@ -42,4 +42,4 @@ body:
       label: 问题包
       description: |
         能正常用的不用填。有问题的先别关模拟器，在「问题反馈」里勾选这台实例，点「导出日志」，或运行 `tools\modavd.exe collect-info`。
-        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。
+        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，开过诊断模式的再删掉 `logs` 里的 `mas_<编号>-crashdumps` 文件夹，并检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。
