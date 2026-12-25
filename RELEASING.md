@@ -30,7 +30,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
 
-这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，遇到只改 Linux 或 macOS 的修复 PR 会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
+这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
 
 `-Build` 是共享文件所属的经典引擎构建号，固定写 0.53。`-MinUpdater` 是能直接升级到本版的最低版本，要填已经正式发布、带两个引擎的整包，现在是 0.54.0。发版工具和组件配置跟随调用方，进包文件取自 `release/<X>.<Y>`。不用为更新工具把 main 并进发版线。
 
@@ -61,7 +61,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 - 版本号只能加第三位，发版分支从上一版到现在不能有进包改动。还没发的 Windows 修复和它们的更新说明因此不会被这一版用掉。
 - 发版记录挂在 Release 附件上，tag 打在发版分支原来的提交上，组件表照抄上一版。
 - 发布时不标 Latest：旧管理器只看 Latest，会查不到更新包。Mirror 酱的两个工作流会跳过它。发布时跑的是 tag 上的工作流，所以从 0.59 及以前的发版线上不能这样发，发版链会停。
-- issue 只关 `-IssuesFile` 里列的，每条写明 `Note`、不写 `Prs`。带着修复 PR 的 issue 等下一个带 Windows 的版本。反过来，修复只在 Linux 或 macOS 包里的 issue，在不带那个平台的版本里也会留着。
+- issue 只关 `-IssuesFile` 里列的，每条写明 `Note`、不写 `Prs`。带着修复 PR 的 issue 等下一个带 Windows 的版本。反过来，修复只在 Linux 或 macOS 包里的 issue，在不带那个平台的版本里也会留着；还有修复随 Windows 包发出的照常关。
 - 更新内容是 `-Note` 手写的，`main` 上对应的说明文件没有用掉。以后发带这些平台的 Windows 版时，用 `-Hold ModAVD:<文件名>` 扣下已经公布过的。
 
 ## 合并、回归和发布

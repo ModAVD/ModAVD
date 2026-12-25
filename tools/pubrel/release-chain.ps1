@@ -1727,22 +1727,24 @@ function Find-Issues([object[]]$sources) {
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
+        if ($unshipped) {
+            $reason = $unshipped -join '；'
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的组件版本发出。" }
+            Note "#$n（hold）：$reason"; continue
+        }
+        # 有修复随这一版的 Windows 包发出就照常处理；只改别的平台的 PR 不拦，在日志里写明
+        $others = if ($absent -or $present) { "；另有只改别的平台的 PR：$(($absent + $present) -join '；')" }
+        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）$others"; continue }
+        if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
+            $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
+            Note "#$n：模拟器源码补丁（$kind）"; continue
+        }
         if ($absent) {
             $reason = "修复在这一版不带的平台的包里（$($absent -join '；')）。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
         if ($present) { $elsewhere += "#$n $($issue.title)（$($present -join '；')）"; continue }
-        if ($unshipped) {
-            $reason = $unshipped -join '；'
-            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的组件版本发出。" }
-            Note "#$n（hold）：$reason"; continue
-        }
-        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
-        if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
-            $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
-            Note "#$n：模拟器源码补丁（$kind）"; continue
-        }
         $missing += "#$n $($issue.title)"
     }
     if ($elsewhere) {

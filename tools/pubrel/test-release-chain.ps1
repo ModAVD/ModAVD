@@ -1270,19 +1270,23 @@ Write-Host '== Registered inputs and platforms'
     Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a package that is no longer wanted is taken out'
 
     # issue：只改了别的平台的 PR，不带那个平台时留着
-    $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py') }
+    $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py'); second = @() }
     $Repository = New-Repo (Join-Path $WorkRoot 'prs')
     Add-Commit $Repository 'README.md' 'x' 'base' | Out-Null
     $changed.merge = Add-Commit $Repository 'tools/pubrel/config/package-inputs.json' '{"linux-x64":{}}' 'registration'
     function Get-PreviousEngineRegistration {}
     function Get-PreviousPublishedSeries {}
-    function Get-IssuePatchText { '' }
+    function Get-IssuePatchText { $changed.patches }
     function Read-ReleaseComponents { @{ components = @{} } }
-    function Invoke-GhRead { if ($args[1] -match '/files$') { ConvertTo-Json -Compress @($changed.files) } else { 'ModAVD/ModAVD#8' } }
+    # #8 改了 files，给了 second 才有 #9
+    function Invoke-GhRead {
+        if ($args[1] -match '/pulls/(\d+)/files$') { ConvertTo-Json -Compress @($changed[$(if ($Matches[1] -eq 9) { 'second' } else { 'files' })]) }
+        else { 'ModAVD/ModAVD#8'; if ($changed.second) { 'ModAVD/ModAVD#9' } }
+    }
     function Get-GhJson {
         if ($args[0] -ceq 'issue') { return [pscustomobject]@{ state = 'OPEN'; title = 't' } }
         [pscustomobject]@{ headRefName = 'feat/x'; baseRefName = 'main'; mergeCommit = [pscustomobject]@{ oid = $changed.merge }
-            files = @($changed.files | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
+            files = @($changed[$(if ($args[2] -eq 9) { 'second' } else { 'files' })] | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
     }
     foreach ($KeepIncoming in @(), @('topic')) {
         foreach ($c in @('linux-x64', 'macos-arm64', @('ports/linux/package.py', 'changelog.d/a.fix.md')), @('linux-x64', 'macos-arm64', @('tools/pubrel/config/package-inputs.json')),
@@ -1304,6 +1308,16 @@ Write-Host '== Registered inputs and platforms'
         foreach ($port in 'linux', 'macos') {
             $changed.files = "ports/$port/package.py", 'package/a'
             Check ((Find-Issues @())[0].Kind -ceq 'close') "a PR for $port that also changes the Windows package is closed"
+            # 修复本身在 Windows 包里，另一个 PR 只补了那个平台
+            $changed.files = @("ports/$port/package.py"); $changed.second = @('package/a')
+            foreach ($PlatformAssets in @{}, @{ $(if ($port -ceq 'linux') { 'linux-x64' } else { 'macos-arm64' }) = 'folder' }) {
+                $got = @((Find-Issues @())[0])
+                Check ($got[0].Kind -ceq 'close' -and ($got[0].Prs -join ' ') -ceq 'ModAVD#9') "a fix in the Windows package is closed whatever else changed ports/$port, in a release with $(@('win-x64') + $PlatformAssets.Keys)"
+            }
+            $PlatformAssets = @{}; $changed.second = @()
+            $changed.patches = 'Refs ModAVD/ModAVD#7'
+            Check ((Find-Issues @())[0].Kind -ceq 'close') "so is one in an emulator patch: ports/$port"
+            $changed.patches = ''
         }
     }
 

@@ -98,7 +98,7 @@ Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` �
 | `macos-arm64` | `ModAVD-X.Y.Z-macos-arm64.zip` | `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz` | `ports/macos/RELEASE-NOTES.md` |
 
 - **Linux 整包**：所有文件都在 `ModAVD-X.Y.Z-linux-x64/` 下，里面有 `modavd-manifest.json`，`version` 是 `X.Y.Z`（不带 v），`platform` 是 `linux-x64`。
-- **macOS 整包**：就是 [`ports/macos/release.py`](../../ports/macos/release.py) 生成的更新归档，管理器按这个文件名找更新（见 [macOS 发行指南](../../docs/macos/RELEASE.md)）。文件直接放在 ZIP 根目录，带 Unix 权限。根目录的 `modavd-update-manifest.json` 里 `format` 是 `modavd-macos-update-v1`，`platform` 是 `macos-arm64`，`version` 是 `X.Y.Z`（不带 v），`files` 逐个列出包里的文件；包里的 `modavd-manifest.json` 写同样的版本和平台。
+- **macOS 整包**：就是 [`ports/macos/release.py`](../../ports/macos/release.py) 生成的更新归档，管理器按这个文件名找更新（见 [macOS 发行指南](../../docs/macos/RELEASE.md)）。文件直接放在 ZIP 根目录，带 Unix 权限。根目录的 `modavd-update-manifest.json` 里 `format` 是 `modavd-macos-update-v1`，`platform` 是 `macos-arm64`，`version` 是 `X.Y.Z`（不带 v），`files` 逐个列出包里的文件，`units` 列出更新时整个替换的目录和文件，至少有 `sdk/emulator`、`ModAVD.app`、`tools`、`modavd-manifest.json`；包里的 `modavd-manifest.json` 写同样的版本和平台。用 ad-hoc 签名就可以交，不要求 Developer ID 和公证（见 ModAVD/ModAVD#30）：`release.py` 不加 `--distribution`，第一次打开怎么放行写进公告片段。
 - **源码包**：对应的源码，两个平台都是 tar.gz。
 - **公告片段**：公告里这个平台那一段，写怎么安装、要另外准备什么。中文在前，英文在后，不超过 2000 字，标题只用四级和以下，不写 HTML 注释和哈希。先合进 main，发版时原样放进公告。
 
@@ -112,8 +112,13 @@ python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
 
 - 文件名、普通文件、不为空、小于 2 GiB，两个文件都能完整读到底；
 - 成员路径安全，没有重复；整包里只有目录、普通文件和指向包内的相对链接；
-- 清单里的版本和平台，macOS 还有格式。Linux 清单的其他字段和两个平台的包里有哪些文件都不看，由 `ports/` 自己核；
-- 只对 macOS：每个文件都有 Unix 权限、没有 setuid 这类特殊位；权限、大小、内容、链接目标和清单里写的一样，不多不少，否则更新器会拒收。`.app` 里的相对链接照常可以用，会顺着链接一步步核，绕出包外的不收。签名和公证在 Windows、Linux 上看不了，由 `ports/macos/release.py` 在 Mac 上核；
+- 清单里的版本和平台，macOS 还有格式。Linux 清单的其他字段和两个平台的包里还有哪些文件都不看，由 `ports/` 自己核；
+- 只对 macOS，下面这些更新器也会核，不对就拒收：
+  - 每个文件都有 Unix 权限，没有 setuid 这类特殊位；权限、大小、内容、链接目标和清单里写的一样，不多不少；
+  - 必需的 `units` 都在，没有更新器不认识的；每个文件都属于其中一个，每个都不为空；清单里有模拟器的 `build`；
+  - 路径只用英文字符，没有只差大小写的文件或目录；
+  - `.app` 里的相对链接照常可以用，会顺着链接一步步核：不能指向不存在的文件，也不能绕出它所在的那个单元；
+- 签名和程序的架构这里核不了，由 `ports/macos/release.py` 在 Mac 上打包时核：默认只核签名完整、程序是 arm64，加 `--distribution` 才核 Developer ID 和公证；
 - 上面那段公告；
 - 公开规则的隐私扫描。源码包里的 `.tar`、`.tar.gz`、`.tar.xz`、`.tar.bz2` 会再展开一层扫；
 - 主目录路径。Linux 整包里不能有 `/home/<名字>/`，`runner` 和上游 FFmpeg 带的 `user`、`usr` 除外；macOS 整包里不能有 `/Users/<名字>/`，`runner` 和管理器提示里举例的 `you` 除外。源码包里上游文件本来就有很多人名，只查运行这条命令的用户自己的主目录，所以**在自己机器上编的，就在那台机器上自查**。

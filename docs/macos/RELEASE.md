@@ -41,13 +41,44 @@ The generator verifies the source inventory and
 signatures before and after streaming, enforces updater resource limits and
 refuses to overwrite an existing archive.
 
-The default archive has local development signing requirements. Ad hoc signatures
-check integrity; they provide no publisher identity or notarization assurance.
-Treat it as a local development artifact, not a public distribution.
+By default only the integrity of the signatures is checked, so ad hoc ones pass, and
+the command prints `"profile": "local-development"`. This is the archive that an
+official package uses.
 
 ## Public distribution
 
-The [independent Manager component](../../ports/macos/manager/COMPONENT.en.md) is ad-hoc signed, without Developer ID or notarization. Its original bytes may be reused in local packages but do not meet the requirements below. Never re-sign the frozen component in assembly or submit its ZIP as an emulator update. The following identity-signed path is for the legacy local Manager builder, not the independent release job.
+Official macOS packages are ad hoc signed, without a paid Developer ID and without
+notarization (ModAVD/ModAVD#30). Make the archive with the command above, without
+`--distribution`. Such signatures give no publisher identity, so macOS blocks the
+first start of a package downloaded with a browser. `ports/macos/RELEASE-NOTES.md`,
+the macOS part of the announcement, must tell users how to allow it:
+`xattr -dr com.apple.quarantine <folder>`, or **Open Anyway** in
+**System Settings → Privacy & Security**.
+
+Before handing the archive over, exercise `update prepare`, `update install` and `update recover`
+on a disposable copy with the actual archive and its independently recorded
+SHA256. Verify that guest data and existing SDK components survive. Repeat
+Finder launch, CLI/MCP, real HVF boot, window/headless transitions, daily
+operations, disk compaction and report collection on the actual signed build.
+Keep regression evidence in the tracking issue, not in the source tree. Do not
+label an unrun or resource-blocked check as passing.
+
+The matching ModAVD release tag is `vX.Y.Z`, with an asset named exactly
+`ModAVD-X.Y.Z-macos-arm64.zip`; the Manager's GitHub selector uses this name and
+requires its asset size and `digest` field (`sha256:…`). Do not upload to that
+release yourself. Hand over the archive and its source bundle, and the release
+tools add both to the release of that version. See
+[Linux and macOS packages](../../tools/pubrel/README.en.md#linux-and-macos-packages)
+([中文](../../tools/pubrel/README.md#linux-和-macos-整包)) for the two files, the
+check to run, where to publish them and how to register them. Publish the SHA256
+through an independent trusted channel for local `--package` users. A missing
+macOS asset remains `update_unavailable` and must never select a Windows package.
+
+### Optional: Developer ID and notarization
+
+Nothing below is required for an official package.
+
+The [independent Manager component](../../ports/macos/manager/COMPONENT.en.md) is ad-hoc signed, without Developer ID or notarization. Its original bytes may be reused in local packages but do not meet the Developer ID requirements below. Never re-sign the frozen component in assembly or submit its ZIP as an emulator update. The following identity-signed path is for the legacy local Manager builder, not the independent release job.
 
 Build the Manager with an explicit `--sign-identity` for the release maintainer's
 Developer ID Application identity. This enables hardened runtime and secure
@@ -71,25 +102,6 @@ It validates the stapled app and Gatekeeper assessment, then submits the exact
 finished update ZIP (including the standalone tools and core) to Apple. The ZIP
 is published to the requested local path only after acceptance and the command
 prints the submission ID. A local development archive makes no notary request.
-
-Before uploading, exercise `update prepare`, `update install` and `update recover`
-on a disposable copy with the actual archive and its independently recorded
-SHA256. Verify that guest data and existing SDK components survive. Repeat
-Finder launch, CLI/MCP, real HVF boot, window/headless transitions, daily
-operations, disk compaction and report collection on the actual signed build.
-Keep regression evidence in the tracking issue, not in the source tree. Do not
-label an unrun or resource-blocked check as passing.
-
-The matching ModAVD release tag is `vX.Y.Z`, with an asset named exactly
-`ModAVD-X.Y.Z-macos-arm64.zip`; the Manager's GitHub selector uses this name and
-requires its asset size and `digest` field (`sha256:…`). Do not upload to that
-release yourself. Hand over the archive and its source bundle, and the release
-tools add both to the release of that version. See
-[Linux and macOS packages](../../tools/pubrel/README.en.md#linux-and-macos-packages)
-([中文](../../tools/pubrel/README.md#linux-和-macos-整包)) for the two files, the
-check to run, where to publish them and how to register them. Publish the SHA256
-through an independent trusted channel for local `--package` users. A missing
-macOS asset remains `update_unavailable` and must never select a Windows package.
 
 ## Local cross-repository smoke test
 

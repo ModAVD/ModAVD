@@ -11,8 +11,9 @@ privacy scan finds nothing. Home folders count as private here: any in the packa
 many) only the one of the user who runs this, so run it where the package was built.
 Linux: everything is below ModAVD-X.Y.Z-linux-x64/, with modavd-manifest.json in it.
 macOS: the update archive of ports/macos/release.py. The files are at the root, with Unix permissions, and
-modavd-update-manifest.json lists every one of them as it is.
-What files a package has is up to ports/. Standard library only; nothing is unpacked. Prints the SHA-256 of both files.
+modavd-update-manifest.json lists every one of them as it is and the units that the updater replaces. Entries, paths, links
+and units follow the updater's own rules. Signatures and the programs themselves are up to release.py: that takes a Mac.
+What other files a package has is up to ports/. Standard library only; nothing is unpacked. Prints the SHA-256 of both files.
 """
 import argparse
 import contextlib
@@ -46,6 +47,14 @@ MANIFEST = "modavd-manifest.json"
 # What the updater reads (ModAVDManager internal/update/MACOS.md). It is in the archive only, not installed.
 MACOS_MANIFEST = "modavd-update-manifest.json"
 MACOS_FORMAT = "modavd-macos-update-v1"
+# The rest is what the updater takes (ModAVDManager internal/update/native_package_darwin.go, nativeAllowedUnits, and pkg.go).
+MACOS_REQUIRED = {"sdk/emulator", "ModAVD.app", "tools", MANIFEST}
+MACOS_FOLDERS = {"sdk/emulator", "ModAVD.app", "tools", "components", "licenses", "provenance"}
+MACOS_UNITS = MACOS_REQUIRED | MACOS_FOLDERS | {
+    "PACKAGE-MANIFEST.json", "BUILD-RECEIPT.json", "README.md", "README.zh-CN.txt", "CHANGELOG.md", "LICENSE", "NOTICE",
+    "VERSION", "SHA256SUMS", ".modavd-macos-package.json"}
+MACOS_ENTRIES = 20000
+MACOS_UNPACKED = 4 * 1024 ** 3
 MAX_BYTES = 2 * 1024 ** 3   # what a GitHub Release takes
 MAX_MANIFEST = 16 * 1024 ** 2
 MAX_NOTES = 2000
@@ -118,10 +127,29 @@ def check_archive(path, root=None):
     return manifest
 
 
-def check_links(links, where):
-    """Follow every link the way the system does, through the links on its way: what looks like a path in the package can
-    leave it there. `links`: target by path, without a difference between upper and lower case, as on most Macs."""
-    folded = {name.lower(): target for name, target in links.items()}
+def check_units(files, links, units, where):
+    """The structure the updater needs before it replaces the units one by one: every file in one of them, none of them
+    empty, no names that a Mac takes for the same, and links that never leave their unit on the way to something in it."""
+    if not isinstance(units, list) or not all(isinstance(unit, str) for unit in units) or len(set(units)) != len(units):
+        raise ValueError(f"{where}: {MACOS_MANIFEST} has no list of units")
+    if wrong := sorted(MACOS_REQUIRED - set(units)) or sorted(set(units) - MACOS_UNITS):
+        raise ValueError(f"{where}: units must have {', '.join(sorted(MACOS_REQUIRED))} and nothing the updater does not know: {', '.join(wrong)}")
+    kinds, spelled, unit_of = {name: entry["type"] for name, entry in files.items()}, {}, {}
+    for name in files:
+        unit_of[name] = next((unit for unit in units if name == unit or name.startswith(unit + "/")), None)
+        if unit_of[name] is None:
+            raise ValueError(f"{where}: {name} is in none of the units")
+        parts = name.split("/")
+        for i in range(1, len(parts) + 1):
+            path = "/".join(parts[:i])
+            if spelled.setdefault(path.lower(), path) != path:
+                raise ValueError(f"{where}: {path} and {spelled[path.lower()]} are the same on a Mac")
+            if i < len(parts) and kinds.setdefault(path, "folder") != "folder":
+                raise ValueError(f"{where}: {name} is below {path}, which is not a folder")
+    for unit in units:
+        if kinds.get(unit) != ("folder" if unit in MACOS_FOLDERS else "file"):
+            raise ValueError(f"{where}: the unit {unit} is empty or of the wrong type")
+    # As the system follows them: what looks like a path in the unit can leave it through another link.
     for name, target in links.items():
         at, todo, passed = name.split("/")[:-1], target.split("/"), 0
         while todo:
@@ -129,37 +157,44 @@ def check_links(links, where):
             if part in ("", "."):
                 continue
             if part == "..":
-                if not at:
-                    raise ValueError(f"{where}: {name} links outside the package: {target}")
+                if len(at) <= unit_of[name].count("/") + 1:
+                    raise ValueError(f"{where}: {name} links outside {unit_of[name]}: {target}")
                 at.pop()
                 continue
-            at.append(part)
-            if (onward := folded.get("/".join(at).lower())) is not None:
+            path = "/".join([*at, part])
+            kind = kinds.get(path)
+            if kind == "symlink":
                 passed += 1
                 if passed > 64:
                     raise ValueError(f"{where}: {name} links in a circle: {target}")
-                at.pop()
-                todo = onward.split("/") + todo
+                todo = links[path].split("/") + todo
+            elif kind is None or todo and kind != "folder":
+                raise ValueError(f"{where}: {name} links to nothing in the package: {target}")
+            else:
+                at.append(part)
 
 
 def check_zip(path):
-    """The macOS package: safe paths, Unix permissions, links that stay in it, and every member read against its checksum.
-    Returns {path: what its manifest has to say about it} and the content of the two manifests."""
+    """The macOS package: safe paths, Unix permissions, and every member read against its checksum. Returns {path: what its
+    manifest has to say about it}, {link: target} and the content of the two manifests."""
     files, links, manifests, seen = {}, {}, {}, set()
     try:
         with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
+            members = archive.infolist()
+            if len(members) > MACOS_ENTRIES or sum(info.file_size for info in members) > MACOS_UNPACKED:
+                raise ValueError(f"{path.name}: more than {MACOS_ENTRIES} entries or 4 GiB unpacked")
+            for info in members:
                 name = member_path(info.orig_filename, info.is_dir(), path.name)
-                if name != info.orig_filename.removesuffix("/"):
+                if name != info.orig_filename.removesuffix("/") or not name.isascii():
                     raise ValueError(f"{path.name}: unsafe path {info.orig_filename!r}")
                 mode = info.external_attr >> 16
                 if info.create_system != 3:
                     raise ValueError(f"{path.name}: {name} has no Unix permissions: make the ZIP on a Mac, with ports/macos/release.py")
-                if info.is_dir():
-                    continue
                 if name.lower() in seen:
                     raise ValueError(f"{path.name}: {name} is in it twice; upper and lower case are the same on a Mac")
                 seen.add(name.lower())
+                if info.is_dir():
+                    continue
                 # Python writes the manifest without a file type.
                 if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFLNK):
                     raise ValueError(f"{path.name}: {name} is not a regular file, a folder or a relative link")
@@ -168,8 +203,8 @@ def check_zip(path):
                         raise ValueError(f"{path.name}: {name} is a link with too long a target")
                     raw = archive.read(info)
                     target = raw.decode("utf-8")
-                    if not target or target.startswith("/") or "\\" in target:
-                        raise ValueError(f"{path.name}: {name} links outside the package: {target}")
+                    if not target or target.startswith("/") or any(c in target for c in "\\\0\r\n"):
+                        raise ValueError(f"{path.name}: {name} links outside the package: {target!r}")
                     links[name] = target
                     files[name] = {"type": "symlink", "target": target, "sha256": hashlib.sha256(raw).hexdigest()}
                     continue
@@ -185,10 +220,8 @@ def check_zip(path):
     # RuntimeError: a member is encrypted, or packed in a way Python does not know
     except (zipfile.BadZipFile, ZlibError, OSError, EOFError, RuntimeError) as exc:
         raise ValueError(f"{path.name} is not a complete ZIP: {exc}") from exc
-    check_below_links(files, links, path.name)
-    check_links(links, path.name)
     files.pop(MACOS_MANIFEST, None)
-    return files, manifests
+    return files, links, manifests
 
 
 def check_manifest(raw, name, expected, where):
@@ -205,16 +238,22 @@ def check_manifest(raw, name, expected, where):
 
 
 def check_macos_package(path, version):
-    files, manifests = check_zip(path)
+    files, links, manifests = check_zip(path)
     identity = {"version": version, "platform": "macos-arm64"}
-    listed = check_manifest(manifests.get(MACOS_MANIFEST), MACOS_MANIFEST, {"format": MACOS_FORMAT, **identity}, path.name).get("files")
+    update = check_manifest(manifests.get(MACOS_MANIFEST), MACOS_MANIFEST, {"schema": 1, "format": MACOS_FORMAT, **identity}, path.name)
+    build, listed = update.get("build"), update.get("files")
+    # N for mas-N, or the version of the engine
+    if not (type(build) is int and build > 0 or isinstance(build, str) and re.fullmatch(VERSION, build) and build != "0.0.0"):
+        raise ValueError(f"{path.name}: {MACOS_MANIFEST} has no build of the emulator: {build!r}")
     check_manifest(manifests.get(MANIFEST), MANIFEST, identity, path.name)
     if not isinstance(listed, dict) or not all(isinstance(entry, dict) for entry in listed.values()):
         raise ValueError(f"{path.name}: {MACOS_MANIFEST} has no list of files")
     # The updater refuses a package that is not what its list says. Signatures (xattrs) are only there on a Mac.
     if wrong := sorted(name for name in files.keys() | listed.keys() if name not in files or name not in listed
-                       or any(listed[name].get(key) != value for key, value in files[name].items())):
+                       or {**listed[name], "xattrs": None} != {**files[name], "xattrs": None}
+                       or listed[name].get("xattrs") and files[name]["type"] != "file"):
         raise ValueError(f"{path.name}: {MACOS_MANIFEST} and the files differ: {', '.join(wrong[:20])}")
+    check_units(files, links, update.get("units"), path.name)
 
 
 def release_notes(platform, path=None):

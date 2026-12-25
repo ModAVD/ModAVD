@@ -96,7 +96,7 @@ A folder with exactly two files, one folder for each platform:
 | `macos-arm64` | `ModAVD-X.Y.Z-macos-arm64.zip` | `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz` | `ports/macos/RELEASE-NOTES.md` |
 
 - **Linux package**: everything is below `ModAVD-X.Y.Z-linux-x64/`, with a `modavd-manifest.json` whose `version` is `X.Y.Z` (no v) and whose `platform` is `linux-x64`.
-- **macOS package**: the update archive that [`ports/macos/release.py`](../../ports/macos/release.py) makes. The manager looks for updates under this file name (see the [macOS release guide](../../docs/macos/RELEASE.md)). The files are at the root of the ZIP, with Unix permissions. In `modavd-update-manifest.json` at the root, `format` is `modavd-macos-update-v1`, `platform` is `macos-arm64`, `version` is `X.Y.Z` (no v) and `files` lists every file of the package. The `modavd-manifest.json` in the package has the same version and platform.
+- **macOS package**: the update archive that [`ports/macos/release.py`](../../ports/macos/release.py) makes. The manager looks for updates under this file name (see the [macOS release guide](../../docs/macos/RELEASE.md)). The files are at the root of the ZIP, with Unix permissions. In `modavd-update-manifest.json` at the root, `format` is `modavd-macos-update-v1`, `platform` is `macos-arm64`, `version` is `X.Y.Z` (no v), `files` lists every file of the package, and `units` the folders and files that an update replaces as a whole: at least `sdk/emulator`, `ModAVD.app`, `tools` and `modavd-manifest.json`. The `modavd-manifest.json` in the package has the same version and platform. Ad-hoc signatures are enough; Developer ID and notarization are not required (see ModAVD/ModAVD#30). Run `release.py` without `--distribution`, and say in the announcement text how to allow the app when it is opened for the first time.
 - **Sources**: the corresponding source, a tar.gz for both platforms.
 - **Announcement text**: this platform's part of the announcement, with how to install the package and what else is needed. Chinese first, then English, at most 2000 characters, headings of level 4 or below, no HTML comments and no hashes. Get it into main first; it goes into the announcement unchanged.
 
@@ -110,8 +110,13 @@ It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and t
 
 - the names; that both are regular files, not empty and below 2 GiB; that both can be read to their end;
 - that the paths in them are safe and not repeated, and that the package has only folders, regular files and relative links that stay in it;
-- the version and the platform in the manifest, for macOS the format too. The other fields of the Linux manifest, and which files either package has, are up to `ports/`;
-- for macOS only: that every file has Unix permissions without special bits such as setuid, and that permissions, sizes, contents and link targets are what the manifest says, with nothing missing or left over. The updater would refuse anything else. Relative links in the `.app` are fine; each is followed step by step, and one that leaves the package on its way is refused. Signatures and notarization cannot be seen on Windows or Linux; `ports/macos/release.py` checks them on the Mac;
+- the version and the platform in the manifest, for macOS the format too. The other fields of the Linux manifest, and what other files either package has, are up to `ports/`;
+- for macOS only, what the updater checks as well and would refuse otherwise:
+  - every file has Unix permissions without special bits such as setuid; permissions, sizes, contents and link targets are what the manifest says, with nothing missing or left over;
+  - the required `units` are there and none the updater does not know; every file is in one of them and none is empty; the manifest has the `build` of the emulator;
+  - paths are ASCII, and no files or folders differ only in upper and lower case;
+  - relative links in the `.app` are fine; each is followed step by step and must lead to something that exists without leaving its unit;
+- signatures and the architecture of the programs cannot be checked here. `ports/macos/release.py` does that on the Mac when it makes the archive: by default only that signatures are intact and programs are arm64, with `--distribution` also Developer ID and notarization;
 - the announcement text above;
 - the privacy scan with the public rules. A `.tar`, `.tar.gz`, `.tar.xz` or `.tar.bz2` in the sources is opened too, one level deep;
 - home folders. The Linux package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. The macOS package must not have any `/Users/<name>/`, except `runner` and the `you` of an example in the manager's messages. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.

@@ -223,7 +223,9 @@ class MacPackage(Assets):
              "ModAVD.app/Contents/Frameworks/Qt.framework/Versions/A/Qt": (stat.S_IFREG | 0o755, b"qt"),
              "ModAVD.app/Contents/Frameworks/Qt.framework/Versions/Current": (LINK, b"A"),
              "ModAVD.app/Contents/Frameworks/Qt.framework/Qt": (LINK, b"Versions/Current/Qt"),
+             "sdk/emulator/emulator": (stat.S_IFREG | 0o755, b"emulator"),
              "tools/modavd": (stat.S_IFREG | 0o755, b"cli")}
+    UNITS = ["sdk/emulator", "ModAVD.app", "tools", "modavd-manifest.json"]
 
     def setUp(self):
         super().setUp()
@@ -237,13 +239,13 @@ class MacPackage(Assets):
             return {"type": "symlink", "target": data.decode(), **digest}
         return {"type": "file", "mode": stat.S_IMODE(mode), "size": len(data), **digest}
 
-    def write(self, more={}, *, manifest={}, extra={}, system=3, path=None):
-        """`more` is in the package and in its list, `extra` only in the package."""
-        files = {**self.FILES, **more}
+    def write(self, more={}, *, manifest={}, extra={}, without=(), system=3, path=None):
+        """`more` is in the package and in its list, `extra` only in the package, `without` in neither."""
+        files = {name: entry for name, entry in {**self.FILES, **more}.items() if not name.startswith(tuple(without))}
         listed = {name: self.record(*entry) for name, entry in files.items()}
-        listed["tools/modavd"]["xattrs"] = {"com.apple.cs.CodeDirectory": "AA=="}
+        listed.get("tools/modavd", {})["xattrs"] = {"com.apple.cs.CodeDirectory": "AA=="}
         data = {"schema": 1, "format": "modavd-macos-update-v1", "version": VERSION, "build": "1.2.0", "platform": "macos-arm64",
-                "units": ["ModAVD.app", "tools"], "files": listed, **manifest}
+                "units": self.UNITS, "files": listed, **manifest}
         with zipfile.ZipFile(path or self.dir / MAC, "w", zipfile.ZIP_DEFLATED) as archive:
             for name, (mode, content) in {"modavd-update-manifest.json": (0o600, json.dumps(data).encode()), **files, **extra}.items():
                 info = zipfile.ZipInfo(name)
@@ -252,7 +254,8 @@ class MacPackage(Assets):
 
     def test_accepts_the_update_archive_with_links_inside_the_app(self):
         self.assertEqual(self.check(), {n: hashlib.sha256((self.dir / n).read_bytes()).hexdigest() for n in (MAC, MAC_SOURCES)})
-        self.write({"licenses/LICENSE": (REGULAR, b"x")}, extra={"licenses/": (stat.S_IFDIR | 0o755, b"")})
+        self.write({"licenses/LICENSE": (REGULAR, b"x"), "README.md": (REGULAR, b"x")}, extra={"licenses/": (stat.S_IFDIR | 0o755, b"")},
+                   manifest={"units": [*self.UNITS, "licenses", "README.md"], "build": 30})
         self.check()
 
     def test_folder_holds_the_package_and_sources_of_one_platform(self):
@@ -265,10 +268,14 @@ class MacPackage(Assets):
         self.refuse("must hold exactly")
 
     def test_manifests_name_this_format_version_and_platform(self):
-        for change in ({"format": "modavd-macos-update-v2"}, {"format": None}, {"platform": "linux-x64"}, {"version": "1.2.4"}, {"version": "v1.2.3"}):
+        for change in ({"format": "modavd-macos-update-v2"}, {"format": None}, {"platform": "linux-x64"}, {"version": "1.2.4"}, {"version": "v1.2.3"}, {"schema": 2}, {"schema": None}):
             self.write(manifest=change)
             with self.subTest(change=change):
                 self.refuse("modavd-update-manifest.json must say")
+        for build in (None, "", 0, -1, True, "0.0.0", "mas-30", "1.2"):
+            self.write(manifest={"build": build})
+            with self.subTest(build=build):
+                self.refuse("has no build of the emulator")
         for files in (None, [], {"tools/modavd": "x"}):
             self.write(manifest={"files": files})
             with self.subTest(files=files):
@@ -297,6 +304,31 @@ class MacPackage(Assets):
         listed = {name: self.record(*entry) for name, entry in self.FILES.items()}
         self.write(manifest={"files": {**listed, "tools/gone": listed["tools/modavd"]}})
         self.refuse("differ: tools/gone")
+        listed["tools/l"] = {**self.record(LINK, b"modavd"), "xattrs": {"com.apple.cs.CodeDirectory": "AA=="}}
+        self.write({"tools/l": (LINK, b"modavd")}, manifest={"files": listed})
+        self.refuse("differ: tools/l")
+
+    def test_units(self):
+        """The updater replaces unit by unit: each has to be there, and nothing outside them."""
+        for units, message in ((None, "no list of units"), ([*self.UNITS, "tools"], "no list of units"), ([[]], "no list of units"),
+                               (self.UNITS[1:], "units must have .*: sdk/emulator$"), ([*self.UNITS, "avd"], "units must have .*: avd$"),
+                               ([*self.UNITS, "licenses"], "unit licenses is empty"), ([*self.UNITS, "NOTICE"], "unit NOTICE is empty")):
+            self.write(manifest={"units": units})
+            with self.subTest(units=units):
+                self.refuse(message)
+        for unit in ("sdk/emulator", "ModAVD.app"):
+            self.write(without=[unit])
+            with self.subTest(without=unit):
+                self.refuse(f"unit {unit} is empty")
+        self.write({"tools": (LINK, b"sdk")}, without=["tools/"])
+        self.refuse("unit tools is empty or of the wrong type")
+        self.write({"avd/mas_0.ini": (REGULAR, b"x")})
+        self.refuse("avd/mas_0.ini is in none of the units")
+
+    def test_size_limits(self):
+        for limit in ("MACOS_ENTRIES", "MACOS_UNPACKED"):
+            with mock.patch.object(desktop, limit, 5):
+                self.refuse("more than .* entries or 4 GiB unpacked")
 
     def test_unix_permissions(self):
         self.write(system=0)   # as Windows writes a ZIP
@@ -306,27 +338,33 @@ class MacPackage(Assets):
         self.write({"tools/x": (stat.S_IFIFO | 0o644, b"")})
         self.refuse("tools/x is not a regular file")
 
-    def test_links_stay_in_the_package(self):
-        self.write({"tools/app": (LINK, b"../ModAVD.app"), "a/b/c": (LINK, b"../../tools/app/Contents/../../tools/modavd")})
-        self.check()
+    def test_links_stay_in_their_unit(self):
         app = "ModAVD.app/Contents/Frameworks/Qt.framework"
+        self.write({"tools/a/b": (LINK, b"../c/./d"), "tools/c": (LINK, b"e"), "tools/e/d/f": (REGULAR, b"x")})
+        self.check()
         for name, more in (("tools/x", {"tools/x": (LINK, b"../../x")}), ("tools/x", {"tools/x": (LINK, b"/usr/bin/x")}), ("tools/x", {"tools/x": (LINK, b"")}),
-                           ("tools/x", {"tools/x": (LINK, b"..\\x")}), (f"{app}/Up", {f"{app}/Up": (LINK, b"../../../../../ModAVD.app")}),
-                           # Read as text, a/b/x is inside: a/y. But a/b/l is at the root, and two folders up from there is outside.
-                           ("a/b/x", {"s/f": (REGULAR, b""), "a/b/l": (LINK, b"../../s"), "a/b/x": (LINK, b"l/../../y")}),
-                           ("a/b/x", {"s/f": (REGULAR, b""), "a/b/l": (LINK, b"../../s"), "a/b/x": (LINK, b"L/../../y")})):
+                           ("tools/x", {"tools/x": (LINK, b"..\\x")}), ("tools/x", {"tools/x": (LINK, b"modavd\n")}),
+                           # another unit; the updater replaces them one by one
+                           ("tools/x", {"tools/x": (LINK, b"../ModAVD.app")}), ("sdk/emulator/x", {"sdk/emulator/x": (LINK, b"../../tools/modavd")}),
+                           (f"{app}/Up", {f"{app}/Up": (LINK, b"../../../../ModAVD.app")}),
+                           # Read as text, tools/a/b/x is tools/a/y. But tools/a/b/l is tools/s, and two folders up from there is outside.
+                           ("tools/a/b/x", {"tools/s/f": (REGULAR, b""), "tools/a/b/l": (LINK, b"../../s"), "tools/a/b/x": (LINK, b"l/../../y")})):
             self.write(more)
             with self.subTest(more=more):
-                self.refuse(f"{name} links outside the package")
+                self.refuse(f"{name} links outside")
+        for target in (b"gone", b"MODAVD", b"modavd/x"):
+            self.write({"tools/x": (LINK, target)})
+            with self.subTest(target=target):
+                self.refuse("tools/x links to nothing in the package")
         self.write({"tools/x": (LINK, b"y"), "tools/y": (LINK, b"x")})
         self.refuse("links in a circle")
         self.write({"tools/x": (LINK, b"a" * 5000)})
         self.refuse("too long a target")
-        self.write({"d": (LINK, b"tools"), "d/x": (REGULAR, b"x")})
-        self.refuse("d/x is below a link")
+        self.write({"tools/d": (LINK, b"modavd"), "tools/d/x": (REGULAR, b"x")})
+        self.refuse("tools/d/x is below tools/d, which is not a folder")
 
     def test_paths(self):
-        for name in ("../x", "/etc/x", "tools/../x", "tools//x", "./tools/x", "a\\b", "c:d", "a\nb"):
+        for name in ("../x", "/etc/x", "tools/../x", "tools//x", "./tools/x", "a\\b", "c:d", "a\nb", "tools/\u00e9"):
             self.write(extra={name: (REGULAR, b"x")})
             if name == "a\\b":   # the writer turns it into a slash on Windows
                 raw = (self.dir / MAC).read_bytes()
@@ -335,6 +373,14 @@ class MacPackage(Assets):
                 self.refuse("unsafe path")
         self.write(extra={"Tools/MODAVD": (REGULAR, b"x")})
         self.refuse("is in it twice")
+        for name in ("tools/modavd/", "tools/x/"):   # a folder like a file, or one that is there twice
+            self.write(extra={"tools/X/": (stat.S_IFDIR | 0o755, b""), name: (stat.S_IFDIR | 0o755, b"")})
+            with self.subTest(name=name):
+                self.refuse("is in it twice")
+        self.write({"tools/Lib/a": (REGULAR, b"x"), "tools/lib/b": (REGULAR, b"x")})
+        self.refuse("tools/lib and tools/Lib are the same on a Mac")
+        self.write({"tools/modavd/x": (REGULAR, b"x")})
+        self.refuse("tools/modavd/x is below tools/modavd, which is not a folder")
         pack(self.dir / MAC_SOURCES, [file("../x")])
         self.write()
         self.refuse("unsafe path")
@@ -368,10 +414,10 @@ class MacPackage(Assets):
             with mock.patch.object(desktop.os.path, "expanduser", return_value=home):
                 self.check()
         for more, found in (({"tools/b": (REGULAR, built(b"someone"))}, "tools/b .home-path"), ({"tools/b": (REGULAR, b"by Plonkett")}, "tools/b .realname"),
-                            ({"tools/b": (LINK, b"Plonkett")}, "tools/b .realname")):
+                            ({"tools/b": (LINK, b"Plonkett"), "tools/Plonkett": (REGULAR, b"x")}, "tools/b .realname")):
             self.write({**fine, **more})
             with self.subTest(more=more):
-                self.refuse(f"privacy scan found [12] files.*{found}")   # a link target is in the manifest too
+                self.refuse(f"privacy scan found [123] files.*{found}")   # a link target is in the manifest too
         self.assertNotIn("home-path", privacy.RULE_SPECS)
 
     def test_other_zips_are_not_opened_by_the_scanner(self):

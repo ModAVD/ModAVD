@@ -1227,11 +1227,13 @@ class ReleaseChecks(unittest.TestCase):
 
     @staticmethod
     def mac_package(path, version="0.33.0"):
-        """What ports/macos/release.py makes, with one file besides the manifests."""
+        """What ports/macos/release.py makes, with one file in each folder that has to be there."""
         identity = {"version": version, "platform": "macos-arm64"}
-        files = {"modavd-manifest.json": json.dumps(identity).encode(), "tools/modavd": b"x"}
+        files = {"modavd-manifest.json": json.dumps(identity).encode(), **dict.fromkeys(("tools/modavd", "ModAVD.app/a", "sdk/emulator/emulator"), b"x")}
         listed = {n: {"type": "file", "mode": 0o755, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in files.items()}
-        files["modavd-update-manifest.json"] = json.dumps({"format": "modavd-macos-update-v1", **identity, "files": listed}).encode()
+        files["modavd-update-manifest.json"] = json.dumps({
+            "schema": 1, "format": "modavd-macos-update-v1", "build": "0.33.0", "units": ["sdk/emulator", "ModAVD.app", "tools", "modavd-manifest.json"],
+            **identity, "files": listed}).encode()
         with zipfile.ZipFile(path, "w") as archive:
             for name, data in files.items():
                 info = zipfile.ZipInfo(name)
