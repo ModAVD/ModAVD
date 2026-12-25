@@ -1,0 +1,111 @@
+# Assembles the Windows package from published releases only: components, the prebuilt engine and window from
+# ModAVD/ModAVDPrebuilts, and source archives (pins: tools/pubrel/config/package-inputs.json). Nothing is published:
+# the result is a workflow artifact for the regression. A pull request that changes these tools builds the registered
+# published version again and compares it with the release, file by file.
+name: Package for Windows
+run-name: Package for Windows ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Package version, as registered in tools/pubrel/config/package-inputs.json
+        required: true
+        type: string
+      content:
+        description: Commit of the release branch with the collected release notes (full 40-character SHA)
+        required: true
+        type: string
+      compare:
+        description: Compare with the published release of the same version
+        default: false
+        type: boolean
+  pull_request:
+    paths:
+      - '.github/workflows/package-windows.yml'
+      - 'tools/pubrel/package-from-releases.ps1'
+      - 'tools/pubrel/package_inputs.py'
+      - 'tools/pubrel/compare_package.py'
+      - 'tools/pubrel/config/package-inputs.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-windows-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Windows package from releases
+    if: ${{ github.repository_owner == 'ModAVD' }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout with release tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Choose what to package
+        id: pick
+        env:
+          VERSION: ${{ inputs.version }}
+          CONTENT: ${{ inputs.content }}
+          COMPARE: ${{ inputs.compare }}
+        run: |
+          $pins = Get-Content tools/pubrel/config/package-inputs.json -Raw | ConvertFrom-Json -AsHashtable
+          $version, $content, $compare = $env:VERSION, $env:CONTENT, ($env:COMPARE -eq 'true')
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $version, $content, $compare = $pins.version, $pins.content, $true }
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request' -and -not $content) {
+              Write-Host "::notice::$version has no published package to compare with yet; nothing is assembled"
+              "run=false" >> $env:GITHUB_OUTPUT
+              exit 0
+          }
+          if ($version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$') { throw 'version is not X.Y.Z' }
+          if ($content -cnotmatch '^[0-9a-f]{40}$') { throw 'content is not a full lowercase commit SHA' }
+          "run=true", "version=$version", "content=$content", "compare=$($compare.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+
+      - name: Assemble
+        if: ${{ steps.pick.outputs.run == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pick.outputs.version }}
+          CONTENT: ${{ steps.pick.outputs.content }}
+          REBUILD: ${{ steps.pick.outputs.compare }}
+        run: ./tools/pubrel/package-from-releases.ps1 -Version $env:VERSION -Content $env:CONTENT -WorkRoot (Join-Path $env:RUNNER_TEMP 'pkg') -Rebuild:($env:REBUILD -eq 'true')
+
+      - name: Compare with the published release
+        if: ${{ steps.pick.outputs.run == 'true' && steps.pick.outputs.compare == 'true' }}
+        env:
+          VERSION: ${{ steps.pick.outputs.version }}
+        run: |
+          $built = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'pkg/package') -Directory | Where-Object Name -like "*-v$env:VERSION"
+          python -B -I -X utf8 tools/pubrel/compare_package.py --version $env:VERSION --built $built.FullName --sums "release/$env:VERSION.SHA256SUMS.txt" |
+              Tee-Object -Variable report
+          $code = $LASTEXITCODE
+          @("### $env:VERSION", '```') + $report + '```' >> $env:GITHUB_STEP_SUMMARY
+          exit $code
+
+      - name: Keep the package and its records
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ModAVD-${{ steps.pick.outputs.version }}-win-x64
+          path: |
+            ${{ runner.temp }}/pkg/package/*-v${{ steps.pick.outputs.version }}/*
+            !${{ runner.temp }}/pkg/package/*/release
+            !${{ runner.temp }}/pkg/package/*/source
+            !${{ runner.temp }}/pkg/package/*/work
+          include-hidden-files: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
