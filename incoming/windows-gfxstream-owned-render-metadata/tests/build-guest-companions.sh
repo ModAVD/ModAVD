@@ -81,12 +81,15 @@ ninja="$root/prebuilts/build-tools/linux-x86/bin/ninja"
 sf="$product_out/system/bin/surfaceflinger"
 hwc="$product_out/vendor/bin/hw/android.hardware.graphics.composer3-service.ranchu"
 hal="$product_out/vendor/lib64/hw/vulkan.ranchu.so"
-targets=("$sf" "$hwc" "$hal" selinux_policy precompiled_sepolicy)
+host_bindgen="$(get_build_var HOST_OUT)/bin/bindgen"
+# Soong resolves the host bindgen executable as a selected module, not a
+# source-tree leaf. Include its real build rule in the native graph.
+targets=("$sf" "$hwc" "$hal" "$host_bindgen" selinux_policy precompiled_sepolicy)
 missing="$root/out/guest-companion-missing-modules.txt"
 resolved=false
 for pass in 1 2 3 4 5 6 7 8; do
     graph_log="$root/out/guest-companion-graph-$pass.log"
-    if ! m -j4 --skip-ninja surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
+    if ! m -j4 --skip-ninja bindgen surfaceflinger android.hardware.graphics.composer3-service.ranchu vulkan.ranchu selinux_policy precompiled_sepolicy 2>&1 | tee "$graph_log"; then
         # Resolve only explicit missing-module errors; preserve other graph failures.
         missing_bp="$root/out/guest-companion-missing-blueprints.txt"
         python3 - "$graph_log" "$missing" "$missing_bp" <<'PYGRAPH'
@@ -156,6 +159,7 @@ done
 test "$leaf_complete" = true
 m -j4 "${targets[@]}"
 test -s "$sf" && test -s "$hwc" && test -s "$hal"
+test -x "$host_bindgen"
 test -s "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"
 test -s "$product_out/vendor/etc/selinux/vendor_file_contexts"
 grep -Fq vendor_modavd_sf_present_device "$product_out/vendor/etc/selinux/vendor_sepolicy.cil"

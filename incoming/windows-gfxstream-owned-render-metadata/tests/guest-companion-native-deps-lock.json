@@ -2,6 +2,17 @@
   "android17_superproject": "d6985d7ea38e602e9b1c94e2ebcbafacd7cc9892",
   "projects": [
     {
+      "id": "native-yasm",
+      "path": "prebuilts/misc",
+      "url": "https://android.googlesource.com/platform/prebuilts/misc",
+      "commit": "be7c3a630b5dc5eb3260035d77a81b2f322754f8",
+      "modules": [],
+      "initial": true,
+      "patterns": [
+        "/linux-x86/yasm/"
+      ]
+    },
+    {
       "id": "highway",
       "path": "external/google-highway",
       "url": "https://android.googlesource.com/platform/external/google-highway",
