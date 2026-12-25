@@ -19,8 +19,8 @@
 
 `mesa-android17-production-render-input-command-v2.patch` 定义 renderer/frame submit、资源与队列身份、fence 生命周期和独立版本协商。已通过 1942 项 C++ 协议检查。当前 HAL 构建目标仍使用 V1；新命令须完成 Android HAL 编译及可信 SurfaceFlinger/host 资源绑定后启用生产 capability。
 
-## 宿主默认构建与诊断构建
+## 生产宿主不包含采集诊断
 
-同一份锁可构建两种宿主。运行 `build-host-present-companions.ps1` 时不传附加开关，默认不设置七项采集诊断 Bazel define。只有显式传 `-CaptureDiagnostics` 才为专用 QA 构建开启。构建回执中的 `capture_diagnostics` 区分两者。普通模拟器启动参数不会打开这些编译期开关。
+宿主构建脚本和锁只有生产路径，不接受切换到采集诊断的参数，也不传采集相关的编译定义。Gfxstream 的 0001–0006 提供显式渲染、共享输入与退役围栏。生产解码器没有 V3 候选解码、标记文件轮询或采集锁；测试目录的独立 V3 补丁、私有 QEMU/Goldfish 启动器仅保留为离线 QA 源码，不参与正式构建。即使传输了深度和候选纹理，也不构成同帧认证的游戏运动向量。
 
-默认 Gfxstream 链保留 0001–0006 的显式渲染、共享输入和退役围栏；不应用 `capture-v3-diagnostics.patch`。后者和 QEMU/Goldfish 的两份私有管道启动补丁仅由 QA 锁组加载，故生产解码器中没有这些采集钩子、标记文件检查或候选纹理解码。QA 的 V3 深度和候选向量即使已跨进程复制，也不构成同帧认证的运动向量。窗口端 `qa-059-dlss-v3-fresh-pair.patch` 仍是 0005 的构建前置，不能单独删除；最终 0005 不把这些候选提交给 SDK。
+窗口端 `qa-059-dlss-v3-fresh-pair.patch` 仍是 0005 的必需前像；最终 0005 不把这些候选提交给 SDK。

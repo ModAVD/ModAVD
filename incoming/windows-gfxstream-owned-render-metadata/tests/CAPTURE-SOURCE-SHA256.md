@@ -1,3 +1,4 @@
+- 5ca9926b045cb0646b8bbb82c366c27c7dcf43493c30aee94f8a72117afa8ecc  capture-v3-diagnostics.patch
 - e9e0e790878e7d30aa7fbdb4ac9eabf6483e5234774e19c24e716cfd22cc5966  qa-059-dlss-v3-fresh-pair.patch
 - 9e77d9f778f1b9be155e26a9dec1d4b7ed55cde7088188f474810a7986dc431a  stage-a-capture-v2-goldfish-launcher.patch
 - 2b1e4f0fa1359f4b27b105372bae849a5d6de10d5bc5f178f3b11b3ddbf497be  stage-a-capture-v2-qemu-startup.patch
