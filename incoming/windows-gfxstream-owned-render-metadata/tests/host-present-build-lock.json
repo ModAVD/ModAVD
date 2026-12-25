@@ -97,7 +97,7 @@
       },
       {
         "file": "incoming/windows-next-upscale-framegen-dlss-input/0004-windows-fishtank-explicit-present-build-fixes.patch",
-        "sha256": "8feca26be70469a4ab3b4de2f699ec106d843da7a802ff4cad5ca686c3a0a863"
+        "sha256": "a20d1b103970bd5b6d03c704b498a15a3f46bc0e5cd4627832055967baf03351"
       },
       {
         "file": "incoming/windows-gfxstream-owned-render-metadata/tests/qa-059-dlss-v3-fresh-pair.patch",

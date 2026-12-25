@@ -142,3 +142,21 @@ index 9383c6cd..008f37be 100644
  // Construct only by the launcher-authenticated receiver after validated
  // actual transfer ownership and monotonic same-post token. The packet's
  // local HANDLEs are receiver-owned duplicates, never guest pointer values.
+diff --git a/android/third_party/modem-simulator/CMakeLists.txt b/android/third_party/modem-simulator/CMakeLists.txt
+index 98b32d44cb..4bd2929656 100644
+--- a/android/third_party/modem-simulator/CMakeLists.txt
++++ b/android/third_party/modem-simulator/CMakeLists.txt
+@@ -51,7 +51,12 @@
+ target_compile_definitions(modem_simulator_lib PRIVATE -DGOLDFISH_SPECIFIC)
+ 
+ # Exceptions and typeinfo for this target.
+-target_compile_options(modem_simulator_lib PRIVATE "-fexceptions")
++if(MSVC)
++  # clang-cl ignores the GNU driver spelling; jsoncpp throws on this target.
++  target_compile_options(modem_simulator_lib PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc>")
++else()
++  target_compile_options(modem_simulator_lib PRIVATE "-fexceptions")
++endif()
+ 
+ if(WINDOWS_MSVC_X86_64 AND CROSSCOMPILE)
+   # Workaround for the clang-cl driver
