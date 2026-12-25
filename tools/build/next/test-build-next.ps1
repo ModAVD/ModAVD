@@ -605,6 +605,28 @@ if ((Get-NextThirdPartyInputs $sourceProof $sourceProof $lines).glib.registry_so
 Assert-Failure { Read-NextDependencyRepos ($lines + 'modavd-input|x264+wrong|x264') } 'more than one repository'
 Assert-Failure { Read-NextDependencyRepos (@($lines | Where-Object { $_ -notlike '*/*.lib' })) } 'graph did not resolve'
 Assert-Failure { Read-NextDependencyRepos ($lines -replace 'x264\+selected\|windows_', 'other+lib|windows_') } 'was not selected from the x264 repository'
+# 每个程序链接的第三方仓库：只认链接动作里的库文件，头文件、别的动作和后缀相近的名字不算。
+$linkQuery = Get-NextLinkArguments $common $target
+Assert-BazelArgumentOrder ($startup + $linkQuery) 'aquery'
+if ('--config=release' -notin $linkQuery -or '--include_param_files' -notin $linkQuery -or
+    $linkQuery[-1] -notlike "mnemonic('CppLink', filter('//(*)`$', deps($target)))" -or $linkQuery[-1] -notlike '*:libvulkan_lvp`[.`]dll*') {
+    throw "Linked libraries must come from the link commands of the release graph: $($linkQuery[-1])"
+}
+$linkLines = foreach ($label in $LinkedPrograms.Keys) {
+    "action 'Linking $label'", '  Mnemonic: CppLink', "  Target: @goldfish//$label", '  Configuration: x64_windows-opt'
+    '  Inputs: [external/zlib+/zlib.h, bazel-out/x/bin/external/zlib+/zlib.lib, bazel-out/x/bin/external/notes+/a.library]'
+    '    /WHOLEARCHIVE:bazel-out/x/bin/external/grpc+/src/grpc.lo.lib'
+    '    bazel-out/x/bin/external/goldfish_build++toolchain+vctools/lib/msvcrt.lib'
+}
+$linkLines = @('INFO: analysis') + $linkLines + @("action 'Compiling external/other+/other.cc'", '    external/other+/other.obj')
+$linked = Read-NextLinkedLibraries $linkLines
+if (($linked.Keys -join ',') -cne ($LinkedPrograms.Values -join ',') -or
+    @($linked.Values | Where-Object { ($_ -join ',') -cne 'goldfish_build++toolchain+vctools,grpc,zlib' }).Count) {
+    throw "Linked libraries were not read from the link commands: $($linked | ConvertTo-Json -Compress)"
+}
+Assert-Failure { Read-NextLinkedLibraries @($linkLines | Where-Object { $_ -notlike '*Target: *plugin:goldfish' }) } 'no link command for lib/qemu/goldfish.dll'
+Assert-Failure { Read-NextLinkedLibraries ($linkLines + $linkLines) } 'more than one link command'
+Assert-Failure { Read-NextLinkedLibraries ($linkLines + "action 'Linking x'" + '  Target: @x//:x') } 'unexpected program :x'
 Set-Content -LiteralPath "$ff/BUILD.bazel" 'uncommitted ffmpeg source'
 Assert-Failure { Get-NextThirdPartyInputs $sourceProof $sourceProof $lines } 'must be clean'
 

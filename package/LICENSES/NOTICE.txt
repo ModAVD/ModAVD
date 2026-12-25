@@ -3838,7 +3838,9 @@ The notices is included for the library: Netsim
 
 ===========================================================
 [ModAVD]
-netsimd.exe is added to this entry; the AOSP list omitted it.
+netsimd.exe is added to this entry; the AOSP list omitted it. This entry describes
+the netsimd.exe of the Classic engine. netsimd.exe and netsim.exe of the new engine
+(engine-next\bin) are a later build; their notices are in engine-next\notice.md.
 
 Which build:
   netsimd.exe is the prebuilt added to platform/prebuilts/android-emulator-build/common

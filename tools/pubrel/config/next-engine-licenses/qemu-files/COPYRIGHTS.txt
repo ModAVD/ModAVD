@@ -1,0 +1,138 @@
+Copyright lines of the MIT-licensed QEMU source files compiled into bin/qemu-system-x86_64.exe. The license text is in tcg.c.
+
+Copyright (C) 2015 Alexander Graf <agraf@suse.de>
+Copyright (C) 2011 Amit Shah <amit.shah@redhat.com>
+Copyright (c) 2016 Anatoli Huseu1
+Copyright (c) 2008 Andrzej Zaborowski
+Copyright (c) 2007 Andrzej Zaborowski <balrog@zabor.org>
+Copyright (C) 2009, Anthony Liguori <aliguori@us.ibm.com>
+Copyright (C) 2006 Anthony Liguori <anthony@codemonkey.ws>
+Copyright (C) 2007 Anthony Liguori <anthony@codemonkey.ws>
+Copyright (c) 2004 Antony T Curtis
+Copyright (c) 2007 Arastra, Inc.
+Copyright (C) 1999 AT&T Laboratories Cambridge. All Rights Reserved.
+Copyright (c) 2012 Avi Kivity, Gerd Hoffmann, Marcelo Tosatti
+Copyright (C) 2010, Blue Swirl <blauwirbel@gmail.com>
+Copyright (C) 2008 Bull S.A.S.
+Copyright (c) 2011 Christoph Hellwig
+Copyright (c) 2008 Citrix Systems, Inc.
+Copyright (C) 2013 Cloudius Systems, Ltd.
+Copyright (c) 2007 CodeSourcery.
+Copyright (C) 2000-2002 Constantin Kaplinsky. All Rights Reserved.
+Copyright (C) 2000, 2001 Const Kaplinsky. All Rights Reserved.
+Copyright (C) 2010 Corentin Chary <corentin.chary@gmail.com>
+Copyright (c) 2015 Corey Minyard, MontaVista Software, LLC
+Copyright (c) 2015,2016 Corey Minyard, MontaVista Software, LLC
+Copyright (c) 2015,2017 Corey Minyard, MontaVista Software, LLC
+Copyright (c) 2017 Corey Minyard, MontaVista Software, LLC
+Copyright (c) 2020 César Belley <cesar.belley@lse.epita.fr>
+Copyright (c) 2016 Deniz Eren (deniz.eren@icloud.com)
+Copyright (C) 2003 Fabrice Bellard
+Copyright (C) 2006 Fabrice Bellard
+Copyright (c) 1998 Fabrice Bellard
+Copyright (c) 2003 Fabrice Bellard
+Copyright (c) 2003-2004 Fabrice Bellard
+Copyright (c) 2003-2005 Fabrice Bellard
+Copyright (c) 2003-2008 Fabrice Bellard
+Copyright (c) 2003-2020 Fabrice Bellard
+Copyright (c) 2004 Fabrice Bellard
+Copyright (c) 2004-2006 Fabrice Bellard
+Copyright (c) 2005 Fabrice Bellard
+Copyright (c) 2005-2006 Fabrice Bellard
+Copyright (c) 2006 Fabrice Bellard
+Copyright (c) 2008 Fabrice Bellard
+Copyright 1998 Fabrice Bellard.
+Copyright (c) 2003-2017 Fabrice Bellard and other QEMU contributors
+Copyright (c) 2014 Fujitsu Ltd.
+Copyright (c) 2016,17 Gerd Hoffmann
+Copyright (C) 2021 Gerd Hoffmann <kraxel@redhat.com>
+Copyright (c) 2008 Gleb Natapov
+Copyright (c) 2012 Herve Poussineau
+Copyright (C) 2007 Hervé Poussineau
+Copyright (c) 2008 Hervé Poussineau
+Copyright (c) 2016 Hervé Poussineau
+Copyright (c) 2018 Hervé Poussineau
+Copyright (c) 2014 HUAWEI TECHNOLOGIES CO., LTD.
+Copyright (c) 2011 IBM Corp.
+Copyright (c) 2015 Igalia, S.L.
+Copyright (c) 2006 Igor Kovalenko
+Copyright (c) 2011-2012 Intel Corporation
+Copyright (c) Intel Corporation; author: H. Peter Anvin
+Copyright (c) 2009, 2010 Isaku Yamahata <yamahata at valinux co jp>
+Copyright (c) 2009, 2010, 2011 Isaku Yamahata <yamahata at valinux co jp>
+Copyright (c) 2010 Isaku Yamahata <yamahata at valinux co jp>
+Copyright (c) 2011 Isaku Yamahata <yamahata at valinux co jp>
+Copyright (c) 2019 Jan Charvat (jancharvat.charvat@gmail.com)
+Copyright (c) 2011 Jan Kiszka, Siemens AG
+Copyright (c) 2012 Jan Kiszka, Siemens AG
+Copyright (C) 2012 Jason Baron <jbaron@redhat.com>
+Copyright (c) 2012 Jason Baron <jbaron@redhat.com>
+Copyright (c) 2010 Jes Sorensen <Jes.Sorensen@redhat.com>
+Copyright (c) 2013-2014 Jin Yang
+Copyright (c) 2012-2015 Jiri Slaby
+Copyright (c) 2006 Joachim Henke
+Copyright (c) 2003, 2007 Jocelyn Mayer
+Copyright (c) 2007 Jocelyn Mayer
+Copyright (c) 2004 Johannes Schindelin
+Copyright (c) 2009 Kevin Wolf <kwolf@redhat.com>
+Copyright (c) 2010 Kevin Wolf <kwolf@redhat.com>
+Copyright (c) 2011 Kevin Wolf <kwolf@redhat.com>
+Copyright (c) 2018 Kevin Wolf <kwolf@redhat.com>
+Copyright (c) 2021 Linaro
+Copyright (c) 2022 Linaro Ltd
+Copyright (c) 2008 Lubomir Rintel
+Copyright (c) 2004 Makoto Suzuki (suzu)
+Copyright (c) 2023 Mark Cave-Ayland
+Copyright (c) 2007 Marko Kohtala
+Copyright (c) 2008 Max Krasnyansky
+Copyright (c) 2006 Openedhand Ltd.
+Copyright (c) 2007 OpenMoko, Inc. (andrew@openedhand.com)
+Copyright (c) 2014-2018 Pavel Pisa
+Copyright (c) 2003-2020 QEMU contributors
+Copyright (c) 2009-2017 QEMU contributors
+Copyright (C) 2002 RealVNC Ltd. All Rights Reserved.
+Copyright (C) 2009 Red Hat, Inc
+Copyright (C) 2010-2016 Red Hat, Inc.
+Copyright (C) 2011 Red Hat, Inc.
+Copyright (C) 2012 Red Hat, Inc.
+Copyright (C) 2016-2017 Red Hat, Inc.
+Copyright (C) 2018 Red Hat, Inc.
+Copyright (c) 2009 Red Hat, Inc.
+Copyright (c) 2009-2011 Red Hat, Inc.
+Copyright (c) 2009-2015 Red Hat Inc
+Copyright (c) 2010 Red Hat, Inc.
+Copyright (c) 2010-2016 Red Hat, Inc.
+Copyright (c) 2011-2015 Red Hat Inc
+Copyright (c) 2012 Red Hat Inc.
+Copyright (c) 2012 Red Hat, Inc.
+Copyright (c) 2012, 2018 Red Hat, Inc.
+Copyright (c) 2014 Red Hat Inc.
+Copyright (c) 2014 Red Hat, Inc.
+Copyright (c) 2016 Red Hat, Inc.
+Copyright (c) 2016-2017 Red Hat. Inc
+Copyright (c) 2019 Red Hat, Inc.
+Copyright (c) 2019, 2024 Red Hat, Inc.
+Copyright (c) 2020 Red Hat. Inc
+Copyright (c) 2022 Red Hat Inc.
+Copyright (c) 2022 Red Hat, Inc.
+Copyright (C) 2005 Rohit Kumar, Johannes E. Schindelin
+Copyright (c) 2010 Samsung Electronics.
+Copyright (C) 2003 Sun Microsystems, Inc.
+Copyright (c) 2007 Thiemo Seufer
+Copyright (c) 2006 Thomas Sailer
+Copyright (C) 1998-2001, 2003 Thomas Sailer (t.sailer@alumni.ethz.ch)
+Copyright (C) 2000-2007 Tibor "TS" Schütz
+Copyright (C) 2000 Tridia Corporation. All Rights Reserved.
+Copyright (c) 2002-2005 Vassili Karpov (malc)
+Copyright (c) 2003-2004 Vassili Karpov (malc)
+Copyright (c) 2003-2005 Vassili Karpov (malc)
+Copyright (c) 2004-2005 Vassili Karpov (malc)
+Copyright (c) 2005 Vassili Karpov (malc)
+Copyright (c) 2019 Virtuozzo International GmbH
+Copyright (c) 2019 Virtuozzo International GmbH.
+Copyright (c) 2020 Virtuozzo International GmbH
+Copyright (c) 2020 Virtuozzo International GmbH.
+Copyright (c) 2021 Virtuozzo International GmbH.
+Copyright (c) 2022 Virtuozzo International GmbH
+Copyright (c) 2018 Virtuozzo International GmbH. All rights reserved.
+Copyright (c) 2014-2017 Vladimir Sementsov-Ogievskiy

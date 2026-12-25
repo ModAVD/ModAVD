@@ -1,0 +1,14 @@
+This file is Microsoft software, redistributed unmodified:
+
+  - lib64/d3dcompiler_47.dll, file version 10.0.22621.755, the
+    Direct3D shader compiler from the Microsoft Windows SDK (10.0.22621). It
+    is "Distributable Code" under section 2.a of the Windows SDK license terms
+    ("REDIST.TXT Files": files on the REDIST.TXT list may be copied and
+    distributed in object code form with your programs). Microsoft's
+    REDIST.TXT list for the Windows SDK is at
+    http://go.microsoft.com/fwlink/?LinkId=524842 (the address given in those
+    license terms). This file comes unmodified with the AOSP ANGLE prebuilt
+    (ANGLE's Direct3D backend uses it).
+
+This file remains subject to Microsoft's license terms; it is not covered
+by the Apache License or any open source license in this package.
