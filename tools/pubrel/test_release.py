@@ -7140,7 +7140,10 @@ Invoke-Git $Wt add -- tools/example
                 wt = work / "ModAVD"
                 sentinel = case / "entered"
                 env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"),
-                       "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel)}
+                       "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel),
+                       # the chain commits the component table; GitHub's machines have no identity of their own
+                       "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                       "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
                 candidate = dict(files)
                 if mode == "old-new":
                     candidate["tools/pubrel/release.ps1"] = b"throw 'old package tool'\n"
