@@ -1,8 +1,9 @@
 """Compare a package built again with the one that was published, file by file.
 
-The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The license
-and source texts are written by the packaging tools and change with them. Their differences are listed and do not fail
-the comparison; every program file has to be the same.
+The ZIPs themselves always differ (time stamps), so the members are compared: path, size and SHA-256. The archive of
+ModAVD's own sources is compared by its members too. The license and source texts are written by the packaging tools and
+change with them. Their differences are listed and do not fail the comparison; every program and source file has to be
+the same.
 
 Up to 0.59.0 a release had one package, with the community interfaces in it and in its manifest. It is compared with the
 full package built now: there the manifest does not list them and their notices are a file of their own. That difference
@@ -14,6 +15,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import tarfile
 import tempfile
 import zipfile
 
@@ -21,12 +23,29 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
 from package_inputs import MODAVD, fetch
 from release_records import release_packages
-from release_tools import COMMUNITY_NOTICE, read_sums
+from release_tools import COMMUNITY_NOTICE, OWN_SOURCES_NAME, read_sums
 
 
 MANIFEST = "modavd-manifest.json"
 GENERATED = re.compile(r"(LICENSES|sdk/emulator)/NOTICE\.(txt|csv)|LICENSES/ModAVD-community-NOTICE\.txt|sdk/emulator/engine-next/notice\.md"
-                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|modavd-src\.tar\.xz)")
+                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|modavd-src\.tar\.xz/modavd-src/NOTICE)")
+
+
+def archive_members(name, stream):
+    """{<name>/<member>: (size, SHA-256)} of the files in a tar.xz, for a link what it points to"""
+    found = {}
+    with tarfile.open(fileobj=stream, mode="r|xz") as tar:
+        for info in tar:
+            if info.isdir():
+                continue
+            path = f"{name}/{info.name}"
+            if path in found:
+                raise ValueError(f"{path} is in the archive twice")
+            found[path] = ((info.size, hashlib.file_digest(tar.extractfile(info), "sha256").hexdigest()) if info.isfile()
+                           else (info.type, info.linkname))
+    if not found:
+        raise ValueError(f"{name}: no files")
+    return found
 
 
 def members(path):
@@ -38,6 +57,9 @@ def members(path):
             if info.filename in found:
                 raise ValueError(f"{path.name}: {info.filename} is in the ZIP twice")
             with z.open(info) as stream:
+                if info.filename.endswith("/" + OWN_SOURCES_NAME):
+                    found.update(archive_members(info.filename, stream))
+                    continue
                 found[info.filename] = (info.file_size, hashlib.file_digest(stream, "sha256").hexdigest())
     if not found:
         raise ValueError(f"{path.name}: no files")

@@ -1145,6 +1145,8 @@ class ReleaseChecks(unittest.TestCase):
         rows = re.findall(r"(?m)^\| `([^`]+)` \|", text)
         self.assertEqual(rows, [*(p["file"] for p in packages), "ModAVD-0.33.0-sources.zip"])
         self.assertIn("不用社区界面就下标准包", text)
+        # An updater before ModAVDManager 1.1.0 (package 0.56.0) deletes them with the old manifest's other files.
+        self.assertIn("从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除", text)
         self.assertNotIn("full 包", text.split(checks.SEPARATOR)[0])
 
     def test_privacy_scan_reads_the_community_files(self):

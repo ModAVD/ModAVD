@@ -35,6 +35,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 Preview the decision with `-DryRun -Until plan`. A new release line, changed package inputs or an independent window rebuilt for this version follow the usual release commit, PR and merge back after publishing. When the same line has identical inputs at the preceding tag and branch head, the chain uses a detached HEAD and skips branch creation, commits, the release PR and the merge back. The records ship as GitHub Release assets and the tag targets the verified branch head.
 
+The tools come from main, but the release notes come only from the release branch. A tool change that alters the package itself therefore takes effect in the next version, even one on an existing release line whose branch does not have its note file. Pass its two lines with `-Note` and `-NoteEn` then. When a new line is cut from main later, hold the file with `-Hold ModAVD:<file name>` so that it is not announced twice. The split into a standard and a full package is such a change: if the first version with two packages is a 0.59.x, it has to carry the two lines of `781-windows-two-packages.change.md`.
+
 | Stage | What it does |
 | --- | --- |
 | `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. |

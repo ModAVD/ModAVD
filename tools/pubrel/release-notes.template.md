@@ -16,7 +16,7 @@ Installation, updates and feedback: see the [documentation](https://modavd.githu
 {{PACKAGE_ROWS}}
 {{BUNDLE_ROW}}
 
-不用社区界面就下标准包 `ModAVD-{{VERSION}}-win-x64.zip`。`ModAVD-{{VERSION}}-win-x64-full.zip` 是标准包加上社区维护的管理器界面，只在 GitHub 提供。管理器里的更新和 Mirror 酱用的都是标准包，已有的社区界面原样留着；要更新或找回它们，就下载同一版本的 full 包，解压覆盖到安装目录。
+不用社区界面就下标准包 `ModAVD-{{VERSION}}-win-x64.zip`。`ModAVD-{{VERSION}}-win-x64-full.zip` 是标准包加上社区维护的管理器界面，只在 GitHub 提供。管理器里的更新和 Mirror 酱用的都是标准包：从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除。要更新或找回它们，就下载同一版本的 full 包，解压覆盖到安装目录。
 
 标准包包含新引擎和窗口程序（`sdk/emulator/`）、管理器和命令行、Digitalis 转译层、KernelSU、宿主输入法、应用列表桌面、应用安装器、截图库和第三方许可证。
 两个包里都没有外层文件夹：请用右键「全部解压缩」或 7-Zip「解压到 <包名>\」，会自动建一个同名文件夹。

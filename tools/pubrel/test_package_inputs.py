@@ -1,9 +1,11 @@
 """Assembling from published releases: pins, downloads, source archives, Git objects, comparison. No network."""
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -42,13 +44,14 @@ def git(repo, *args):
 class Pins(unittest.TestCase):
     def test_registered_file_is_valid(self):
         raw = inputs.PINS.read_text(encoding="utf-8")
-        data, parts = inputs.load_pins(raw, json.loads(raw)["version"], "win-x64")
-        self.assertRegex(data["content"], r"^[0-9a-f]{40}$")
+        _, parts = inputs.load_pins(raw, json.loads(raw)["version"], "win-x64")
         self.assertEqual(set(parts), set(inputs.PARTS))
 
     def test_refuses_what_is_not_pinned_exactly(self):
-        inputs.load_pins(json.dumps(pins()), "1.2.3", "win-x64")
-        broken = []
+        # Without `content` until that version is published
+        for data in (pins(), pins(content="0" * 40)):
+            inputs.load_pins(json.dumps(data), "1.2.3", "win-x64")
+        broken = [pins(content=value) for value in ("main", "0" * 39, None, "")]
         for key, value in (("repo", "someone/else"), ("repo", "ModAVD/../x"), ("tag", "a/b"), ("tag", ""), ("files", {}),
                            ("files", {"../a.zip": "0" * 64}), ("files", {"a.zip": "0" * 63}), ("files", {"a.zip": None})):
             data = pins()
@@ -73,7 +76,8 @@ class Files(unittest.TestCase):
         source = self.dir / "source"
         source.write_bytes(b"published")
         target = self.dir / "target"
-        with self.assertRaisesRegex(ValueError, "SHA-256"):
+        with mock.patch.object(inputs.time, "sleep"), \
+                self.assertRaisesRegex(RuntimeError, f"SHA-256 is {sha(b'published')}, expected {sha(b'something else')}"):
             inputs.fetch(source.as_uri(), target, sha(b"something else"))
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["source"])
         inputs.fetch(source.as_uri(), target, sha(b"published"))
@@ -90,6 +94,13 @@ class Files(unittest.TestCase):
                 mock.patch.object(inputs.time, "sleep"), self.assertRaisesRegex(RuntimeError, "offline"):
             inputs.fetch("https://example.invalid/a.zip", self.dir / "a.zip", "0" * 64)
         self.assertEqual(asked.call_count, 3)
+
+    def test_download_that_breaks_off_is_tried_again(self):
+        # http.client ends a body that is shorter than its Content-Length without an error.
+        with mock.patch.object(inputs.urllib.request, "urlopen", side_effect=[io.BytesIO(b"publ"), io.BytesIO(b"published")]), \
+                mock.patch.object(inputs.time, "sleep"):
+            inputs.fetch("https://example.invalid/a.zip", self.dir / "a.zip", sha(b"published"))
+        self.assertEqual({p.name: p.read_bytes() for p in self.dir.iterdir()}, {"a.zip": b"published"})
 
     def test_source_archives_come_out_by_name_and_hash(self):
         first = bundle(self.dir / "1.zip", [("top/a.tar", b"old a"), ("top/b.tar", b"b"), ("top/extra", b"x")])
@@ -143,6 +154,29 @@ class Files(unittest.TestCase):
         failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
         self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)
 
+    def test_comparison_reads_the_archive_of_own_sources(self):
+        def sources(name, files, link="a.txt"):
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:xz") as tar:
+                for path, data in files.items():
+                    info = tarfile.TarInfo("modavd-src/" + path)
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                info = tarfile.TarInfo("modavd-src/link")
+                info.type, info.linkname = tarfile.SYMTYPE, link
+                tar.addfile(info)
+            top = "ModAVD-1.2.3-sources/"
+            return bundle(self.dir / name, [(top + "SHA256SUMS.txt", sha(raw.getvalue())), (top + "modavd-src.tar.xz", raw.getvalue())])
+        inside = "ModAVD-1.2.3-sources/modavd-src.tar.xz/modavd-src/"
+        files = {"NOTICE": b"old", "ModAVD-NuxtUI/a.txt": b"a", "ModAVDManager/b.txt": b"b"}
+        published = sources("published.zip", files)
+        self.assertEqual(compare.compare(sources("text.zip", {**files, "NOTICE": b"new"}), published),
+                         ([], ["different  ModAVD-1.2.3-sources/SHA256SUMS.txt", f"different  {inside}NOTICE"], 5))
+        for built, expected in ((sources("gone.zip", {n: d for n, d in files.items() if "NuxtUI" not in n}), "missing    " + inside + "ModAVD-NuxtUI/a.txt"),
+                                (sources("changed.zip", {**files, "ModAVDManager/b.txt": b"x"}), "different  " + inside + "ModAVDManager/b.txt"),
+                                (sources("link.zip", files, "b.txt"), "different  " + inside + "link")):
+            self.assertEqual(compare.compare(built, published)[0], [expected])
+
     def test_single_package_of_an_old_release_compares_with_the_full_one(self):
         """Up to 0.59.0 the only package had the community interfaces and listed them; now the full one has the same files,
         a notice of its own for them and the standard manifest. Only that is expected, not one changed file."""
@@ -192,23 +226,25 @@ class Files(unittest.TestCase):
         built.mkdir()
         names = {}
 
-        def published(version, *kinds):
+        def published(version, *kinds, broken=None):
             sums = self.dir / f"{version}.SHA256SUMS.txt"
             sums.write_text("".join(f"{'0' * 64}  ModAVD-{version}-{k}.zip\n" for k in kinds), encoding="utf-8")
             names.clear()
 
             def one(path, _, single):
                 names[path.name] = single
-                return [], [], 1
+                return ["different  x"] if path.name == broken else [], [], 1
             with mock.patch.object(compare, "fetch"), mock.patch.object(compare, "compare", side_effect=one), \
                     mock.patch.object(sys, "argv", ["x", "--version", version, "--built", str(built), "--sums", str(sums)]), \
                     mock.patch("builtins.print"):
-                self.assertEqual(compare.main(), 0)
+                self.assertEqual(compare.main(), 1 if broken else 0)
             return dict(names)
         self.assertEqual(published("0.59.0", "win-x64", "sources"),
                          {"ModAVD-0.59.0-win-x64-full.zip": True, "ModAVD-0.59.0-sources.zip": False})
         self.assertEqual(published("0.60.0", "win-x64-full", "win-x64", "sources"),
                          {f"ModAVD-0.60.0-{k}.zip": False for k in ("win-x64-full", "win-x64", "sources")})
+        # One package that differs fails the workflow, also when the ones after it are the same.
+        published("0.60.0", "win-x64-full", "win-x64", "sources", broken="ModAVD-0.60.0-win-x64.zip")
 
     def test_public_rules_scan_says_so(self):
         out = self.dir / "package"

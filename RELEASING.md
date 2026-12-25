@@ -35,6 +35,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 先用 `-DryRun -Until plan` 查看选择。新发版线、进包内容变化或独立窗口按本版重编时，照常走发版提交、PR 和发布后并回。同一发版线从上一版 tag 到分支头进包内容未变时，使用分离 HEAD，跳过建分支、提交、发版 PR 和并回。发版记录作为 GitHub Release 附件上传，tag 指向核过的发版分支头。
 
+工具取自 main，更新说明只取自发版分支。改了包本身的工具改动会随下一个版本生效，哪怕它走的是已有的发版线，而那条分支上没有它的说明文件。这时用 `-Note` 和 `-NoteEn` 写上那两行；以后从 main 切新发版线时，用 `-Hold ModAVD:<文件名>` 扣下那份说明，免得再公布一次。拆成标准包和 full 包就是这样：第一个双包版本如果是 0.59.x，要带上 `781-windows-two-packages.change.md` 里的两行。
+
 | 阶段 | 做什么 |
 | --- | --- |
 | `changelog` | 写入或复用工作目录的 `components.resolved.json`，按两次实际选版汇总组件更新。核 `-Hold`、`-Unhold`、`-KeepIncoming`。 |
