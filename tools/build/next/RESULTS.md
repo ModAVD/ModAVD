@@ -173,7 +173,7 @@ compact9 三次规整分别花了 2.12、1.27、1.26 秒（`action_ms` 含 adb �
   恢复后时钟源仍为 tsc，四色图和流式截图通过。未验证快照。
 - **截图**。独立转换程序用 gRPC MMAP 取图、交换颜色通道并写入测试共享内存。3 轮各发布 240 帧，
   ModAVDExtras 和 MuMu 兼容接口分别读回 1435、1408 个样本，全帧校验均无不符。
-  允许重复读取，兼容接口也不带帧号。这不证明时序正确，尚未接入实际 MAA。
+  允许重复读取，兼容接口也不带帧号。尚未接入实际 MAA。
 - **数据盘**。3 GiB 实例的 `/data` 父盘为 vdc，缓存模式为 write through。
   以 4 KiB 到 1 MiB 的 4709 次混合缓冲写和直接写生成 1 GiB 测试文件。
   同步后和正常关机再冷启动后读回的 SHA-256 均为
@@ -182,3 +182,46 @@ compact9 三次规整分别花了 2.12、1.27、1.26 秒（`action_ms` 含 adb �
   随后 `dlkm_loader` 报告加载未完成。两台客体都能开机，Activity 服务可用。
   [启动器源码](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/kernel_device.cc#40)
   对 API 34–37 显式设置了 `module_blacklist=test_meminit`。本次保留原策略，未断定这条告警对所有场景都无影响。
+
+## 在新引擎上核对 API 37 的 3 GiB 配置
+
+迁移目标是直接用新引擎搭配 API 37。经典引擎跑 API 37 仅作对照。
+用新的测试实例和独立数据盘，不要把新引擎指向日常实例。按[仓库约定](../../../AGENTS.md)使用测试根的私有 adb 端口，关机前先同步。
+
+Windows 上新旧引擎分盘、分端口后，仍可能共用实例发现目录。实测新引擎退出时，
+仍在线的经典无头实例丢失了 `pid_*.ini`，进程和 adb 连接都还在。
+可以先导出、同步并正常关闭旧测试实例，再启动新版。需要同时运行时，只给新引擎进程设置独立的
+`LOCALAPPDATA`，并确认两边的发现目录确实不同。不要修改系统或用户的全局环境变量。
+
+官方预览包 `emulators;16969890` 配 Google APIs x86_64 的 `37.0_r08` 镜像，实测只传 `-memory 3072`
+会升到 4096 MiB。只设 `hw.ramSize=3072` 并传 `-lowram` 也会升到 4096 MiB。
+同时传 `-memory 3072 -lowram` 后，QEMU 收到 `-m 3072`，客体 `/proc/meminfo` 的 `MemTotal`
+从约 4,006,000 KiB 降到约 3,040,000 KiB，`hardware-qemu.ini` 却仍写 4096。
+[写硬件配置](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/libs/hardware_config/memory_config.cc#244)
+和[生成 QEMU 参数](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/memory_device.cc#46)
+是两步。换构建后分别核对启动参数和客体实测值，再正常关机、冷启动复核。
+3 GiB 指客体内存。宿主进程的私有提交和工作集要单独量。
+
+本次自编的 `37.1.11-internal-developer` 用同一对参数也能以 3 GiB 启动。
+启动器会验证临时目录的所有者。如果日志指出父目录不受信任，给该进程的 `ANDROID_TMP`
+指定工作区内由当前用户拥有的全新专用路径，让启动器自行创建。不要放宽共享目录的权限。
+
+## 做同机对照前
+
+固定测试用的 adb 路径和实例的私有端口。记录引擎构建号、镜像修订、实际 Vulkan 设备和客体初始化状态。
+本次用 4 核、720p、60 Hz，无头、无快照。保留各自的数据盘，按组轮换冷启动。
+管理器的启动返回值包含开机设置，直接启动只计到 `sys.boot_completed=1`，两者不能直接相减。
+
+和正式包比 CPU 时，先核对客体蓝牙状态。[管理器的首次开机设置](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
+会关闭客体蓝牙。此次自编包用 `-no-netsim` 时，原始镜像开着蓝牙，蓝牙服务在桌面就占约一个逻辑核。
+在隔离的测试实例上复用这项设置后，同步、正常关机再冷启动测量。刚关闭蓝牙时，这个开销可能仍在。
+
+- **音频**。此版本的[启动器](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/audio_device.cc#48)
+  在 `-audio none` 下仍启用混音。`-no-audio` 会停用混音，但仍创建虚拟声卡。
+- **画面**。先确认客体已唤醒，再用已知图案交叉检查应用、adb 和 gRPC 读回。
+  [getScreenshot](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc#638)
+  可能在没有首帧时返回 `UNAVAILABLE`。单独记录这种情况、全黑图和像素不符。尺寸和帧号正常也可能是黑屏。
+- **内存**。分别采样桌面、固定负载和停止测试应用后的 QEMU 工作集和私有提交，按阶段取中位数。
+  这两项不能相加。先用同一镜像核对初始化的影响，再评估宿主优化。
+  验证 Windows 空闲页上报时，用同一候选包里的管理器和重编的 QEMU 11，在同一台机器上对照关闭和开启上报的结果。
+  确认开启组确实收到客体上报，分阶段记录 QEMU 的私有工作集（`Working Set - Private`）和私有提交量（`Private Bytes`）。

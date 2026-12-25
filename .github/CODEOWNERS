@@ -19,9 +19,7 @@
 /release/                        @qiyinxi
 /manifests/                      @qiyinxi
 
-# The arm64 execution bridge: the staged payload, the source, and the script that installs it into the guest
-/tools/gate/                     @qiyinxi
-/bridge/                         @qiyinxi
+# The script that installs the arm64 execution bridge into the guest
 /package/modavd-bridge.ps1       @qiyinxi
 
 # Emulator source patches

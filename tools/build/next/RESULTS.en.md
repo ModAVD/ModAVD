@@ -203,3 +203,57 @@ alone is insufficient to choose a default. The probe did not use real game asset
   for `snd_aloop` and `vkms`. The guest's `dlkm_loader` then reported incomplete loading. Both guests booted
   with the Activity service available. The [launcher](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/kernel_device.cc#40)
   explicitly sets `module_blacklist=test_meminit` for API 34–37. We left this policy intact. The impact in other scenarios remains open.
+
+## Verify 3 GiB on the new engine with API 37
+
+The migration targets the new engine and API 37 together. The classic engine with API 37 serves only as a control.
+Create a separate test AVD with its own data disk. Keep existing user instances on their original engine.
+Follow the [repository rules](../../../AGENTS.en.md) for private adb ports and sync before shutdown.
+
+On Windows, the two engines can still share a discovery directory even with separate disks and ports.
+When the new engine exited in our test, the classic headless instance lost its `pid_*.ini` file.
+The process stayed alive and adb still worked. For a transfer, export, sync and shut down the old test
+instance cleanly before starting the new one. If both must run at once, give only the new engine process
+its own `LOCALAPPDATA` and confirm the two discovery directories differ. Leave the system and user
+environment settings unchanged.
+
+With the official `emulators;16969890` preview and the Google APIs x86_64 `37.0_r08` image,
+`-memory 3072` alone was raised to 4096 MiB. Setting `hw.ramSize=3072` and passing only `-lowram` also resulted
+in 4096 MiB. Passing `-memory 3072 -lowram` together gave QEMU `-m 3072`, and the guest's
+`MemTotal` in `/proc/meminfo` fell from about 4,006,000 KiB to 3,040,000 KiB. Yet `hardware-qemu.ini`
+still showed 4096. [Writing the hardware configuration](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/libs/hardware_config/memory_config.cc#244)
+and [building the QEMU arguments](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/memory_device.cc#46)
+are separate steps. When changing builds, check both the process arguments and guest memory, then repeat after
+a clean shutdown and cold boot. The 3 GiB setting describes guest RAM. Measure host private commit and working set separately.
+
+The local `37.1.11-internal-developer` build also booted with 3 GiB using the same two arguments.
+The launcher checks ownership of its temporary directory. If it reports an untrusted ancestor, set
+`ANDROID_TMP` for that process to a new, dedicated path under a user-owned directory in the workspace.
+Let the launcher create it and keep permissions on shared directories intact.
+
+## Before comparing builds on the same host
+
+Keep the test adb path and each instance's private ports fixed. Record the engine build, image revision,
+actual Vulkan device and guest setup. We used 4 vCPUs, 720p, 60 Hz, headless mode and no snapshots.
+Keep the data disks separate and rotate the cold boot order. The manager returns after boot configuration.
+Direct launch timing stops at `sys.boot_completed=1`. The two timings have different endpoints.
+
+Check the guest's Bluetooth state before comparing CPU usage with the release build.
+[The manager's first-boot setup](https://github.com/ModAVD/ModAVDManager/blob/3e78b687ed7486ff0fbe3e1f21d77b92e1acf162/internal/emu/firstboot.go#L81-L90)
+turns off guest Bluetooth. In this build with `-no-netsim`, the stock image started with Bluetooth on.
+Its Bluetooth service used about one logical core even on the home screen. After applying that setting to
+an isolated test instance, sync, shut down cleanly and measure after a cold boot. CPU usage can stay high
+immediately after turning Bluetooth off.
+
+- **Audio**. In this [launcher revision](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/launcher/launch_qemu/audio_device.cc#48),
+  mixing stays on with `-audio none`. Passing `-no-audio` disables mixing but still creates a virtual sound card.
+- **Display**. Wake the guest and compare a known pattern across app, adb and gRPC readbacks.
+  [getScreenshot](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/grpc/services/emulator_controller_methods/display_service.cc#638)
+  may return `UNAVAILABLE` before the first frame. Record this separately from a black frame or a pixel mismatch.
+  Valid dimensions and frame numbers can still accompany a black screen.
+- **Memory**. Sample QEMU working set and private commit on the home screen, under fixed load and after the
+  test app stops. Take the median for each phase. Do not add these metrics. Check the effect of guest setup
+  on the same image before evaluating host optimizations.
+  To test free page reporting on Windows, use the manager and rebuilt QEMU 11 from the same candidate package.
+  On the same host, compare runs with reporting disabled and enabled. Confirm that QEMU receives guest reports in the enabled run.
+  Record QEMU's `Working Set - Private` and `Private Bytes` separately for each phase.
