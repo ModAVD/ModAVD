@@ -310,9 +310,10 @@ def describe(lock, info):
     else:
         lines.append("  This exact previously released ZIP predates build-input identifiers; its reviewed "
                      "legacy artifact SHA-256 is pinned in the lock.")
-    lines.append("  The Windows Next QEMU binary that links FFmpeg and x264 is distributed as a whole under "
-                 "GPL-2.0-or-later for that linked configuration. See section 8 and this section for source; "
-                 "the included upstream notices still govern individual components.")
+    lines.append("  FFmpeg and x264 (GPL-2.0-or-later) are linked statically into engine-next/lib/qemu/goldfish.dll, a "
+                 "module of the new engine's QEMU. QEMU also contains files licensed under GPL-2.0 only, so QEMU "
+                 "together with this module is distributed as a whole under version 2 of the GPL. See section 8 and "
+                 "this section for source; the included upstream notices still govern individual components.")
     for component in lock["components"].values():
         lines.append(f"  {component['description']} ({component['spdx']})" if "spdx" in component
                      else f"  {component['description']}")

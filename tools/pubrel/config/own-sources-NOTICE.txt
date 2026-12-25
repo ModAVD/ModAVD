@@ -25,12 +25,30 @@ Public License, version 3 or (at your option) any later version
                    texts are ModAVDExtras/LICENSE (LGPL-3.0) and
                    ModAVDExtras/COPYING (GPL-3.0), see also ModAVDExtras/NOTICE.
                    Public repository: https://github.com/ModAVD/ModAVDExtras
-  ModAVDBridge/bridge/   the arm64 execution bridge in sdk\emulator\resources\modavd
-                   (libmodavd_bridge.so, libmodavd_gate.so, modavd_bridge.rc).
+  ModAVDBridge/bridge/   the arm64 execution bridge: for the new engine in
+                   sdk\emulator\engine-next\bridge-next, and in packages with the
+                   Classic engine also in sdk\emulator\resources\modavd.
                    Public: https://github.com/ModAVD/ModAVDBridge/tree/main/bridge
   ModAVDBridge/prefetch/ the launch prefetch program modavd-prefetch in
                    sdk\emulator\resources\modavd.
                    Public: https://github.com/ModAVD/ModAVDBridge/tree/main/prefetch
+  ModAVDKernelSU/  build scripts and patches of the KernelSU kernel module
+                   kernelsu.ko in sdk\emulator\engine-next\kernelsu. Not AGPL:
+                   the scripts are licensed under the Apache License 2.0 and the
+                   KernelSU patches under GPL-2.0-only; see ModAVDKernelSU/LICENSE.
+                   If the module was built from another version, that version is
+                   in ModAVDKernelSU-NextModule/.
+                   Public repository: https://github.com/ModAVD/ModAVDKernelSU
+  ModAVDDigitalis/ build files and patches of the ARM64 translator in
+                   sdk\emulator\engine-next\digitalis. Not AGPL: licensed under
+                   the Apache License 2.0; see ModAVDDigitalis/LICENSE and
+                   ModAVDDigitalis/NOTICE.
+                   Public repository: https://github.com/ModAVD/ModAVDDigitalis
+  ModAVD-NuxtUI/, ModAVD-FlutterUI/   the community manager interfaces in the
+                   package, maintained by the community and derived from
+                   ModAVDManager. Each has its own LICENSE and NOTICE.
+                   Public repositories: https://github.com/ModAVD/ModAVD-NuxtUI
+                   and https://github.com/ModAVD/ModAVD-FlutterUI
 
 The script of the package that installs the bridge (tools\modavd-bridge.ps1)
 is also AGPL-3.0-or-later. It is shipped as source code, so it is not in this
@@ -77,10 +95,21 @@ Copyright 2026 qiyinxi
                    全文是 ModAVDExtras/LICENSE（LGPL-3.0）和 ModAVDExtras/COPYING（GPL-3.0），
                    另见 ModAVDExtras/NOTICE。
                    公开仓库：https://github.com/ModAVD/ModAVDExtras
-  ModAVDBridge/bridge/   sdk\emulator\resources\modavd 里的 arm64 执行桥。
+  ModAVDBridge/bridge/   arm64 执行桥：新引擎的在 sdk\emulator\engine-next\bridge-next，带经典引擎的包里
+                   sdk\emulator\resources\modavd 也有一份。
                    公开位置：https://github.com/ModAVD/ModAVDBridge/tree/main/bridge
   ModAVDBridge/prefetch/ sdk\emulator\resources\modavd 里的启动预读客体程序 modavd-prefetch。
                    公开位置：https://github.com/ModAVD/ModAVDBridge/tree/main/prefetch
+  ModAVDKernelSU/  KernelSU 内核模块 kernelsu.ko（在 sdk\emulator\engine-next\kernelsu）的构建脚本和补丁。
+                   它不是 AGPL：脚本按 Apache License 2.0，KernelSU 补丁按 GPL-2.0-only，
+                   见 ModAVDKernelSU/LICENSE。模块是用另一个版本编的时，那一版在 ModAVDKernelSU-NextModule/。
+                   公开仓库：https://github.com/ModAVD/ModAVDKernelSU
+  ModAVDDigitalis/ ARM64 转译层（在 sdk\emulator\engine-next\digitalis）的构建文件和补丁。它不是 AGPL，按
+                   Apache License 2.0 授权，见 ModAVDDigitalis/LICENSE 和 ModAVDDigitalis/NOTICE。
+                   公开仓库：https://github.com/ModAVD/ModAVDDigitalis
+  ModAVD-NuxtUI/、ModAVD-FlutterUI/   随包的社区版管理器界面，由社区维护，从 ModAVDManager 改来，
+                   各有自己的 LICENSE 和 NOTICE。
+                   公开仓库：https://github.com/ModAVD/ModAVD-NuxtUI、https://github.com/ModAVD/ModAVD-FlutterUI
 
 包里装执行桥的脚本（tools\modavd-bridge.ps1）也按 AGPL-3.0-or-later 发布。
 它本身就是源码，随包原样发出，所以不在本归档里；公开位置：

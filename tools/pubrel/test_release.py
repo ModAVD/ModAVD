@@ -508,11 +508,20 @@ class ReleaseChecks(unittest.TestCase):
         (engine / "bin").mkdir(parents=True)
         (engine / "share/qemu").mkdir(parents=True)
         (engine / "bin/qemu-system-x86_64.exe").write_bytes(b"synthetic executable")
+        # FFmpeg and x264 are in this module, not in the executable: an engine without it must not get the entry
+        with self.assertRaisesRegex(ValueError, "lib/qemu/goldfish.dll is missing"):
+            release.next_distribution_notices(root)
+        (engine / "lib/qemu").mkdir(parents=True)
+        (engine / "lib/qemu/goldfish.dll").write_bytes(b"synthetic module")
         for rel in ("bios.bin", "efi-virtio.rom"):
             (engine / "share/qemu" / rel).write_bytes(b"synthetic ROM")
         (engine / "notice.md").write_text("Original license notices\n", encoding="utf-8")
         text, rows = release.next_distribution_notices(root)
-        self.assertIn("links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later", text)
+        codec = text[:text.index("The notices is included for the library: SeaBIOS")]
+        self.assertIn("./engine-next/lib/qemu/goldfish.dll\n", codec)
+        self.assertNotIn("qemu-system-x86_64.exe", codec)
+        self.assertIn("distributed as a whole under version 2 of the GPL", codec)
+        self.assertEqual(rows[0][3], "./engine-next/lib/qemu/goldfish.dll")
         self.assertEqual([r[0] for r in rows], ["Windows Next QEMU (FFmpeg and x264 linked)", "SeaBIOS 1.17.0", "iPXE EFI ROMs"])
         self.assertIn("./engine-next/share/qemu/bios.bin", text)
         self.assertIn("./engine-next/share/qemu/efi-virtio.rom", text)
@@ -3428,7 +3437,7 @@ class ReleaseChecks(unittest.TestCase):
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
         for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
-                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.xz"]:
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.gz"]:
             self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
         self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)

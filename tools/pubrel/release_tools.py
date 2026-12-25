@@ -1783,8 +1783,8 @@ def kernelsu_target_pin(repo, commit, file, profile=None):
 def checked_ksu_release(manager, repo, pin, profile=None):
     tag, file, size, digest = pin
     if not repo:
-        raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}: give "
-                         "its checkout (release.ps1 -KernelsuRepo, local configuration KernelsuRepo)")
+        raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}, but no "
+                         "checkout of that repository was prepared for it")
     commit = git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
     is_tagged = True
     # the old tags (v3.3.1-a14-6.1) were made by hand before targets.json pinned the release build; v0.N.P ones by its
@@ -2143,6 +2143,9 @@ SDK_INVENTORY_OPTIONAL = HERE / "config/sdk-inventory-optional.csv"
 ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
+# The module of the new engine's QEMU that FFmpeg and x264 are linked into statically. qemu-system-x86_64.exe loads it
+# and contains neither.
+ENGINE_CODEC_FILE = "lib/qemu/goldfish.dll"
 # The public repositories of the new engine's source: the patched goldfish (full source of a release on
 # its release/<version> branch) and QEMU 11 (on next/release/<X>.<Y>, tag next-v<version>).
 # Named here once (SOURCES.txt and the release notes both use them).
@@ -3878,16 +3881,20 @@ def next_distribution_notices(dest):
     engine = dest / "sdk/emulator" / ENGINE_NEXT
     if not (engine / ENGINE_MARKER_FILES[1]).is_file():
         return "", []
+    if not (engine / ENGINE_CODEC_FILE).is_file():
+        raise ValueError(f"New engine: {ENGINE_CODEC_FILE} is missing; find the file FFmpeg and x264 are linked into "
+                         "and update ENGINE_CODEC_FILE, package/LICENSES/NOTICE.txt and THIRD_PARTY.md")
     next_sources = next_source_support()
     lock = next_sources.load_lock()
     firmware = lock["components"]["firmware"]
     offer = "https://github.com/ModAVD/ModAVD/blob/main/tools/pubrel/NEXT-SOURCE-OFFER.md"
     entries = [
-        ("Windows Next QEMU (FFmpeg and x264 linked)", "GPL-2.0-or-later", (ENGINE_MARKER_FILES[1],),
+        ("Windows Next QEMU (FFmpeg and x264 linked)", "GPL-2.0-or-later", (ENGINE_CODEC_FILE,),
          "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", offer, ("FFmpeg-x264-GPL-2.0.txt",),
-         "This Windows Next binary links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later "
-         "for that linked configuration. See SOURCES.txt sections for Next and its third-party sources. "
-         "Individual upstream notices remain applicable."),
+         "FFmpeg, built with its GPL parts and libx264, and x264 are linked statically into this module of the new "
+         "engine's QEMU. Both are licensed under GPL-2.0-or-later. QEMU also contains files licensed under GPL-2.0 "
+         "only, so QEMU together with this module is distributed as a whole under version 2 of the GPL. "
+         "See SOURCES.txt sections for Next and its third-party sources. Individual upstream notices remain applicable."),
     ]
     for name, key, license_name, license_files, link in (
         ("SeaBIOS 1.17.0", "seabios", "LGPL-3.0 (SeaBIOS)", ("SeaBIOS-LGPL-3.0.txt", "SeaBIOS-GPL-3.0.txt"),
