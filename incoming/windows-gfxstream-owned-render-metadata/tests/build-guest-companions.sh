@@ -152,6 +152,38 @@ required_externs={
         ("itoa","libitoa"),("memchr","libmemchr"),("ryu","libryu"),("serde_core","libserde_core")),
     "external/rust/android-crates-io/crates/tinytemplate/src/lib.rs": (
         ("serde","libserde"),("serde_json","libserde_json")),
+    "external/rust/cxx/gen/cmd/src/main.rs": (
+        ("clap","libclap"),("codespan_reporting","libcodespan_reporting"),
+        ("proc_macro2","libproc_macro2"),("quote","libquote"),("syn","libsyn"),("indexmap","libindexmap")),
+    "external/rust/cxx/gen/lib/src/lib.rs": (
+        ("codespan_reporting","libcodespan_reporting"),("proc_macro2","libproc_macro2"),
+        ("quote","libquote"),("syn","libsyn"),("indexmap","libindexmap")),
+    "external/rust/cxx/macro/src/lib.rs": (
+        ("proc_macro2","libproc_macro2"),("quote","libquote"),("syn","libsyn"),
+        ("indexmap","libindexmap"),("rustversion","librustversion")),
+    "external/rust/cxx/src/lib.rs": (
+        ("anyhow","libanyhow"),("thiserror","libthiserror"),("foldhash","libfoldhash"),
+        ("cxxbridge_macro","libcxxbridge_macro")),
+    "external/rust/android-crates-io/crates/codespan-reporting/src/lib.rs": (
+        ("termcolor","libtermcolor"),("unicode_width","libunicode_width")),
+    "external/rust/crabbyavif/src/lib.rs": (
+        ("libc","liblibc"),("libyuv_sys","liblibyuv_sys"),("log","liblog_rust"),
+        ("logger","liblogger"),("ndk_sys","libndk_sys"),("rustutils","librustutils")),
+    "system/librustutils/rustutils/src/lib.rs": (
+        ("libc","liblibc"),("log","liblog_rust"),("nix","libnix"),("thiserror","libthiserror")),
+    "external/rust/android-crates-io/crates/nix/src/lib.rs": (
+        ("bitflags","libbitflags"),("cfg_if","libcfg_if"),("libc","liblibc"),("memoffset","libmemoffset")),
+    "system/logging/rust/src/lib.rs": (
+        ("env_filter","libenv_filter"),("env_logger","libenv_logger"),("log","liblog_rust")),
+}
+# Dependencies declared only in the Android target block of the same pinned
+# production Android.bp. Do not require these in Linux host variants.
+android_externs={
+    "system/librustutils/rustutils/src/lib.rs": (
+        ("bionic_bindgen","libbionic_bindgen"),("cutils_bindgen","libcutils_bindgen"),
+        ("system_properties_bindgen","libsystem_properties_bindgen_sys")),
+    "system/logging/rust/src/lib.rs": (("android_logger","libandroid_logger"),),
+    "external/rust/android-crates-io/crates/android_logger/src/lib.rs": (("android_log_sys","libandroid_log_sys"),),
 }
 with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
     for command in proc.stdout:
@@ -161,6 +193,8 @@ with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subproc
         if "rustc" in command:
             for source,required in required_externs.items():
                 if source in command:
+                    if re.search(r"--target(?:=|\s+)\S*linux-android",command):
+                        required=required+android_externs.get(source,())
                     for crate,module in required:
                         if f"--extern {crate}=" not in command:
                             names.add(module)

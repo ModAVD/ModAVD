@@ -383,7 +383,8 @@
       "url": "https://android.googlesource.com/platform/external/rust/crabbyavif",
       "commit": "c718caf5bc658d3f806a442666800781c66a5274",
       "modules": [
-        "^libcrabbyavif"
+        "^libcrabbyavif",
+        "^lib(ndk_sys|libyuv_sys)$"
       ],
       "initial": true
     },
@@ -415,6 +416,7 @@
       "modules": [
         "^libcxx$",
         "^libcxxbridge",
+        "^libcxx_gen$",
         "^cxxbridge$",
         "^cxx-bridge-header$"
       ],
@@ -460,6 +462,20 @@
       "initial": true
     },
     {
+      "id": "rustutils-native",
+      "path": "system/librustutils",
+      "url": "https://android.googlesource.com/platform/system/librustutils",
+      "commit": "7fbb3e4aaf608e51eaa210cf6ba94df5cb782bbc",
+      "modules": [
+        "^librustutils(_defaults)?$",
+        "^lib(bionic_bindgen|cutils_bindgen|system_properties_bindgen(_sys)?)$"
+      ],
+      "initial": false,
+      "cone": [
+        "rustutils"
+      ]
+    },
+    {
       "id": "rust-native",
       "path": "external/rust/android-crates-io",
       "url": "https://android.googlesource.com/platform/external/rust/android-crates-io",
@@ -468,7 +484,8 @@
         "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
         "^bindgen$",
         "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$",
-        "^lib(walkdir|same_file|annotate_snippets|unicode_width|clap_complete|minimal_lexical|env_filter(_max_level_info)?)$"
+        "^lib(walkdir|same_file|annotate_snippets|unicode_width|clap_complete|minimal_lexical|env_filter(_max_level_info)?)$",
+        "^lib(codespan_reporting|termcolor|nix|memoffset(_nostd)?)$"
       ],
       "initial": true,
       "cone": [
@@ -484,6 +501,10 @@
         "crates/clap_complete",
         "crates/minimal-lexical",
         "crates/env_filter",
+        "crates/codespan-reporting",
+        "crates/termcolor",
+        "crates/nix",
+        "crates/memoffset",
         "crates/font-types",
         "crates/read-fonts",
         "crates/skrifa",
