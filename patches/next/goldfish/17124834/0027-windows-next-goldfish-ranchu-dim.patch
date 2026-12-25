@@ -35,9 +35,9 @@ index 2b572136fd6b14fabac5153eeb6a9e097b604f34..44edd97c78d9053f6579acc896994bf4
  #include <string_view>
 +#include <system_error>
  #include <utility>
-
+ 
 @@ -723,4 +724,24 @@ absl::Status InitrdDevice::initialize(const EmulatorConfig& emulator) {
-
+ 
      auto properties = getBootProperties(emulator, mGpuDevice.getVulkanIcd());
 +#ifdef _WIN32
 +    // Ranchu on the Android 17 Play image (16418371) averages plane alpha
@@ -59,7 +59,7 @@ index 2b572136fd6b14fabac5153eeb6a9e097b604f34..44edd97c78d9053f6579acc896994bf4
 +                return prop.first == "androidboot.vbmeta.digest" && prop.second == kVbmeta;
 +            });
 +#endif
-
+ 
      mUserRamdisk = avd.GetContentPath() / "initrd";
 diff --git a/emulator/launcher/launch_qemu/initrd_device.h b/emulator/launcher/launch_qemu/initrd_device.h
 index 0ada03d8143451ce1b71307aed45b4b14a2bef2b..908b4bf15a3a2538c31e1cabf7c46677005ff067 100644
@@ -67,13 +67,13 @@ index 0ada03d8143451ce1b71307aed45b4b14a2bef2b..908b4bf15a3a2538c31e1cabf7c46677
 +++ b/emulator/launcher/launch_qemu/initrd_device.h
 @@ -18,4 +18,5 @@
  #include <vector>
-
+ 
 +#include "absl/container/flat_hash_map.h"
  #include "device.h"
  #include "gpu_device.h"
 @@ -53,5 +54,17 @@ class InitrdDevice : public Device {
      std::vector<std::string> getQemuParameters(const EmulatorConfig& emulator) const override;
-
+ 
 +#ifdef _WIN32
 +    /// Enable the dim-layer correction only for the identified Ranchu image.
 +    absl::flat_hash_map<std::string, std::string> getQemuEnv(

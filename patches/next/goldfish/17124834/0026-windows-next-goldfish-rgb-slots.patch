@@ -60,7 +60,7 @@ index 1e7a379e1c9ce92fe86924c587f386e1ff5f97b1..acfe8726f1a74b8c67fc9ba4858ebc01
  #include "goldfish/memory/shared_memory.h"
  #include "goldfish/perfetto/perfetto_categories.h"
  #include "goldfish/physics/rotation.h"
-
+ 
 +#ifdef _WIN32
 +#include "display_slots.h"
 +#include "goldfish/memory/named_shared_memory.h"
@@ -69,12 +69,12 @@ index 1e7a379e1c9ce92fe86924c587f386e1ff5f97b1..acfe8726f1a74b8c67fc9ba4858ebc01
  namespace android {
  namespace emulation {
  namespace control {
-
+ 
 @@ -291,9 +297,49 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
          LOG(INFO) << "streamScreenshot: request cancelled while waiting for display";
          return Status::CANCELLED;
      }
-
+ 
 -    auto allocator = createAllocator(*request, *display);
 +    // The window offers a private page-file mapping with a standard
 +    // request. Older servers can answer inline without opening a file.
@@ -120,12 +120,12 @@ index 1e7a379e1c9ce92fe86924c587f386e1ff5f97b1..acfe8726f1a74b8c67fc9ba4858ebc01
      if (!allocator.ok()) {
          return AbslStatusToGrpcStatus(allocator.status());
      }
-
+ 
 @@ -532,8 +578,17 @@ Status DisplayServiceImpl::streamScreenshot(ServerContext* context, const ImageF
              if (!status.ok()) {
                  return status;
              }
-
+ 
 +#ifdef _WIN32
 +            if (slots) {
 +                const int64_t ticket = slots->Publish();
