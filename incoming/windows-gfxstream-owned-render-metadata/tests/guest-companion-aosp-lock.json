@@ -467,7 +467,8 @@
       "modules": [
         "^lib(font_types|read_fonts|skrifa|foldhash|memmap2|clap|anstyle|clap_builder|clap_derive|clap_lex|strsim|heck|bytemuck|rustc_demangle|rustc_demangle_capi|rustversion|anyhow|env_logger|android_logger|android_log_sys|bytes|tempfile|getrandom|fastrand|which)$",
         "^bindgen$",
-        "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$"
+        "^lib(serde_json(_arbitrary_precision)?|tinytemplate|itoa|ryu)$",
+        "^lib(walkdir|same_file|annotate_snippets|unicode_width|clap_complete|minimal_lexical|env_filter(_max_level_info)?)$"
       ],
       "initial": true,
       "cone": [
@@ -476,6 +477,13 @@
         "crates/tinytemplate",
         "crates/itoa",
         "crates/ryu",
+        "crates/walkdir",
+        "crates/same-file",
+        "crates/annotate-snippets",
+        "crates/unicode-width",
+        "crates/clap_complete",
+        "crates/minimal-lexical",
+        "crates/env_filter",
         "crates/font-types",
         "crates/read-fonts",
         "crates/skrifa",

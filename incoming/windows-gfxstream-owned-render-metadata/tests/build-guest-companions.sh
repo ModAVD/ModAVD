@@ -115,16 +115,56 @@ PYGRAPH
 import pathlib,re,subprocess,sys
 ninja, graph, missing, *targets=sys.argv[1:]
 names=set()
+# These unconditional production rustlibs are taken from the pinned Android.bp
+# of the selected aconfig tools and native Rust dependencies. Do not invent
+# missing modules from crate names: retain the actual module names, including
+# the log/serde variants, and ignore unrelated tests/benchmark dependencies.
+required_externs={
+    "build/make/tools/aconfig/convert_finalized_flags/src/main.rs": (
+        ("anyhow","libanyhow"),("clap","libclap"),("itertools","libitertools"),
+        ("protobuf","libprotobuf"),("serde","libserde"),("serde_json","libserde_json"),
+        ("tinytemplate","libtinytemplate"),("convert_finalized_flags","libconvert_finalized_flags")),
+    "build/make/tools/aconfig/aconfig/src/main.rs": (
+        ("aconfig_protos","libaconfig_protos"),("anyhow","libanyhow"),
+        ("clap","libclap"),("itertools","libitertools"),("lazy_static","liblazy_static"),
+        ("protobuf","libprotobuf"),("serde","libserde"),("serde_json","libserde_json"),
+        ("tinytemplate","libtinytemplate"),("convert_finalized_flags","libconvert_finalized_flags"),
+        ("walkdir","libwalkdir")),
+    "external/rust/android-crates-io/crates/bindgen/lib.rs": (
+        ("annotate_snippets","libannotate_snippets"),("bitflags","libbitflags"),("cexpr","libcexpr"),
+        ("clang_sys","libclang_sys"),("clap","libclap"),("clap_complete","libclap_complete"),
+        ("itertools","libitertools"),("proc_macro2","libproc_macro2"),("quote","libquote"),
+        ("regex","libregex"),("rustc_hash","librustc_hash"),("shlex","libshlex"),("syn","libsyn")),
+    "external/rust/android-crates-io/crates/bindgen-cli/main.rs": (
+        ("bindgen","libbindgen"),("env_logger","libenv_logger"),("log","liblog_rust"),
+        ("proc_macro2","libproc_macro2"),("shlex","libshlex")),
+    "external/rust/android-crates-io/crates/walkdir/src/lib.rs": (("same_file","libsame_file"),),
+    "external/rust/android-crates-io/crates/annotate-snippets/src/lib.rs": (
+        ("anstyle","libanstyle"),("unicode_width","libunicode_width")),
+    "external/rust/android-crates-io/crates/clap_complete/src/lib.rs": (("clap","libclap"),),
+    "external/rust/android-crates-io/crates/nom/src/lib.rs": (
+        ("memchr","libmemchr"),("minimal_lexical","libminimal_lexical")),
+    "external/rust/android-crates-io/crates/android_logger/src/lib.rs": (
+        ("env_filter","libenv_filter"),("log","liblog_rust")),
+    "external/rust/android-crates-io/crates/env_filter/src/lib.rs": (
+        ("log","liblog_rust"),("regex","libregex")),
+    "external/rust/android-crates-io/crates/serde_json/src/lib.rs": (
+        ("itoa","libitoa"),("memchr","libmemchr"),("ryu","libryu"),("serde_core","libserde_core")),
+    "external/rust/android-crates-io/crates/tinytemplate/src/lib.rs": (
+        ("serde","libserde"),("serde_json","libserde_json")),
+}
 with subprocess.Popen([ninja,"-f",graph,"-t","commands",*targets],stdout=subprocess.PIPE,text=True) as proc:
     for command in proc.stdout:
         # ALLOW_MISSING_DEPENDENCIES may omit a Rust --extern entirely instead
-        # of emitting a synthetic missing-module command. The pinned aconfig
-        # converter's Android.bp declares both of these direct dependencies.
-        if "build/make/tools/aconfig/convert_finalized_flags/src/main.rs" in command and "rustc" in command:
-            for crate,module in (("serde_json","libserde_json"),("tinytemplate","libtinytemplate")):
-                if f"--extern {crate}=" not in command:
-                    names.add(module)
-                    print(f"Selected aconfig converter missing declared --extern {crate}",file=sys.stderr)
+        # of emitting a synthetic missing-module command. Diagnose the actual
+        # production command and resolve named modules through the pinned lock.
+        if "rustc" in command:
+            for source,required in required_externs.items():
+                if source in command:
+                    for crate,module in required:
+                        if f"--extern {crate}=" not in command:
+                            names.add(module)
+                            print(f"Selected Rust source {source} missing declared --extern {crate}",file=sys.stderr)
         if "missing dependencies:" not in command or "&& false" not in command:
             continue
         match=re.search(r"missing dependencies:\s*(.*?)'\s*&& false",command)
