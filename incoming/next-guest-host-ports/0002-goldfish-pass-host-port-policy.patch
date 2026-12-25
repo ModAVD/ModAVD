@@ -1,0 +1,60 @@
+From 2898de625866afe2b1c473f2060f252954aa2f6d Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 07:52:44 +0800
+Subject: [PATCH] =?UTF-8?q?fix(launcher):=20=E5=B0=86=E6=9C=AC=E6=9C=BA?=
+ =?UTF-8?q?=E6=8E=A7=E5=88=B6=E7=AB=AF=E5=8F=A3=E5=90=8D=E5=8D=95=E5=92=8C?=
+ =?UTF-8?q?=E7=AE=A1=E7=90=86=E5=99=A8=E7=AB=AF=E5=8F=A3=E9=94=81=E7=9B=AE?=
+ =?UTF-8?q?=E5=BD=95=E4=BC=A0=E7=BB=99=20QEMU?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+两块用户态网卡都从同一个进程环境读取隔离规则。
+
+Bug: ModAVD/ModAVD#835
+Test: EnvPassthroughDeviceTest（Windows，11 项通过）
+---
+ emulator/launcher/launch_qemu/env_passthrough_device.cc    | 4 ++++
+ .../launcher/launch_qemu/env_passthrough_device_test.cc    | 7 ++++++-
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 479b41e7..59b05284 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -51,6 +51,10 @@ constexpr std::string_view kAllowedEnvVars[] = {
+     // child-process minidumps with the resolved crash upload consent.
+     "AEMU_UPLOAD_CONSENT",
+ 
++    // Both the primary and optional Wi-Fi user networks run in QEMU.
++    "ANDROID_EMU_SLIRP_DENY_HOST_PORTS",
++    "ANDROID_EMU_SLIRP_MANAGER_PORT_DIR",
++
+ #ifdef _WIN32
+     // ModAVD's launcher selects these per-process Vulkan implicit-layer switches.
+     // Preserve the selected values without inheriting the host environment.
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 7c878b1f..ceec42e3 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -45,6 +45,9 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
+     sys.EnvSet("PULSE_RUNTIME_PATH", "/run/user/cat/audio");
+     sys.EnvSet("HOME", "/home/user");
+     sys.EnvSet("AEMU_UPLOAD_CONSENT", "never");
++    sys.EnvSet("ANDROID_EMU_SLIRP_DENY_HOST_PORTS", "5037,20049,20050");
++    sys.EnvSet("ANDROID_EMU_SLIRP_MANAGER_PORT_DIR", "/tmp/manager ports");
++    sys.EnvSet("ANDROID_EMU_SLIRP_UNRELATED", "1");
+     sys.EnvSet("TMPDIR", "/host/tmpdir");
+     sys.EnvSet("TEMP", "/host/temp");
+     sys.EnvSet("TMP", "/host/tmp");
+@@ -58,7 +61,9 @@ TEST(EnvPassthroughDeviceTest, PassesThroughAllowedVarsAndIgnoresDisallowedVars)
+                 UnorderedElementsAre(
+                         Pair("PATH", "/usr/bin:/bin"), Pair("XDG_RUNTIME_DIR", "/run/user/1000"),
+                         Pair("PULSE_RUNTIME_PATH", "/run/user/cat/audio"),
+-                        Pair("HOME", "/home/user"), Pair("AEMU_UPLOAD_CONSENT", "never")));
++                        Pair("HOME", "/home/user"), Pair("AEMU_UPLOAD_CONSENT", "never"),
++                        Pair("ANDROID_EMU_SLIRP_DENY_HOST_PORTS", "5037,20049,20050"),
++                        Pair("ANDROID_EMU_SLIRP_MANAGER_PORT_DIR", "/tmp/manager ports")));
+ }
+ 
+ TEST(EnvPassthroughDeviceTest, ForwardsWindowsWhpxAndSlirpOptions) {
