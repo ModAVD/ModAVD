@@ -2538,7 +2538,11 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
-    if marker_key == package_key:  # a reused engine was checked when it was released
+    # An engine that is already released was checked then: one reused by this release, or the same release packaged again to
+    # compare it (package-from-releases.ps1 -Rebuild), which this checkout's BASE.md records with its hash.
+    history = REPO / "patches/BASE.md"
+    row = next_engine_row(history.read_text(encoding="utf-8-sig"), marker_version) if history.is_file() else None
+    if marker_key == package_key and not (row and row[2] == digest):
         engine_notices.check_engine(archive, members, manifest, engine_notices.load_registry())
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:

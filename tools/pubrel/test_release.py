@@ -2758,6 +2758,24 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "noncanonical field 'linkedlibraries'"):
             release.next_engine_info(archive, manifest, "0.50.0")
 
+    def test_released_engine_is_packaged_again_without_a_license_check(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        data = release.load(manifest)
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        (root / "patches").mkdir()
+
+        def package_again(digest):
+            row = (f"| 0.50.0 | 0.50.0 | {digest} | next/goldfish/17124834 | " + self.qemu_base() + " | "
+                   + self.gfxstream_base() + " |")
+            (root / "patches/BASE.md").write_bytes(self.next_engine_base(root, row).read_bytes())
+            with mock.patch.object(release, "REPO", root):
+                return release.next_engine_info(archive, manifest, "0.50.0")["version"]
+        self.assertEqual(package_again(release.sha(archive)), "0.50.0")
+        with self.assertRaisesRegex(ValueError, "rebuild the engine with the current build-next.ps1"):
+            package_again("0" * 64)
+
     def test_new_engine_zip_hash_must_match_the_manifest(self):
         root = self.folder()
         archive, manifest = self.engine_artifact(root)

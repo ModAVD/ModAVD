@@ -139,6 +139,9 @@ class Files(unittest.TestCase):
                          ([], ["different  LICENSES/NOTICE.txt", "different  modavd-manifest.json"], 3))
         failures, _, _ = compare.compare(package("program.zip", b"new text", b"changed"), published)
         self.assertEqual(failures, ["different  ModAVD.exe", "different  modavd-manifest.json"])
+        lock = "ModAVD-1.2.3-sources/next-source-lock.json"
+        before, after = (bundle(self.dir / n, [(lock, d), ("ModAVD-1.2.3-sources/a.tar", b"a")]) for n, d in (("s1.zip", b"1"), ("s2.zip", b"2")))
+        self.assertEqual(compare.compare(after, before), ([], ["different  " + lock], 2))
         # A generated text that is gone or new is not excused.
         failures, _, _ = compare.compare(package("extra.zip", b"old text", b"program", {"sdk/emulator/NOTICE.txt": b"x"}), published)
         self.assertIn("extra      sdk/emulator/NOTICE.txt", failures)

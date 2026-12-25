@@ -21,7 +21,7 @@ from release_tools import read_sums
 
 MANIFEST = "modavd-manifest.json"
 GENERATED = re.compile(r"(LICENSES|sdk/emulator)/NOTICE\.(txt|csv)|sdk/emulator/engine-next/notice\.md"
-                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|SHA256SUMS\.txt|modavd-src\.tar\.xz)")
+                       r"|ModAVD-[0-9.]+-sources/(SOURCES\.txt|next-source-lock\.json|SHA256SUMS\.txt|modavd-src\.tar\.xz)")
 
 
 def members(path):
