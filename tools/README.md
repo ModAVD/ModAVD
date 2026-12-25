@@ -5,14 +5,11 @@
 <!-- README.md 和 README.en.md 逐节对应：改了其中一份，请在同一个 PR 里把另一份也改了。 -->
 
 维护者和平台负责人用的工具，不随包发出。入口都是 PowerShell 7（`pwsh`），辅助代码只用 Python 3.12 标准库。
-发版前回归（端到端测试）在单独的仓库 [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E)：它在装好的整包上测、跨好几个仓库，
-要测试机和游戏实例，不跟着这个仓库发版。
 
 | 目录 | 做什么 |
 | --- | --- |
-| [`build/`](build/README.md) | `build-sdk.ps1`：从 AOSP 模拟器源码树增量编出 `sdk-0.N.0`（0.41 及以前 `sdk-masN`），记下编译时各仓库的提交，放进经典引擎的窗口程序 `fishtank.exe` 并检查依赖，放进执行桥载荷；0.54 起 `-WindowOnly` 只编窗口程序，配精简源码检出（`manifests/window.xml`、`window-sparse.ps1`） |
-| [`build/next/`](build/next/README.md) | `build-next.ps1`：新引擎的构建脚本，回放 `patches/next/` 的补丁、用 Bazel 编出成品 ZIP、跑上游单测、去掉 `android.exe`、写自编标记；另有 AOSP 本地清单和源码树检查（[#299](https://github.com/ModAVD/ModAVD/issues/299)、[#576](https://github.com/ModAVD/ModAVD/issues/576)），独立于现有编译和发版流程 |
-| [`gate/`](gate/README.md) | `stage-payload.ps1`：核对 arm64 执行桥三个载荷文件和启动预读客体程序的固定哈希，放进 SDK 树 |
+| [`build/`](build/README.md) | 编新引擎的窗口程序 `fishtank.exe`：检出精简源码（`manifests/window.xml`、`window-sparse.ps1`），用 `fishtank.py` 编，用 `package-window.py` 打成独立归档。经典引擎的 `build-sdk.ps1` 也在这里，已停用 |
+| [`build/next/`](build/next/README.md) | 编新引擎：`build-next.ps1` 回放 `patches/next/` 的补丁、用 Bazel 编出成品 ZIP、跑单测、去掉 `android.exe`、写自编标记。成品 ZIP 和 `build-next-manifest.json` 直接进发版 |
 | [`installer/`](installer/README.md) | `build-installer.ps1`：把发版 zip 编成 Inno Setup 安装程序 `ModAVD-<版本>-win-x64-setup.exe`（还没接进发版流程） |
 | [`pubrel/`](pubrel/README.md) | `release.ps1`：组包、导出并回放补丁、源码包、Release 说明、隐私扫描，可选创建 GitHub 草稿 |
 

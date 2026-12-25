@@ -8,13 +8,13 @@ body:
       label: 哪个组件 / Component
       description: 拿不准就选「不确定」。 / If you are not sure, pick "Not sure".
       options:
-        - 模拟器本体（开机、画面、性能、游戏能不能跑） / The emulator itself
-        - 管理器和命令行（含补全组件、导出日志、复制配置信息） / Manager and CLI (components, log export, configuration reports)
+        - 模拟器本体和窗口（开机、画面、性能、游戏能不能跑） / Emulator and its window (startup, graphics, performance, whether a game runs)
+        - 管理器和命令行（含下载组件、导出日志、手机访问） / Manager and CLI (component download, log export, phone access)
+        - ARM64 应用转译（Digitalis） / ARM64 app translation (Digitalis)
+        - 截图库和自动化接入 / Capture library and automation tools
         - 宿主输入法 / Host IME
-        - arm64 执行桥 / arm64 execution bridge
-        - 随包脚本（tools\modavd-bridge.ps1） / Bundled scripts
+        - 应用列表桌面、KernelSU 等其他组件 / App list launcher, KernelSU and other components
         - 文档站 / Docs site
-        - 发版前回归（ModAVDE2E） / Pre-release regression (ModAVDE2E)
         - 不确定 / Not sure
     validations:
       required: true

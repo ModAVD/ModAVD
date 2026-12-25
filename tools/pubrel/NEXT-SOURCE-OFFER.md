@@ -1,94 +1,63 @@
-# Next source offer / Next 源码登记
+# 新引擎的第三方源码 / Third-party sources of the new engine
 
-## Selected build inputs / 构建实际选中的依赖
+[简体中文](#简体中文) | [English](#english)
 
-A rebuilt Windows Next engine can have a different outer ZIP hash, but it must
-keep the registered Goldfish base and exact shipped ROM/keymap bytes *and*
-identify the same reviewed third-party build inputs. The build's
-`thirdPartyInputs` records the selected FFmpeg source commit, Windows x264
-module and build files, MSVC library and headers, and the 7-Zip module version,
-registry source record and resolved patched/overlaid file tree. It also
-records GLib's selected module version, module and source registry hashes,
-and patched build file. The pinned GLib source archives are the exact files
-already carried from the published v0.53.0 source offer: the GNOME 2.82.2
-original and its AOSP registry/overlay/three-patch bundle. The source stage
-checks those shared bytes in both layouts; no duplicate copy goes in
-`next-sources/`. The build tool
-reads the configured Bazel release graph and hashes the selected files; a
-version declaration or an installed registry entry alone is not proof. The
-published 0.53.0 engine predates those fields: only its already registered
-exact ZIP SHA-256 and build version get that legacy allowance.
+## 简体中文
 
-If the preflight lists a changed dependency, compare the candidate manifest to
-`reviewed_build_inputs` in `config/next-source-lock.json`. Inspect the real
-selected source, registry, patches and prebuilts; update the verified
-corresponding archives, digest pins and notices as needed, then review and pin
-the complete new profile. Don't copy over the old identifiers, re-pin the ZIP
-only, or use the legacy path for a new build. The opaque x264 prebuilt hash
-identifies the distributed input; it still does not prove the exact unpublished
-Google prebuilt source revision. Its selected version/API and prebuilt digest
-must agree with the separate source registration.
+新引擎用到的 FFmpeg、x264、GLib、7-Zip、SeaBIOS 和 iPXE 的源码，放在每个 [Release](https://github.com/ModAVD/ModAVD/releases) 的 `ModAVD-<版本>-sources.zip` 里。ZIP 里的 `SOURCES.txt` 写明每个文件是什么，`next-source-lock.json` 记着来源网址、大小和 SHA-256。后者就是本仓库的 [config/next-source-lock.json](config/next-source-lock.json)，下面叫登记表。
 
-重编可以改变 ZIP 摘要，但 Goldfish 基准、ROM/键盘映射和实际选择的依赖仍要匹配源码锁。
-不带标识的旧清单只接受已钉定的 0.53.0 成品。依赖改变时先核实新输入及对应源码、
-规则补丁和许可证。GLib 原包与 AOSP 三补丁模块沿用 0.53.0 已公布的相同内容，不复制到 next-sources/。
-复核后再更新 `reviewed_build_inputs` 与对应固定原件；不要手填旧标识。
+组织仓库里有相同文件的镜像：[ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg/releases)、[ModAVDx264](https://github.com/ModAVD/ModAVDx264/releases)、[ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip/releases)，SeaBIOS 和 iPXE 在 [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu/releases)。
 
-## Windows Next 第三方对应源码登记
+x264 用的是 AOSP 里的 Windows 预编译库。Google 没有记录它的源码修订号，这里提供同为 API 148 的 AOSP 快照，以及 AOSP 的补丁和构建脚本。
 
-同时适用双引擎和 Next-only 整包，不改变 Classic-only 发版。使用
-[config/next-source-lock.json](config/next-source-lock.json) 所列官方地址，
-按 `assets` 表中的文件名把官方原始字节存到 `<Baseline>/next-sources/`；不要解包或重新压缩。
-发版工具离线核 SHA-256、大小及 7-Zip Bazel 原件/补丁/覆盖的 SRI。引擎 ZIP
-照常和构建清单逐字节核验；第三方源码按经过确认的 AOSP Goldfish 基准登记，
-预检直接从引擎 ZIP 核整套 QEMU 固件/键表，来源阶段还会复核组包后的文件。
-AOSP 基准、固件字节和实际选中依赖都相同的重编，不需要另登记 ZIP SHA-256 或 QEMU 补丁树。
-基准变化时按当次锁核实际第三方输入；ROM 或键表变化时从已验证的 QEMU
-源码/子模块和发布实物更新对应哈希及源码材料，再审阅锁后发版。最终
-`SOURCES.txt`、源码锁和源码附件一起进入源码包；重新组包也会核暂存副本，
-不会自动联网下载或找到“差不多”的旧版本。
+### 发版前准备
 
-x264 使用 AOSP archive 对应的 2017-01-03 源快照 **API 148**、单独的
-clang-cl 补丁和历史构建脚本。AOSP Windows 预编译件未记录确切源码修订；
-这些是同 API 版本的公开源码，不是该 MSVC 库的确切构建证明或逐字节复现保证。
-不因这条不确定性阻断发版；登记的原包/补丁/脚本缺失或哈希不符仍拒绝。
-锁注为 **gitiles-base64** 的三个官方地址返回 Gitiles TEXT，需要 Base64 解码后
-以登记名保存原始字节再校验；补丁档虽然原名 `.tar.xz`，原件是未压缩 tar，
-不要重打包。基准目录由维护者提前按官方原版 URL 或组织补充镜像准备；不从旧整包猜测或解压复制。
+1. 按登记表 `assets` 里的网址下载每个文件。需要时可以用上面的镜像，内容相同。
+2. 用登记表里的文件名存到 `<Baseline>/next-sources/`，`Baseline` 是[本机配置](../README.md#本机配置)里的源码基准目录。保存原始文件，不要解包或重新压缩。
+3. 标着 `gitiles-base64` 的三个文件（`aosp-build-x264.sh`、`x264-snapshot-20170103-2245.tar.bz2`、`x264-snapshot-20170103-2245-patches.tar.xz`），网址返回的是 Base64 文本，解码后再保存。其中 `x264-snapshot-20170103-2245-patches.tar.xz` 的内容其实是未压缩的 tar，也原样保存，不要重打包。
+4. 运行发版链。预检离线核对这些文件的大小和 SHA-256、引擎 ZIP 里的固件和键盘映射，以及构建清单 `thirdPartyInputs` 记录的依赖。有一项对不上就停。
 
-SOURCES 同时列出组织的 FFmpeg、7-Zip、Next 固件和 x264 镜像：只作补充获取入口，
-上游地址、SHA-256 与离线门不变，不联网访问镜像或要求镜像在线。
+GLib 的两个文件取自 0.53.0 的源码包（发版参数 `-NextSharedSources`），不用放进 `next-sources/`。
 
-## Corresponding third-party sources for Windows Next
+### 依赖变了怎么改登记表
 
-Both dual-engine and Next-only releases use the same registration; the
-Classic-only release path is unchanged. Download the unchanged files from the
-official URLs in [config/next-source-lock.json](config/next-source-lock.json)
-into `<Baseline>/next-sources/` using the filenames in the lock's `assets` table. Do not unpack
-or repack them. The release tool verifies sizes, SHA-256 and the 7-Zip Bazel
-download/patch/overlay SRI offline. Normal ZIP/build-manifest integrity checks
-still apply. Source correspondence is matched to a reviewed AOSP Goldfish base
-and the exact firmware/keymap bytes. Preflight checks those ZIP members before
-assembly; the source stage checks the assembled files again. A rebuild over the
-same AOSP base, firmware and selected build inputs does not require adding its ZIP digest
-or QEMU patch tree to the source lock. For a different base, review the actual
-source inputs again. For changed firmware, update and review the per-file pins
-and corresponding sources using the confirmed QEMU source/submodule tree and
-candidate bytes. The source
-bundle includes the lock, `SOURCES.txt`, and the validated attachments. The
-bundle step checks the staged copies again; the tool never downloads sources.
+只重编引擎、依赖没变时，不用改登记表。
 
-x264 uses the official 2017-01-03 AOSP archive snapshot (**API 148**),
-its separate clang-cl patch and historical build script. The Windows AOSP
-prebuilt does not record its exact source revision. The offered source has
-the same API version; it is not proof of the exact MSVC library's build
-inputs or a bit-identical rebuild. This uncertainty alone does not block
-release. Missing or mismatched registered snapshot, patch or script still
-does. For the three Gitiles URLs marked **gitiles-base64**, decode the
-returned TEXT/Base64 bytes before saving each file under its registered
-name. The AOSP patch file is an uncompressed tar under its original
-`.tar.xz` name; do not repack it. Prepare the baseline directory from pinned originals or verified optional organization mirrors, not by unpacking an earlier release.
+| 什么变了 | 改哪些字段 |
+| --- | --- |
+| FFmpeg、x264、GLib 或 7-Zip | `components` 里那一项，`assets` 里对应文件的网址、大小和 SHA-256，`reviewed_build_inputs` 里那一项（和构建清单的 `thirdPartyInputs` 一致） |
+| 固件或键盘映射 | `firmware` 里逐个文件的大小和 SHA-256，`components.firmware` 的源码提交，`assets` 里的源码归档 |
+| goldfish 的上游基准提交 | `aosp_source_bases` 里登记新基准 |
+| 上面各项的许可证文本 | `notice_licenses` 和 `config/next-notice-licenses/` |
 
-SOURCES also lists the organization mirrors for FFmpeg, 7-Zip, Next firmware
-and x264 as supplemental retrieval options. Original URLs and SHA-256 pins
-remain authoritative; preflight and bundling do not contact the mirrors.
+先核对实际选中的源码、补丁和许可证，再填新值。
+
+## English
+
+The sources of FFmpeg, x264, GLib, 7-Zip, SeaBIOS and iPXE as used by the new engine are in `ModAVD-<version>-sources.zip` of each [Release](https://github.com/ModAVD/ModAVD/releases). `SOURCES.txt` in that ZIP describes each file, and `next-source-lock.json` records the origin URLs, sizes and SHA-256 values. The latter is [config/next-source-lock.json](config/next-source-lock.json) in this repository, called the lock below.
+
+The organization mirrors the same files: [ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg/releases), [ModAVDx264](https://github.com/ModAVD/ModAVDx264/releases) and [ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip/releases); SeaBIOS and iPXE are in [ModAVDQemu](https://github.com/ModAVD/ModAVDQemu/releases).
+
+x264 is linked from the Windows prebuilt library in AOSP. Google did not record its source revision, so the AOSP snapshot with the same API version (148) is provided, together with AOSP's patch and build script.
+
+### Before a release
+
+1. Download every file from the URLs under `assets` in the lock. The mirrors above hold the same bytes and can be used instead.
+2. Save them under their names in the lock to `<Baseline>/next-sources/`, where `Baseline` is the source baseline directory in the [local configuration](../README.en.md#local-configuration). Keep the original files; do not unpack or recompress them.
+3. For the three files marked `gitiles-base64` (`aosp-build-x264.sh`, `x264-snapshot-20170103-2245.tar.bz2` and `x264-snapshot-20170103-2245-patches.tar.xz`), the URL returns Base64 text: decode it before saving. `x264-snapshot-20170103-2245-patches.tar.xz` is really an uncompressed tar; save it as it is and do not repack it.
+4. Run the release chain. Preflight checks, offline, the sizes and SHA-256 values of these files, the firmware and keymaps in the engine ZIP, and the dependencies that the build manifest records under `thirdPartyInputs`. Any mismatch stops it.
+
+The two GLib files come from the 0.53.0 sources ZIP (release parameter `-NextSharedSources`) and do not go into `next-sources/`.
+
+### Updating the lock when a dependency changes
+
+A rebuild of the engine with the same dependencies needs no change to the lock.
+
+| What changed | Fields to update |
+| --- | --- |
+| FFmpeg, x264, GLib or 7-Zip | Its entry under `components`, the URL, size and SHA-256 of its files under `assets`, and its entry under `reviewed_build_inputs` (the same values as `thirdPartyInputs` in the build manifest) |
+| Firmware or keymaps | The size and SHA-256 of each file under `firmware`, the source commits under `components.firmware`, and the source archives under `assets` |
+| The upstream base commit of goldfish | Register the new base under `aosp_source_bases` |
+| The license text of any of these | `notice_licenses` and `config/next-notice-licenses/` |
+
+Check the source, patches and licenses that were actually selected before entering new values.

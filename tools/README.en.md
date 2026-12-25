@@ -5,13 +5,11 @@
 <!-- README.md and README.en.md match section by section: if you change one, change the other in the same PR. -->
 
 Tools for the maintainer and platform leads; they do not ship in the package. The entry points are all PowerShell 7 (`pwsh`), and helper code uses only the Python 3.12 standard library.
-The pre-release regression (end-to-end tests) lives in a separate repository, [ModAVDE2E](https://github.com/ModAVD/ModAVDE2E): it tests the installed full package, spans several repositories, needs a test machine and game instances, and is not released together with this repository.
 
 | Directory | What it does |
 | --- | --- |
-| [`build/`](build/README.en.md) | `build-sdk.ps1`: incrementally builds `sdk-0.N.0` (`sdk-masN` up to 0.41) from the AOSP emulator source tree, records the commit of each repository at build time, installs the classic engine's `fishtank.exe` and checks its imports, and puts it into the execution bridge payload; from 0.54 `-WindowOnly` builds just the window program, with a slim source checkout (`manifests/window.xml`, `window-sparse.ps1`) |
-| [`build/next/`](build/next/README.en.md) | `build-next.ps1`: the build script for the next-generation engine: replays the `patches/next/` series, builds the product ZIP with Bazel, runs the upstream unit tests, removes `android.exe` and writes the self-built marker; also the AOSP local manifest and checkout checks ([#299](https://github.com/ModAVD/ModAVD/issues/299), [#576](https://github.com/ModAVD/ModAVD/issues/576)), separate from the current build and release process |
-| [`gate/`](gate/README.en.md) | `stage-payload.ps1`: checks the pinned hashes of the three arm64 execution bridge payload files and of the launch prefetch guest program, and puts them into the SDK tree |
+| [`build/`](build/README.en.md) | Builds `fishtank.exe`, the window program of the new engine: check out the slim sources (`manifests/window.xml`, `window-sparse.ps1`), build with `fishtank.py` and pack an independent archive with `package-window.py`. The classic engine's `build-sdk.ps1` is here too and is no longer used |
+| [`build/next/`](build/next/README.en.md) | Builds the new engine: `build-next.ps1` replays the `patches/next/` series, builds the product ZIP with Bazel, runs the unit tests, removes `android.exe` and writes the self-built marker. The product ZIP and `build-next-manifest.json` go straight into a release |
 | [`installer/`](installer/README.md) | `build-installer.ps1`: builds the Inno Setup installer `ModAVD-<version>-win-x64-setup.exe` from the release zip (not yet part of the release flow) |
 | [`pubrel/`](pubrel/README.en.md) | `release.ps1`: assembles the package, exports and replays patches, builds the source bundle and the Release notes, runs the privacy scan, and can optionally create a GitHub draft |
 

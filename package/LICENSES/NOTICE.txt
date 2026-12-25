@@ -31,63 +31,133 @@ corrected and completed it; every change is marked "[ModAVD]".
   Part 2  Components that are in this package but missing from the AOSP notices.
   Part 3  Full license texts (also as separate files in this LICENSES folder).
 
+The file lists in Part 1 name files of the Classic engine (that AOSP build);
+files that are not in this package are left out, so some lists are empty. The
+window program is built from the same source tree and contains many of the same
+libraries. More notices are in engine-next\notice.md and
+engine-next\sbom.spdx.json for the new engine and in window\LICENSES for the
+window program.
+
 MODIFIED SOFTWARE
 -----------------
 This package is a modified build of the Android Emulator. ModAVD modifications
 Copyright 2026 qiyinxi.
 
+Each patch is licensed like the files it changes, matching their headers. The
+patches are in the ModAVD repository under patches/; patches/BASE.md there
+lists them with their base commits and licenses. The program icon images added
+by some of the patches are not licensed under any of these licenses;
+see "ModAVD program icon (fan art)" in Part 2.
+
+New engine, in engine-next\ (AOSP branch emu-main-next):
+
+  goldfish (platform/hardware/generic/goldfish)
+      base e5796de409e8e612fa969f313ceabb4a9ea61d93, plus the ModAVD patches
+      in patches/next/goldfish/
+      -> emulator.exe, emulator-check.exe, mksdcard.exe, bin\crashreport.exe,
+         bin\img2simg.exe and lib\qemu\goldfish.dll. Changes to files with an
+         Apache-2.0 header are licensed under the Apache License 2.0, changes
+         to files with a GPL-2.0 header under GPL-2.0.
+  QEMU 11 (platform/external/qemu)
+      base e5999e05bcf002fbb49efe65942849d55b71488a, plus the ModAVD patches
+      in patches/next/qemu/
+      -> bin\qemu-system-x86_64.exe. Depending on the file changed, the
+         patches are licensed under GPL-2.0-only, GPL-2.0-or-later,
+         LGPL-2.1-or-later or MIT.
+  libslirp (trusty/external/qemu-libslirp)
+      base aca0267c92fed933999178c601435759e69c027e, plus the ModAVD patches
+      in patches/next/libslirp/
+      -> linked into bin\qemu-system-x86_64.exe. The patches are licensed
+         under BSD-3-Clause or MIT; one build file is Apache-2.0.
+  gfxstream (platform/hardware/google/gfxstream)
+      base 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942, plus the ModAVD patches
+      in patches/next/gfxstream/
+      -> lib\qemu\gfxstream_backend.dll. The patches are licensed under the
+         Apache License 2.0.
+
+Window program, in window\ (AOSP branch emu-main-dev):
+
   QEMU / Android Emulator (platform/external/qemu)
       base f0c183f1cc7456ecd6f3607f2f47893768ae4334, plus the ModAVD patches
-      -> the executables and DLLs built from this repository. Each patch is
-         licensed like the files it changes, matching their headers: changes
+      in patches/window/qemu/
+      -> fishtank.exe, libandroid-emu-*.dll and libemugl_common.dll. Changes
          to QEMU's own files and to files with a GPL-2.0 header are licensed
          under GPL-2.0; changes to files with an Apache-2.0 header (some
          files under android/ and android-qemu2-glue/) are licensed under the
-         Apache License 2.0. patches/BASE.md in the ModAVD repository lists
-         the license of each patch. The program icon images added by the
-         patch "MAS local: switch to the ModAVD icons" are not licensed under
-         any of these licenses; see "ModAVD program icon (fan art)" in Part 2.
+         Apache License 2.0.
   gfxstream (platform/hardware/google/gfxstream)
       base 04d0287b04f72d908c621a919fa2ea5c563b1a66, plus the ModAVD patches
-      -> mainly lib64\libgfxstream_backend.dll. The patches are licensed under
-         the Apache License 2.0, like gfxstream.
+      in patches/gfxstream/
+      -> linked into fishtank.exe. The patches are licensed under the Apache
+         License 2.0.
   Crashpad (platform/external/crashpad)
-      base dd7db6790d73210abaef36a04f2a2bd52cf22b89, 1 ModAVD patch
-      -> crashpad_handler.exe. Licensed under the Apache License 2.0.
+      base dd7db6790d73210abaef36a04f2a2bd52cf22b89, plus the ModAVD patch
+      in patches/crashpad/
+      -> linked into fishtank.exe. Licensed under the Apache License 2.0.
 
-All other components are used unmodified.
+Disk tool qemu-img.exe, part of the Classic engine, taken from ModAVD 0.53.0:
+
+  QEMU / Android Emulator (platform/external/qemu)
+      base f0c183f1cc7456ecd6f3607f2f47893768ae4334, plus the ModAVD patches
+      in patches/qemu/0.53.0/
+      -> qemu-img.exe and libandroid-emu-base-logging.dll. The patches are
+         licensed like those of the window program.
+
+The Digitalis translator (engine-next\digitalis\) and the KernelSU kernel
+module (kernelsu.ko in engine-next\kernelsu\) are also built with ModAVD
+patches, and ModAVD's home screen is based on android-app-list; their entries
+in Part 2 name the source. ModAVD does not modify any other third-party
+component in this package.
 
 SOURCE CODE
 -----------
-The complete corresponding source code is provided as attachments of the same
-GitHub Release as this package, https://github.com/ModAVD/ModAVD/releases
-(SOURCES.txt there describes each file):
-  - the 24 repositories whose code is compiled into the binaries, at the exact
-    commits used for this build, one git archive each, named
-    <project>-<commit>.tar.xz, e.g. external-qemu-5aedc7081965.tar.xz (the
-    QEMU tree also contains the build scripts, including the Qt build script
-    android/build/python/aemu/prebuilts/qt.py);
-  - ffmpeg-4.4.2.tar.gz, libvpx-v1.12.0.tar.xz, libvpx-v1.11.0.tar.gz,
-    libxml2-2.9.2.tar.gz, pixman-0.34.0.tar.gz, pixman-0.34.0-patches.tar.xz
-    and pixman-0.32.4.tar.gz;
-  - qemu-roms-seabios-0551a4be2ce5.tar.xz and qemu-roms-ipxe-0600d3ae94f9.tar.xz;
-  - for netsimd.exe (see "Netsim"): glib-2.82.2.tar.xz,
-    build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz,
-    build-bazel-862d0ec34f27.tar.xz and tools-netsim-f113660da2a5.tar.xz;
-  - the official Qt 6.5.3 module sources, <module>-everywhere-src-6.5.3.tar.xz;
-  - manifest-mas30.xml and manifest-aosp-base.xml (repo manifests).
+The source code is published in the same GitHub Release as this package,
+https://github.com/ModAVD/ModAVD/releases, as ModAVD-<version>-sources.zip.
+SOURCES.txt in that ZIP describes each file and names the source repositories
+with the branches, tags or commits that were used:
+  - new engine: the patched goldfish, QEMU, gfxstream and libslirp trees are
+    the repositories ModAVDGoldfish, ModAVDQemu, ModAVDGfxstream and
+    ModAVDLibslirp at https://github.com/ModAVD. The ZIP contains the sources
+    of FFmpeg, x264, GLib, 7-Zip, SeaBIOS and iPXE; next-source-lock.json
+    records their origin and SHA-256;
+  - window program: window-source-lock.json lists every source repository and
+    commit. The patched ones are ModAVDQemu, ModAVDGfxstream and
+    ModAVDCrashpad at https://github.com/ModAVD. The ZIP contains the official
+    Qt 6.5.3 module sources, <module>-everywhere-src-6.5.3.tar.xz;
+  - qemu-img.exe and the DLLs next to it: the source files published with
+    ModAVD 0.53.0, described in shared-runtime-SOURCES.txt. They cover the
+    whole Classic engine:
+      - the 24 repositories compiled into its binaries, at the exact commits
+        used for that build, one git archive each, named
+        <project>-<commit>.tar.xz, e.g. external-qemu-46d6199d5a37.tar.xz (the
+        QEMU tree also contains the build scripts, including the Qt build
+        script android/build/python/aemu/prebuilts/qt.py);
+      - ffmpeg-4.4.2.tar.gz, libvpx-v1.12.0.tar.xz, libvpx-v1.11.0.tar.gz,
+        libxml2-2.9.2.tar.gz, pixman-0.34.0.tar.gz,
+        pixman-0.34.0-patches.tar.xz and pixman-0.32.4.tar.gz;
+      - qemu-roms-seabios-0551a4be2ce5.tar.xz and
+        qemu-roms-ipxe-0600d3ae94f9.tar.xz;
+      - for netsimd.exe (see "Netsim"): glib-2.82.2.tar.xz,
+        build-bazel-862d0ec34f27-glib-2.82.2.bcr.5.aemu.tar.xz,
+        build-bazel-862d0ec34f27.tar.xz and tools-netsim-f113660da2a5.tar.xz;
+      - shared-runtime-classic-inputs.xml and shared-runtime-aosp-base.xml
+        (repo manifests);
+  - ModAVD's own programs, and the build files and patches of Digitalis and
+    the KernelSU module: modavd-src.tar.xz. The upstream projects and commits
+    of Digitalis are in engine-next\digitalis\SOURCES.json.
 The ModAVD patches and patches/BASE.md are in the ModAVD repository,
 https://github.com/ModAVD/ModAVD.
 
 FILES NOT INCLUDED
 ------------------
-Compared to the files installed by the AOSP build, this package does not
-contain: bin64\ (Cygwin build of e2fsprogs and its DLLs), drivers\ (USB
-passthrough driver), the virtual scene, macro and Pixel 10 skin resources under
-resources\, the FlatBuffers development files (include\flatbuffers,
-lib\flatbuffers.lib, lib\cmake, lib\pkgconfig), and qemu-system-aarch64,
-qemu-system-armel and qemu-system-i386 (windowed and -headless). Notices that
-applied only to these files were removed.
+Of the files installed by the AOSP build of the Classic engine, this package
+contains only qemu-img.exe and the DLLs next to it. Notices that applied only to
+the following files were removed: bin64\ (Cygwin build of e2fsprogs and its
+DLLs), drivers\ (USB passthrough driver), the virtual scene, macro and Pixel 10
+skin resources under resources\, the FlatBuffers development files
+(include\flatbuffers, lib\flatbuffers.lib, lib\cmake, lib\pkgconfig), and
+qemu-system-aarch64, qemu-system-armel and qemu-system-i386 (windowed and
+-headless).
 
 ###############################################################################
 # PART 1. Notices generated by the AOSP build (corrected by ModAVD)
@@ -565,8 +635,13 @@ FFmpeg as LGPL-2.1. The FFmpeg actually linked is:
             --disable-protocol=tls_securetransport --disable-openssl
 
 Because it was configured with --enable-gpl, this FFmpeg build is licensed under
-the GNU GPL, version 2 or later. x264 is not linked into any file of this
-package (FFmpeg was not configured with --enable-libx264).
+the GNU GPL, version 2 or later. It was not configured with --enable-libx264 and
+does not contain x264. In this package it is linked statically into
+window/fishtank.exe.
+
+The new engine links another FFmpeg build, together with x264, statically into
+engine-next/lib/qemu/goldfish.dll, a module of its QEMU. See "Windows Next QEMU
+(FFmpeg and x264 linked)" at the end of Part 2.
 
 FFmpeg's LICENSE.md (from the same source archive) follows.
 
