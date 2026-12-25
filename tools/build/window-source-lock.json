@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "release_version": "0.58.0",
-  "manifest_commit": "6bc94725943e1dad5a821c74048f283e1908313b",
-  "manifest_sha256": "2871645fd0c3e6bec53547bae818bc1a7d150ef253c1a6e8a179f16794f07d04",
+  "release_version": "0.59.0",
+  "manifest_commit": "ea7b1f844a89f424655f3ab201e0bb320193889f",
+  "manifest_sha256": "84e1f3eb796d50ac7b199afe148165cddf426bdcc377d41941d6d91cbf7d9df6",
   "qemu_copying_sha256": "6f04ae8364d0079a192b14635f4b1da294ce18724c034c39a6a41d1b09df6100",
   "projects": [
     {
@@ -159,9 +159,9 @@
     {
       "path": "external/qemu",
       "repo": "https://github.com/ModAVD/ModAVDQemu",
-      "commit": "4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b",
-      "patch_group": "window/qemu/0.58.0",
-      "tree": "3de67fbe5d7fdb35179367a88ff3187a9af68699"
+      "commit": "0aba71b44b8d15a803e894630f6d98ebcaded65f",
+      "patch_group": "window/qemu/0.59.0",
+      "tree": "106f3349d351ae98f081ea155ea6f056774d84ac"
     },
     {
       "path": "external/rapidjson",

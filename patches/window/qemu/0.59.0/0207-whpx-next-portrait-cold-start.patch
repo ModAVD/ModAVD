@@ -1,0 +1,66 @@
+From c474e2336a1d1de72a5d1727ac0ba0ffc029e614 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 10:44:28 +0800
+Subject: [PATCH] =?UTF-8?q?whpx:=20Next=20=E5=86=B7=E5=90=AF=E5=8A=A8?=
+ =?UTF-8?q?=E7=AA=97=E5=8F=A3=E9=81=B5=E5=BE=AA=E5=B7=B2=E4=BF=9D=E5=AD=98?=
+ =?UTF-8?q?=E7=9A=84=E7=AB=96=E5=B1=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 25 ++++++++++++++++---
+ 1 file changed, 22 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 80d79ed6462..a0b7435f14f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -81,7 +81,7 @@
+ #include "android/utils/x86_cpuid.h"
+ #include "ver/virtual_environment_renderer.h" // for ver_texture_utils_load_png
+ #include "android_modem_v2.h"
+-#include "emulator_controller.pb.h"
++#include "emulator_controller.grpc.pb.h"
+ #include "host-common/FeatureControl.h"
+ #include "host-common/Features.h"
+ #include "host-common/MultiDisplay.h"
+@@ -2755,9 +2755,24 @@ static QPoint savedWindowPosition() {
+     return pos;
+ }
+ 
++static bool fishtankBootInProgress() {
++    using namespace android::emulation::control;
++    auto client = EmulatorGrpcClient::me();
++    if (!isDecoupledClient() || !client) {
++        return false;
++    }
++    auto context = client->newContext();
++    context->set_deadline(std::chrono::system_clock::now() +
++                          std::chrono::milliseconds(250));
++    EmulatorStatus status;
++    return client->stub<EmulatorController>()
++                   ->getStatus(context.get(), google::protobuf::Empty(), &status)
++                   .ok() &&
++           !status.booted();
++}
++
+ bool EmulatorQtWindow::startsInPortrait() const {
+     return mFirstShowWindowCall && mContainer.letterboxes() &&
+-           !getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui &&
+            skin_configured_initial_orientation() &&
+            mInitialOrientation == SKIN_ROTATION_90 &&
+            mOrientation == SKIN_ROTATION_0;
+@@ -3254,7 +3269,11 @@ void EmulatorQtWindow::resizeContainerForGuest(const QSize& guest,
+     // The AVD's own magic skin keeps the wide boot animation upright
+     // (#225). Give it the same letterboxing as a snapped window, inside
+     // the final portrait frame from the very first show (#421).
+-    if (startsInPortrait() && guest.width() > guest.height()) {
++    // A Fishtank window may instead be attaching to an already running guest.
++    // Only a guest that is still booting should reserve the saved portrait size.
++    if (guest.width() > guest.height() && startsInPortrait() &&
++        (!getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui ||
++         fishtankBootInProgress())) {
+         // The skin restores x/y after showing the window. Fit to that
+         // screen before the first show too, so the frame need not jump.
+         const QPoint origin = savedWindowPosition();
