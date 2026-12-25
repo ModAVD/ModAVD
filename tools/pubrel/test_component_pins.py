@@ -251,6 +251,37 @@ class Pins(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected exactly"):
                 pins.ensure_assets(self.root, "digitalis", pin)
 
+    def test_digitalis_online_digests(self):
+        pin = self.data["components"]["digitalis"]
+        name, check = pins.required_names("digitalis", pin["tag"])
+        payload = b"published"
+        data = {name: payload, check: f"{hashlib.sha256(payload).hexdigest()}  {name}\n".encode()}
+        assets = [{"name": n, "digest": "sha256:" + hashlib.sha256(body).hexdigest()} for n, body in data.items()]
+
+        def gh(*cmd):
+            if cmd[:2] == ("gh", "api"):
+                return json.dumps({"tag_name": pin["tag"], "draft": False, "assets": assets})
+            self.assertEqual(cmd[:3], ("gh", "release", "download"))
+            for n, body in data.items():
+                save_file(Path(cmd[cmd.index("--dir") + 1]), n, body)
+
+        with mock.patch.object(pins, "run", side_effect=gh):
+            files = pins.ensure_assets(self.root, "digitalis", pin)
+            self.assertEqual(pins.ensure_assets(self.root, "digitalis", pin), files)
+            for asset in assets:
+                digest = asset.pop("digest")
+                with self.assertRaisesRegex(ValueError, asset["name"] + ".*Delete the cache"):
+                    pins.ensure_assets(self.root, "digitalis", pin)
+                asset["digest"] = digest
+            files[check].write_bytes(data[check] + b"\n")
+            with self.assertRaisesRegex(ValueError, check + ".*Delete the cache"):
+                pins.ensure_assets(self.root, "digitalis", pin)
+            files[name].write_bytes(b"replacement")
+            files[check].write_bytes(f"{release.sha(files[name])}  {name}\n".encode())
+            self.assertEqual(pins.ensure_assets(self.root, "digitalis", pin, offline=True), files)
+            with self.assertRaisesRegex(ValueError, name + ".*Delete the cache"):
+                pins.ensure_assets(self.root, "digitalis", pin)
+
     def test_strict_override_and_resolved_tables(self):
         policy = pins.load_pins()
         self.assertTrue(all("tag" not in pin for pin in policy["components"].values()))
@@ -632,20 +663,21 @@ class Pins(unittest.TestCase):
         meta = {"manifest": {"url": "https://github.com/DigitalisX64/manifest", "commit": "a" * 40},
                 "superproject": {"url": "https://android.googlesource.com/platform/superproject", "commit": "b" * 40}}
         meta["projects"] = {"translator": meta["manifest"]}
-        member = "system/lib64/libfixture.so"
+        member = "system/lib64/libberberis_arm64.so"
+        runner = "system/bin/berberis_program_runner_binfmt_misc_arm64"
         content = b"fixture"
-        sums = f"{hashlib.sha256(content).hexdigest()}  {member}\n".encode()
+        sums = b"".join(f"{hashlib.sha256(content).hexdigest()}  {n}\n".encode() for n in (member, runner))
         selected = records["digitalis"]
         name, check = pins.required_names("digitalis", selected["tag"])
         folder = cache / "digitalis" / selected["tag"]
         folder.mkdir(parents=True)
         with zipfile.ZipFile(folder / name, "w") as archive:
-            for n, data in {"SHA256SUMS": sums, member: content, "LICENSE": b"license", "NOTICE": b"notice",
+            for n, data in {"SHA256SUMS": sums, member: content, runner: content, "LICENSE": b"license", "NOTICE": b"notice",
                             "MANIFEST.txt": b"fixture", "SOURCES.json": json.dumps(meta).encode()}.items():
                 archive.writestr(n, data)
         save_file(folder, check, f"{release.sha(folder / name)}  {name}\n".encode())
         assets["digitalis"] = pins.ensure_assets(cache, "digitalis", selected, offline=True)
-        with mock.patch.object(release, "git", return_value=f'DigitalisDigest = "{hashlib.sha256(sums).hexdigest()}"'):
+        with mock.patch.object(release, "git", return_value="package ksu"):
             own["digitalis"] = {**release.inspect_digitalis(assets["digitalis"], selected, ("fixture-manager", "e" * 40)),
                                 "tag": selected["tag"]}
         release.stage_component_files(SimpleNamespace(next_only=False), own, tree, assets)
@@ -653,7 +685,7 @@ class Pins(unittest.TestCase):
         self.assertFalse((tree / release.NEXT_BRIDGE_DIR).exists())
         self.assertTrue((tree / "sdk/emulator/resources/modavd/modavd-prefetch").is_file())
         components = release.component_manifest(tree, own, records)
-        self.assertEqual(len(components["digitalis"]["files"]), 6)
+        self.assertEqual(len(components["digitalis"]["files"]), 7)
         self.assertEqual(components["digitalis"]["files"][release.digitalis.DIRECTORY + "/" + member]["sha256"],
                          hashlib.sha256(content).hexdigest())
         self.assertEqual(components["launcher"]["version_code"], 4)
@@ -664,6 +696,17 @@ class Pins(unittest.TestCase):
         self.assertEqual(manifest["components"]["ime"]["files"]["components/modavd-ime.apk"],
                          manifest["files"]["components/modavd-ime.apk"])
         release.checks.check_manifest(tree)
+        digitalis = manifest["components"]["digitalis"]
+        sums_path = release.digitalis.DIRECTORY + "/SHA256SUMS"
+        self.assertEqual(digitalis["version"], selected["tag"].removeprefix("v"))
+        self.assertEqual(digitalis["files"][sums_path]["sha256"], hashlib.sha256(sums).hexdigest())
+        missing = dict(digitalis["files"])
+        del missing[sums_path]
+        package = dict(manifest["files"])
+        del package[sums_path]
+        with self.assertRaisesRegex(ValueError, "SHA256SUMS hash"):
+            release.checks.check_component_manifest(
+                {**manifest["components"], "digitalis": {**digitalis, "files": missing}}, package)
         bad = dict(manifest["components"])
         del bad["digitalis"]
         with self.assertRaisesRegex(ValueError, "must own exactly"):

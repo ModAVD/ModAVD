@@ -36,7 +36,7 @@ python -I tools/pubrel/release_tools.py fetch-components --resolved-components <
 
 桥与预读附件来自 ModAVDBridge；经典文件落在 `sdk/emulator/resources/modavd/`，Next 双库落在 `sdk/emulator/engine-next/bridge-next/`。两种包都会带预读；明确指定 `-NoNextBridge` 才不放入 Next 双库，相关更新说明也保留到下次。SDK 编译不再暂存这些组件。
 
-Windows 新引擎从 `ModAVD/ModAVDDigitalis` 固定的正式 Release 取 `modavd-digitalis-<版本>.zip` 和 `SHA256SUMS.txt`。预检核外层 ZIP 摘要、选中管理器提交中的 `DigitalisDigest`、内层清单和每个文件；不匹配即停。组件原样解到 `sdk/emulator/engine-next/digitalis/`，这是保留目录，引擎 ZIP 不得自带。源码包收组件 tag 的源码，`SOURCES.json` 记录上游提交，不归档整棵 AOSP。macOS 和 Linux 不装这个组件。
+Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要暂缓就写 `tag`。组件发布前就要测好。在线时，ZIP 和 `SHA256SUMS.txt` 无论来自缓存还是刚下载，都必须匹配 GitHub Release API 各自的 `digest`。预检用 `SHA256SUMS.txt` 核对 `modavd-digitalis-<版本>.zip`，再核对内层 `SHA256SUMS`、文件集合和元数据。内层清单不得超过 16 KiB，`system/` 文件解压后合计不得超过 32 MiB，且必须包含 `system/lib64/libberberis_arm64.so` 和 `system/bin/berberis_program_runner_binfmt_misc_arm64`。若选中的管理器提交仍声明 `DigitalisDigest`，内层清单的摘要还必须与它一致。组件原样解到 `sdk/emulator/engine-next/digitalis/`，这是保留目录，引擎 ZIP 不得自带。源码包收组件 tag 的源码，`SOURCES.json` 记录上游提交，不归档整棵 AOSP。macOS 和 Linux 不装这个组件。
 
 ## 组装和核验
 

@@ -183,30 +183,84 @@ class ReleaseChecks(unittest.TestCase):
         finally:
             privacy.use_rules(previous)
 
-    def digitalis_zip(self, root, mutate=None):
-        member = "system/lib64/libsample.so"
-        payload = b"synthetic component"
-        digest = hashlib.sha256(payload).hexdigest()
-        sums = f"{digest}  {member}\n".encode()
+    def digitalis_zip(self, root, mutate=None, *, payloads=None):
+        if payloads is None:
+            payloads = {"system/lib64/libberberis_arm64.so": b"synthetic component",
+                        "system/bin/berberis_program_runner_binfmt_misc_arm64": b"runner"}
+        sums = b"".join(f"{hashlib.sha256(body).hexdigest()}  {name}\n".encode() for name, body in payloads.items())
         src = {"url": "https://github.com/DigitalisX64/fixture", "commit": "a" * 40}
         docs = json.dumps({"manifest": src, "superproject": src, "projects": {"translator": src}}).encode()
-        files = [("SHA256SUMS", sums), (member, payload), ("LICENSE", b"fixture license"),
+        files = [("SHA256SUMS", sums), *payloads.items(), ("LICENSE", b"fixture license"),
                  ("NOTICE", b"fixture notice"), ("MANIFEST.txt", b"fixture manifest"), ("SOURCES.json", docs)]
-        with zipfile.ZipFile(root / "modavd-digitalis-1.0.0.zip", "w") as archive, warnings.catch_warnings():
+        with zipfile.ZipFile(root / "modavd-digitalis-1.0.0.zip", "w", zipfile.ZIP_DEFLATED) as archive, warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             for name, body in (mutate(files) if mutate else files):
                 archive.writestr(name, body)
         return root / "modavd-digitalis-1.0.0.zip", hashlib.sha256(sums).hexdigest()
+
+    def test_digitalis_manager_limits(self):
+        root = self.folder()
+        lib = "system/lib64/libberberis_arm64.so"
+        runner = "system/bin/berberis_program_runner_binfmt_misc_arm64"
+
+        def inspect(payloads):
+            path, _ = self.digitalis_zip(root, payloads=payloads)
+            with zipfile.ZipFile(path) as archive:
+                release.digitalis.inspect(archive, None)
+
+        for only in (lib, runner):
+            with self.subTest(only=only), self.assertRaisesRegex(ValueError, "missing required"):
+                inspect({only: b"x"})
+        payloads = {lib: b"x", runner: b"y", "system/lib64/LIBBERBERIS_ARM64.so": b"z"}
+        with self.assertRaisesRegex(ValueError, "duplicate or conflicting"):
+            inspect(payloads)
+        inspect({lib: b"x" * ((32 << 20) - 1), runner: b"y"})
+        with self.assertRaisesRegex(ValueError, "32 MiB"):
+            inspect({lib: b"x" * (32 << 20), runner: b"y"})
+
+        # Each row adds 64 hex digits, two spaces and LF to its path length.
+        payloads = {lib: b"x", runner: b"y"}
+        payloads.update({f"system/{i:03d}": b"x" for i in range(208)})
+        remaining = (16 << 10) - sum(67 + len(n) for n in payloads)
+        last = "system/" + "z" * (remaining - 67 - len("system/"))
+        payloads[last] = b"x"
+        inspect(payloads)
+        payloads[last + "z"] = payloads.pop(last)
+        with self.assertRaisesRegex(ValueError, "16 KiB"):
+            inspect(payloads)
+
+    def test_digitalis_manager_declarations(self):
+        manager = ("fixture-manager", "c" * 40)
+        digest = "a" * 64
+        valid = f'const DigitalisDigest = "{digest}"'
+        invalid = 'DigitalisDigest = "short"'
+        for source in (invalid, valid + "\n" + valid, valid + "\n" + invalid,
+                       "DigitalisDigest = other", f'const (DigitalisDigest = "{digest}")'):
+            with self.subTest(source=source), mock.patch.object(release, "git", return_value=source):
+                with self.assertRaisesRegex(ValueError, "exactly one literal DigitalisDigest"):
+                    release.selected_digitalis_digest(manager)
+        with mock.patch.object(release, "git", return_value=""):
+            self.assertIsNone(release.selected_digitalis_digest(manager))
+        with mock.patch.object(release, "git", return_value=valid):
+            self.assertEqual(release.selected_digitalis_digest(manager), digest)
 
     def test_digitalis_stage_manifest_notice_and_independent_manager_pin(self):
         root = self.folder()
         archive, wanted = self.digitalis_zip(root)
         pin = {"repo": "ModAVD/ModAVDDigitalis", "tag": "v1.0.0", "commit": "b" * 40}
         manager = ("fixture-manager", "c" * 40)
-        with mock.patch.object(release, "git", return_value=f'\tDigitalisDigest = "{wanted}"') as show:
-            sums = root / "SHA256SUMS.txt"
-            sums.write_bytes(f"{release.sha(archive)}  {archive.name}\n".encode())
-            profile = release.inspect_digitalis({archive.name: archive, sums.name: sums}, pin, manager)
+        sums = root / "SHA256SUMS.txt"
+        sums.write_bytes(f"{release.sha(archive)}  {archive.name}\n".encode())
+        assets = {archive.name: archive, sums.name: sums}
+        with mock.patch.object(release, "git", return_value=f'\tDigitalisDigest = "{wanted}"'):
+            pinned = release.inspect_digitalis(assets, pin, manager)
+        with mock.patch.object(release, "git", return_value='const DigitalisDigest = "' + "0" * 64 + '"'):
+            with self.assertRaisesRegex(ValueError, "differs from selected manager"):
+                release.inspect_digitalis(assets, pin, manager)
+        with mock.patch.object(release, "git", return_value="package ksu\n// DigitalisDigest removed") as show:
+            profile = release.inspect_digitalis(assets, pin, manager)
+            self.assertEqual(profile["digest"], wanted)
+            self.assertEqual(profile, pinned)
             show.assert_any_call(manager[0], "show", f"{manager[1]}:internal/emu/ksu/digitalis.go")
             profile.update(tag=pin["tag"], release_repo=pin["repo"], commit=pin["commit"])
             own = {"digitalis": profile, "manager": {"repo": manager[0], "commit": manager[1]}}
@@ -224,6 +278,12 @@ class ReleaseChecks(unittest.TestCase):
                 (dst / "NOTICE.txt").write_text(txt, encoding="utf-8")
                 (dst / "NOTICE.csv").write_text(release.render_csv([row]), encoding="utf-8")
             release.check_bundled_digitalis(tree, own)
+            staged_sums = tree / release.digitalis.DIRECTORY / "SHA256SUMS"
+            original = staged_sums.read_bytes()
+            staged_sums.write_bytes(original + b"\n")
+            with self.assertRaisesRegex(ValueError, "SHA256SUMS differs from preflight"):
+                release.check_bundled_digitalis(tree, own)
+            staged_sums.write_bytes(original)
             archive.write_bytes(archive.read_bytes() + b"changed container")
             with self.assertRaisesRegex(ValueError, "release ZIP SHA-256 differs"):
                 release.digitalis.stage(archive, profile, root / "other-stage")
@@ -233,7 +293,8 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_digitalis_refuses_missing_extra_alias_and_wrong_hash(self):
         root = self.folder()
-        link = zipfile.ZipInfo("system/lib64/libsample.so")
+        lib = "system/lib64/libberberis_arm64.so"
+        link = zipfile.ZipInfo(lib)
         link.create_system, link.external_attr = 3, 0o120777 << 16
         replace = lambda key, new: lambda files: [(n, v) if n != key else new for n, v in files]
         for label, fn in [
@@ -243,13 +304,13 @@ class ReleaseChecks(unittest.TestCase):
             ("duplicate", lambda fs: fs + [fs[1]]),
             ("case collision", lambda fs: fs + [("system/LIB64/other", b"data")]),
             ("outside", lambda fs: fs + [("../outside", b"data")]),
-            ("link", replace("system/lib64/libsample.so", (link, b"target"))),
-            ("wrong inner hash", replace("system/lib64/libsample.so", ("system/lib64/libsample.so", b"wrong"))),
+            ("link", replace(lib, (link, b"target"))),
+            ("wrong inner hash", replace(lib, (lib, b"wrong"))),
         ]:
             with self.subTest(case=label):
-                path, wanted = self.digitalis_zip(root, fn)
+                path, _ = self.digitalis_zip(root, fn)
                 with zipfile.ZipFile(path) as archive, self.assertRaises(ValueError):
-                    release.digitalis.inspect(archive, wanted)
+                    release.digitalis.inspect(archive, None)
         path, actual = self.digitalis_zip(root)
         with zipfile.ZipFile(path) as archive, self.assertRaisesRegex(ValueError, f"{actual}.*{'0' * 64}"):
             release.digitalis.inspect(archive, "0" * 64)
