@@ -1,0 +1,318 @@
+From 0fb6c02a249362e54570278968c2bb15d3f6d086 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 11:54:44 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E5=B0=86=20NVIDIA=20=E7=9A=84?=
+ =?UTF-8?q?=E9=83=A8=E5=88=86=20Vulkan=20=E5=9B=BE=E5=83=8F=E5=86=85?=
+ =?UTF-8?q?=E5=AD=98=E5=88=86=E9=85=8D=E6=8E=A8=E8=BF=9F=E5=88=B0=E9=A6=96?=
+ =?UTF-8?q?=E6=AC=A1=E4=BD=BF=E7=94=A8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+在纯 Vulkan、无快照和不可映射的 RGBA8 图像上保留创建时的内存需求，首次导入或宿主访问时再分配、绑定并创建视图。未使用的图像可直接销毁。分配失败允许重试，绑定失败后不再交付该图像。
+
+Refs ModAVD/ModAVD#850
+---
+ host/vulkan/vk_common_operations.cpp | 101 +++++++++++++++++++++------
+ host/vulkan/vk_common_operations.h   |   5 ++
+ 2 files changed, 84 insertions(+), 22 deletions(-)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 433aa297f..fda0b0de0 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -2741,6 +2741,7 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+         VkResult allocRes = vk->vkAllocateMemory(mDevice, &allocInfo, nullptr, &info->memory);
+ 
+         if (allocRes != VK_SUCCESS) {
++            info->memory = VK_NULL_HANDLE;
+             GFXSTREAM_ERROR(
+                 "allocExternalMemory: failed in vkAllocateMemory: %s (%d), "
+                 "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
+@@ -2860,10 +2861,12 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+             HANDLE exportHandle = NULL;
+             exportRes = vk->vkGetMemoryWin32HandleKHR(mDevice, &getWin32HandleInfo, &exportHandle);
+             validHandle = (VK_SUCCESS == exportRes) && (NULL != exportHandle);
+-            info->handleInfo = ExternalHandleInfo{
+-                .handle = reinterpret_cast<ExternalHandleType>(exportHandle),
+-                .streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
+-            };
++            if (validHandle) {
++                info->handleInfo = ExternalHandleInfo{
++                    .handle = reinterpret_cast<ExternalHandleType>(exportHandle),
++                    .streamHandleType = STREAM_HANDLE_TYPE_MEM_OPAQUE_WIN32,
++                };
++            }
+ #endif
+             break;
+         }
+@@ -3146,7 +3149,7 @@ bool VkEmulation::getColorBufferShareInfo(uint32_t colorBufferHandle, bool* glEx
+                                           bool* externalMemoryCompatible) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto info = findBackedColorBufferLocked(colorBufferHandle);
+     if (!info) {
+         return false;
+     }
+@@ -3162,7 +3165,7 @@ bool VkEmulation::getColorBufferAllocationInfoLocked(uint32_t colorBufferHandle,
+                                                      bool* outMemoryIsDedicatedAlloc,
+                                                      void** outMappedPtr) {
+     auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
+-    if (!info) {
++    if (!info || (!info->initialized && !info->backingPending)) {
+         return false;
+     }
+ 
+@@ -3488,6 +3491,41 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height,
+         mDeviceInfo.memProps.memoryTypes[infoPtr->memory.typeIndex].propertyFlags,
+         infoPtr->memoryProperty);
+ 
++    infoPtr->memory.dedicatedAllocation = useDedicated;
++#ifdef _WIN32
++    // On NVIDIA, a long delay between allocating a shared image and its first import
++    // can cause Windows to keep counting the import after it is freed. Keep only the
++    // unbound image until its first consumer requests a handle or uses it locally.
++    const auto props = mDeviceInfo.memProps.memoryTypes[infoPtr->memory.typeIndex].propertyFlags;
++    if (vulkanOnly && !mFeatures.VulkanSnapshots.enabled() &&
++        mDeviceInfo.physdevProps.vendorID == 0x10de &&
++        mDeviceInfo.externalMemoryMode == ExternalMemory::Mode::OpaqueWin32 &&
++        mDeviceInfo.supportsExternalMemoryExport && mDeviceInfo.supportsExternalMemoryImport &&
++        format == GfxstreamFormat::R8G8B8A8_UNORM && tiling == VK_IMAGE_TILING_OPTIMAL &&
++        mipLevels == 1 && infoPtr->imageMemReqs.memoryTypeBits &&
++        (props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
++        !(props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && infoPtr->memory.size >= 1024 * 1024 &&
++        infoPtr->memory.size <= 16 * 1024 * 1024) {
++        infoPtr->backingPending = true;
++        return true;
++    }
++#endif
++    return bindColorBufferBackingLocked(infoPtr);
++}
++
++VkEmulation::ColorBufferInfo* VkEmulation::findBackedColorBufferLocked(uint32_t handle) {
++    auto* info = gfxstream::base::find(mColorBuffers, handle);
++    if (!info || info->initialized) return info;
++    if (!info->backingPending) return nullptr;
++    return bindColorBufferBackingLocked(info) ? info : nullptr;
++}
++
++bool VkEmulation::bindColorBufferBackingLocked(ColorBufferInfo* infoPtr) {
++    auto* vk = mDvk;
++    const auto colorBufferHandle = infoPtr->handle;
++    const auto format = infoPtr->format;
++    const auto imageVkFormat = infoPtr->imageCreateInfoShallow.format;
++    const bool useDedicated = infoPtr->memory.dedicatedAllocation;
+     const bool isHostVisible = (infoPtr->memoryProperty & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+     Optional<uint64_t> deviceAlignment = isHostVisible ? Optional<uint64_t>(infoPtr->imageMemReqs.alignment) : kNullopt;
+     Optional<VkImage> dedicatedImage = useDedicated ? Optional<VkImage>(infoPtr->image) : kNullopt;
+@@ -3497,6 +3535,9 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height,
+     bool allocRes = allocExternalMemory(vk, &infoPtr->memory,
+                                         deviceAlignment, kNullopt, dedicatedImage, infoPtr);
+     if (!allocRes) {
++        // No binding was attempted. Release any successful allocation if the
++        // export failed and allow another request to retry this unbound image.
++        if (infoPtr->backingPending) freeExternalMemoryLocked(vk, &infoPtr->memory);
+         GFXSTREAM_ERROR("Failed to allocate ColorBuffer with Vulkan backing.");
+         return false;
+     }
+@@ -3510,10 +3551,20 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height,
+         infoPtr->memory.bindOffset = 0;
+     }
+ 
++    // Never bind an image twice. A bind or view failure invalidates this pending
++    // image and no later lookup may hand it to a consumer.
++    const auto discardPendingImage = [&]() REQUIRES(mMutex) {
++        if (!infoPtr->backingPending) return;
++        infoPtr->backingPending = false;
++        vk->vkDestroyImage(mDevice, infoPtr->image, nullptr);
++        infoPtr->image = VK_NULL_HANDLE;
++        freeExternalMemoryLocked(vk, &infoPtr->memory);
++    };
+     VkResult bindImageMemoryRes = vk->vkBindImageMemory(
+         mDevice, infoPtr->image, infoPtr->memory.memory, infoPtr->memory.bindOffset);
+ 
+     if (bindImageMemoryRes != VK_SUCCESS) {
++        discardPendingImage();
+         GFXSTREAM_ERROR("Failed to bind image memory. Error: %s",
+                         string_VkResult(bindImageMemoryRes));
+         return false;
+@@ -3591,13 +3642,17 @@ bool VkEmulation::createVkColorBufferLocked(uint32_t width, uint32_t height,
+                 .layerCount = 1,
+             },
+     };
+-    createRes = vk->vkCreateImageView(mDevice, &imageViewCi, nullptr, &infoPtr->imageView);
++    VkImageView view = VK_NULL_HANDLE;
++    VkResult createRes = vk->vkCreateImageView(mDevice, &imageViewCi, nullptr, &view);
+     if (createRes != VK_SUCCESS) {
++        discardPendingImage();
+         GFXSTREAM_ERROR("Failed to create Vulkan image view for ColorBuffer %d, Error: %s",
+                         colorBufferHandle, string_VkResult(createRes));
+         return false;
+     }
+ 
++    infoPtr->imageView = view;
++    infoPtr->backingPending = false;
+     mDebugUtilsHelper.addDebugLabel(infoPtr->image, "ColorBuffer:%d", colorBufferHandle);
+     mDebugUtilsHelper.addDebugLabel(infoPtr->imageView, "ColorBuffer:%d", colorBufferHandle);
+     mDebugUtilsHelper.addDebugLabel(infoPtr->memory.memory, "ColorBuffer:%d", colorBufferHandle);
+@@ -3644,7 +3699,7 @@ std::optional<VkEmulation::VkColorBufferMemoryExport> VkEmulation::exportColorBu
+         return std::nullopt;
+     }
+ 
+-    auto info = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto info = findBackedColorBufferLocked(colorBufferHandle);
+     if (!info) {
+         return std::nullopt;
+     }
+@@ -3684,7 +3739,9 @@ bool VkEmulation::teardownVkColorBufferLocked(uint32_t colorBufferHandle) {
+ 
+     if (!infoPtr) return false;
+ 
+-    if (infoPtr->initialized) {
++    if (infoPtr->backingPending) {
++        vk->vkDestroyImage(mDevice, infoPtr->image, nullptr);
++    } else if (infoPtr->initialized) {
+         auto& info = *infoPtr;
+         if (info.image != VK_NULL_HANDLE || info.imageView != VK_NULL_HANDLE ||
+             info.memory.memory != VK_NULL_HANDLE) {
+@@ -3716,7 +3773,7 @@ std::optional<VkEmulation::ColorBufferInfo> VkEmulation::getColorBufferInfo(
+     uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto infoPtr = findBackedColorBufferLocked(colorBufferHandle);
+     if (!infoPtr) {
+         return std::nullopt;
+     }
+@@ -3758,7 +3815,7 @@ bool VkEmulation::colorBufferNeedsUpdateBetweenGlAndVk(uint32_t colorBufferHandl
+ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, std::vector<uint8_t>* bytes) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, not found.", colorBufferHandle);
+         bytes->clear();
+@@ -3807,7 +3864,7 @@ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint3
+                                                uint64_t outPixelsSize) {
+     auto vk = mDvk;
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4070,7 +4127,7 @@ bool VkEmulation::readColorBufferPixelsScaledCpu(uint32_t colorBufferHandle, int
+                                                  void* outPixels, const std::optional<std::array<float, 16>>& colorTransform) {
+ 
+     std::lock_guard<std::mutex> lock(mMutex);
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4203,7 +4260,7 @@ bool VkEmulation::readColorBufferPixelsScaledGpu(uint32_t colorBufferHandle, int
+ 
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto sourceCbInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto sourceCbInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!sourceCbInfo) {
+         GFXSTREAM_ERROR("Failed to read from ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4643,7 +4700,7 @@ bool VkEmulation::updateColorBufferFromBytes(uint32_t colorBufferHandle,
+                                              const std::vector<uint8_t>& bytes) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4665,7 +4722,7 @@ bool VkEmulation::clearColorBuffer(uint32_t colorBufferHandle) {
+ 
+     // TODO(b/546537675): optimize this by using vkCmdClearColorImage/vkCmdClearDepthStencilImage
+     // and support different clear colors for fixed color color buffers in the snapshot
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4725,7 +4782,7 @@ bool VkEmulation::updateColorBufferFromBytesLocked(uint32_t colorBufferHandle, u
+     // TODO(b/546537675): optimize this by using VK_EXT_host_image_copy
+     auto vk = mDvk;
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Failed to update ColorBuffer:%d, not found.", colorBufferHandle);
+         return false;
+@@ -4943,7 +5000,7 @@ std::optional<ExternalHandleInfo> VkEmulation::dupColorBufferExtMemoryHandle(
+     uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto infoPtr = findBackedColorBufferLocked(colorBufferHandle);
+ 
+     if (!infoPtr) {
+         return std::nullopt;
+@@ -5024,7 +5081,7 @@ int32_t VkEmulation::mapGpaToBufferHandle(uint32_t bufferHandle, uint64_t gpa, u
+ 
+     VkEmulation::ExternalMemoryInfo* memoryInfoPtr = nullptr;
+ 
+-    auto colorBufferInfoPtr = gfxstream::base::find(mColorBuffers, bufferHandle);
++    auto colorBufferInfoPtr = findBackedColorBufferLocked(bufferHandle);
+     if (colorBufferInfoPtr) {
+         memoryInfoPtr = &colorBufferInfoPtr->memory;
+     }
+@@ -5930,7 +5987,7 @@ std::tuple<VkCommandBuffer, VkFence> VkEmulation::allocateQueueTransferCommandBu
+ void VkEmulation::releaseColorBufferForGuestUse(uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto infoPtr = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto infoPtr = findBackedColorBufferLocked(colorBufferHandle);
+     if (!infoPtr) {
+         GFXSTREAM_ERROR("Failed to find ColorBuffer handle %d.",
+                         static_cast<int>(colorBufferHandle));
+@@ -6051,7 +6108,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForCompos
+     uint32_t colorBufferHandle, bool colorBufferIsTarget) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Invalid ColorBuffer handle %d.", static_cast<int>(colorBufferHandle));
+         return nullptr;
+@@ -6112,7 +6169,7 @@ std::unique_ptr<ColorBufferVkImageInfo> VkEmulation::prepareColorBufferForDispla
+     uint32_t colorBufferHandle) {
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+-    auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++    auto colorBufferInfo = findBackedColorBufferLocked(colorBufferHandle);
+     if (!colorBufferInfo) {
+         GFXSTREAM_ERROR("Invalid ColorBuffer handle %d.", static_cast<int>(colorBufferHandle));
+         return nullptr;
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index bf17fd598..08c019290 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -383,6 +383,8 @@ class VkEmulation {
+ 
+         uint32_t memoryProperty;
+         bool initialized = false;
++        // An unbound image whose memory requirements are already known.
++        bool backingPending = false;
+ 
+         VkImage image = VK_NULL_HANDLE;
+         VkImageView imageView = VK_NULL_HANDLE;
+@@ -611,6 +613,9 @@ class VkEmulation {
+                                    bool vulkanOnly, uint32_t memoryProperty, uint32_t mipLevels)
+         REQUIRES(mMutex);
+ 
++    bool bindColorBufferBackingLocked(ColorBufferInfo* info) REQUIRES(mMutex);
++    ColorBufferInfo* findBackedColorBufferLocked(uint32_t handle) REQUIRES(mMutex);
++
+     bool teardownVkColorBufferLocked(uint32_t colorBufferHandle) REQUIRES(mMutex);
+ 
+     bool colorBufferNeedsUpdateBetweenGlAndVk(const VkEmulation::ColorBufferInfo& colorBufferInfo);

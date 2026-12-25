@@ -1,0 +1,564 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:59:57 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20adb=20=E5=91=BD=E4=BB=A4?=
+ =?UTF-8?q?=E4=B8=80=E7=BB=93=E6=9D=9F=E5=B0=B1=E5=9B=9E=E6=8A=A5=EF=BC=8C?=
+ =?UTF-8?q?=E4=B8=8D=E5=86=8D=E6=AF=8F=E7=A7=92=E7=9C=8B=E4=B8=80=E6=AC=A1?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+命令在自己的线程里运行，回调却要等 adb 线程上的定时器发现它结束。定时器
+每 1000 毫秒看一次，这个线程空闲时还要先睡满 500 毫秒。所以关窗时 sync
+早就做完了，最多还要再等一秒多才请安卓关机；开机完成后旋转按钮也晚一会儿
+才能用。界面线程启动定时器时，adb 线程可能正在用同一张没有锁的定时器表。
+
+- 运行命令的线程在命令结束时直接把回调交给 adb 线程的 looper，不再用定时器
+  去看。回调仍然都在那个线程上、一个接一个运行，先结束的先回报。
+- adb 线程空闲时等在条件变量上，有回调就醒。别的线程启动的定时器没有通知，
+  仍然每 500 毫秒看一次。
+- 排队的命令失败后要重试，首条最多 50 次，靠的是每次隔大约一秒才撑到 adb
+  和设备就绪。现在失败马上就知道，所以明确隔一秒再重试。
+- 取消、inFlight() 和输出文件的删除时机不变。命令的线程建不起来时按失败
+  回报，以前是永远没有回调。
+
+一个几十毫秒就结束的真实进程，从启动到回报由平均 379 毫秒、最长 511 毫秒
+降到平均 55 毫秒。运行时间超过第一次查看的命令，原来还要多等最多一秒。
+---
+ .../android/base/threads/Async.cpp            |  51 ++++++-
+ .../android/base/threads/Async_unittest.cpp   |  48 +++++++
+ .../emulation/control/adb/AdbInterface.cpp    |  95 +++++++++----
+ .../control/adb/AdbInterface_unittest.cpp     | 132 +++++++++++++++++-
+ 4 files changed, 291 insertions(+), 35 deletions(-)
+
+diff --git a/android/android-emu-base/android/base/threads/Async.cpp b/android/android-emu-base/android/base/threads/Async.cpp
+index c198344f..67d54847 100644
+--- a/android/android-emu-base/android/base/threads/Async.cpp
++++ b/android/android-emu-base/android/base/threads/Async.cpp
+@@ -14,12 +14,16 @@
+ 
+ #include "aemu/base/threads/Async.h"
+ 
++#include "aemu/base/async/DefaultLooper.h"
+ #include "aemu/base/async/ThreadLooper.h"
+ #include "aemu/base/threads/FunctorThread.h"
+-#include "android/base/system/System.h"
+ #include "aemu/base/logging/Log.h"
+ 
++#include <chrono>
++#include <condition_variable>
++#include <deque>
+ #include <memory>
++#include <mutex>
+ 
+ namespace android {
+ namespace base {
+@@ -44,6 +48,43 @@ public:
+     }
+ };
+ 
++// The looper of an AsyncThreadWithLooper. A DefaultLooper stops running when it
++// has nothing left to do, and then its thread waits here until another thread
++// schedules a callback.
++class WakeableLooper final : public DefaultLooper {
++public:
++    void scheduleCallback(TaskCallback&& callback) override {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mCallbacks.push_back(std::move(callback));
++        // DefaultLooper keeps its tasks in a set, which has no order. So each
++        // task runs the oldest callback instead of one of its own.
++        DefaultLooper::scheduleCallback([this] { runOldestCallback(); });
++        mWake.notify_one();
++    }
++
++    // Returns when there is a callback to run, or after |timeout|: nobody
++    // tells about a timer that was started on another thread.
++    void waitForCallback(std::chrono::milliseconds timeout) {
++        std::unique_lock<std::mutex> lock(mMutex);
++        mWake.wait_for(lock, timeout, [this] { return !mCallbacks.empty(); });
++    }
++
++private:
++    void runOldestCallback() {
++        TaskCallback callback;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            callback = std::move(mCallbacks.front());
++            mCallbacks.pop_front();
++        }
++        callback();
++    }
++
++    std::mutex mMutex;
++    std::condition_variable mWake;
++    std::deque<TaskCallback> mCallbacks;
++};
++
+ }
+ 
+ bool async(const ThreadFunctor& func, ThreadFlags flags) {
+@@ -60,7 +101,7 @@ bool async(const ThreadFunctor& func, ThreadFlags flags) {
+ 
+ class AsyncThreadWithLooper::Impl {
+ public:
+-    Impl() : mLooper(Looper::create()),
++    Impl() : mLooper(new WakeableLooper()),
+              mThread([this] { threadFunc(); }) {
+         mThread.start();
+     }
+@@ -71,7 +112,7 @@ public:
+                [](void* opaque, Looper::Timer* timer) {
+                    auto looper = static_cast<Looper*>(opaque);
+                    looper->forceQuit();
+-               }, mLooper);
++               }, static_cast<Looper*>(mLooper), Looper::ClockType::kHost);
+ 
+         forceQuitTimer->startAbsolute(0);
+ 
+@@ -87,13 +128,13 @@ private:
+         ThreadLooper::setLooper(mLooper, true /* own */);
+         while (!mQuitting) {
+             mLooper->run();
+-            System::get()->sleepMs(500);
++            mLooper->waitForCallback(std::chrono::milliseconds(500));
+         }
+     }
+ 
+     bool mLooperObtained = false;
+     FunctorThread mThread;
+-    Looper* mLooper = nullptr;
++    WakeableLooper* mLooper = nullptr;
+     bool mQuitting = false;
+ };
+ 
+diff --git a/android/android-emu-base/android/base/threads/Async_unittest.cpp b/android/android-emu-base/android/base/threads/Async_unittest.cpp
+index b17d678f..dff8834c 100644
+--- a/android/android-emu-base/android/base/threads/Async_unittest.cpp
++++ b/android/android-emu-base/android/base/threads/Async_unittest.cpp
+@@ -18,6 +18,11 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <chrono>
++#include <future>
++#include <thread>
++#include <vector>
++
+ namespace android {
+ namespace base {
+ 
+@@ -48,5 +53,48 @@ TEST(AsyncThreadWithLooper, Tasks) {
+     timer2->startAbsolute(0);
+ }
+ 
++// The thread sleeps when it has nothing to do. A callback has to wake it, and
++// not wait until it looks by itself.
++TEST(AsyncThreadWithLooper, CallbackWakesIdleThread) {
++    AsyncThreadWithLooper thread;
++    const auto start = std::chrono::steady_clock::now();
++    for (int i = 0; i < 20; i++) {
++        std::promise<void> ran;
++        thread.getLooper()->scheduleCallback([&ran] { ran.set_value(); });
++        ran.get_future().wait();
++    }
++    EXPECT_LT(std::chrono::steady_clock::now() - start,
++              std::chrono::seconds(2));
++}
++
++TEST(AsyncThreadWithLooper, CallbacksRunInOrderOnOneThread) {
++    AsyncThreadWithLooper thread;
++    auto looper = thread.getLooper();
++    std::promise<void> blocked;
++    looper->scheduleCallback(
++            [future = blocked.get_future().share()] { future.wait(); });
++
++    // These pile up behind the first one.
++    std::vector<int> order;
++    std::vector<std::thread::id> threads;
++    for (int i = 0; i < 100; i++) {
++        looper->scheduleCallback([&order, &threads, i] {
++            order.push_back(i);
++            threads.push_back(std::this_thread::get_id());
++        });
++    }
++    std::promise<void> done;
++    looper->scheduleCallback([&done] { done.set_value(); });
++    blocked.set_value();
++    done.get_future().wait();
++
++    ASSERT_EQ(100u, order.size());
++    for (int i = 0; i < 100; i++) {
++        EXPECT_EQ(i, order[i]);
++        EXPECT_EQ(threads[0], threads[i]);
++    }
++    EXPECT_NE(std::this_thread::get_id(), threads[0]);
++}
++
+ }  // namespace base
+ }  // namespace android
+diff --git a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+index fe885149..9c01b86c 100644
+--- a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
++++ b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <assert.h>    // for assert
+ #include <algorithm>   // for all_of, find, max_element
++#include <atomic>      // for atomic_bool
+ #include <fcntl.h>     // for O_CREAT, O_EXCL, O_RDONLY
+ #include <inttypes.h>  // for PRId64
+ #include <stdint.h>    // for int64_t
+@@ -43,13 +44,14 @@
+ #include "android/utils/file_io.h"
+ 
+ #include "aemu/base/Uuid.h"                             // for Uuid
++#include "aemu/base/async/Looper.h"                     // for Looper
+ #include "aemu/base/files/PathUtils.h"                  // for PathUtils
+ #include "aemu/base/memory/LazyInstance.h"              // for LazyInstance
+ #include "aemu/base/memory/ScopedPtr.h"                 // for ScopedCPtr
+ #include "aemu/base/synchronization/Lock.h"             // for Lock, Auto...
+ #include "android/base/system/System.h"                    // for System
+ #include "aemu/base/threads/Async.h"                    // for AsyncThrea...
+-#include "aemu/base/threads/ParallelTask.h"             // for ParallelTask
++#include "aemu/base/threads/Thread.h"                   // for Thread
+ #include "android/cmdline-option.h"                        // for android_cm...
+ #include "android/emulation/AdbHostServer.h"               // for AdbHostServer
+ #include "android/emulation/ConfigDirs.h"                  // for ConfigDirs
+@@ -61,7 +63,6 @@
+ 
+ namespace android {
+ namespace base {
+-class Looper;
+ class ScopedSocket;
+ class SocketWaiter;
+ class Version;
+@@ -71,7 +72,6 @@ class Version;
+ using android::base::AutoLock;
+ using android::base::Looper;
+ using android::base::Optional;
+-using android::base::ParallelTask;
+ using android::base::PathUtils;
+ using android::base::RunOptions;
+ using android::base::ScopedCPtr;
+@@ -121,19 +121,20 @@ public:
+     }
+ 
+     // Returns true if the command is currently in the process of execution.
+-    bool inFlight() const override { return static_cast<bool>(mTask); }
++    bool inFlight() const override { return mInFlight; }
+ 
+     // Cancels the running command (has no effect if the command isn't running).
+     void cancel() override { mCancelled = true; }
+ 
+-    void start(int checkTimeoutMs = 1000) override;
++    // The end of the command is not looked for, so there is no interval to set.
++    void start(int /*checkTimeoutMs*/ = 1000) override;
+ 
+ private:
+     void taskFunction(OptionalAdbCommandResult* result);
+-    void taskDoneFunction(const OptionalAdbCommandResult& result);
++    void taskDoneFunction();
+ 
+     android::base::Looper* mLooper;
+-    std::unique_ptr<base::ParallelTask<OptionalAdbCommandResult>> mTask;
++    OptionalAdbCommandResult mResult;
+     ResultCallback mResultCallback;
+     std::string mOutputFilePath;
+     std::vector<std::string> mCommand;
+@@ -141,6 +142,7 @@ private:
+     bool mWantOutput;
+     bool mCancelled = false;
+     bool mFinished = false;
++    std::atomic_bool mInFlight{false};
+     int mTimeoutMs;
+ };
+ 
+@@ -225,6 +227,8 @@ class AdbInterfaceImpl final : public AdbInterface {
+ public:
+     friend AdbInterface::Builder;
+ 
++    ~AdbInterfaceImpl() override;
++
+     bool isAdbVersionCurrent() const final {
+         detectAdb();
+         return mAdbVersionCurrent;
+@@ -343,19 +347,38 @@ struct AdbCommandQueueStatics {
+ 
+ static base::LazyInstance<AdbCommandQueueStatics> sStatics = LAZY_INSTANCE_INIT;
+ 
++// The queue must not go on with an interface that is gone (only tests let go of
++// theirs), and the next one starts with an empty queue.
++AdbInterfaceImpl::~AdbInterfaceImpl() {
++    AutoLock lock(sStatics->adbLock);
++    if (sStatics->adbInterface == this) {
++        sStatics->adbInterface = nullptr;
++        sStatics->commandQueue = {};
++    }
++}
++
+ static constexpr int INITIAL_ADB_RETRY_LIMIT =
+         50;  // Max # retries for first ADB request
+ static constexpr int SUBSEQUENT_ADB_RETRY_LIMIT =
+         5;  // Max # retries for subsquent ADB requests
++// Without adb or a device yet a command fails at once, and the retries have to
++// last until both are there.
++static constexpr int ADB_RETRY_PAUSE_MS = 1000;
++
++// Send or resend the oldest queued ADB command. Call it with |adbLock| held.
++static void adbSendQueuedCommand();
+ 
+ // This call-back is invoked when results are received from
+ // a queued ADB command.
+ // If this command succeeded, we send the next queued command.
+ // If this command has failed a small number of times, we resend
+-// it. If it has failed a large number of times, we discard it
+-// and move on.
++// it after a pause. If it has failed a large number of times, we
++// discard it and move on.
+ static void adbResultHandler(const OptionalAdbCommandResult& result) {
+     AutoLock lock(sStatics->adbLock);
++    if (sStatics->commandQueue.empty()) {
++        return;  // Its interface is gone.
++    }
+     if (--(sStatics->retryCountdown) <= 0 ||
+         (result && (result->exit_code == 0))) {
+         // Either this command was successful or we are
+@@ -372,8 +395,20 @@ static void adbResultHandler(const OptionalAdbCommandResult& result) {
+             return;
+         }
+         sStatics->retryCountdown = SUBSEQUENT_ADB_RETRY_LIMIT;
++    } else if (base::async([adb = sStatics->adbInterface] {
++                   base::Thread::sleepMs(ADB_RETRY_PAUSE_MS);
++                   AutoLock lock(sStatics->adbLock);
++                   if (sStatics->adbInterface == adb &&
++                       !sStatics->commandQueue.empty()) {
++                       adbSendQueuedCommand();
++                   }
++               })) {
++        return;
+     }
+-    // Send or resend an ADB command
++    adbSendQueuedCommand();
++}
++
++static void adbSendQueuedCommand() {
+     sStatics->adbInterface->runAdbCommand(sStatics->commandQueue.front().first,
+                                           adbResultHandler, 5000);
+ }
+@@ -680,33 +715,35 @@ AdbThroughExe::AdbThroughExe(Looper* looper,
+     mCommand.insert(mCommand.end(), command.begin(), command.end());
+ }
+ 
+-void AdbThroughExe::start(int checkTimeoutMs) {
+-    if (!mTask && !mFinished) {
++void AdbThroughExe::start(int /*checkTimeoutMs*/) {
++    if (!mInFlight && !mFinished) {
++        mInFlight = true;
++        mStart = System::get()->getUnixTimeUs();
+         auto shared =
+                 std::static_pointer_cast<AdbThroughExe>(shared_from_this());
+-        mTask.reset(new ParallelTask<OptionalAdbCommandResult>(
+-                mLooper,
+-                [shared](OptionalAdbCommandResult* result) {
+-                    shared->taskFunction(result);
+-                },
+-                [shared](const OptionalAdbCommandResult& result) {
+-                    shared->taskDoneFunction(result);
+-                },
+-                checkTimeoutMs));
+-        mTask->start();
+-        mStart = System::get()->getUnixTimeUs();
++        auto done = [shared] { shared->taskDoneFunction(); };
++        // The command's own thread tells the looper that it has ended. Looking
++        // for the end from the looper would be late: the window waits for it,
++        // when it closes for the sync and after the start for the boot.
++        if (!base::async([shared, done] {
++                shared->taskFunction(&shared->mResult);
++                shared->mLooper->scheduleCallback(done);
++            })) {
++            mLooper->scheduleCallback(done);
++        }
+     }
+ }
+ 
+-void AdbThroughExe::taskDoneFunction(const OptionalAdbCommandResult& result) {
++void AdbThroughExe::taskDoneFunction() {
+     if (!mCancelled) {
+-        mResultCallback(result);
++        mResultCallback(mResult);
+     }
+     mFinished = true;
+-    // This may invalidate this object and clean it up.
+-    // DO NOT reference any internal state from this class after this
+-    // point.
+-    mTask.reset();
++    // Let go of these here and not with the object, which can live longer and
++    // go away on another thread. The result deletes its output file.
++    mResultCallback = nullptr;
++    mResult.clear();
++    mInFlight = false;
+ }
+ 
+ void AdbThroughExe::taskFunction(OptionalAdbCommandResult* result) {
+diff --git a/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp b/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
+index bdf19734..15849731 100644
+--- a/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
++++ b/android/emu/adb/interface/test/android/emulation/control/adb/AdbInterface_unittest.cpp
+@@ -25,7 +25,10 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <atomic>
++#include <chrono>
+ #include <fstream>
++#include <future>
+ #include <memory>
+ #include <thread>
+ 
+@@ -84,11 +87,15 @@ public:
+                     System::Pid* outChildPid,
+                     const std::string& outputFilePath) override {
+         mLastCommand = commandLine;
+-        if (outExitCode) *outExitCode = 0;
++        ++mRuns;
++        if (outExitCode) *outExitCode = mFailures-- > 0 ? 1 : 0;
+         return true;
+     }
+ 
+     std::vector<std::string> mLastCommand;
++    std::atomic_int mRuns{0};
++    // So many commands fail before one succeeds.
++    std::atomic_int mFailures{0};
+ 
+ private:
+     bool mSuccess;
+@@ -366,6 +373,129 @@ TEST_F(AdbInterfaceTest, detectsWhenCustomPathIsTakenAway) {
+     EXPECT_TRUE(adb->isAdbVersionCurrent());
+ }
+ 
++// The end of a command used to be noticed up to a second late.
++TEST_F(AdbInterfaceTest, reportsTheEndAtOnce) {
++    AdbTestSystem system;
++    auto adb = AdbInterface::Builder()
++                       .setLooper(mLooper)
++                       .setAdbLocator(new StaticAdbLocator({{"adb", 40}}))
++                       .setAdbDaemon(new FakeAdbDaemon())
++                       .build();
++
++    std::vector<std::thread::id> threads;
++    const auto start = std::chrono::steady_clock::now();
++    for (int i = 0; i < 10; i++) {
++        std::promise<bool> ended;
++        auto cmd = adb->runAdbCommand(
++                {"shell", "sync"},
++                [&](const android::emulation::OptionalAdbCommandResult& result) {
++                    threads.push_back(std::this_thread::get_id());
++                    ended.set_value(result && result->exit_code == 0);
++                },
++                5000);
++        EXPECT_TRUE(ended.get_future().get());
++        while (cmd->inFlight()) {
++            std::this_thread::yield();
++        }
++    }
++    EXPECT_LT(std::chrono::steady_clock::now() - start,
++              std::chrono::seconds(2));
++
++    // All on the looper's thread.
++    for (const auto& id : threads) {
++        EXPECT_EQ(threads[0], id);
++    }
++    EXPECT_NE(std::this_thread::get_id(), threads[0]);
++}
++
++TEST_F(AdbInterfaceTest, cancelledCommandDoesNotReport) {
++    AdbTestSystem system;
++    auto adb = AdbInterface::Builder()
++                       .setLooper(mLooper)
++                       .setAdbLocator(new StaticAdbLocator({{"adb", 40}}))
++                       .setAdbDaemon(new FakeAdbDaemon())
++                       .build();
++
++    // Keeps the looper busy until the command is cancelled.
++    std::promise<void> cancelled;
++    mLooper->scheduleCallback(
++            [future = cancelled.get_future().share()] { future.wait(); });
++    bool reported = false;
++    auto cmd = adb->runAdbCommand(
++            {"shell", "sync"},
++            [&](const android::emulation::OptionalAdbCommandResult&) {
++                reported = true;
++            },
++            5000);
++    EXPECT_TRUE(cmd->inFlight());
++    cmd->cancel();
++    cancelled.set_value();
++    while (cmd->inFlight()) {
++        std::this_thread::yield();
++    }
++    EXPECT_FALSE(reported);
++}
++
++// The number of retries only covers the start of adb and of the device if they
++// do not follow each other at once.
++TEST_F(AdbInterfaceTest, pausesBeforeRetryingQueuedCommand) {
++    AdbTestSystem system;
++    system.mFailures = 1;
++    auto adb = AdbInterface::Builder()
++                       .setLooper(mLooper)
++                       .setAdbLocator(new StaticAdbLocator({{"adb", 40}}))
++                       .setAdbDaemon(new FakeAdbDaemon())
++                       .build();
++
++    std::promise<bool> ended;
++    const auto start = std::chrono::steady_clock::now();
++    adb->enqueueCommand(
++            {"shell", "true"},
++            [&](const android::emulation::OptionalAdbCommandResult& result) {
++                ended.set_value(result && result->exit_code == 0);
++            });
++    EXPECT_TRUE(ended.get_future().get());
++    EXPECT_EQ(2, system.mRuns);
++    EXPECT_GE(std::chrono::steady_clock::now() - start,
++              std::chrono::milliseconds(900));
++}
++
++TEST_F(AdbInterfaceTest, forgetsTheQueueWithTheInterface) {
++    AdbTestSystem system;
++    system.mFailures = 100;
++    const auto build = [this] {
++        return AdbInterface::Builder()
++                .setLooper(mLooper)
++                .setAdbLocator(new StaticAdbLocator({{"adb", 40}}))
++                .setAdbDaemon(new FakeAdbDaemon())
++                .build();
++    };
++    auto adb = build();
++    adb->enqueueCommand({"shell", "true"}, nullptr);
++    for (int i = 0; i < 200 && system.mRuns == 0; ++i) {
++        std::this_thread::sleep_for(std::chrono::milliseconds(5));
++    }
++    EXPECT_EQ(1, system.mRuns);
++    // While the retry waits for its pause to end.
++    std::this_thread::sleep_for(std::chrono::milliseconds(300));
++    adb.reset();
++    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
++    EXPECT_EQ(1, system.mRuns);
++
++    system.mFailures = 0;
++    adb = build();
++    std::promise<bool> ended;
++    adb->enqueueCommand(
++            {"shell", "true"},
++            [&](const android::emulation::OptionalAdbCommandResult& result) {
++                ended.set_value(result && result->exit_code == 0);
++            });
++    auto done = ended.get_future();
++    ASSERT_EQ(std::future_status::ready, done.wait_for(std::chrono::seconds(5)));
++    EXPECT_TRUE(done.get());
++    EXPECT_EQ(2, system.mRuns);
++}
++
+ TEST_F(AdbInterfaceTest, useSerialNumberFromAgent) {
+     AdbTestSystem system;
+     auto daemon = new FakeAdbDaemon();
