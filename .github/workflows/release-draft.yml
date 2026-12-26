@@ -1,0 +1,55 @@
+# Makes the draft release of a version out of packages that are already on GitHub, so that nobody has to download and
+# upload them again. release/<version>.* on the merged release branch decide what goes in; the run and the registered
+# releases are only where the files are taken from, and no file out of a package is run. The maintainer's script checks
+# the draft against the same records and publishes it: this workflow never publishes and makes no tag.
+name: Release draft
+run-name: Release draft v${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to draft, for example 0.60.0
+        required: true
+        type: string
+      commit:
+        description: Head of release/X.Y after the release PR was merged (full 40-character SHA)
+        required: true
+        type: string
+      run:
+        description: Number of the package-windows.yml run that assembled it; empty for a version without Windows
+        required: false
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-draft
+  cancel-in-progress: false
+
+jobs:
+  draft:
+    name: Draft from packages on GitHub
+    if: ${{ github.repository == 'ModAVD/ModAVD' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read   # the artifact of the packaging run
+      contents: write # the draft
+    steps:
+      - name: Checkout the tools without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Collect the files, check them and make the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          COMMIT: ${{ inputs.commit }}
+          PACKAGE_RUN: ${{ inputs.run }}
+        run: |
+          set -euo pipefail
+          python3 -B -I tools/pubrel/draft_release.py --version "$VERSION" --commit "$COMMIT" --run "$PACKAGE_RUN" \
+            --folder "$RUNNER_TEMP/release" | tee "$RUNNER_TEMP/draft.txt"
+          { echo '```'; cat "$RUNNER_TEMP/draft.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
