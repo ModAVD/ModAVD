@@ -35,11 +35,11 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextLibslirp', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
-    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
+    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'ConvertTo-EngineDir', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
-    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-LinuxPlan', 'Get-PrRules', 'Get-PlatformIssues',
+    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
     'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -460,7 +460,7 @@ Write-Host '== Package resume'
     $State = @{ stages = @{} }
     Add-Commit $Wt 'patches/BASE.md' 'old' 'base' | Out-Null
     Add-Commit $Wt 'patches/series.json' '[]' 'series' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     Invoke-Git $Wt tag $prevTag
     foreach ($dir in 'logs', 'patches/qemu/new', 'source') {
         New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null
@@ -474,7 +474,7 @@ Write-Host '== Package resume'
     }
     $PwshExe = { Write-Lf (Join-Path $Wt "release/$Version.issues.json") '[]' }
     $fp = @{ hash = 'fp' }
-    Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+    Invoke-Git $Wt rm -q -- incoming/engine/topic/a.patch
     New-Item -ItemType Directory (Join-Path $Wt 'manifests') | Out-Null
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'manifest'
     Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $false }
@@ -539,36 +539,43 @@ Write-Host '== Package leftovers'
     Write-Lf $PrivateRules '{}'
     $State = @{ stages = @{} }
     Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
-    Add-Commit $Wt 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/window/kept/b.patch' 'kept' 'kept topic' | Out-Null
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
     Write-Lf (Join-Path $Output 'source/manifest-test.xml') 'generated'
-    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"engine/topic","patch":"a.patch"}]'
     $calls = @{ packages = 0 }
     $PwshExe = { $calls.packages++ }
     $files = @{}
     # 第 4、5 步做了以后失败：清单同步了、收掉的 topic 已 git rm，第 6–8 步没过；状态是旧版本的（没有摘要）
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Invoke-Package $files
     Check ($calls.packages -eq 1 -and -not (Invoke-Git $Wt status --porcelain) -and
         (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
-        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
     # 收掉的 topic 不在输出的 incoming.json 里：判断不了是中途产物，不还原、也不接着打包
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/kept
+    Invoke-Git $Wt rm -q -r -- incoming/window/kept
     Check-Throws { Invoke-Package $files } '判断不了是不是 release.ps1 留下的'
     Check ($calls.packages -eq 1 -and (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'generated' -and
-        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch'))) 'unverified leftovers are left alone'
+        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/window/kept/b.patch'))) 'unverified leftovers are left alone'
     Invoke-Git $Wt checkout -q HEAD -- manifests incoming
     # 有摘要、其余是记下的那份：还原后摘要按干净的工作树记下，并要求重打
     $State = @{ stages = @{} }
     Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD) -WithoutPackage) }
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Invoke-Package $files
     $pk = $State.stages.package
     Check ($calls.packages -eq 2 -and $pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Invoke-Git $Wt status --porcelain)) 'a recorded summary is re-keyed after restoring'
+    # incoming/ 还没分 engine/、window/ 的发版分支
+    Add-Commit $Wt 'incoming/plain/c.patch' 'plain' 'plain topic' | Out-Null
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"plain","patch":"c.patch"}]'
+    $State = @{ stages = @{} }
+    Invoke-Git $Wt rm -q -r -- incoming/plain
+    Invoke-Package $files
+    Check ($calls.packages -eq 3 -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/plain/c.patch'))) 'leftovers of a release branch with the old incoming layout'
 }
 
 # ================= 续跑前上游发版分支前进：按新 HEAD 重算摘要，别的变化仍停
@@ -606,14 +613,14 @@ Write-Host '== Resume after the release branch moves'
     # 先在旧 HEAD 上认出并还原中途产物，再并上游、按新 HEAD 重记摘要；不会停在合并后的摘要核对上。
     Invoke-Git $Wt reset -q --hard
     Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     $out = Join-Path $OwnRoot 'merge-out2'
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null }
     Write-Lf (Join-Path $out 'source/manifest-test.xml') 'generated'
-    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"engine/topic","patch":"a.patch"}]'
     Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     $before = Invoke-Git $Wt rev-parse HEAD
     $up = Add-Commit $Repository 'd.txt' "four`n" 'upstream moves while packaging failed'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
@@ -622,7 +629,7 @@ Write-Host '== Resume after the release branch moves'
     Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'merged upstream after restoring the leftovers'
     Check (-not (Invoke-Git $Wt status --porcelain) -and
         (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
-        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'leftovers restored on the old HEAD'
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch'))) 'leftovers restored on the old HEAD'
     Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'summary re-keyed on the merged HEAD, package invalidated'
     $merged = Invoke-Git $Wt rev-parse HEAD
     Open-ReleaseWorktree
@@ -631,7 +638,7 @@ Write-Host '== Resume after the release branch moves'
     # 包做完了、收了 incoming 主题（暂存的删除），之后在 replay 等后面的阶段停下，上游前进：摘要对得上，
     # 先撤回这两处产物再合并（暂存的删除会让 git merge 直接拒绝），按新 HEAD 重记摘要、要求重打。
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
     $pk = $State.stages.package
     Check ((Test-PackageWorktree $pk) -and -not $pk.data.repack) 'package finished with collected incoming topics'
@@ -641,14 +648,14 @@ Write-Host '== Resume after the release branch moves'
     Open-ReleaseWorktree
     $pk = $State.stages.package
     Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'finished package: merged upstream after withdrawing its products'
-    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch')) -and
+    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch')) -and
         (Test-PackageWorktree $pk) -and $pk.data.repack) 'finished package: products withdrawn, summary re-keyed, repack required'
 
     # 第一次组包就在 release.ps1 收 incoming 之后失败，还没有 stages.package，上游前进：按中途产物核对后还原再合并。
     $State = @{ stages = @{} }
     $Output = $out
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     $before = Invoke-Git $Wt rev-parse HEAD
     $up = Add-Commit $Repository 'f.txt' "six`n" 'upstream moves after the first packaging failed'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
@@ -717,8 +724,8 @@ Write-Host '== Keep list changed after a finished package'
     $Output = $OutputRoot = $WorkRoot = Join-Path $OwnRoot 'keep-out'
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
     Add-Commit $Repository 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Repository 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
-    Add-Commit $Repository 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Add-Commit $Repository 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Repository 'incoming/window/kept/b.patch' 'kept' 'kept topic' | Out-Null
     Invoke-Git $Repository branch $ReleaseBranch | Out-Null
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
     Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
@@ -726,10 +733,10 @@ Write-Host '== Keep list changed after a finished package'
     # 假的 release.ps1：同步清单，收掉不在保留名单里的主题
     $PwshExe = {
         Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-        foreach ($t in 'topic', 'kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
+        foreach ($t in 'engine/topic', 'window/kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
     }
     $finish = { Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) } }
-    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/kept) }
+    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/window/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/window/kept) }
 
     # 包做完（两个主题都收了），上游前进标了重打；续跑新加 -KeepIncoming kept
     $State = @{ stages = @{} }
@@ -740,9 +747,9 @@ Write-Host '== Keep list changed after a finished package'
     Add-Commit $Repository 'up.txt' "up`n" 'upstream moves' | Out-Null
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
     Open-ReleaseWorktree
-    $KeepIncoming = @('kept')
+    $KeepIncoming = @('window/kept')
     Invoke-Package $files
-    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic'))) 'after an upstream merge the new keep list keeps its topic'
+    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic'))) 'after an upstream merge the new keep list keeps its topic'
 
     # 只标了重打、旧产物还在（比如旧版本留下的状态）：组包前照样撤回，不靠 repack 判断
     Invoke-Git $Wt reset -q --hard
@@ -751,7 +758,7 @@ Write-Host '== Keep list changed after a finished package'
     Invoke-Package $files
     & $finish
     $State.stages.package.data.repack = $true
-    $KeepIncoming = @('kept')
+    $KeepIncoming = @('window/kept')
     Invoke-Package $files
     Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
 }
@@ -834,7 +841,7 @@ Write-Host '== Repackage after automatic changelog commits'
     New-Item -ItemType Directory -Force $Sdk, (Join-Path $WorkRoot 'logs') | Out-Null
     Write-Lf $PrivateRules '{}'
     Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     Add-Commit $Wt 'manifests/m.xml' 'initial' 'manifest' | Out-Null
     Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'config' | Out-Null
     Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
@@ -875,7 +882,7 @@ Write-Host '== Repackage after automatic changelog commits'
                 if ($calls.preflightFails) { throw 'disk space preflight' }
                 $calls.packages++
                 $calls.packageArgs = @($args)
-                Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+                Invoke-Git $Wt rm -q -- incoming/engine/topic/a.patch
                 Write-Lf $manifest 'generated'
                 New-Item -ItemType Directory -Force $Output | Out-Null
                 Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
@@ -899,13 +906,13 @@ Write-Host '== Repackage after automatic changelog commits'
     $calls.mustNotCollect = $false
     Remove-Item -LiteralPath $StatePath
 
-    $NoNextBridge = $true
+    $NoNextBridge = $true; $PlatformAssets = [ordered]@{}
     # 0.54.0: -Hold a b went to pwsh -File as separate arguments and only the first one bound
     $Hold = @('ModAVD:a.fix.md', 'ModAVDManager:b.fix.md'); $Unhold = @('ModAVDHostIME:c.fix.md', 'ModAVD:d.fix.md')
     Run-To changelog '一'
     Check ($calls.noNextBridge) 'actual changelog dispatch forwards the explicit Next bridge opt-out'
     $sent = $calls.collectArgs
-    Check ($sent.Contains('-WithoutLinux')) 'a release without the Linux package holds its notes'
+    Check ($sent[[Array]::IndexOf($sent, '-Platforms') + 1] -ceq 'win-x64') 'a release for Windows alone holds the notes of the other platforms'
     $at = [Array]::IndexOf($sent, '-Hold'); $un = [Array]::IndexOf($sent, '-Unhold')
     Check ($at -gt 0 -and $sent[$at + 1] -ceq 'ModAVD:a.fix.md,ModAVDManager:b.fix.md' -and $un -gt 0 -and
         $sent[$un + 1] -ceq 'ModAVDHostIME:c.fix.md,ModAVD:d.fix.md' -and
@@ -919,13 +926,14 @@ Write-Host '== Repackage after automatic changelog commits'
         $printed = [Collections.Generic.List[string]]::new()
         function Write-Host { $printed.Add("$args"); Microsoft.PowerShell.Utility\Write-Host @args }
         $scan.fails = $true
-        $LinuxAssets = 'assets'
+        $PlatformAssets = [ordered]@{ 'linux-x64' = 'a'; 'macos-arm64' = 'b' }
         $head = Invoke-Git $Wt rev-parse HEAD
         Check-Throws { Run-To changelog '私人名字' } 'private name' 'private names in the notes stop before anything is pushed'
         Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head) 'they are not committed, so they are not in the history either'
         Check (-not @($printed | Where-Object { $_ -match 'push origin|workflow run' }).Count) 'no command to push is printed then'
         Check (($scan.files | Split-Path -Leaf) -join ' ' -ceq "changelog.json $Version.components.json") 'the notes and the component table are scanned'
-        Check (-not $calls.collectArgs.Contains('-WithoutLinux')) 'with the Linux package its notes are announced'
+        $sent = $calls.collectArgs
+        Check ($sent[[Array]::IndexOf($sent, '-Platforms') + 1] -ceq 'win-x64,linux-x64,macos-arm64') 'with their packages the notes of the others are announced'
         $scan.fails = $false
         Run-To changelog '一'
         Check (@($printed | Where-Object { $_ -match 'push origin|workflow run' }).Count -eq 2) 'both commands are printed after the scan'
@@ -942,7 +950,7 @@ Write-Host '== Repackage after automatic changelog commits'
     Run-To changelog '三'
     $pending = Read-Package
     Check ($calls.packages -eq 2 -and $pending.data.worktree -cne $second.data.worktree -and (Test-PackageWorktree $pending) -and
-        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/topic/a.patch') 'changelog stop saves only the new worktree key'
+        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/engine/topic/a.patch') 'changelog stop saves only the new worktree key'
     $head = Invoke-Git $Wt rev-parse HEAD
     Write-Lf $manifest 'manual'
     Check-Throws { Run-To package '四' } '汇总前' 'reject manual manifest before committing notes'
@@ -994,11 +1002,11 @@ Write-Host '== Package from GitHub'
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'a' 'scanner' | Out-Null
     function Use-Local { $null }
     $NextSharedRuntime = $NextSharedSources = $NextEngine = $NextEngineManifest = $WindowArchive = $WindowManifest = $PrivateRules
-    $KeepIncoming = @('later')
+    $KeepIncoming = @('window/later')
     Add-Commit $Wt 'patches/BASE.md' "old`n" 'base' | Out-Null
     Add-Commit $Wt 'patches/series.json' "[]`n" 'series' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'patch' 'topic' | Out-Null
-    Add-Commit $Wt 'incoming/later/a.patch' 'patch' 'later' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'patch' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/window/later/a.patch' 'patch' 'later' | Out-Null
     $Changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
     $before = Add-Commit $Wt 'package/one' 'one' 'before'
     $content = Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'notes'
@@ -1021,7 +1029,7 @@ Write-Host '== Package from GitHub'
         foreach ($n in 'SHA256SUMS.txt', 'release-notes.md') { Write-Lf (Join-Path $Output $n) $n }
         [IO.File]::WriteAllText((Join-Path $Output 'patches/BASE.md'), "old`r`nrow`r`n")
         Write-Lf (Join-Path $Output 'patches/series.json') "[]`n"
-        Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+        Invoke-Git $Wt rm -r -q -- incoming/engine/topic | Out-Null
     }
     function Step {}
     function Check-PackageOwn {}
@@ -1048,13 +1056,13 @@ Write-Host '== Package from GitHub'
     Run-Stage
     Check ($calls.imports -eq 1 -and @($toolCalls | Where-Object { $_ -match 'verify-zip' }).Count -eq 1) 'committing the records and newer tools do not take it in again; it is verified again'
     Check ((Get-Scans) -eq 1) 'what was scanned with the same rules and scanner is not scanned again'
-    # 扫过以后换了扫描器，或者只换了私有规则（包重新接收，校验表和公告不变）：连 Linux 的包一起重扫
+    # 扫过以后换了扫描器，或者只换了私有规则（包重新接收，校验表和公告不变）：连别的平台的包一起重扫
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'b' 'newer scanner' | Out-Null
     Run-Stage
     Check ((Get-Scans) -eq 2 -and $calls.imports -eq 1) 'a newer scanner scans the package again'
-    $LinuxAssets = 'assets'
+    $PlatformAssets = @{ 'linux-x64' = 'assets' }
     Run-Stage; Run-Stage
-    Check ((Get-Scans) -eq 3) 'a Linux package that joins is scanned once'
+    Check ((Get-Scans) -eq 3) 'the package of another platform that joins is scanned once'
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'c' 'newer scanner' | Out-Null
     Run-Stage
     Check ((Get-Scans) -eq 4 -and $calls.imports -eq 1) 'a newer scanner scans it again'
@@ -1064,7 +1072,7 @@ Write-Host '== Package from GitHub'
     Check ((Get-Scans) -eq 5) 'so do other private rules'
     function Test-PackageReuse($pk, $fp) { $pk.data.fingerprint -ceq $fp.hash -and -not $pk.data.repack -and (Test-PackageWorktree $pk) }
     Write-Lf $PrivateRules '{}'
-    $LinuxAssets = $null
+    $PlatformAssets = $null
     $records = Invoke-Git $Wt rev-parse HEAD
     # 换一次运行就重新接收；同一次运行、同一份 artifact 不会
     $CiPackage.run = '78'; $CiPackage.digest = 'sha256:2'
@@ -1113,7 +1121,7 @@ Write-Host '== Package from GitHub'
     ${function:Import-CiPackage} = $realImport
     Invoke-Git $Wt checkout -q --detach $content
     $ComponentCache = Join-Path $WorkRoot 'cache'
-    $entries = @(@{ topic = 'later'; kept = $true }, @{ topic = 'topic'; patch = 'a.patch'; in = 'next/x/1'; matched_by = 'patch-id' })
+    $entries = @(@{ topic = 'window/later'; kept = $true }, @{ topic = 'engine/topic'; patch = 'a.patch'; in = 'engine/x/1'; matched_by = 'patch-id' })
     $fake = @{ changes = ''; incoming = $entries }
     $Python = {
         $global:LASTEXITCODE = 0
@@ -1135,7 +1143,7 @@ Write-Host '== Package from GitHub'
     Remove-Item -LiteralPath $Output -Recurse
     Run-Import
     Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import verify-zip sums notes incoming') 'taking a package in repeats every check'
-    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming later')) 'with this release''s content and holds'
+    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming window/later')) 'with this release''s content and holds'
     $State.platformScan = 'earlier'
     Run-Import
     Check (-not $State.platformScan) 'one taken in again is scanned again'
@@ -1147,7 +1155,7 @@ Write-Host '== Package from GitHub'
     $fake.changes = ''
     $fake.incoming = @($entries[0])
     Check-Throws { Run-Import } '收录或扣下的 incoming 补丁和拼包时不同' 'other incoming patches than in the run'
-    Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+    Invoke-Git $Wt rm -r -q -- incoming/engine/topic | Out-Null
     Run-Import
     Check ((Get-Content (Join-Path $Output 'logs/incoming.json') -Raw).Contains('a.patch')) 'topics already removed by the release commit are not compared, the run''s own list is kept'
 
@@ -1168,11 +1176,11 @@ Write-Host '== Registered inputs and platforms'
         $files[$name] = Join-Path $WorkRoot $name
         Write-Lf $files[$name] $name
     }
-    function Save-Table($linux) {
+    function Save-Table([hashtable]$others = @{}) {
         $table = @{ version = '0.59.0'; 'win-x64' = @{ engine = @{ files = @{ a = Sha $files.NextEngine; b = Sha $files.NextEngineManifest } }
                 window = @{ files = @{ a = Sha $files.WindowArchive; b = Sha $files.WindowManifest } }
                 shared = @{ files = @{ a = Sha $files.NextSharedRuntime; b = Sha $files.NextSharedSources } } } }
-        if ($linux) { $table['linux-x64'] = $linux }
+        foreach ($name in $others.Keys) { $table[$name] = $others[$name] }
         Write-Lf $InputTable ($table | ConvertTo-Json -Depth 6)
     }
     Save-Table
@@ -1188,18 +1196,55 @@ Write-Host '== Registered inputs and platforms'
     } finally { foreach ($name in $files.Keys) { Remove-Variable -Scope Script -Name $name } }
 
     $package = @{ repo = 'ModAVD/ModAVDPrebuilts'; tag = 'package-linux-x64-v0.60.0' }
-    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '没有 Linux') 'no Linux section: not in this release'
-    Save-Table @{ version = '0.59.9'; package = $package }
-    Check (-not (Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '0\.59\.9') 'a package of another version: not in this release'
-    Save-Table @{ version = '0.60.0'; flutterui = $package }
-    Check (-not (Get-LinuxPlan).Included) 'inputs without a finished package: not in this release'
-    Save-Table @{ version = '0.60.0'; package = $package }
-    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match 'ModAVDPrebuilts package-linux-x64-v0\.60\.0') 'the plan names the release the Linux package is from'
-    $DesktopAssets = 'folder'
-    Check ((Get-LinuxPlan).Included -and (Get-LinuxPlan).Text -match '只能试包') 'a folder is for a trial'
-    $DesktopAssets = ''
+    $macPackage = @{ repo = 'ModAVD/ModAVD'; tag = 'package-macos-arm64-v0.60.0' }
+    $ready = @{ version = '0.60.0'; package = $package }; $macReady = @{ version = '0.60.0'; package = $macPackage }
+    $late = @{ version = '0.59.9'; package = $package }; $inputsOnly = @{ version = '0.60.0'; flutterui = $package }
+    function Show-Plan { @(Get-PlatformPlan | ForEach-Object { "$($_.Platform) $($_.Included) $($_.Text)" }) }
+    Check (@(Get-PlatformPlan).Count -eq 0) 'no section: no other platform in this release'
+    foreach ($c in @(@{ 'linux-x64' = $late }, '^linux-x64 False .*0\.59\.9', 'a package of another version stays out'),
+            @(@{ 'linux-x64' = $inputsOnly }, '^linux-x64 False .*还没有登记打好的包', 'inputs without a finished package stay out'),
+            @(@{ 'linux-x64' = $ready }, '^linux-x64 True .*ModAVDPrebuilts package-linux-x64-v0\.60\.0', 'Linux alone; the plan names the release its package is from'),
+            @(@{ 'macos-arm64' = $macReady }, '^macos-arm64 True .*ModAVD/ModAVD package-macos-arm64-v0\.60\.0', 'macOS alone'),
+            @(@{ 'macos-arm64' = $macReady; 'linux-x64' = $ready }, '^linux-x64 True .*\|macos-arm64 True ', 'both, in one order'),
+            @(@{ 'macos-arm64' = $macReady; 'linux-x64' = $late }, '^linux-x64 False .*\|macos-arm64 True ', 'the one that is late does not stop the other'),
+            @(@{ 'macos-arm64' = $late; 'linux-x64' = $late }, '^linux-x64 False .*\|macos-arm64 False ', 'neither')) {
+        Save-Table $c[0]
+        Check ((@(Show-Plan) -join '|') -cmatch $c[1]) $c[2]
+    }
 
-    # 放进输出：没有 Linux 也没放过时一步都不跑；扫过才记下
+    # 按登记取来、逐个核过；试包只看目录
+    & {
+        $ToolRoot = 'tools'; $fetched = [Collections.Generic.List[string]]::new(); $checked = [Collections.Generic.List[string]]::new(); $bad = @{ folder = 'none' }
+        function Get-RegisteredFiles([string[]]$options, [string]$folder) { $fetched.Add("$options $(Split-Path $folder -Leaf)") }
+        $Python = { $checked.Add("$($args[-1])"); $global:LASTEXITCODE = [int]("$($args[-1])" -match $bad.folder) }
+        Save-Table @{ 'macos-arm64' = $macReady; 'linux-x64' = $ready }
+        $got = Get-PlatformAssets @(Get-PlatformPlan)
+        Check (($got.Keys -join ' ') -ceq 'linux-x64 macos-arm64' -and $got['macos-arm64'] -ceq (Join-Path $WorkRoot 'macos-arm64\package') -and
+            ($fetched -join '|') -ceq '--platform linux-x64 --parts package linux-x64|--platform macos-arm64 --parts package macos-arm64' -and
+            ($checked -join '|') -ceq ($got.Values -join '|')) 'both registered packages are fetched and checked'
+        $bad.folder = 'macos-arm64'
+        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 的包没过核对' 'a package that fails the check stops the chain and is named'
+        $bad.folder = 'none'
+        Save-Table @{ 'macos-arm64' = $late }
+        Check ((Get-PlatformAssets @(Get-PlatformPlan)).Count -eq 0) 'nothing registered for this version: nothing is taken in'
+        $fetched.Clear()
+        $trial = foreach ($p in 'macos-arm64', 'linux-x64') {
+            $folder = (New-Item -ItemType Directory -Path (Join-Path $WorkRoot "trial-$p")).FullName
+            Write-Lf (Join-Path $folder "ModAVD-$Version-$p-sources.tar.gz") 'x'
+            $folder
+        }
+        foreach ($c in @(@($trial[0]), 'macos-arm64'), @(@($trial[1]), 'linux-x64'), @($trial, 'macos-arm64 linux-x64')) {
+            $DesktopAssets = $c[0]
+            Check (((Get-PlatformAssets @(Get-PlatformPlan)).Keys -join ' ') -ceq $c[1] -and -not $fetched.Count) "folders alone decide in a trial: $($c[1])"
+        }
+        Check (@(Show-Plan)[0] -match '只能试包') 'and the plan says it is one'
+        $DesktopAssets = $trial[0], $trial[0]
+        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 给了两个目录' 'one folder for each platform'
+        $DesktopAssets = @($WorkRoot)
+        Check-Throws { Get-PlatformPlan } '要正好有一个平台' 'a folder without a package is refused'
+    }
+
+    # 放进输出：没有别的平台也没放过时一步都不跑；扫过才记下
     $Output = Join-Path $WorkRoot 'out'; $Wt = $WorkRoot; $Changelog = 'changelog'; $PrivateRules = Join-Path $WorkRoot 'rules'; $OutputRoot = $WorkRoot
     Write-Lf $PrivateRules '{}'
     New-Item -ItemType Directory -Path $Output | Out-Null
@@ -1209,58 +1254,78 @@ Write-Host '== Registered inputs and platforms'
     $scan = @{ fails = $false }
     function Invoke-Tool { $seen.Add("$args"); if ($args[0] -ceq 'privacy-release' -and $scan.fails) { throw 'private name' } }
     function Use-Local { $null }
-    $LinuxAssets = $null
+    $PlatformAssets = [ordered]@{}
     Sync-PlatformPackages
     Check ($seen.Count -eq 0) 'a release for Windows alone goes on as before'
-    $LinuxAssets = 'assets'
+    $PlatformAssets = [ordered]@{ 'linux-x64' = 'a'; 'macos-arm64' = 'b' }
     $scan.fails = $true
-    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the Linux package stop the chain'
+    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the package of another platform stop the chain'
     $scan.fails = $false; $seen.Clear()
     Sync-PlatformPackages
-    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].Contains('--desktop-assets assets') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
+    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].EndsWith('--desktop-assets a --desktop-assets b') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
     $seen.Clear()
     Sync-PlatformPackages
     Check ($seen.Count -eq 1) 'an unchanged one is not scanned again'
     Write-Lf $PrivateRules '{"rules":{}}'
     Sync-PlatformPackages
     Check ($seen.Count -eq 3 -and $seen[2].StartsWith('privacy-release')) 'other private rules scan it again'
-    $LinuxAssets = $null; $seen.Clear()
+    $PlatformAssets = [ordered]@{}; $seen.Clear()
     $snapshot = Get-Content (Join-Path $Output 'snapshot.json') -Raw | ConvertFrom-Json -AsHashtable
-    $snapshot.packages += @{ file = 'ModAVD-0.60.0-linux-x64.tar.gz'; platform = 'linux-x64'; full = $false }
+    $snapshot.packages += @{ file = 'ModAVD-0.60.0-macos-arm64.zip'; platform = 'macos-arm64'; full = $false }
     Write-Lf (Join-Path $Output 'snapshot.json') ($snapshot | ConvertTo-Json -Depth 4)
     Sync-PlatformPackages
-    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a Linux package that is no longer wanted is taken out'
+    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a package that is no longer wanted is taken out'
 
-    # issue：只改了 Linux 那边的 PR，不带 Linux 时留着
-    $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py') }
+    # issue：只改了别的平台的 PR，不带那个平台时留着
+    $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py'); second = @() }
     $Repository = New-Repo (Join-Path $WorkRoot 'prs')
     Add-Commit $Repository 'README.md' 'x' 'base' | Out-Null
     $changed.merge = Add-Commit $Repository 'tools/pubrel/config/package-inputs.json' '{"linux-x64":{}}' 'registration'
     function Get-PreviousEngineRegistration {}
     function Get-PreviousPublishedSeries {}
-    function Get-IssuePatchText { '' }
+    function Get-IssuePatchText { $changed.patches }
     function Read-ReleaseComponents { @{ components = @{} } }
-    function Invoke-GhRead { if ($args[1] -match '/files$') { ConvertTo-Json -Compress @($changed.files) } else { 'ModAVD/ModAVD#8' } }
+    # #8 改了 files，给了 second 才有 #9
+    function Invoke-GhRead {
+        if ($args[1] -match '/pulls/(\d+)/files$') { ConvertTo-Json -Compress @($changed[$(if ($Matches[1] -eq 9) { 'second' } else { 'files' })]) }
+        else { 'ModAVD/ModAVD#8'; if ($changed.second) { 'ModAVD/ModAVD#9' } }
+    }
     function Get-GhJson {
         if ($args[0] -ceq 'issue') { return [pscustomobject]@{ state = 'OPEN'; title = 't' } }
         [pscustomobject]@{ headRefName = 'feat/x'; baseRefName = 'main'; mergeCommit = [pscustomobject]@{ oid = $changed.merge }
-            files = @($changed.files | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
+            files = @($changed[$(if ($args[2] -eq 9) { 'second' } else { 'files' })] | ForEach-Object { [pscustomobject]@{ path = $_ } }) }
     }
     foreach ($KeepIncoming in @(), @('topic')) {
-        foreach ($files in @('ports/linux/package.py', 'changelog.d/a.fix.md'), @('tools/pubrel/config/package-inputs.json')) {
-            $changed.files = $files; $LinuxAssets = $null
-            $got = Find-Issues @()
-            Check ($got[0].Kind -ceq 'hold' -and $got[0].Note -match '不带 Linux') 'a Linux fix stays pending in a release without Linux'
-            # 带 Linux 时，包里有没有它从提交上看不出来
-            $LinuxAssets = 'assets'
-            Check-Throws { Find-Issues @() } '在 Linux 包里：#7 t（ModAVD#8）.*-IssuesFile' 'with the Linux package someone has to say whether it is in there'
-            $IssuesFile = Join-Path $WorkRoot 'linux-issues.psd1'
-            Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 7; Prs = @(); Kind = 'close'; Note = 'in the Linux package' }) }"
-            Check ((Find-Issues @())[0].Note -ceq 'in the Linux package') 'and that is what counts'
+        foreach ($c in @('linux-x64', 'macos-arm64', @('ports/linux/package.py', 'changelog.d/a.fix.md')), @('linux-x64', 'macos-arm64', @('tools/pubrel/config/package-inputs.json')),
+                @('macos-arm64', 'linux-x64', @('ports/macos/package.py', 'tests/macos/a.py', 'changelog.d/a.fix.md'))) {
+            $mine, $other, $changed.files = $c
+            foreach ($PlatformAssets in @{}, @{ $other = 'folder' }) {
+                $got = Find-Issues @()
+                Check ($got[0].Kind -ceq 'hold' -and $got[0].Note -match "不带的平台的包里（${mine}：ModAVD#8）") "a fix for $mine stays pending in a release with $(@('win-x64') + $PlatformAssets.Keys)"
+            }
+            # 带的时候，包里有没有它从提交上看不出来
+            $PlatformAssets = @{ $mine = 'folder' }
+            Check-Throws { Find-Issues @() } "在别的平台的包里：#7 t（${mine}：ModAVD#8）.*-IssuesFile" "with the $mine package someone has to say whether it is in there"
+            $IssuesFile = Join-Path $WorkRoot 'platform-issues.psd1'
+            Write-Lf $IssuesFile "@{ Issues = @(@{ Issue = 7; Prs = @(); Kind = 'close'; Note = 'in the package' }) }"
+            Check ((Find-Issues @())[0].Note -ceq 'in the package') 'and that is what counts'
             $IssuesFile = ''
         }
-        $LinuxAssets = $null; $changed.files = 'ports/linux/package.py', 'package/a'
-        Check ((Find-Issues @())[0].Kind -ceq 'close') 'a PR that also changes the Windows package is closed'
+        $PlatformAssets = @{}
+        foreach ($port in 'linux', 'macos') {
+            $changed.files = "ports/$port/package.py", 'package/a'
+            Check ((Find-Issues @())[0].Kind -ceq 'close') "a PR for $port that also changes the Windows package is closed"
+            # 修复本身在 Windows 包里，另一个 PR 只补了那个平台
+            $changed.files = @("ports/$port/package.py"); $changed.second = @('package/a')
+            foreach ($PlatformAssets in @{}, @{ $(if ($port -ceq 'linux') { 'linux-x64' } else { 'macos-arm64' }) = 'folder' }) {
+                $got = @((Find-Issues @())[0])
+                Check ($got[0].Kind -ceq 'close' -and ($got[0].Prs -join ' ') -ceq 'ModAVD#9') "a fix in the Windows package is closed whatever else changed ports/$port, in a release with $(@('win-x64') + $PlatformAssets.Keys)"
+            }
+            $PlatformAssets = @{}; $changed.second = @()
+            $changed.patches = 'Refs ModAVD/ModAVD#7'
+            Check ((Find-Issues @())[0].Kind -ceq 'close') "so is one in an emulator patch: ports/$port"
+            $changed.patches = ''
+        }
     }
 
     # 不带 Windows 的版本
@@ -1314,27 +1379,27 @@ Write-Host '== Preflight of the main flow'
     function Initialize-History { Set-Variable -Scope 1 -Name prevTag -Value 'v0.59.0'; Set-Variable -Scope 1 -Name PreviousDir -Value $WorkRoot }
     function Invoke-Tool { 'v0.59.0' }
     function Get-ReleaseRoute { @{ Attachments = $false; Head = 'a' * 40 } }
-    function Get-LinuxPlan { @{ Included = $linux.included; Text = 'text' } }
-    function Get-LinuxAssets { 'linux folder' }
+    function Get-PlatformPlan { foreach ($p in $platforms.Keys) { [pscustomobject]@{ Platform = $p; Included = $platforms[$p]; Text = 'text' } } }
+    function Get-PlatformAssets([object[]]$plan) { $assets = [ordered]@{}; foreach ($p in $plan | Where-Object Included) { $assets[$p.Platform] = 'folder' }; $assets }
     function Get-CiPackage { @{ run = $PackageRun; content = 'c' * 40; digest = 'sha256:1' } }
     function Confirm-WindowReleaseWorktree { $seen.Add('window'); 'b' * 40 }
     function Test-NextEngineShipped { $true }
-    $linux = @{ included = $false }
+    $platforms = [ordered]@{ 'linux-x64' = $false; 'macos-arm64' = $false }
     # 参数在调用处设：每次都从干净的一份开始
     function Run-Preflight([string]$Until) {
         $seen.Clear(); $script:PreflightState = @{}
         . $preflight | Out-Null
-        $script:PreflightState = @{ keep = $KeepIncoming; linux = $LinuxAssets }
+        $script:PreflightState = @{ keep = $KeepIncoming; platforms = $PlatformAssets.Keys -join ' ' }
     }
     & {
         $NextOnly = $true; $RegisteredInputs = $true; $State = @{ stages = @{} }
         Run-Preflight
         Check ($seen[0] -ceq 'fetch --parts engine,window,shared' -and -not $seen.Contains('registered hashes') -and $seen.Contains('window')) 'without paths the registered files are fetched'
-        Check ($PreflightState.keep -join ',' -ceq 'registered-topic' -and -not $PreflightState.linux) 'and the registered holds are taken'
-        $KeepIncoming = @('mine'); $linux.included = $true
+        Check ($PreflightState.keep -join ',' -ceq 'registered-topic' -and -not $PreflightState.platforms) 'and the registered holds are taken'
+        $KeepIncoming = @('mine'); $platforms['linux-x64'] = $platforms['macos-arm64'] = $true
         Run-Preflight
-        Check ($PreflightState.keep -join ',' -ceq 'mine' -and $PreflightState.linux -ceq 'linux folder') 'given holds win; the registered Linux package is fetched'
-        $linux.included = $false
+        Check ($PreflightState.keep -join ',' -ceq 'mine' -and $PreflightState.platforms -ceq 'linux-x64 macos-arm64') 'given holds win; the registered packages are fetched'
+        $platforms['linux-x64'] = $platforms['macos-arm64'] = $false
         $PackageRun = '77'
         Run-Preflight
         Check ($seen.Contains('ci tools 77') -and $State.packageRun -ceq '77') 'the tools of a run are checked when it is first taken'
@@ -1354,10 +1419,13 @@ Write-Host '== Preflight of the main flow'
         Check (-not $seen.Contains('registered hashes')) 'a trial may use other files'
     }
     & {
-        $WithoutWindows = $true; $State = @{ stages = @{} }; $linux.included = $true
-        Run-Preflight -Until plan
-        Check ($seen.Contains('without windows')) 'a release without Windows is checked before the plan ends'
-        $linux.included = $false
+        $WithoutWindows = $true; $State = @{ stages = @{} }
+        foreach ($p in @($platforms.Keys)) {
+            $platforms[$p] = $true
+            Run-Preflight -Until plan
+            Check ($seen.Contains('without windows')) "a release with $p alone is checked before the plan ends"
+            $platforms[$p] = $false
+        }
         Check-Throws { Run-Preflight -Until plan } '一个平台都不带' 'and needs another platform'
     }
     Remove-Variable -Scope Script -Name PreflightState
@@ -1393,7 +1461,7 @@ $prevTag = 'v0.50.0'
 & $GitExe -C $Repository tag $prevTag
 Check (-not (Test-NextEngineShipped)) 'no version table: not shipped'
 Add-Commit $Repository 'patches/BASE.md' ("# ModAVD`n`n## 新一代引擎`n`n| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |`n" +
-    "| --- | --- | --- | --- | --- | --- |`n| 0.50.0（``Pkg.BuildId=0.50.0``） | 0.50.0 | " + "3" * 64 + " | next/goldfish/1 | " + "1" * 40 + " | " + "2" * 40 + " |`n") 'with row' | Out-Null
+    "| --- | --- | --- | --- | --- | --- |`n| 0.50.0（``Pkg.BuildId=0.50.0``） | 0.50.0 | " + "3" * 64 + " | engine/goldfish/1 | " + "1" * 40 + " | " + "2" * 40 + " |`n") 'with row' | Out-Null
 & $GitExe -C $Repository tag -f $prevTag
 Check (Test-NextEngineShipped) 'a version table row: shipped'
 
@@ -1404,9 +1472,9 @@ function Try-Case([string]$what, [scriptblock]$block) {
     try { return @(& $block) } catch { Check $false "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))"; return @() }
 }
 function Write-Series([string]$path, [int]$count, [string]$head, [string]$tree) {
-    # 组包写出的 series.json：这一版的经典组和 worktree 里的 next/ 组放在一起
+    # 组包写出的 series.json：这一版的经典组和 worktree 里的 engine/ 组放在一起
     [IO.File]::WriteAllText($path, ('[{"dir":"qemu/0.51.0","repo":"external/qemu","base":"' + 'a' * 40 + '","head":"' + 'c' * 40 + '","count":1,"tree":"' + 'd' * 40 + '"},' +
-            '{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":' + $count + ',"tree":"' + $tree + '"}]'))
+            '{"dir":"engine/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":' + $count + ',"tree":"' + $tree + '"}]'))
 }
 $case = Join-Path $OwnRoot 'goldfish-first'
 New-Item -ItemType Directory -Path $case | Out-Null
@@ -1438,8 +1506,8 @@ $replay = Join-Path $SrcRoot 'goldfish'
 # 这台机器的全局 core.autocrlf 可能是 true：回放仓库要按补丁的原始字节（LF）
 & $GitExe -C $replay config core.autocrlf false
 & $GitExe -C $replay reset -q --hard
-# 新引擎的补丁在这次发版 worktree 的 patches\next\ 下（已提交的）；组包输出里只有经典的导出，没有 next\
-$patchDir = Join-Path $Wt 'patches\next\goldfish\1'
+# 新引擎的补丁在这次发版 worktree 的 patches\engine\ 下（已提交的）；组包输出里只有经典的导出，没有 engine\
+$patchDir = Join-Path $Wt 'patches\engine\goldfish\1'
 New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
 & $GitExe -C $srcTree format-patch -q "$base..$head" -o $patchDir | Out-Null
 $classicDir = Join-Path $Output 'patches\qemu\0.51.0'
@@ -1447,12 +1515,12 @@ New-Item -ItemType Directory -Path $classicDir -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $classicDir '0001-classic.patch'), 'classic patch of this release')
 $tree = Get-Tree $srcTree $head
 Write-Series (Join-Path $Output 'patches\series.json') 2 $head $tree
-# 同一份 series.json 里还有 next/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
+# 同一份 series.json 里还有 engine/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
 $seriesPath = Join-Path $Output 'patches\series.json'
 $rows = @(Get-Content -LiteralPath $seriesPath -Raw -Encoding utf8 | ConvertFrom-Json)
-$rows += [pscustomobject]@{ base = '1' * 40; dir = 'next/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
+$rows += [pscustomobject]@{ base = '1' * 40; dir = 'engine/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows -Depth 5))
-Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\next'))) 'the layout: the package output has no next\ export'
+Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\engine'))) 'the layout: the package output has no engine\ export'
 $classicSource = [ordered]@{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.51.0'; Head = 'c' * 40; Prev = 'e' * 40; New = $true }
 
 $entries = @(Try-Case 'first release: replay' { Invoke-ReplayNextGoldfish })
@@ -1521,7 +1589,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
 & {
     $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
     $Tool = Join-Path $PSScriptRoot 'release_tools.py'
-    $KeepIncoming = @('windows-keymap-sequence-drag', 'windows-socket-inheritance')
+    $KeepIncoming = @('window/windows-keymap-sequence-drag', 'window/windows-socket-inheritance')
     $IssueNumbers = @('483', '535', '536', '537', '538', '539')
     $IssuesFile = Join-Path $OwnRoot 'overrides.psd1'
     [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 539; Prs = @('ModAVD#549'); Kind = 'close'; Note = 'manual' }) }")
@@ -1552,10 +1620,11 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             foreach ($ref in $timeline[$id]) { "ModAVD/$ref" }
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
+                # 533 和 549 是 incoming/ 分成 engine/、window/ 以前合的
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
                 '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md","docs/input.md"]' }
-                '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
-                '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
+                '563' { '["incoming/window/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
+                '564' { '["incoming/window/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
                 '566' { '["changelog.d/note.fix.md"]' }
                 default { throw "unexpected PR $args" }
             }
@@ -1564,18 +1633,18 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     Check (((Get-IncomingPr 'ModAVD/ModAVD' 549).refs -join ',') -ceq '483,538') 'Refs in a bullet, two targets and trailing text'
     Check (((Get-IncomingPr 'ModAVD/ModAVD' 563).refs -join ',') -ceq '535,5370,538') 'inline Refs and a standalone line, not incidental mentions'
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
-    Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
+    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/window/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
+    Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/window/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
     Check ($got[2].Kind -eq 'close' -and $got[2].Prs -join ',' -eq 'ModAVD#564') 'a shipped script on the second page counts'
     Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'mentions and Refs to other issues do not block #537'
-    Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
+    Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/window/windows-keymap-sequence-drag、incoming/window/windows-socket-inheritance') 'name both held topics'
     Check ($got[5].Kind -eq 'close' -and $got[5].Note -eq 'manual') 'IssuesFile takes precedence'
     $IssueNumbers = @('535')
     [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 535; Prs = @('ModAVDManager#386'); Kind = 'close'; Note = 'manual' }) }")
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'close' -and $got[0].Note -eq 'manual') 'explicit override may release a mixed issue'
     $IssuesFile = ''
-    $KeepIncoming = @('windows-socket-inheritance')
+    $KeepIncoming = @('window/windows-socket-inheritance')
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold') 'a single KeepIncoming topic reaches the classifier as one argument'
     $KeepIncoming = @()
@@ -1592,6 +1661,7 @@ Write-Series (Join-Path $Output 'patches\series.json') 3 $head $tree3
 $prevHead = ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()
 $Version = '0.50.1'
 $PrevBranch = 'release/0.50'
+# 上一版的标签里，这个目录还叫 next/（0.59.1 及以前）：认得出是同一组，接着打
 Add-Commit $Repository 'patches/series.json' ('[{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $c2 + '","count":2,"tree":"' + $tree + '"}]') 'next group with two patches' | Out-Null
 $prevTag = 'v0.50.1'
 & $GitExe -C $Repository tag $prevTag
@@ -1633,10 +1703,35 @@ Check ("$(& $GitExe -C $replay tag --list 'v0.52.0')".Trim() -eq 'v0.52.0') 'acr
 $PrevBranch = 'release/0.99'
 Check-Throws { Invoke-ReplayNextGoldfish } '没有 release/0\.99' 'across minor versions: a missing previous branch is named'
 
+# 改名以前编的成品：构建清单里是 next/goldfish/1，头是构建时的提交；series.json 的头是导出时的，构建树里没有
+$PrevBranch = 'release/0.51'
+$NextEngineManifest = Join-Path $case 'old-names.json'
+[IO.File]::WriteAllText($NextEngineManifest, (ConvertTo-Json -Depth 4 @{ groups = @(@{ dir = 'next/goldfish/1'; head = $head }) }))
+Write-Series (Join-Path $Output 'patches\series.json') 3 ('9' * 40) $tree3
+$entries = @(Try-Case 'engine built before the rename: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Dir -eq 'engine/goldfish/1' -and (Get-Tree $replay $entries[0].Head) -eq $tree3) 'engine built before the rename: checked against its build head'
+# 发版分支里还是 patches\next\（release/0.59）：认得出是引擎组，补丁照原来的目录取，上一版接着打
+$oldWt = $Wt
+$Wt = Join-Path $case 'wt-old'
+New-Item -ItemType Directory -Force (Join-Path $Wt 'patches\next\goldfish') | Out-Null
+Copy-Item -LiteralPath $patchDir -Destination (Join-Path $Wt 'patches\next\goldfish\1') -Recurse
+$oldSeries = Join-Path $Output 'patches\series.json'
+[IO.File]::WriteAllText($oldSeries, [IO.File]::ReadAllText($oldSeries).Replace('engine/goldfish/1', 'next/goldfish/1'))
+& $GitExe -C $replay checkout -q --detach
+& $GitExe -C $replay branch -q -D release/0.52
+$entries = @(Try-Case 'release branch with patches\next: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Dir -eq 'next/goldfish/1' -and $entries[0].Prev -eq $prevHead -and (Get-Tree $replay $entries[0].Head) -eq $tree3) 'release branch with patches\next: only the new patch, from its own folder'
+Check ((Get-NextSeriesKey $oldSeries).StartsWith('next/goldfish/1|')) 'release branch with patches\next: its engine groups are in the package fingerprint'
+$oldText = Get-IssuePatchText $entries @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
+Check ($oldText -match 'ModAVD/ModAVD#9' -and $oldText -notmatch 'ModAVD/ModAVD#7') 'release branch with patches\next: only the new patch is scanned for issues'
+$Wt = $oldWt
+$NextEngineManifest = ''
+Write-Series $oldSeries 3 $head $tree3
+
 # ================= Invoke-ReplayNextQemu
 Write-Host '== Invoke-ReplayNextQemu'
-# 沿用上面的 goldfish 组；旧版本没有 next/qemu/，分支和标签直接指向上游。
-# 发版 worktree 的 series.json：这几例没有 next/qemu 组，照旧直接给上游提交打标签
+# 沿用上面的 goldfish 组；旧版本没有 engine/qemu/，分支和标签直接指向上游。
+# 发版 worktree 的 series.json：这几例没有 engine/qemu 组，照旧直接给上游提交打标签
 [IO.File]::WriteAllText((Join-Path $Wt 'patches\series.json'), '[]')
 $replay = Join-Path $SrcRoot 'qemu11'
 New-Repo $replay | Out-Null
@@ -1682,12 +1777,12 @@ Invoke-Git $qSrc config user.email 'builder@example.com'
 Add-Commit $qSrc 'qemu.txt' "qemu`nfirst`n" 'QEMU patch one' | Out-Null
 $q2 = Add-Commit $qSrc 'two.txt' "second`n" "QEMU patch two`n`nRefs ModAVD/ModAVD#10"
 $qTree = Get-Tree $qSrc $q2
-$qDir = Join-Path $Wt 'patches\next\qemu\1'
+$qDir = Join-Path $Wt 'patches\engine\qemu\1'
 New-Item -ItemType Directory -Path $qDir -Force | Out-Null
 Invoke-Git $qSrc format-patch -q "$q..$q2" -o $qDir
 Invoke-Git $qSrc checkout -q --detach $q
 # 故意让 series.json 的 head 在构建树里找不到，以验证逐提交核树读的是构建清单。
-$qSeries = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
+$qSeries = [ordered]@{ dir = 'engine/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
 $rows = @($qSeries) + $oldRows
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches\series.json')
@@ -1740,14 +1835,14 @@ Check (@(Invoke-ReplayNextGfxstream $false).Count -eq 0 -and
     -not (Test-Path (Join-Path $SrcRoot 'gfxstream-next'))) 'gfxstream: no group needs no replay checkout'
 $gfxHead = Add-Commit $gfxSrc 'gfx.txt' "gfx test`n" 'synthetic gfxstream patch'
 $gfxTree = Get-Tree $gfxSrc $gfxHead
-$gfxDir = Join-Path $Wt 'patches/next/gfxstream/1'
+$gfxDir = Join-Path $Wt 'patches/engine/gfxstream/1'
 New-Item -ItemType Directory -Path $gfxDir -Force | Out-Null
 Invoke-Git $gfxSrc format-patch -q "$gfx..$gfxHead" -o $gfxDir
 $gfxReplay = Join-Path $SrcRoot 'gfxstream-next'
 & $GitExe clone -q -c core.autocrlf=false $gfxSrc $gfxReplay
 Invoke-Git $gfxReplay remote remove origin
 Invoke-Git $gfxSrc checkout -q --detach $gfx
-$gfxSeries = [ordered]@{ dir = 'next/gfxstream/1'; repo = 'hardware/google/gfxstream'; base = $gfx; head = $gfxHead; count = 1; tree = $gfxTree }
+$gfxSeries = [ordered]@{ dir = 'engine/gfxstream/1'; repo = 'hardware/google/gfxstream'; base = $gfx; head = $gfxHead; count = 1; tree = $gfxTree }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($gfxSeries) + $rows)))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
 Check-Throws { Invoke-ReplayNextGfxstream $false } '补丁组数对不上' 'gfxstream: rejects missing build provenance'
@@ -1774,14 +1869,14 @@ $slirpSrc = New-Repo (Join-Path $NextSrc 'third_party\libslirp')
 $slirp = Add-Commit $slirpSrc 'slirp.txt' "slirp`n" 'libslirp'
 $slirpHead = Add-Commit $slirpSrc 'slirp.txt' "slirp test`n" 'synthetic libslirp patch'
 $slirpTree = Get-Tree $slirpSrc $slirpHead
-$slirpDir = Join-Path $Wt 'patches/next/libslirp/1'
+$slirpDir = Join-Path $Wt 'patches/engine/libslirp/1'
 New-Item -ItemType Directory -Path $slirpDir -Force | Out-Null
 Invoke-Git $slirpSrc format-patch -q "$slirp..$slirpHead" -o $slirpDir
 $slirpReplay = Join-Path $SrcRoot 'libslirp'
 & $GitExe clone -q -c core.autocrlf=false $slirpSrc $slirpReplay
 Invoke-Git $slirpReplay remote remove origin
 Invoke-Git $slirpSrc checkout -q --detach $slirp
-$slirpSeries = [ordered]@{ dir = 'next/libslirp/1'; repo = 'third_party/libslirp'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+$slirpSeries = [ordered]@{ dir = 'engine/libslirp/1'; repo = 'third_party/libslirp'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($slirpSeries, $gfxSeries) + $rows)))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
 $slirpBuild = & {
@@ -1801,7 +1896,7 @@ Check ($slirpEntry.Repo -eq 'ModAVD/ModAVDLibslirp' -and $slirpEntry.New -and $s
     $slirpEntry.Branch -eq $NextReleaseBranch -and $slirpEntry.Tag -eq $NextTag -and
     (Get-Tree $slirpReplay $slirpEntry.Head) -eq $slirpTree) 'libslirp: first optional series matches the build tree and uses separate Next refs'
 [IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
-$unknownSeries = [ordered]@{ dir = 'next/other/1'; repo = 'third_party/other'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+$unknownSeries = [ordered]@{ dir = 'engine/other/1'; repo = 'third_party/other'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
 [IO.File]::WriteAllText((Join-Path $Output 'patches/series.json'), (ConvertTo-Json -InputObject (@($unknownSeries) + $rows)))
 Check-Throws { Invoke-ReplayNextGoldfish } '不知道怎么回放' 'an unknown Next group still stops the release chain'
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
@@ -1809,7 +1904,7 @@ Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/seri
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $gold = Invoke-ReplayNextGoldfish
 $patched = Invoke-ReplayNextQemu $false
-Check ($gold.Dir -eq 'next/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
+Check ($gold.Dir -eq 'engine/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
 Check ($patched.Dir -eq $qSeries.dir -and -not $patched.Contains('Upstream') -and $patched.Prev -eq $q -and $patched.PrevBranch -eq 'next/release/0.52') 'QEMU plan: real directory, not upstream, previous branch retained'
 Check ($patched.Head -ne $q -and $patched.Head -ne $qBuilt.Head -and (Get-Tree $replay $patched.Head) -eq $qTree) 'QEMU release and build: different commits, same tree'
 Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $patched.Head -and (Invoke-Git $replay rev-parse $NextTag) -eq $patched.Head) 'QEMU branch and tag at the replayed head'
@@ -1818,7 +1913,7 @@ $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
 Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
 
-# 下一个次版本：上一版已发同一个 next/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
+# 下一个次版本：上一版已发同一个 engine/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
 # 提交时间打（0.53.0 的 3d7e5bcd 就是这样），从基线重打必然换提交号；要从上一版的头接着打，新头是它的后代。
 Write-Host '== Patched QEMU 11: next minor version'
 $qBuiltHead2 = $qBuilt.head
@@ -1845,13 +1940,30 @@ $qBuilt.head = $q3; $qBuilt.patches = 3; $qBuilt.tree = $q3Tree
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $Version = '0.53.0'; $NextReleaseBranch = 'next/release/0.53'; $NextTag = "next-v$Version"
 $next = Invoke-ReplayNextQemu $false
-Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'next/qemu/1') 'next minor: Prev is the previous release head'
+Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'engine/qemu/1') 'next minor: Prev is the previous release head'
 Check ((Invoke-Git $replay rev-parse "$($next.Head)~1") -eq $drift -and (Get-Tree $replay $next.Head) -eq $q3Tree) 'next minor: only the new patch on top of the previous head'
 & $GitExe -C $replay merge-base --is-ancestor $drift $next.Head
 Check (-not $LASTEXITCODE) 'next minor: the previous head is an ancestor of the new head'
 Check ((Invoke-Git $replay rev-parse $NextTag) -eq $next.Head -and (Invoke-Git $replay rev-parse next-v0.52.1) -eq $drift) 'next minor: new tag, previous tag kept'
 $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $next.Head) 'next minor: rerun gives the same head'
+# 改名以前编的成品，构建清单里还是 next/qemu/1
+$qBuilt.dir = 'next/qemu/1'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head -and $again.Dir -eq 'engine/qemu/1') 'an engine built when the folder was next/ is the same group'
+# 发版分支里也还是 patches\next\
+Copy-Item -LiteralPath (Split-Path $qDir) -Destination (Join-Path (New-Item -ItemType Directory -Force (Join-Path $Wt 'patches\next')).FullName 'qemu') -Recurse
+Rename-Item -LiteralPath (Split-Path $qDir) 'qemu-away'
+$qSeries.dir = 'next/qemu/1'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head -and $again.Prev -eq $drift -and $again.Dir -eq 'next/qemu/1') 'a release branch with patches\next continues the previous QEMU head'
+Rename-Item -LiteralPath (Join-Path $Wt 'patches\engine\qemu-away') 'qemu'
+$qSeries.dir = 'engine/qemu/1'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$qBuilt.dir = 'engine/qemu/1'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 # 上一版的头和上一版 series.json 记的补丁数对不上：停下，不动分支
 Invoke-Git $replay branch -f next/release/0.52 $q
 Check-Throws { Invoke-ReplayNextQemu $false } '上一版的头' 'next minor: previous head without its patches stops'
@@ -1859,6 +1971,7 @@ Invoke-Git $replay branch -f next/release/0.52 $drift
 # A repack has the third patch in its checkout but shipped the old two-patch tag.
 $previousBuiltTag = $prevTag
 Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $rows) 'three registered, two shipped' | Out-Null
+# 沿用的成品登记的是旧目录名
 $actualQemu = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = $qBuiltHead2; count = 2; tree = $qTree }
 $carried = @{ tag = $previousBuiltTag; commit = (Invoke-Git $Repository rev-parse $previousBuiltTag); series = @($actualQemu) + $oldRows }
 Add-Commit $Repository 'release/0.52.2.engine-sources.json' (ConvertTo-Json -InputObject $carried -Depth 5) 'repack source record' | Out-Null
@@ -1870,9 +1983,9 @@ $issueText = Get-IssuePatchText @($afterRepack) @(Get-PreviousPublishedSeries (G
 Check ($issueText -match 'QEMU patch three' -and $issueText -notmatch 'QEMU patch two') 'rebuild after a repack includes the third patch in issue planning'
 $prevTag = $previousBuiltTag
 # 换了目录：上一版没有这个目录，从基线整组打
-$qDir2 = Join-Path $Wt 'patches\next\qemu\2'
+$qDir2 = Join-Path $Wt 'patches\engine\qemu\2'
 Copy-Item -LiteralPath $qDir -Destination $qDir2 -Recurse
-$qSeries.dir = 'next/qemu/2'; $qBuilt.dir = 'next/qemu/2'
+$qSeries.dir = 'engine/qemu/2'; $qBuilt.dir = 'engine/qemu/2'
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $moved = Invoke-ReplayNextQemu $false
@@ -1880,7 +1993,7 @@ $moved = Invoke-ReplayNextQemu $false
 $isAnc = -not $LASTEXITCODE
 Check ((Invoke-Git $replay rev-parse "$($moved.Head)~3") -eq $q -and -not $isAnc -and (Get-Tree $replay $moved.Head) -eq $q3Tree -and $moved.Prev -eq $drift) 'new directory: the whole group from the base'
 # 后面的用例按两个补丁的那一版取值
-$qSeries.dir = 'next/qemu/1'; $qBuilt.dir = 'next/qemu/1'
+$qSeries.dir = 'engine/qemu/1'; $qBuilt.dir = 'engine/qemu/1'
 $qSeries.count = 2; $qSeries.tree = $qTree; $qBuilt.patches = 2; $qBuilt.tree = $qTree; $qBuilt.head = $qBuiltHead2
 
 # ================= Get-IssuePatchText
@@ -1891,17 +2004,17 @@ $Wt = Join-Path $case 'wt'
 # 经典的补丁在组包输出里；新引擎的在发版 worktree 里（组包不导出）
 foreach ($pair in @(@('patches\qemu\0.50.0\0001-old.patch', 'qemu-old'), @('patches\qemu\0.50.0\0002-old.patch', 'qemu-old-2'),
         @('patches\qemu\0.51.0\0001-fresh.patch', 'qemu-fresh'),
-        @('wt:patches\next\goldfish\1\0001-old.patch', 'next-old'), @('wt:patches\next\goldfish\1\0002-old.patch', 'next-old-2'),
-        @('wt:patches\next\goldfish\1\0003-new.patch', 'next-new'))) {
+        @('wt:patches\engine\goldfish\1\0001-old.patch', 'next-old'), @('wt:patches\engine\goldfish\1\0002-old.patch', 'next-old-2'),
+        @('wt:patches\engine\goldfish\1\0003-new.patch', 'next-new'))) {
     $f = if ($pair[0].StartsWith('wt:')) { Join-Path $Wt $pair[0].Substring(3) } else { Join-Path $Output $pair[0] }
     New-Item -ItemType Directory -Force (Split-Path $f -Parent) | Out-Null
     [IO.File]::WriteAllText($f, $pair[1])
 }
-$prevSeries = @([pscustomobject]@{ dir = 'qemu/0.50.0'; count = 2 }, [pscustomobject]@{ dir = 'next/goldfish/1'; count = 2 })
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.50.0' }, [ordered]@{ Dir = 'next/goldfish/1' }) $prevSeries
+$prevSeries = @([pscustomobject]@{ dir = 'qemu/0.50.0'; count = 2 }, [pscustomobject]@{ dir = 'engine/goldfish/1'; count = 2 })
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.50.0' }, [ordered]@{ Dir = 'engine/goldfish/1' }) $prevSeries
 Check ($text -notmatch 'qemu-old') 'a directory the previous release had: not scanned again'
 Check ($text -match 'next-new' -and $text -notmatch 'next-old') 'next: only the patches after the previous count'
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.51.0' }, [ordered]@{ Dir = 'next/goldfish/1' }, [ordered]@{ Dir = '' }) @()
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.51.0' }, [ordered]@{ Dir = 'engine/goldfish/1' }, [ordered]@{ Dir = '' }) @()
 Check ($text -match 'next-old' -and $text -match 'next-new') 'next first time: every patch'
 Check ([regex]::Matches($text, 'next-old(?!-)').Count -eq 1 -and $text -match 'qemu-fresh') 'next first time: each patch once, with the classic directory beside it'
 
@@ -1913,7 +2026,7 @@ $engineLines = @(Get-EngineSummaryLine $engine)
 Check ($engineLines.Count -eq 1 -and $engineLines[0] -eq "新引擎 0.49.0（成品 SHA-256 ``$('3' * 64)``）：QEMU 11 ``$('1' * 40)``，gfxstream ``$('2' * 40)``。") 'engine summary line'
 Check (@(Get-EngineSummaryLine $null).Count -eq 0) 'no engine: no line'
 $engine.series = @($qBuilt)
-Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*next/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
+Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*engine/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
 
 # ================= Write-Plan
 Write-Host '== Write-Plan'
@@ -1954,7 +2067,7 @@ Check ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'plan
 } | ConvertTo-Json -Depth 6))
 $NextEngine = 'engine.zip'
 $sources = @(
-    [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = 'a' * 40; Prev = ''; New = $true }
+    [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'engine/goldfish/1'; Head = 'a' * 40; Prev = ''; New = $true }
     [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = 'b' * 40; Prev = ''; New = $true; Upstream = $true
         Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }
     [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = 'c' * 40; Prev = 'd' * 40; Upstream = $true
@@ -1963,7 +2076,7 @@ $sources = @(
 Write-Plan $sources @()
 $text = [IO.File]::ReadAllText($PlanPath)
 foreach ($part in @(
-        "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
+        "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'engine/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('b' * 40)'; Prev = ''; New = `$true; Upstream = `$true; Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('c' * 40)'; Prev = '$('d' * 40)'; Upstream = `$true; Branch = 'next/release/0.51'; Tag = 'next-v0.51.0'; PrevBranch = 'next/release/0.50' }",
         "    NextEngine = @{ Version = '0.49.0'; Sha256 = '$('3' * 64)' }",
@@ -1973,7 +2086,7 @@ foreach ($part in @(
 
 Write-Plan @($gold, $patched) @()
 $qPlan = (Import-PowerShellDataFile -LiteralPath $PlanPath).Sources | Where-Object Name -eq 'qemu11'
-Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'next/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
+Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'engine/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
     $qPlan.Branch -eq 'next/release/0.52' -and $qPlan.Tag -eq 'next-v0.52.1' -and $qPlan.PrevBranch -eq 'next/release/0.52') 'patched QEMU plan survives serialization'
 
 # ================= 经典三个仓库的回放（Invoke-Replay）：输出不再嵌套；回放仓库继承了 core.autocrlf=true 也能 git am

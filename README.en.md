@@ -10,7 +10,7 @@
 
 ModAVD is an open-source Android emulator that runs Android 17 apps and games on Windows. It is based on Google's open-source Android Emulator. macOS and Linux support is [in progress, and contributions are welcome](https://github.com/ModAVD/ModAVD/issues/27).
 
-[Download](https://github.com/ModAVD/ModAVD/releases/latest) | [Documentation](https://modavd.github.io/en/) | [Contributing](CONTRIBUTING.en.md) | [Community](#feedback-privacy-and-community)
+[Download](https://github.com/ModAVD/ModAVD/releases/latest) | [Documentation](https://modavd.github.io/en/) | [Contributing](CONTRIBUTING.en.md) | [Community](#feedback-privacy-and-community) | [Official Bilibili channel](https://space.bilibili.com/3747596036213428)
 
 ## What it can do
 

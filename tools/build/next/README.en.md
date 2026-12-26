@@ -2,7 +2,7 @@
 
 [简体中文](README.md) | **English**
 
-The new engine in the Windows package is built here. `build-next.ps1` replays the patches in [`patches/next/`](../../../patches/next/) onto an `emu-main-next` source tree, builds it with Bazel, runs the unit tests and packs the result: a product ZIP and `build-next-manifest.json`. Both are uploaded to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) and [registered](../../pubrel/README.en.md#assembling-from-published-builds-only); the release chain takes them from there. Use a separate checkout, not the one for [building the window program](../README.en.md).
+The new engine in the Windows package is built here. `build-next.ps1` replays the patches in [`patches/engine/`](../../../patches/engine/) onto an `emu-main-next` source tree, builds it with Bazel, runs the unit tests and packs the result: a product ZIP and `build-next-manifest.json`. Both are uploaded to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) and [registered](../../pubrel/README.en.md#assembling-from-published-builds-only); the release chain takes them from there. Use a separate checkout, not the one for [building the window program](../README.en.md).
 
 For a first build: [prepare a separate checkout](#prepare-a-separate-checkout), then [build it with one command](#build-it-with-one-command). If it fails, see [common problems](#common-problems).
 
@@ -103,17 +103,17 @@ marker's SHA-256, version and per-file hashes, the duration of each phase and th
 `linkedLibraries` lists the third-party repositories on each program's link command; packaging checks the license
 notices against it (see [Third-party sources of the new engine](../../pubrel/NEXT-SOURCE-OFFER.md#when-the-engine-gains-a-library-or-a-program)).
 
-The QEMU commit in `upstream` is the `next/qemu/` group's `base`, not the locally patched commit.
+The QEMU commit in `upstream` is the `engine/qemu/` group's `base`, not the locally patched commit.
 
-Replay the `next/` groups in `patches\series.json`: `next/goldfish/` maps to `hardware/generic/goldfish` and
-`next/qemu/` to `third_party/qemu`. Unknown groups, mismatched repositories and duplicate repositories are errors.
+Replay the `engine/` groups in `patches\series.json`: `engine/goldfish/` maps to `hardware/generic/goldfish` and
+`engine/qemu/` to `third_party/qemu`. Unknown groups, mismatched repositories and duplicate repositories are errors.
 At the base commit the script creates a branch starting with `modavd-next-` and runs `git am --keep-cr`. It reuses
 a matching tree only if the base is an ancestor and the commit count matches. A dirty working tree or any other commit makes the script stop
 without touching your changes.
 
-Optional `next/gfxstream/<directory>` groups map to `hardware/google/gfxstream`. For a declared group, the manifest records the public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, the existing unpatched path is unchanged.
+Optional `engine/gfxstream/<directory>` groups map to `hardware/google/gfxstream`. For a declared group, the manifest records the public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, the existing unpatched path is unchanged.
 
-Optional `next/libslirp/<directory>` groups map to `third_party/libslirp` (its AOSP project name is `trusty/external/qemu-libslirp`). Only a declared group is recorded in the manifest, with its public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, libslirp does not appear in the manifest.
+Optional `engine/libslirp/<directory>` groups map to `third_party/libslirp` (its AOSP project name is `trusty/external/qemu-libslirp`). Only a declared group is recorded in the manifest, with its public baseline under `upstream` and the replayed HEAD and tree under `groups`. Without a group, libslirp does not appear in the manifest.
 
 ## Common problems
 

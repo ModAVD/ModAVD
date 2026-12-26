@@ -12,7 +12,7 @@ ModAVD 是开源的安卓模拟器，在 Windows 上运行 Android 17 应用和�
 
 ~~bug滞销，帮帮我们~~
 
-[下载](https://github.com/ModAVD/ModAVD/releases/latest) | [文档站](https://modavd.github.io/) | [参与开发](CONTRIBUTING.md) | [交流](#反馈隐私和交流)
+[下载](https://github.com/ModAVD/ModAVD/releases/latest) | [文档站](https://modavd.github.io/) | [参与开发](CONTRIBUTING.md) | [交流](#反馈隐私和交流) | [B 站官号](https://space.bilibili.com/3747596036213428)
 
 ## 能做什么
 

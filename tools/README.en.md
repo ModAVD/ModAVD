@@ -9,7 +9,7 @@ Tools for the maintainer and platform leads; they do not ship in the package. Th
 | Directory | What it does |
 | --- | --- |
 | [`build/`](build/README.en.md) | Builds `fishtank.exe`, the window program of the new engine: check out the slim sources (`manifests/window.xml`, `window-sparse.ps1`), build with `fishtank.py` and pack an independent archive with `package-window.py`. The classic engine's `build-sdk.ps1` is here too and is no longer used |
-| [`build/next/`](build/next/README.en.md) | Builds the new engine: `build-next.ps1` replays the `patches/next/` series, builds the product ZIP with Bazel, runs the unit tests, removes `android.exe` and writes the self-built marker. The product ZIP and `build-next-manifest.json` go straight into a release |
+| [`build/next/`](build/next/README.en.md) | Builds the new engine: `build-next.ps1` replays the `patches/engine/` series, builds the product ZIP with Bazel, runs the unit tests, removes `android.exe` and writes the self-built marker. The product ZIP and `build-next-manifest.json` go straight into a release |
 | [`pubrel/`](pubrel/README.en.md) | `release.ps1`: assembles the package, exports and replays patches, builds the source bundle and the Release notes, runs the privacy scan, and can optionally create a GitHub draft |
 
 The checks used by CI (`checks.py`, `privacy.py`, the allowlist) are in [`scripts/`](../scripts/) in this repository, and the release tools use that same copy directly.
