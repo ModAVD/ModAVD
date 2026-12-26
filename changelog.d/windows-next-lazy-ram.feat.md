@@ -1,2 +1,2 @@
-Windows 新引擎可选按需提交内存，减少空闲时占用的系统提交额度，默认关闭
-On Windows, the Next engine can commit RAM on demand to reduce idle commit usage. This option is off by default.
+Windows 新引擎可选按需提交客体内存，降低开机时的系统提交量，默认关闭
+The Next engine on Windows can commit guest RAM as needed to lower commit usage at startup. This is off by default.
