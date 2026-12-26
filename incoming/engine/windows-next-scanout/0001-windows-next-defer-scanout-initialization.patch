@@ -1,0 +1,79 @@
+From 2681b9f55c55d6eb9f5087855e6b7daab6387ee3 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:11:15 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=AD=89=E5=88=B0=E9=A6=96?=
+ =?UTF-8?q?=E6=AC=A1=E4=BC=A0=E8=BE=93=E6=97=B6=E5=86=8D=E6=B8=85=E9=9B=B6?=
+ =?UTF-8?q?=E5=A4=A7=E5=9D=97=E7=94=BB=E9=9D=A2=E7=BC=93=E5=86=B2=E5=8C=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+部分 RGBA 画面只在显卡上使用。挂接时仍为它们分配空间，避免提前写遍整块内存。
+
+第一次用到中转缓冲区时，按已挂接的各段长度清零。局部写入仍能得到原来的初始值，传输范围也不会扩大到分配器预留的额外空间。
+---
+ host/virtio_gpu_resource.cpp | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index bcbec1343..e3e602bd9 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -413,6 +413,17 @@ void VirtioGpuResource::AttachIov(struct iovec* iov, uint32_t num_iovs) {
+         mIovs.push_back(iov[i]);
+     }
+ 
++#ifdef _WIN32
++    constexpr uint32_t kScanout = VIRGL_BIND_RENDER_TARGET | VIRGL_BIND_SAMPLER_VIEW |
++                                  VIRGL_BIND_SCANOUT | VIRGL_BIND_SHARED;
++    if (linearSize >= (1u << 20) && mLinear.capacity() == 0 &&
++        mResourceType == VirtioGpuResourceType::COLOR_BUFFER && mCreateArgs &&
++        mCreateArgs->format == VIRGL_FORMAT_R8G8B8A8_UNORM && mCreateArgs->bind == kScanout) {
++        // Keep the allocation point, but do not touch an unused CPU shadow.
++        mLinear.reserve(linearSize);
++        return;
++    }
++#endif
+     if (linearSize > 0) {
+         mLinear.resize(linearSize, 0);
+     }
+@@ -727,6 +738,20 @@ int VirtioGpuResource::WriteToBufferFromLinear(uint64_t offset, stream_renderer_
+     return 0;
+ }
+ 
++// The logical length is the sum of the attached segments. Vector capacity can
++// exceed this length and must never be used as the bounds of a transfer.
++static bool MaterializeReservedLinear(std::vector<char>& linear,
++                                      const std::vector<struct iovec>& iovs) {
++    size_t bytes = 0;
++    for (const auto& v : iovs) {
++        if (!SafeAddSizeT(bytes, v.iov_len, &bytes) || bytes > linear.capacity()) {
++            return false;
++        }
++    }
++    linear.resize(bytes, 0);
++    return true;
++}
++
+ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_renderer_box* box) {
+     if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER) {
+         GFXSTREAM_ERROR("Failed to transfer: resource %d is not COLOR_BUFFER.", mId);
+@@ -748,6 +773,7 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
+     const size_t requiredSize = GetTransferSize(mCreateArgs->format, mCreateArgs->width,
+                                                 mCreateArgs->height, 0, 0,
+                                                 mCreateArgs->width, mCreateArgs->height);
++    if (mLinear.empty() && !MaterializeReservedLinear(mLinear, mIovs)) return -EINVAL;
+     if (requiredSize == 0 || mLinear.size() < requiredSize) {
+         GFXSTREAM_ERROR("mLinear is too small! size: %zu, required: %zu", mLinear.size(),
+                         requiredSize);
+@@ -853,6 +879,7 @@ int VirtioGpuResource::TransferWithIov(uint64_t offset, const stream_renderer_bo
+         return -EINVAL;
+     }
+ 
++    if (mLinear.empty() && !MaterializeReservedLinear(mLinear, mIovs)) return -EINVAL;
+     if (start > mLinear.size() || length > mLinear.size() - start) {
+         GFXSTREAM_ERROR("failed to transfer: start + length overflows!");
+         return -EINVAL;
+-- 
+2.56.1.windows.2
+
