@@ -1,5 +1,128 @@
 [
   {
+    "version": "v0.60.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "新引擎可把 ASTC 纹理存成 BC7（默认关），World of Airports 少占约 600 MB 显存 (#254)",
+        "Windows 新引擎可直接在模拟器画面上编辑宏，拖动触点和滑动路径，用时间轴预演 (#887)"
+      ],
+      "变更": [
+        "新引擎的 Vulkan 内存分配失败时，日志会写明错误码、申请大小、内存类型和内存堆容量 (#918)",
+        "玩游戏时读取画面占的 CPU 更少，隐藏窗口挂机时更明显 (#906)",
+        "玩游戏时图形线程少空转，World of Airports 实测少占约 8% 的单核 CPU (#906)",
+        "安卓开机后不再被用不到的定时器每秒唤醒 250 次 (#906)",
+        "Windows 新引擎遇到 Vulkan 内存不足时，日志会写明电脑内存、显存和压缩纹理的用量 (#922)",
+        "Windows 新引擎减少了桌面和部分游戏画面缓冲区的物理内存占用 (#945)",
+        "新引擎的窗口改用显卡显示画面，更省 CPU；用 OBS 录窗口时，采集方式要选「新版 (WGC)」 (#938)",
+        "玩游戏时模拟器更省 CPU（Ryzen AI MAX+ 395 上实测少约 9%） (#934)",
+        "带 Google Play 的实例开机更快（一台 Zen 5 电脑实测快约 4 秒），开机和释放内存时少占 CPU (#935)",
+        "安卓 17 实例开机时写日志更省时间，开机略快（测试电脑上快约 0.3 秒） (#942)",
+        "Windows 等待安卓开机时，减少设备登记前启动 adb.exe 的次数 (ModAVD/ModAVDManager#690)",
+        "Windows 新建或启动实例时，等安卓开机期间启动 adb.exe 的次数更少 (ModAVD/ModAVDManager#679)",
+        "Windows 新建带 KernelSU 的新引擎 Play 实例时，缩短等待预装应用列表稳定的时间 (ModAVD/ModAVDManager#690)",
+        "安卓 17 实例开机后的收尾步骤同时做，启动更早完成 (ModAVD/ModAVDManager#701)",
+        "安卓 17 实例开机快约 2 秒 (ModAVD/ModAVDManager#695)",
+        "用 Digitalis 的安卓 17 实例开机更快（测试电脑上快约半秒） (ModAVD/ModAVDManager#696)",
+        "Windows 管理器刷新实例缩略图和「手机访问」画面时，内存分配更少 (ModAVD/ModAVDManager#680)"
+      ],
+      "修复": [
+        "配合新版管理器，新引擎阻止实例直连电脑上的 ADB、控制台和 gRPC 端口 (#920)",
+        "新引擎创建压缩纹理失败时会停止处理并释放已创建的图像，避免继续使用无效图像 (#922)",
+        "显示器熄屏后，新引擎的窗口照常出画面，远程看时不再停住或变灰 (#949)",
+        "损坏的 ASTC 纹理不再解出随机颜色，统一显示成规范规定的洋红色 (#915)",
+        "修复 Windows 随包磁盘工具无法打开路径含中文的磁盘文件的问题 (#926)",
+        "macOS 从 Mirror 酱更新时只请求整包，避免收到无法安装的增量包 (ModAVD/ModAVDManager#683)",
+        "macOS 在慢速磁盘上更新时，不再因文件核对耗时过长而误判签名超时 (ModAVD/ModAVDManager#699)",
+        "macOS 更新时，管理器会直接解压已核对的更新包，避免误读同一路径下的其他文件 (ModAVD/ModAVDManager#692)",
+        "切换更新源时，即使暂时无法解密，也会保留已保存的 CDK 和 GitHub token (ModAVD/ModAVDManager#684)",
+        "Windows 增量更新后，磁盘工具随包提供的中文路径支持可立即生效 (ModAVD/ModAVDManager#685)",
+        "修复问题包混入其他进程日志时可能误判《明日方舟》热更新页资源初始化失败的问题 (ModAVD/ModAVDManager#682)",
+        "配合新版引擎，实例无法访问管理器的本机端口，管理器重开后仍生效 (ModAVD/ModAVDManager#678)",
+        "Windows 新引擎的实例默认关闭 UWB，安卓不再每秒查找缺失的硬件 (ModAVD/ModAVDManager#677)",
+        "macOS 更新时会拒绝含有组内或其他用户可写文件的更新包 (ModAVD/ModAVDManager#687)",
+        "Windows 导入大容量新引擎实例时，减少重建数据盘产生的额外磁盘占用 (ModAVD/ModAVDManager#676)",
+        "管理器和命令行的提示改用现在的按钮和选项名称，不再叫内测包 (ModAVD/ModAVDManager#675)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "The new engine can store ASTC textures as BC7: about 600 MB less VRAM in World of Airports; off by default (#254)",
+        "On Windows, edit macros on the new engine's screen, drag touches and swipes, and preview them on a timeline (#887)"
+      ],
+      "Changed": [
+        "When a Vulkan allocation fails, the new engine logs the error code, requested size, memory type and heap size (#918)",
+        "Reading the picture of a game takes less CPU, most of all while the window is hidden (#906)",
+        "Graphics threads spend less CPU time spinning in games: about 8% of one core less in World of Airports (#906)",
+        "Instances no longer wake up 250 times per second for a timer that Android does not use after boot (#906)",
+        "When Vulkan runs out of memory on Windows, the new engine logs system memory, GPU memory and compressed texture usage (#922)",
+        "The new engine on Windows uses less memory for display buffers on the Android home screen and in some games (#945)",
+        "The new engine's window now uses the graphics card and less CPU; in OBS, set Capture Method to \"Modern (WGC)\" (#938)",
+        "The emulator can use less CPU while a game runs (about 9% less measured on a Ryzen AI MAX+ 395) (#934)",
+        "Instances with Google Play boot faster (about 4 s on a Zen 5 PC) and use less CPU while booting or freeing memory (#935)",
+        "Writing the log takes less time while Android 17 starts (about 0.3 seconds faster on the test computer) (#942)",
+        "On Windows, start adb.exe fewer times while waiting for an Android instance to register during boot (ModAVD/ModAVDManager#690)",
+        "On Windows, creating or starting an instance launches fewer adb.exe processes while waiting for Android to boot (ModAVD/ModAVDManager#679)",
+        "On Windows, shorten the wait for a stable list of preinstalled apps when creating a Next Play instance with KernelSU (ModAVD/ModAVDManager#690)",
+        "The last setup steps after an Android 17 start run side by side, so the start finishes sooner (ModAVD/ModAVDManager#701)",
+        "Android 17 instances start about 2 seconds faster (ModAVD/ModAVDManager#695)",
+        "Android 17 instances that use Digitalis start faster (about half a second on the test computer) (ModAVD/ModAVDManager#696)",
+        "The Windows manager allocates less memory when refreshing instance thumbnails and Phone access frames (ModAVD/ModAVDManager#680)"
+      ],
+      "Fixed": [
+        "With the updated manager, the new engine blocks direct guest access to local ADB, console and gRPC ports (#920)",
+        "If creating a compressed texture fails, the new engine frees the images already made instead of using invalid ones (#922)",
+        "The new engine's window keeps its picture after the monitors go off, so it no longer freezes when viewed remotely (#949)",
+        "Broken ASTC textures now show the magenta error color of the specification instead of random colors (#915)",
+        "The bundled Windows disk tool can now open disk images with Chinese characters in their paths (#926)",
+        "On macOS, MirrorChyan updates now request full packages to avoid incompatible delta packages (ModAVD/ModAVDManager#683)",
+        "On macOS, slow file checks no longer cause updates to time out during signature verification (ModAVD/ModAVDManager#699)",
+        "On macOS, the updater now extracts the verified archive directly to avoid reading another file at the same path (ModAVD/ModAVDManager#692)",
+        "Switching update sources keeps the saved CDK and GitHub token even when they cannot be decrypted (ModAVD/ModAVDManager#684)",
+        "Windows delta updates now apply the bundled disk tool’s support for Chinese paths immediately (ModAVD/ModAVDManager#685)",
+        "Problem reports now ignore other processes' logs when classifying Arknights hot-update initialization failures (ModAVD/ModAVDManager#682)",
+        "With the updated engine, instances cannot reach the manager’s local port, even after the manager restarts (ModAVD/ModAVDManager#678)",
+        "New-engine instances on Windows turn UWB off, so Android no longer looks for the missing UWB hardware every second (ModAVD/ModAVDManager#677)",
+        "macOS updates now reject packages containing group-writable or world-writable files (ModAVD/ModAVDManager#687)",
+        "Importing a large instance on the new engine takes up less extra disk space on Windows while rebuilding the data disk (ModAVD/ModAVDManager#676)",
+        "Hints in the manager and the command line now use the current button and option names (ModAVD/ModAVDManager#675)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.6.0",
+        "to": "v1.6.1",
+        "items": {
+          "修复": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ],
+          "变更": [
+            10,
+            11,
+            12,
+            13,
+            14,
+            15,
+            16
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.59.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
