@@ -1,0 +1,60 @@
+From fa2110591a059718318d6401a86970d7b49a0e1f Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:39:02 +0800
+Subject: [PATCH] fix(gfxstream): enable exceptions only for Windows
+ renderer-input transport
+
+---
+ host/BUILD.bazel           | 5 ++++-
+ host/CMakeLists.txt        | 4 ++++
+ host/vulkan/CMakeLists.txt | 3 +++
+ 3 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/host/BUILD.bazel b/host/BUILD.bazel
+index 95f867d..95e743f 100644
+--- a/host/BUILD.bazel
++++ b/host/BUILD.bazel
+@@ -214,7 +214,10 @@ cc_binary(
+         "explicit_render_present_transport.h",
+         "explicit_render_present_ipc.h",
+     ],
+-    copts = GFXSTREAM_HOST_COPTS,
++    copts = GFXSTREAM_HOST_COPTS + select({
++        "@platforms//os:windows": ["/EHsc"],
++        "//conditions:default": [],
++    }),
+     linkopts = GFXSTREAM_HOST_LINKOPTS,
+     linkshared = True,
+     local_defines = GFXSTREAM_HOST_DEFINES,
+diff --git a/host/CMakeLists.txt b/host/CMakeLists.txt
+index 65453b5..059e293 100644
+--- a/host/CMakeLists.txt
++++ b/host/CMakeLists.txt
+@@ -181,6 +181,10 @@ add_library(
+     render_api.cpp
+     virtio_gpu_gfxstream_renderer.cpp)
+ 
++if(MSVC)
++    set_source_files_properties(virtio_gpu_gfxstream_renderer.cpp PROPERTIES COMPILE_OPTIONS "/EHsc")
++endif()
++
+ target_link_libraries(
+     gfxstream_backend
+     PUBLIC
+diff --git a/host/vulkan/CMakeLists.txt b/host/vulkan/CMakeLists.txt
+index e43718b..61cfbe2 100644
+--- a/host/vulkan/CMakeLists.txt
++++ b/host/vulkan/CMakeLists.txt
+@@ -55,6 +55,9 @@ add_library(gfxstream-vulkan-server
+             )
+ if(WIN32)
+     target_sources(gfxstream-vulkan-server PRIVATE explicit_render_input_export_vk.cpp)
++    if(MSVC)
++        set_source_files_properties(explicit_render_input_export_vk.cpp PROPERTIES COMPILE_OPTIONS "/EHsc")
++    endif()
+     target_link_libraries(gfxstream-vulkan-server PRIVATE d3d12 dxgi dxguid)
+ endif()
+ set_source_files_properties(vk_decoder.cpp PROPERTIES COMPILE_FLAGS -Wno-unused-variable)
+-- 
+2.56.1.windows.2
+

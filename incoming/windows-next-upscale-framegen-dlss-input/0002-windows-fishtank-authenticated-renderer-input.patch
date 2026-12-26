@@ -1,0 +1,1021 @@
+From 57e1343db66a283d49fd03e51950b2c5dc6be619 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:24:56 +0900
+Subject: [PATCH] Windows Next: consume actual authenticated renderer frame
+ leases
+
+---
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+@@ -10,6 +10,7 @@
+ #include "host-frame-upload.h"
+ #ifdef MODAVD_HOST_DLSS_SR
+ #include "host-dlss-sr.h"
++#include "explicit-render-input-frame.h"
+ #include "host-sr-scene-change.h"
+ #include "sl_dlss.h"
+ #endif
+@@ -126,6 +127,15 @@
+   ComPtr<ID3D12Fence> inputsFence;
+   UINT64 inputsValue=0;
+   bool inputsUnknown=false,presentSucceeded=false;
++#ifdef MODAVD_HOST_DLSS_SR
++  std::shared_ptr<frame_inputs::PendingRendererFrame> rendererFrame;
++  std::shared_ptr<frame_inputs::FrameSession> rendererSession;
++  std::optional<frame_inputs::RendererGpuLease> rendererLease;
++  ComPtr<ID3D12CommandAllocator> retireAllocator;
++  ComPtr<ID3D12GraphicsCommandList> retireList;
++  bool rendererReadState=false,rendererRetireScheduled=false,rendererEvaluated=false,rendererPresented=false;
++#endif
++
+  };
+  std::array<FrameSlot,2> slots;
+  DWORD presentOwner=0;
+@@ -153,6 +163,11 @@
+ #ifdef MODAVD_HOST_DLSS_SR
+  std::unique_ptr<HostDlssSrPass> dlssSr;
+  HostSrSceneChange srScene;
++ std::shared_ptr<frame_inputs::FrameSession> explicitSession;
++ frame_inputs::Producer explicitProducer{};
++ std::unique_ptr<frame_inputs::RendererInputSanitizer> explicitSanitizer;
++ bool lastExplicit=false,explicitReported=false;
++
+ #endif
+  sl::ViewportHandle viewport{0};
+  template<class T> void feature(sl::Feature id,const char* name,T*& out){void* f{};ck(slGetFeatureFunction(id,name,f),name);if(!f)throw std::runtime_error(name);out=reinterpret_cast<T*>(f);}
+@@ -214,10 +229,60 @@
+      if(now>=deadline||WaitForSingleObject(event,DWORD(deadline-now))!=WAIT_OBJECT_0)throw std::runtime_error("fence timeout");}
+    }
+  }
++#ifdef MODAVD_HOST_DLSS_SR
++ void scheduleRendererRetirement(FrameSlot& slot){
++  if(!slot.rendererLease||slot.rendererRetireScheduled)return;
++  auto& lease=*slot.rendererLease;const auto& m=lease.submission.metadata;
++  if(slot.inputsUnknown)throw std::runtime_error("renderer SDK input lifetime unknown");
++  if(slot.rendererReadState){
++   if(slot.inputsFence&&slot.inputsValue)
++      hr(queue->Wait(slot.inputsFence.Get(),slot.inputsValue),"wait genuine renderer FG use");
++   hr(slot.retireAllocator->Reset(),"renderer retirement allocator");
++   hr(slot.retireList->Reset(slot.retireAllocator.Get(),nullptr),"renderer retirement list");
++   for(const auto& image:lease.resources){
++    D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition={image.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,readState,D3D12_RESOURCE_STATE_COMMON};
++    slot.retireList->ResourceBarrier(1,&b);
++   }
++   hr(slot.retireList->Close(),"renderer retirement close");
++   ID3D12CommandList* lists[]={slot.retireList.Get()};queue->ExecuteCommandLists(1,lists);
++  }
++  // This is ordered AFTER real SR work and SDK FG input-consumption fence,
++  // not an estimate from a frame counter or successful Present alone.
++  hr(queue->Signal(lease.retired.Get(),lease.submission.retired.value),"renderer retirement signal");
++  slot.rendererFrame->markGpuUsed();
++  if(slot.rendererSession->submitted(m.epoch,m.frame,slot.rendererEvaluated&&slot.rendererPresented)!=frame_inputs::Result::Ok)
++      throw std::runtime_error("renderer retirement session order");
++  slot.rendererRetireScheduled=true;
++ }
++ void finishRendererRetirement(FrameSlot& slot){
++  if(!slot.rendererLease)return;
++  scheduleRendererRetirement(slot);
++  auto& lease=*slot.rendererLease;const auto& m=lease.submission.metadata;
++  waitFence(lease.retired.Get(),lease.submission.retired.value);
++  auto observed=lease.submission.retired;observed.value=lease.retired->GetCompletedValue();
++  if(slot.rendererSession->retire(m.epoch,m.frame,observed)!=frame_inputs::Result::Ok)
++      throw std::runtime_error("renderer retirement not completed");
++  if(!slot.rendererFrame->finishGpu(lease,slot.rendererPresented?
++        frame_inputs::ipc::Disposition::Presented:frame_inputs::ipc::Disposition::Rejected))
++      throw std::runtime_error("renderer retirement acknowledgement rejected");
++  if(slot.rendererPresented&&!explicitReported){
++   fprintf(stderr,"HOST_DLSS_EXPLICIT status=gpu_retired real_depth=1 real_motion=1 jitter=(%.4f,%.4f) raw=%ux%u output=%ux%u
++",
++          m.jitterX,m.jitterY,m.renderWidth,m.renderHeight,m.outputWidth,m.outputHeight);
++   explicitReported=true;
++  }
++  slot.rendererLease.reset();slot.rendererFrame.reset();slot.rendererSession.reset();
++  slot.rendererReadState=slot.rendererRetireScheduled=slot.rendererEvaluated=slot.rendererPresented=false;
++ }
++#endif
+  void waitSlot(FrameSlot& slot){
+    if(slot.inputsUnknown&&dev&&SUCCEEDED(dev->GetDeviceRemovedReason()))throw std::runtime_error("DLSS input lifetime unknown");
+    waitFence(fence.Get(),slot.clientValue);
+    waitFence(slot.inputsFence.Get(),slot.inputsValue);
++#ifdef MODAVD_HOST_DLSS_SR
++   finishRendererRetirement(slot);
++#endif
+    slot.clientValue=slot.inputsValue=0;
+    slot.inputsFence.Reset();
+  }
+@@ -350,8 +415,120 @@
+   timings=Timings{};
+ 
+  }
++#ifdef MODAVD_HOST_DLSS_SR
++ std::optional<sl::DLSSGState> frameRenderer(const std::shared_ptr<frame_inputs::PendingRendererFrame>& inputFrame){
++  if(!inputFrame)return {};
++  const auto& packet=inputFrame->packet();const auto& m=packet.metadata;
++  frame_inputs::RendererGpuLease lease;
++  auto reject=[&](){lease={};inputFrame->dropUnused();return std::optional<sl::DLSSGState>{};};
++  if(m.renderWidth!=inW||m.renderHeight!=inH||m.outputWidth!=W||m.outputHeight!=H||
++     !packet.producer.valid())return reject();
++  if((W!=inW||H!=inH) && (!dlssSr||!dlssSr->prepareRendererInput(inW,inH,W,H,m.preExposure)))return reject();
++  if(!fgEnabled&&!dlssSr)return reject();
++  if(!presentOwner)presentOwner=GetCurrentThreadId();
++  if(presentOwner!=GetCurrentThreadId())throw std::runtime_error("renderer present thread changed");
++  // The normal presenter owns this device. Transfer handles are imported here
++  // only after authenticated IPC and exact same-post token validation.
++  if(!inputFrame->import(dev.Get(),lease))return reject();
++  // No FrameSession admission or SDK side effects before producer completion.
++  // This is the existing bounded fence wait, only on the dedicated worker.
++  try{waitFence(lease.ready.Get(),lease.submission.ready.value);}
++  catch(const std::exception& e){
++   fprintf(stderr,"HOST_DLSS_EXPLICIT status=producer_not_ready reason=%s\n",e.what());
++   lastExplicit=false;if(explicitSession)explicitSession->breakHistory();
++   return reject(); // no GPU use, exact NeverConsumed proof only
++  }
++  if(!frame_inputs::validRendererGpuLease(lease,dev.Get()))return reject();
++  const bool restart=!lastExplicit||!explicitSession||!(packet.producer==explicitProducer)||
++      explicitSession->needsHistoryRestart(m);
++  if(restart){
++   for(auto& pending:slots)waitSlot(pending);
++   lease.submission.metadata.flags|=frame_inputs::Reset; // host history reset; never invent camera/velocity
++  }
++  if(!explicitSession||!(packet.producer==explicitProducer)){
++   if(explicitSession&&!explicitSession->drained())return reject();
++   frame_inputs::Negotiation negotiated{frame_inputs::kVersion,true,true,true,true,true,true};
++   explicitSession=std::make_shared<frame_inputs::FrameSession>(packet.producer,negotiated);
++   explicitProducer=packet.producer;
++  }
++  if(!explicitSanitizer){
++   auto candidate=std::make_unique<frame_inputs::RendererInputSanitizer>();
++   if(!candidate->open(dev.Get(),inW,inH))return reject();
++   explicitSanitizer=std::move(candidate);
++  }
++  auto i=frameId++;auto& slot=slots[i%slots.size()];
++  waitSlot(slot);
++  if(!slot.retireAllocator){
++   hr(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&slot.retireAllocator)),"renderer retire allocator");
++   hr(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,slot.retireAllocator.Get(),nullptr,IID_PPV_ARGS(&slot.retireList)),"renderer retire list");
++   hr(slot.retireList->Close(),"renderer retire list init");
++  }
++  auto ready=lease.submission.ready;ready.value=lease.ready->GetCompletedValue();
++  if(ready.value==UINT64_MAX||ready.value<lease.submission.ready.value)return reject();
++  if(explicitSession->submit(packet.producer,lease.submission,restart)!=frame_inputs::Result::Ok)return reject();
++  auto acquired=explicitSession->acquire(m.epoch,m.frame,ready,true);
++  if(acquired!=frame_inputs::Result::Ok){
++   // Explicitly drain the rejected lease with no SDK use; do not falsely
++   // mark it evaluated or break ordering by deleting its resource pin.
++   if(explicitSession->acquire(m.epoch,m.frame,ready,false)!=frame_inputs::Result::Ok)
++       throw std::runtime_error("renderer rejection acquisition order");
++   slot.rendererFrame=inputFrame;slot.rendererSession=explicitSession;slot.rendererLease=std::move(lease);
++   scheduleRendererRetirement(slot);return {};
++  }
++  slot.rendererFrame=inputFrame;slot.rendererSession=explicitSession;slot.rendererLease=std::move(lease);
++  // SDK may retain tagged resources on any failure. Never acknowledge this lease as unused.
++  inputFrame->markGpuUsed();
++  auto& real=*slot.rendererLease;
++  sl::FrameToken* token{};ck(slGetNewFrameToken(token,&i),"renderer frame token");
++  if(fgEnabled){ck(sleepReflex(*token),"renderer reflex sleep");ck(markPCL(sl::PCLMarker::eSimulationStart,*token),"renderer sim start");
++                ck(markPCL(sl::PCLMarker::eSimulationEnd,*token),"renderer sim end");
++                ck(markPCL(sl::PCLMarker::eRenderSubmitStart,*token),"renderer start");}
++  ComPtr<ID3D12Resource> back;hr(swap->GetBuffer(swap->GetCurrentBackBufferIndex(),IID_PPV_ARGS(&back)),"renderer back buffer");
++  hr(queue->Wait(real.ready.Get(),real.submission.ready.value),"renderer actual producer timeline");
++  begin(slot.allocator.Get());
++  for(const auto& resource:real.resources)barrier(resource.Get(),D3D12_RESOURCE_STATE_COMMON,readState);
++  frame_inputs::RendererSdkResources sdk{};
++  if(!explicitSanitizer->record(list.Get(),unsigned(i%slots.size()),real,sdk))
++      throw std::runtime_error("renderer validity sanitizer failed");
++  sdk.output=slot.color.image.Get();
++  if(dlssSr){
++   barrier(sdk.output,readState,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++   ck(frame_inputs::recordRendererDlssSr(list.Get(),*token,sl::ViewportHandle{1},*explicitSession,real,sdk),"true renderer DLSS SR");
++   D3D12_RESOURCE_BARRIER u{};u.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;u.UAV.pResource=sdk.output;list->ResourceBarrier(1,&u);
++   barrier(sdk.output,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,readState);
++  }else{
++   // No SR (equal render/output extents): directly preserve GPU source
++   // color, never upload an unrelated Android screenshot.
++   auto* source=real.resources[size_t(frame_inputs::Role::PreHudColor)].Get();
++   barrier(source,readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
++   barrier(sdk.output,readState,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(sdk.output,source);
++   barrier(sdk.output,D3D12_RESOURCE_STATE_COPY_DEST,readState);barrier(source,D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
++  }
++  barrier(sdk.output,readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
++  barrier(back.Get(),D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);list->CopyResource(back.Get(),sdk.output);
++  barrier(back.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);barrier(sdk.output,D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
++  if(fgEnabled)slot.inputsUnknown=true;
++  if(fgEnabled)ck(frame_inputs::tagRendererDlssG(list.Get(),*token,viewport,*explicitSession,real,sdk.sanitizedMotion,sdk.output),"true renderer DLSS-G");
++  inputFrame->markGpuUsed();execute();slot.rendererReadState=true;slot.rendererEvaluated=true;
++  slot.clientValue=++fenceId;hr(queue->Signal(fence.Get(),slot.clientValue),"renderer client slot signal");
++  if(fgEnabled){ck(markPCL(sl::PCLMarker::eRenderSubmitEnd,*token),"renderer end");ck(markPCL(sl::PCLMarker::ePresentStart,*token),"renderer present start");}
++  slot.inputsUnknown=fgEnabled;slot.presentSucceeded=false;
++  auto result=swap->Present(tearing?0:1,tearing?DXGI_PRESENT_ALLOW_TEARING:0);hr(result,"renderer proxy present");
++  slot.presentSucceeded=true;
++  if(fgEnabled)ck(markPCL(sl::PCLMarker::ePresentEnd,*token),"renderer present end");
++  sl::DLSSGState state{};
++  if(fgEnabled){ck(getState(viewport,state,nullptr),"renderer DLSS present state");rememberInputs(slot,state);}
++  else{state.numFramesActuallyPresented=1;state.status=sl::DLSSGStatus::eOk;}
++  slot.rendererPresented=state.status==sl::DLSSGStatus::eOk;
++  scheduleRendererRetirement(slot);lastExplicit=slot.rendererPresented;return state;
++ }
++#endif
+  sl::DLSSGState frame(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+   if(!pixels||stride<size_t(inW)*(rgb888?3:4))throw std::runtime_error("invalid host frame");uint32_t i=frameId++;
++#ifdef MODAVD_HOST_DLSS_SR
++  if(lastExplicit){reset=true;lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
++#endif
++
+   if(!presentOwner)presentOwner=GetCurrentThreadId();
+   if(presentOwner!=GetCurrentThreadId())throw std::runtime_error("DLSS present thread changed");
+   auto& slot=slots[i%slots.size()];
+@@ -442,6 +619,31 @@
+     try {impl->init(hwnd,w,h,dir,multiplier,targetShortEdge);}
+     catch(...){if(!impl->shutdown())(void)impl.release();else impl.reset();throw;}
+ }
++bool rendererMetadataConsumerBuilt() noexcept {
++#ifdef MODAVD_HOST_DLSS_SR
++    return true;
++#else
++    return false;
++#endif
++}
++RendererFrameExtent rendererFrameExtent(const std::shared_ptr<frame_inputs::PendingRendererFrame>& frame) noexcept {
++#ifdef MODAVD_HOST_DLSS_SR
++    if(frame)return {frame->packet().metadata.renderWidth,frame->packet().metadata.renderHeight};
++#else
++    (void)frame;
++#endif
++    return {};
++}
++std::optional<DlssHostPresenter::Result> DlssHostPresenter::presentRenderer(
++    const std::shared_ptr<frame_inputs::PendingRendererFrame>& frame){
++#ifdef MODAVD_HOST_DLSS_SR
++    if(!impl)return {};
++    auto value=impl->frameRenderer(frame);if(!value)return {};
++    return Result{value->numFramesActuallyPresented,uint32_t(value->status)};
++#else
++    (void)frame;return {};
++#endif
++}
+ DlssHostPresenter::Result DlssHostPresenter::present(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+     if(!impl)throw std::runtime_error("DLSS not open");
+     auto state=impl->frame(pixels,stride,reset,rgb888);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.h
+@@ -4,9 +4,14 @@
+ #include <cstdint>
+ #include <cstddef>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include "host-fg-capabilities.h"
+ namespace modavd {
++namespace frame_inputs {class PendingRendererFrame;}
++struct RendererFrameExtent {unsigned width=0,height=0;};
++RendererFrameExtent rendererFrameExtent(const std::shared_ptr<frame_inputs::PendingRendererFrame>&) noexcept;
++bool rendererMetadataConsumerBuilt() noexcept;
+ HostFgCapabilities queryDlssCapabilities();
+ HostFgCapabilities queryDlssSrCapabilities();
+ class DlssHostPresenter {
+@@ -17,6 +22,7 @@
+     DlssHostPresenter(const DlssHostPresenter&)=delete;
+     void open(HWND hwnd,unsigned w,unsigned h,const std::wstring& dir,unsigned multiplier,unsigned targetShortEdge=0);
+     Result present(const uint8_t* pixels,size_t stride,bool reset,bool rgb888);
++    std::optional<Result> presentRenderer(const std::shared_ptr<frame_inputs::PendingRendererFrame>&);
+ private:
+     struct Impl;
+     std::unique_ptr<Impl> impl;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+@@ -121,6 +121,7 @@
+  std::array<ComPtr<ID3D12Resource>,2> sources;
+  unsigned rw{},rh{},ow{},oh{},iw{},ih{},stride{};bool configured=false, evaluationAttempted=false;
+  bool planeSubmitted=false, planeRecorded=false;
++ sl::DLSSOptions ordinaryOptions{};bool rendererOptions=false;
+  sl::ViewportHandle viewport{1};
+  HostSrSourceConsistency consistency;
+  // SDK inline SR helpers cache plugin code addresses in static variables.
+@@ -173,6 +174,7 @@
+   if(best==1e300||!rw||!rh||rw>ow||rh>oh)throw std::runtime_error("no valid DLSS SR render extent");
+   // Explicit official Transformer presets; requested does not imply the
+   // driver resolved the same preset. Runtime provenance remains separate.
++  ordinaryOptions=selected;
+   ck(setOptions(viewport,selected),"DLSS SR options");configured=true;
+   const char* preset=selected.mode==sl::DLSSMode::eMaxPerformance?"M":selected.mode==sl::DLSSMode::eUltraPerformance?"L":"K";
+   fprintf(stderr,"HOST_SR_INIT backend=NVIDIA_DLSS_SR mode=%u requestedTransformerPreset=%s resolvedPreset=unverified raw=%ux%u renderPlane=%ux%u output=%ux%u sdkOptimal=%ux%u sdkRange=%ux%u..%ux%u sourceFilter=%s correction=source-consistency-box-v2-gamut history=scene-change-and-local-bias\n",
+@@ -217,7 +219,20 @@
+   sources[slot]=source;D3D12_SHADER_RESOURCE_VIEW_DESC v{};v.Format=d.Format;v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;v.Texture2D.MipLevels=1;
+   dev->CreateShaderResourceView(source,&v,cpu(slot*6));dev->CreateShaderResourceView(source,&v,cpu((1-slot)*6+1));
+  }
++ bool prepareRendererInput(unsigned rW,unsigned rH,unsigned oW,unsigned oH,float preExposure){
++  // Genuine game-native metadata is never silently resampled to satisfy a
++  // model. Use the existing official SDK mode only at exact accepted input.
++  if(!configured||rw!=iw||rh!=ih||rW!=rw||rH!=rh||oW!=ow||oH!=oh)return false;
++  auto options=ordinaryOptions;options.useAutoExposure=sl::eFalse;options.preExposure=preExposure;
++  if(setOptions(viewport,options)!=sl::Result::eOk)return false;
++  rendererOptions=true;evaluationAttempted=true;return true;
++ }
+  void record(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,unsigned slot,ID3D12Resource* output,unsigned frame,bool reset,bool retainHistory){
++  if(rendererOptions){
++   ck(setOptions(viewport,ordinaryOptions),"DLSS SR restore host-plane options");
++   rendererOptions=false;reset=true;retainHistory=false;
++  }
++
+   if(slot>=sources.size()||!sources[slot]||!output)throw std::runtime_error("DLSS SR unbound slot");
+   auto d=output->GetDesc();if(d.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||d.Width!=ow||d.Height!=oh||!(d.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))throw std::runtime_error("DLSS SR target mismatch");
+   // BiasCurrentColor is actual per-pixel image change, not guest motion.
+@@ -283,6 +298,7 @@
+ HostDlssSrPass::~HostDlssSrPass()=default;
+ void HostDlssSrPass::open(ID3D12Device* d,unsigned iw,unsigned ih,unsigned ow,unsigned oh){impl=std::make_unique<Impl>();try{impl->open(d,iw,ih,ow,oh);}catch(...){try{impl->close();}catch(...){}throw;}}
+ void HostDlssSrPass::bind(unsigned i,ID3D12Resource* s){impl->bind(i,s);}
++bool HostDlssSrPass::prepareRendererInput(unsigned rw,unsigned rh,unsigned ow,unsigned oh,float pre){return impl&&impl->prepareRendererInput(rw,rh,ow,oh,pre);}
+ void HostDlssSrPass::record(ID3D12GraphicsCommandList* l,const sl::FrameToken& t,unsigned i,ID3D12Resource* o,unsigned f,bool reset,bool retain){impl->record(l,t,i,o,f,reset,retain);}
+ void HostDlssSrPass::markSubmitted(){if(impl)impl->markSubmitted();}
+ void HostDlssSrPass::close(){if(impl){impl->close();impl.reset();}}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.h
+@@ -15,6 +15,7 @@
+  ~HostDlssSrPass();
+  void open(ID3D12Device*,unsigned iw,unsigned ih,unsigned ow,unsigned oh);
+  void bind(unsigned slot,ID3D12Resource* source);
++ bool prepareRendererInput(unsigned renderWidth,unsigned renderHeight,unsigned outputWidth,unsigned outputHeight,float preExposure);
+  // Render a fixed host plane; issue the actual DLSS evaluation for viewport 1.
+  // Caller owns the Streamline session, frame token and same direct queue.
+  void record(ID3D12GraphicsCommandList*,const sl::FrameToken&,unsigned slot,
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -30,6 +30,7 @@
+ #include "dlss-host-presenter.h"
+ #endif
+ #include <condition_variable>
++#include <deque>
+ #include <mutex>
+ #include <optional>
+ #include <atomic>
+@@ -93,6 +94,7 @@
+     using Observer=std::function<void()>;
+     virtual ~Presenter()=default;
+     virtual bool submit(const QImage&,float,bool)=0; // false is measured overload, not failure
++    virtual bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>&){return false;}
+     virtual PresenterStats snapshot()=0;
+     virtual bool asynchronous() const noexcept {return false;}
+ };
+@@ -168,6 +170,13 @@
+         if(r.status)throw std::runtime_error("DLSS frame generation status: "+std::to_string(r.status));
+         ++counts.accepted;counts.output+=r.presented;return true;
+     }
++    bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>& frame) override {
++        const auto r=context.presentRenderer(frame);
++        if(!r)return false;
++        if(r->status)throw std::runtime_error("DLSS renderer generation status: "+std::to_string(r->status));
++        ++counts.accepted;counts.output+=r->presented;return true;
++    }
++
+     PresenterStats snapshot() override {return counts;}
+ };
+ #endif
+@@ -199,7 +208,10 @@
+ }
+ }
+ struct HostNativeFrameWindow::Impl {
+-    struct Job {QImage image; QSize size; uint64_t epoch, sequence; NativeClock::time_point arrival;};
++    struct Job {QImage image; QSize size; uint64_t epoch, sequence; NativeClock::time_point arrival;
++        std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> rendererFrame{};};
++    // Only three explicit leases may be outstanding on the authenticated pipe.
++    static constexpr size_t kRendererQueueLimit=3;
+     HostNativeFrameWindow* self;
+     QWidget* owner;
+     Fallback fallback;
+@@ -224,9 +236,15 @@
+     bool active=false,stopping=false,providerUpdate=false;
+     bool nativeShown=false,fallbackPosted=false;
+     QImage latestReal; // owned, immutable source frame, guarded by mutex
+-    uint64_t epoch=1,received=0,dropped=0,sequence=0;
++    uint64_t epoch=1,received=0,dropped=0,sequence=0,visibilityGeneration=0;
+     uint32_t display=std::numeric_limits<uint32_t>::max();
+     std::optional<Job> job;
++    std::deque<Job> rendererJobs;
++    NativeClock::time_point lastRendererIngress{};
++    void clearQueuedLocked(){
++        if(job){++dropped;job.reset();}
++        dropped+=rendererJobs.size();rendererJobs.clear();lastRendererIngress={};
++    }
+     std::thread worker;
+     explicit Impl(HostNativeFrameWindow* q,QWidget* view,Fallback cb,Telemetry readTelemetry)
+         :self(q),owner(view),fallback(std::move(cb)),telemetry(std::move(readTelemetry)) {
+@@ -251,7 +269,7 @@
+     }
+     ~Impl(){
+         hudTimer.stop();
+-        {std::lock_guard<std::mutex> lock(mutex);stopping=true;job.reset();}
++        {std::lock_guard<std::mutex> lock(mutex);stopping=true;clearQueuedLocked();}
+         cv.notify_one();if(worker.joinable())worker.join();
+         if(hudWindow)DestroyWindow(hudWindow);
+         if(hwnd)DestroyWindow(hwnd);
+@@ -373,7 +391,7 @@
+     void suspend(){
+         {std::lock_guard<std::mutex> lock(mutex);
+          if(!active&&!nativeShown)return;
+-         active=false;nativeShown=false;++epoch;if(job){++dropped;job.reset();}}
++         active=false;nativeShown=false;++epoch;clearQueuedLocked();}
+         ready=false;exposeOriginal();cv.notify_one();
+     }
+     void postFallback(){
+@@ -403,7 +421,7 @@
+         {std::lock_guard<std::mutex> lock(mutex);
+          size=physical;
+          if(active!=visible){
+-             active=visible;nativeShown=false;++epoch;if(job){++dropped;job.reset();}
++             active=visible;nativeShown=false;++epoch;clearQueuedLocked();
+              changed=true;
+          }}
+         if(changed){ready=false;exposeOriginal();cv.notify_one();}
+@@ -419,31 +437,67 @@
+          // Do not post a GUI callback for every native frame merely to retain it.
+          latestReal=image;
+          const auto inputExtent=image.size();
+-         if(sourceExtent!=inputExtent){
+-             sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
+-             if(job){++dropped;job.reset();}
+-         }
+-         const bool orientationMismatch=(size.width()>size.height()&&inputExtent.width()<inputExtent.height()) ||
+-             (size.width()<size.height()&&inputExtent.width()>inputExtent.height());
+-         if(active&&orientationMismatch){
+-             active=false;nativeShown=false;hideEpoch=++epoch;if(job){++dropped;job.reset();}
+-         }
+-         if(active){
+-             ++received;if(job)++dropped;
+-             // SDK uses the guest extent; native DXGI/DWM scales to the viewport.
+-             job=Job{std::move(image),inputExtent,epoch,++sequence,arrival};queued=true;
++         // Keep the newest owned RGB and its coalesced GUI fallback even when
++         // a frame-owned GPU submission has priority on the presentation worker.
++         const bool rendererOwnsQueue=kind==Backend::Dlss&&(!rendererJobs.empty()||
++             (lastRendererIngress!=NativeClock::time_point{}&&
++              arrival-lastRendererIngress<std::chrono::milliseconds(250)));
++         if(!rendererOwnsQueue){
++             if(sourceExtent!=inputExtent){
++                 sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;
++                 clearQueuedLocked();
++             }
++             const bool orientationMismatch=(size.width()>size.height()&&inputExtent.width()<inputExtent.height()) ||
++                 (size.width()<size.height()&&inputExtent.width()>inputExtent.height());
++             if(active&&orientationMismatch){
++                 active=false;nativeShown=false;hideEpoch=++epoch;clearQueuedLocked();
++             }
++             if(active){
++                 ++received;if(job)++dropped;
++                 // SDK uses the guest extent; native DXGI/DWM scales to the viewport.
++                 job=Job{std::move(image),inputExtent,epoch,++sequence,arrival};queued=true;
++             }
+          }
+          if(!nativeShown&&!fallbackPosted){fallbackPosted=true;post=true;}
+         }
+         if(hideEpoch)postHide(hideEpoch);
+         if(post)postFallback();
+         if(queued||hideEpoch)cv.notify_one();
++    }
++    void enqueueRenderer(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame,
++                         NativeClock::time_point arrival){
++#ifdef MODAVD_HOST_FRAMEGEN_DLSS
++        if(!frame||kind!=Backend::Dlss)return;
++        const auto extent=modavd::rendererFrameExtent(frame);
++        if(!extent.width||!extent.height)return;
++        const QSize inputExtent(int(extent.width),int(extent.height));
++        uint64_t hideEpoch=0;bool queued=false;
++        {std::lock_guard<std::mutex> lock(mutex);
++         if(stopping||!active)return;
++         // Orientation transitions must keep Qt's original view available.
++         if((size.width()>size.height()&&inputExtent.width()<inputExtent.height())||
++            (size.width()<size.height()&&inputExtent.width()>inputExtent.height()))return;
++         if(sourceExtent!=inputExtent){
++             sourceExtent=inputExtent;nativeShown=false;hideEpoch=++epoch;clearQueuedLocked();
++         }
++         ++received;
++         if(rendererJobs.size()<kRendererQueueLimit){
++             if(job){++dropped;job.reset();}
++             rendererJobs.push_back(Job{QImage{},inputExtent,epoch,++sequence,arrival,std::move(frame)});
++             lastRendererIngress=arrival;queued=true;
++         }else ++dropped; // lease destruction certifies NeverConsumed, not a GPU fence
++        }
++        if(hideEpoch)postHide(hideEpoch);
++        if(queued||hideEpoch)cv.notify_one();
++#else
++        (void)frame;(void)arrival;
++#endif
+     }
+     void displayChanged(uint32_t id) {
+         uint64_t e=0;
+         {std::lock_guard<std::mutex> lock(mutex);
+          if(display==id)return;
+-         display=id;nativeShown=false;e=++epoch;if(job){++dropped;job.reset();}
++         display=id;nativeShown=false;e=++epoch;clearQueuedLocked();
+         }
+         cv.notify_one();postHide(e);
+     }
+@@ -455,9 +509,11 @@
+         },Qt::QueuedConnection);
+     }
+     void reportReady(uint64_t e) {
+-        QMetaObject::invokeMethod(self,[this,e]{
++        uint64_t generation=0;
++        {std::lock_guard<std::mutex> lock(mutex);generation=visibilityGeneration;}
++        QMetaObject::invokeMethod(self,[this,e,generation]{
+             bool show=false;
+-            {std::lock_guard<std::mutex> lock(mutex);if(!failed&&active&&epoch==e){ready=true;nativeShown=true;show=true;}}
++            {std::lock_guard<std::mutex> lock(mutex);if(!failed&&active&&epoch==e&&visibilityGeneration==generation){ready=true;nativeShown=true;show=true;}}
+             if(show){
+                 visibility(true);rate.reset();hudTimer.start(100);refreshHud();
+             }
+@@ -467,7 +523,7 @@
+         QMetaObject::invokeMethod(self,[this,e,reason=std::move(reason)]{
+             {std::lock_guard<std::mutex> lock(mutex);
+              if(epoch!=e)return;
+-             failed=true;ready=false;active=false;nativeShown=false;++epoch;job.reset();
++             failed=true;ready=false;active=false;nativeShown=false;++epoch;clearQueuedLocked();
+             }
+             exposeOriginal();cv.notify_one();
+             qWarning()<<label(kind)<<"host display fallback:"<<QString::fromStdString(reason);
+@@ -479,6 +535,8 @@
+         auto last=NativeClock::time_point{},report=NativeClock::now();
+         double ageSumMs=0,ageMaxMs=0,prepareSumMs=0,presentSumMs=0;
+         bool notifiedReady=false;
++        unsigned consecutiveDlssFailures=0;
++        auto retryAt=NativeClock::time_point{};
+         float expectedPeriod=0.f;
+         PresenterStats observed{},interval{};
+         modavd::DlssAcceptedCadence dlssCadence;
+@@ -551,16 +609,19 @@
+         while(true){
+             std::optional<Job> next;
+             {std::unique_lock<std::mutex> lock(mutex);
+-             const auto wake=[this,currentEpoch]{return stopping||job.has_value()||epoch!=currentEpoch||providerUpdate;};
++             const auto wake=[this,currentEpoch]{return stopping||job.has_value()||!rendererJobs.empty()||epoch!=currentEpoch||providerUpdate;};
+              if(ctx&&ctx->asynchronous())cv.wait_for(lock,std::chrono::milliseconds(100),wake);
+              else cv.wait(lock,wake);
+              if(stopping)break;
+              providerUpdate=false;
+-             if(!job&&epoch!=currentEpoch){currentEpoch=epoch;lock.unlock();ctx.reset();last={};continue;}
+-             if(job){next=std::move(*job);job.reset();if(next->epoch!=epoch)continue;}
++             if(!job&&rendererJobs.empty()&&epoch!=currentEpoch){currentEpoch=epoch;lock.unlock();ctx.reset();last={};continue;}
++             if(!rendererJobs.empty()){next=std::move(rendererJobs.front());rendererJobs.pop_front();}
++             else if(job){next=std::move(*job);job.reset();}
++             if(next&&next->epoch!=epoch)continue;
+             }
+             try {
+                 if(!next){sample();continue;}
++                if(kind==Backend::Dlss&&NativeClock::now()<retryAt)continue;
+                 if(!ctx||currentEpoch!=next->epoch){
+                     ctx.reset();currentEpoch=next->epoch;last={};lastSequence=0;expectedPeriod=0.f;
+                     dlssCadence.clear();dlssLastReturned={};clearDlssSamples();
+@@ -578,7 +639,8 @@
+                       {
+                           std::lock_guard<std::mutex> lock(mutex);
+                           if(stopping||epoch!=e)cancelled=true;
+-                          else if(job&&job->epoch==e){
++                          else if(!next->rendererFrame&&!rendererJobs.empty())cancelled=true;
++                          else if(!next->rendererFrame&&job&&job->epoch==e){
+                               if(job->size!=next->size)cancelled=true;
+                               else{next=std::move(*job);job.reset();}
+                           }
+@@ -593,7 +655,7 @@
+                 // Public screencap SHM remains RGB888; upload directly to GPU staging.
+                 const QImage image=(format==QImage::Format_RGB888||format==QImage::Format_RGBA8888)
+                     ?next->image:next->image.convertToFormat(QImage::Format_RGBA8888);
+-                if(image.isNull())continue;
++                if(image.isNull()&&!next->rendererFrame)continue;
+                 bool reset=last==NativeClock::time_point{};
+                 float ms=reset?16.667f:std::chrono::duration<float,std::milli>(next->arrival-last).count();
+                 const bool coalesced=lastSequence&&next->sequence!=lastSequence+1;
+@@ -618,10 +680,22 @@
+                 }
+                 const auto presentStart=NativeClock::now();
+                 const double age=std::chrono::duration<double,std::milli>(presentStart-next->arrival).count();
+-                const bool accepted=ctx->submit(image,ms,reset);
++                bool accepted=false;
++                if(next->rendererFrame){
++                    accepted=ctx->submitRenderer(next->rendererFrame);
++                    if(!accepted){
++                        // 0.59 Qt owns the current authoritative RGB frame.
++                        // Reveal it; do not feed an unrelated screenshot to this lease.
++                        {std::lock_guard<std::mutex> lock(mutex);
++                         if(epoch==next->epoch){nativeShown=false;lastRendererIngress={};++visibilityGeneration;}}
++                        notifiedReady=false;postHide(next->epoch);
++                        last={};lastSequence=0;
++                        continue;
++                    }
++                }else accepted=ctx->submit(image,ms,reset);
+                 const auto presentEnd=NativeClock::now();
+                 if(accepted){
+-                    if(kind==Backend::Dlss){
++                    if(kind==Backend::Dlss){consecutiveDlssFailures=0;
+                         if(last!=NativeClock::time_point{})
+                             appendDlssSample(dlssAnchors,std::chrono::duration<double,std::milli>(next->arrival-last).count());
+                         if(dlssLastReturned!=NativeClock::time_point{})
+@@ -644,8 +718,19 @@
+                 sample();
+             }catch(const std::exception& e){
+                 const auto failedEpoch=currentEpoch;
++                if(kind==Backend::Dlss&&++consecutiveDlssFailures<=2){
++                    // Never resubmit the failed lease. Keeping failed GPU input
++                    // pins remains the context destructor's responsibility.
++                    {std::lock_guard<std::mutex> lock(mutex);
++                     if(epoch==failedEpoch){nativeShown=false;++visibilityGeneration;clearQueuedLocked();}}
++                    fprintf(stderr,"HOST_DLSS renderer_rebuild=%u reason=%s\n",consecutiveDlssFailures,e.what());
++                    notifiedReady=false;postHide(failedEpoch);ctx.reset();
++                    last={};lastSequence=0;expectedPeriod=0.f;
++                    retryAt=NativeClock::now()+std::chrono::milliseconds(250*consecutiveDlssFailures);
++                    continue;
++                }
+                 {std::lock_guard<std::mutex> lock(mutex);
+-                 if(epoch==failedEpoch){active=false;nativeShown=false;job.reset();}}
++                 if(epoch==failedEpoch){active=false;nativeShown=false;clearQueuedLocked();}}
+                 reportFailure(failedEpoch,e.what());
+                 ctx.reset();last={};lastSequence=0;expectedPeriod=0.f;
+             }
+@@ -688,6 +773,16 @@
+ void HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool visible,double dpr,int guest,bool hud){m->configure(r,size,visible,dpr,guest,hud);}
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage& frame){m->enqueue(frame,NativeClock::now());}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage& frame){const auto arrival=NativeClock::now();m->enqueue(frame.copy(),arrival);}
++void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame){m->enqueueRenderer(std::move(frame),NativeClock::now());}
++bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept {
++#ifdef MODAVD_HOST_FRAMEGEN_DLSS
++    if(!m||m->kind!=Backend::Dlss||!modavd::rendererMetadataConsumerBuilt())return false;
++    std::lock_guard<std::mutex> lock(m->mutex);
++    return m->active&&!m->failed&&!m->stopping;
++#else
++    return false;
++#endif
++}
+ void HostNativeFrameWindow::notifyDisplay(uint32_t id){m->displayChanged(id);}
+ bool HostNativeFrameWindow::presenting() const noexcept {return m&&m->ready&&!m->failed;}
+ }
+@@ -701,6 +796,8 @@
+ bool HostNativeFrameWindow::eventFilter(QObject*,QEvent*){return false;}
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage&){}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage&){}
++void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>){}
++bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept{return false;}
+ void HostNativeFrameWindow::notifyDisplay(uint32_t){}
+ bool HostNativeFrameWindow::presenting() const noexcept{return false;}
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+@@ -9,6 +9,7 @@
+ #include <memory>
+ #include <utility>
+ class QWidget;
++namespace modavd::frame_inputs {class PendingRendererFrame;}
+ namespace android::skin {
+ class HostNativeFrameWindow final : public QObject {
+ public:
+@@ -23,6 +24,8 @@
+     void enqueueBorrowedFrame(const QImage& frame);
+     void notifyDisplay(uint32_t display);
+     bool presenting() const noexcept;
++    bool canReceiveExplicitRendererFrame() const noexcept;
++    void enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>);
+ protected:
+     bool eventFilter(QObject*, QEvent*) override;
+ private:
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
+@@ -48,7 +48,7 @@
+     return true;
+ }
+ }
+-bool validRendererGpuLease(const RendererGpuLease& l,ID3D12Device* device) noexcept {
++static bool validateLease(const RendererGpuLease& l,ID3D12Device* device,bool requireReady) noexcept {
+     const auto& s=l.submission;const auto& m=s.metadata;
+     if(!device||!validMetadata(m)||!s.display.matchedExplicitPresent||s.display.protectedContent||
+        s.display.epoch!=m.epoch||s.display.frame!=m.frame||
+@@ -56,7 +56,7 @@
+        sameObject(l.ready.Get(),l.retired.Get())||
+        !validTimeline(s.ready,s.display.owner)||!validTimeline(s.retired,s.display.owner))return false;
+     const auto ready=l.ready->GetCompletedValue(),retired=l.retired->GetCompletedValue();
+-    if(ready==UINT64_MAX||retired==UINT64_MAX||ready<s.ready.value||retired>=s.retired.value)return false;
++    if(ready==UINT64_MAX||retired==UINT64_MAX||(requireReady&&ready<s.ready.value)||retired>=s.retired.value)return false;
+     constexpr DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,
+         DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_UNORM};
+     for(size_t i=0;i<kRoles;++i){
+@@ -67,6 +67,9 @@
+     }
+     return true;
+ }
++bool validRendererGpuLease(const RendererGpuLease& l,ID3D12Device* device) noexcept {
++    return validateLease(l,device,true);
++}
+ bool makeRendererConstants(const FrameMetadata& m,sl::Constants& c) noexcept {
+     if(!validMetadata(m))return false;
+     c=sl::Constants{};
+@@ -150,9 +153,212 @@
+         hudless(sl::ResourceType::eTex2d,hudlessOutput,Read);
+     auto life=sl::ResourceLifecycle::eValidUntilPresent;
+     sl::Extent source{0,0,m.renderWidth,m.renderHeight},output{0,0,m.outputWidth,m.outputHeight};
+-    sl::ResourceTag tags[]={{&depth,sl::kBufferTypeDepth,life,&source},
++    sl::ResourceTag tags[]={{nullptr,sl::kBufferTypeBackbuffer,life,&output},
++        {&depth,sl::kBufferTypeDepth,life,&source},
+         {&motion,sl::kBufferTypeMotionVectors,life,&source},
+         {&hudless,sl::kBufferTypeHUDLessColor,life,&output}};
+-    return slSetTagForFrame(token,viewport,tags,3,list);
++    return slSetTagForFrame(token,viewport,tags,4,list);
+ }
+ }
++
++#include "explicit-render-input-frame.h"
++#include <d3dcompiler.h>
++#include <cstring>
++#include <stdexcept>
++namespace modavd::frame_inputs {
++namespace {
++using Microsoft::WRL::ComPtr;
++uint64_t packedLuid(LUID id) noexcept {
++    return (uint64_t(static_cast<uint32_t>(id.HighPart))<<32)|id.LowPart;
++}
++HANDLE asHandle(uint64_t raw) noexcept {
++    return reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw));
++}
++template<class T>std::shared_ptr<const void> comPin(const ComPtr<T>& value) {
++    return std::make_shared<const ComPtr<T>>(value);
++}
++void changeState(ID3D12GraphicsCommandList* list,ID3D12Resource* resource,
++                 D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
++    D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition={resource,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,before,after};
++    list->ResourceBarrier(1,&b);
++}
++constexpr char sanitizeShader[]=R"HLSL(
++Texture2D<float2> motion : register(t0);
++Texture2D<float> valid : register(t1);
++Texture2D<float> hudAlpha : register(t2);
++RWTexture2D<float2> sanitizedMotion : register(u0);
++RWTexture2D<float> bias : register(u1);
++RWTexture2D<float> exposure : register(u2);
++cbuffer Params : register(b0){float exposureValue;uint reset;uint2 size;};
++[numthreads(8,8,1)]
++void Sanitise(uint3 id:SV_DispatchThreadID){
++ if(any(id.xy>=size))return;
++ float2 m=motion.Load(int3(id.xy,0));
++ bool known=!reset&&valid.Load(int3(id.xy,0))>=0.5&&all(isfinite(m))&&all(abs(m)<=float2(size));
++ const float invalid=asfloat(0x7f7fffff);
++ sanitizedMotion[id.xy]=known?m:float2(invalid,invalid);
++ bias[id.xy]=known?saturate(hudAlpha.Load(int3(id.xy,0))):1.0;
++ if(all(id.xy==0))exposure[uint2(0,0)]=exposureValue;
++}
++)HLSL";
++}
++PendingRendererFrame::PendingRendererFrame(ipc::PresentPacket packet,Acknowledge ack)
++    :mPacket(std::move(packet)),mAcknowledge(std::move(ack)) {}
++PendingRendererFrame::~PendingRendererFrame(){
++    // If GPU access became possible and the owner cannot prove retirement,
++    // do not authorize exporter reuse. The transport's disconnect/device
++    // loss protocol owns cleanup. The presenter retains this object in
++    // its in-flight slot until normal retirement or device teardown.
++    if(!mGpuUsed)dropUnused();
++    else closeHandles();
++}
++void PendingRendererFrame::closeHandles() noexcept {
++    for(auto& r:mPacket.resources)if(r.receiverHandle){CloseHandle(asHandle(r.receiverHandle));r.receiverHandle=0;}
++    for(auto* t:{&mPacket.ready,&mPacket.retired})if(t->receiverHandle){CloseHandle(asHandle(t->receiverHandle));t->receiverHandle=0;}
++}
++void PendingRendererFrame::acknowledge(ipc::Disposition disposition) noexcept {
++    if(mFinished)return;
++    mFinished=true;closeHandles();
++    if(mAcknowledge)try{mAcknowledge({mPacket.token,disposition,mPacket.retired.value});}catch(...){}
++}
++void PendingRendererFrame::dropUnused() noexcept {
++    // This special authenticated proof is NOT a completed GPU fence.
++    // The exporter may retire it only after verifying actual producer
++    // readiness and the exact never-consumed token on the private channel.
++    if(!mGpuUsed&&!mFinished)acknowledge(ipc::Disposition::NeverConsumed);
++}
++bool PendingRendererFrame::import(ID3D12Device* device,RendererGpuLease& lease) noexcept {
++    try{
++        if(mImported||mFinished||!device||packedLuid(device->GetAdapterLuid())!=mPacket.producer.adapter||
++           !ipc::validPacket(mPacket))return false;
++        std::array<HANDLE,kRoles+2> handles{};
++        for(size_t i=0;i<kRoles;++i)handles[i]=asHandle(mPacket.resources[i].receiverHandle);
++        handles[kRoles]=asHandle(mPacket.ready.receiverHandle);
++        handles[kRoles+1]=asHandle(mPacket.retired.receiverHandle);
++        using CompareFn=BOOL(WINAPI*)(HANDLE,HANDLE);
++        auto compare=reinterpret_cast<CompareFn>(GetProcAddress(GetModuleHandleW(L"kernelbase.dll"),"CompareObjectHandles"));
++        if(!compare)return false;
++        for(size_t i=0;i<handles.size();++i)for(size_t j=0;j<i;++j)
++            if(handles[i]==handles[j]||compare(handles[i],handles[j]))return false;
++        RendererGpuLease imported{};
++        auto& submission=imported.submission;submission.metadata=mPacket.metadata;
++        submission.display={mPacket.producer,mPacket.token.epoch,mPacket.token.frame,mPacket.token.serial,true,false};
++        // The authenticated exporter provides immutable registry IDs/ranges
++        // for its dedicated shared allocations. The receiver imports each
++        // actual native object; pointers or ownership cannot be wire claims.
++        for(size_t i=0;i<kRoles;++i){
++            const auto& src=mPacket.resources[i];auto& dst=submission.resources[i];
++            // D32 source has already been faithfully copied to an R32 export.
++            if(src.role==Role::Depth&&(src.format!=Format::R32Float||src.layout!=Layout::ShaderRead))return false;
++            if(FAILED(device->OpenSharedHandle(handles[i],IID_PPV_ARGS(&imported.resources[i]))))return false;
++            dst.role=src.role;dst.format=src.format;dst.layout=src.layout;
++            dst.owner=mPacket.producer;dst.object=src.object;dst.allocation=src.allocation;
++            dst.allocationOffset=src.allocationOffset;dst.allocationBytes=src.allocationBytes;
++            dst.width=src.width;dst.height=src.height;dst.samples=src.samples;dst.mips=src.mips;dst.layers=src.layers;
++            dst.exportedByProducer=true;dst.sampled=true;dst.stored=true;dst.protectedContent=false;
++            dst.keepAlive=comPin(imported.resources[i]);
++        }
++        if(FAILED(device->OpenSharedHandle(handles[kRoles],IID_PPV_ARGS(&imported.ready)))||
++           FAILED(device->OpenSharedHandle(handles[kRoles+1],IID_PPV_ARGS(&imported.retired))))return false;
++        submission.ready={mPacket.producer,mPacket.ready.object,mPacket.ready.value,true,false,comPin(imported.ready)};
++        submission.retired={mPacket.producer,mPacket.retired.object,mPacket.retired.value,true,false,comPin(imported.retired)};
++        // Import ownership and shape first; the present worker waits for the actual timeline.
++        if(!validateLease(imported,device,false))return false;
++        closeHandles();mImported=true;lease=std::move(imported);return true;
++    }catch(...){return false;}
++}
++bool PendingRendererFrame::finishGpu(const RendererGpuLease& lease,ipc::Disposition disposition) noexcept {
++    if(!mGpuUsed||mFinished||!lease.retired)return false;
++    const auto value=lease.retired->GetCompletedValue();
++    if(value==UINT64_MAX||value<mPacket.retired.value)return false;
++    acknowledge(disposition);return true;
++}
++
++struct RendererInputSanitizer::Impl {
++    ComPtr<ID3D12Device> dev;
++    ComPtr<ID3D12RootSignature> root;
++    ComPtr<ID3D12PipelineState> pso;
++    ComPtr<ID3D12DescriptorHeap> heap;
++    uint32_t width=0,height=0,step=0;
++    struct Slot {ComPtr<ID3D12Resource> motion,bias,exposure;};
++    std::array<Slot,2> slots;
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu(unsigned n)const{auto h=heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=size_t(n)*step;return h;}
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu(unsigned n)const{auto h=heap->GetGPUDescriptorHandleForHeapStart();h.ptr+=uint64_t(n)*step;return h;}
++    bool texture(ComPtr<ID3D12Resource>& out,DXGI_FORMAT format,uint32_t w,uint32_t h) {
++        D3D12_RESOURCE_DESC d{};d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;d.Width=w;d.Height=h;
++        d.DepthOrArraySize=1;d.MipLevels=1;d.Format=format;d.SampleDesc.Count=1;d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
++        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
++        return SUCCEEDED(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&d,Read,nullptr,IID_PPV_ARGS(&out)));
++    }
++    bool open(ID3D12Device* d,uint32_t w,uint32_t h) {
++        if(!d||!w||!h)return false;dev=d;width=w;height=h;
++        D3D12_DESCRIPTOR_HEAP_DESC hd{};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++        hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;hd.NumDescriptors=12;
++        if(FAILED(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap))))return false;
++        step=dev->GetDescriptorHandleIncrementSize(hd.Type);
++        for(unsigned i=0;i<slots.size();++i){
++            auto& s=slots[i];
++            if(!texture(s.motion,DXGI_FORMAT_R32G32_FLOAT,w,h)||!texture(s.bias,DXGI_FORMAT_R32_FLOAT,w,h)||
++               !texture(s.exposure,DXGI_FORMAT_R32_FLOAT,1,1))return false;
++            ID3D12Resource* outputs[]={s.motion.Get(),s.bias.Get(),s.exposure.Get()};
++            for(unsigned j=0;j<3;++j){
++                D3D12_UNORDERED_ACCESS_VIEW_DESC u{};u.Format=outputs[j]->GetDesc().Format;
++                u.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
++                dev->CreateUnorderedAccessView(outputs[j],nullptr,&u,cpu(i*6+3+j));
++            }
++        }
++        D3D12_DESCRIPTOR_RANGE ranges[2]{};ranges[0].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_SRV;ranges[0].NumDescriptors=3;
++        ranges[1].RangeType=D3D12_DESCRIPTOR_RANGE_TYPE_UAV;ranges[1].NumDescriptors=3;
++        ranges[1].OffsetInDescriptorsFromTableStart=3;
++        D3D12_ROOT_PARAMETER p[2]{};p[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        p[0].DescriptorTable={2,ranges};p[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
++        p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants={0,0,4};
++        p[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
++        D3D12_ROOT_SIGNATURE_DESC rd{};rd.NumParameters=2;rd.pParameters=p;
++        auto d3d=GetModuleHandleW(L"d3d12.dll");
++        static const auto compiler=LoadLibraryExW(L"d3dcompiler_47.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
++        if(!d3d||!compiler)return false;
++        auto serial=reinterpret_cast<decltype(&D3D12SerializeRootSignature)>(GetProcAddress(d3d,"D3D12SerializeRootSignature"));
++        auto compile=reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(compiler,"D3DCompile"));
++        if(!serial||!compile)return false;
++        ComPtr<ID3DBlob> signature,blob,error;
++        if(FAILED(serial(&rd,D3D_ROOT_SIGNATURE_VERSION_1,&signature,&error))||
++           FAILED(dev->CreateRootSignature(0,signature->GetBufferPointer(),signature->GetBufferSize(),IID_PPV_ARGS(&root)))||
++           FAILED(compile(sanitizeShader,sizeof(sanitizeShader)-1,"ExplicitRendererInput",nullptr,nullptr,"Sanitise","cs_5_0",
++                          D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&blob,&error)))return false;
++        D3D12_COMPUTE_PIPELINE_STATE_DESC ps{};ps.pRootSignature=root.Get();ps.CS={blob->GetBufferPointer(),blob->GetBufferSize()};
++        return SUCCEEDED(dev->CreateComputePipelineState(&ps,IID_PPV_ARGS(&pso)));
++    }
++    bool record(ID3D12GraphicsCommandList* list,unsigned slot,const RendererGpuLease& lease,RendererSdkResources& out) {
++        if(!list||slot>=slots.size()||!validRendererGpuLease(lease,dev.Get()))return false;
++        const auto& m=lease.submission.metadata;
++        if(m.renderWidth!=width||m.renderHeight!=height)return false;
++        for(unsigned j=0;j<3;++j){
++            auto* input=lease.resources[j+2].Get();
++            D3D12_SHADER_RESOURCE_VIEW_DESC v{};v.Format=input->GetDesc().Format;
++            v.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;v.Texture2D.MipLevels=1;
++            dev->CreateShaderResourceView(input,&v,cpu(slot*6+j));
++        }
++        auto& s=slots[slot];ID3D12Resource* outputs[]={s.motion.Get(),s.bias.Get(),s.exposure.Get()};
++        for(auto* o:outputs)changeState(list,o,Read,Write);
++        ID3D12DescriptorHeap* h[]={heap.Get()};list->SetDescriptorHeaps(1,h);
++        list->SetComputeRootSignature(root.Get());list->SetPipelineState(pso.Get());
++        list->SetComputeRootDescriptorTable(0,gpu(slot*6));
++        struct Params {float exposure;uint32_t reset,w,h;} params{m.exposure,uint32_t(bool(m.flags&Reset)),width,height};
++        list->SetComputeRoot32BitConstants(1,4,&params,0);list->Dispatch((width+7)/8,(height+7)/8,1);
++        for(auto* o:outputs)changeState(list,o,Write,Read);
++        out.sanitizedMotion=s.motion.Get();out.currentColorBias=s.bias.Get();out.exposure=s.exposure.Get();return true;
++    }
++};
++RendererInputSanitizer::RendererInputSanitizer()=default;
++RendererInputSanitizer::~RendererInputSanitizer()=default;
++bool RendererInputSanitizer::open(ID3D12Device* dev,uint32_t w,uint32_t h){
++    auto candidate=std::make_unique<Impl>();if(!candidate->open(dev,w,h))return false;
++    impl=std::move(candidate);return true;
++}
++bool RendererInputSanitizer::record(ID3D12GraphicsCommandList* list,unsigned slot,const RendererGpuLease& lease,
++                                    RendererSdkResources& out){
++    return impl&&impl->record(list,slot,lease,out);
++}
++} // namespace modavd::frame_inputs
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
+@@ -272,7 +272,12 @@
+     FrameSession& operator=(const FrameSession&)=delete;
+     bool drained()const{return empty();}
+     void revoke(){revoked_=true;historyGood_=false;}
+-    Result submit(const Producer& ingress,const Submission& frame){
++    void breakHistory(){historyGood_=false;}
++    bool needsHistoryRestart(const FrameMetadata& m)const noexcept {
++        return !historyGood_||m.epoch!=epoch_||lastFrame_==UINT64_MAX||
++               m.frame!=lastFrame_+1||m.previous!=lastFrame_;
++    }
++    Result submit(const Producer& ingress,const Submission& frame,bool hostRestart=false){
+         if(revoked_||!negotiated_.valid()||!producer_.valid()||!(ingress==producer_))return Result::Unauthorized;
+         const auto& m=frame.metadata;
+         if(!validMetadata(m,limits_))return Result::InvalidMetadata;
+@@ -281,7 +286,15 @@
+            display.presentSerial<=lastDisplaySerial_||!display.matchedExplicitPresent||
+            display.protectedContent)return Result::InvalidDisplay;
+         const bool newEpoch=m.epoch!=epoch_;
+-        if(newEpoch){
++        if(hostRestart){
++            // Only the presentation worker supplies this flag after draining old
++            // GPU uses and setting the SDK history reset on the genuine current
++            // packet. Never rewrite guest epoch, frame, previous or timestamps.
++            if(!(m.flags&Reset)||m.epoch<epoch_||!m.frame||
++               (m.frame==1?m.previous!=0:m.previous!=m.frame-1)||
++               (!newEpoch&&(m.frame<=lastFrame_||m.timestampNs<=lastTimestamp_)))return Result::Sequence;
++            if(!empty()||inConsume_)return Result::Busy;
++        }else if(newEpoch){
+             if(m.epoch<=epoch_||m.frame!=1||m.previous!=0||!(m.flags&Reset))return Result::Sequence;
+             if(!empty()||inConsume_)return Result::Busy;
+         }else{
+@@ -313,7 +326,7 @@
+         auto free=std::find_if(slots_.begin(),slots_.end(),[](const Slot& s){return s.state==State::Free;});
+         if(free==slots_.end())return Result::Busy;
+         // Commit only after every check; reject does not mutate temporal state.
+-        if(newEpoch){epoch_=m.epoch;nextConsume_=1;historyGood_=false;}
++        if(newEpoch||hostRestart){epoch_=m.epoch;nextConsume_=m.frame;historyGood_=false;}
+         lastFrame_=m.frame;lastTimestamp_=m.timestampNs;lastDisplaySerial_=frame.display.presentSerial;lastMetadata_=m;lastDepthFormat_=frame.resources[size_t(Role::Depth)].format;lastReady_=frame.ready.value;lastRetired_=frame.retired.value;
+         readyId_=frame.ready.object;retireId_=frame.retired.object;
+         free->data=frame;free->state=State::Pending;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h
+new file mode 100644
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-frame.h
+@@ -0,0 +1,45 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "explicit-render-dlss-consumer.h"
++#include "explicit-render-present-ipc.h"
++#include <functional>
++#include <optional>
++
++namespace modavd::frame_inputs {
++// Construct only by the launcher-authenticated receiver after validated
++// actual transfer ownership and monotonic same-post token. The packet's
++// local HANDLEs are receiver-owned duplicates, never guest pointer values.
++class PendingRendererFrame {
++public:
++    using Acknowledge=std::function<void(const ipc::RetireAck&)>;
++    PendingRendererFrame(ipc::PresentPacket packet,Acknowledge acknowledge);
++    ~PendingRendererFrame();
++    PendingRendererFrame(const PendingRendererFrame&)=delete;
++    PendingRendererFrame& operator=(const PendingRendererFrame&)=delete;
++    const ipc::PresentPacket& packet()const noexcept{return mPacket;}
++    bool import(ID3D12Device* device,RendererGpuLease& lease) noexcept;
++    void markGpuUsed() noexcept {mGpuUsed=true;}
++    // After actual producer/consumer retirement fence observation only.
++    bool finishGpu(const RendererGpuLease& lease,ipc::Disposition disposition) noexcept;
++    void dropUnused() noexcept;
++private:
++    void closeHandles() noexcept;
++    void acknowledge(ipc::Disposition disposition) noexcept;
++    ipc::PresentPacket mPacket;
++    Acknowledge mAcknowledge;
++    bool mImported=false,mGpuUsed=false,mFinished=false;
++};
++// Same presenter D3D12 device/queue. Real GPU sanitization of renderer
++// motion validity/HUD-alpha (explicit NoHud), and exposure; never estimates.
++class RendererInputSanitizer {
++public:
++    RendererInputSanitizer();
++    ~RendererInputSanitizer();
++    bool open(ID3D12Device*,uint32_t width,uint32_t height);
++    bool record(ID3D12GraphicsCommandList*,unsigned slot,const RendererGpuLease&,
++                RendererSdkResources& outputs);
++private:
++    struct Impl;
++    std::unique_ptr<Impl> impl;
++};
++}

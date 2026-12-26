@@ -1,0 +1,502 @@
+From 51627bc2cab8c85c3d687a4fe30a11901358cb04 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 21:28:36 +0900
+Subject: [PATCH] windows-qemu: reserve authenticated compositor presentation
+ ports
+
+---
+ BUILD.bazel                       |   8 +
+ hw/char/meson.build               |   4 +
+ hw/char/modavd-present-port.c     | 319 ++++++++++++++++++++++++++++++
+ hw/char/modavd-present-wire.h     |  68 +++++++
+ hw/char/virtio-serial-bus.c       |   6 +
+ include/hw/virtio/virtio-serial.h |   3 +
+ 6 files changed, 408 insertions(+)
+ create mode 100644 hw/char/modavd-present-port.c
+ create mode 100644 hw/char/modavd-present-wire.h
+
+diff --git a/BUILD.bazel b/BUILD.bazel
+index 304282b..f835c10 100644
+--- a/BUILD.bazel
++++ b/BUILD.bazel
+@@ -6212,6 +6212,8 @@ cc_library(
+         "backends/cryptodev-hmp-cmds.c",
+     ] + select({
+         "@goldfish_build//platforms:is_windows_x64": [
++            "hw/char/modavd-present-port.c",
++            "hw/char/modavd-present-wire.h",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -6220,6 +6222,8 @@ cc_library(
+             "os-win32.c",
+         ],
+         "@goldfish_build//platforms:is_windows_aarch64": [
++            "hw/char/modavd-present-port.c",
++            "hw/char/modavd-present-wire.h",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -9873,6 +9877,8 @@ cc_library(
+         "backends/cryptodev-hmp-cmds.c",
+     ] + select({
+         "@goldfish_build//platforms:is_windows_x64": [
++            "hw/char/modavd-present-port.c",
++            "hw/char/modavd-present-wire.h",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+@@ -9881,6 +9887,8 @@ cc_library(
+             "os-win32.c",
+         ],
+         "@goldfish_build//platforms:is_windows_aarch64": [
++            "hw/char/modavd-present-port.c",
++            "hw/char/modavd-present-wire.h",
+             "hw/display/virtio-gpu-udmabuf-stubs.c",
+             "hw/net/vhost_net-stub.c",
+             "hw/vfio/iommufd-stubs.c",
+diff --git a/hw/char/meson.build b/hw/char/meson.build
+index 8224ae3..590c310 100644
+--- a/hw/char/meson.build
++++ b/hw/char/meson.build
+@@ -19,6 +19,10 @@ system_ss.add(when: 'CONFIG_SERIAL_PCI_MULTI', if_true: files('serial-pci-multi.
+ system_ss.add(when: 'CONFIG_SHAKTI_UART', if_true: files('shakti_uart.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO', if_true: files('virtio-serial-bus.c'))
+ system_ss.add(when: 'CONFIG_VIRTIO_SERIAL', if_true: files('virtio-console.c'))
++if host_os == 'windows'
++  system_ss.add(when: 'CONFIG_VIRTIO_SERIAL',
++                if_true: files('modavd-present-port.c'))
++endif
+ system_ss.add(when: 'CONFIG_XEN_BUS', if_true: files('xen_console.c'))
+ system_ss.add(when: 'CONFIG_XILINX', if_true: files('xilinx_uartlite.c'))
+ system_ss.add(when: 'CONFIG_DIVA_GSP', if_true: files('diva-gsp.c'))
+diff --git a/hw/char/modavd-present-port.c b/hw/char/modavd-present-port.c
+new file mode 100644
+index 0000000..8d8dad8
+--- /dev/null
++++ b/hw/char/modavd-present-port.c
+@@ -0,0 +1,319 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Next Windows host-only virtio serial backend for the privileged Android
++ * SurfaceFlinger and Composer nodes. No host file, external socket or generic
++ * chardev can supply an authenticated request to this device. Port identity is
++ * fixed by the trusted machine layout, not by any guest payload.
++ */
++#include "qemu/osdep.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/virtio/virtio-serial.h"
++#include "qom/object.h"
++#include "modavd-present-wire.h"
++#include <windows.h>
++
++#define TYPE_MODAVD_PRESENT_PORT "modavd-present-port"
++OBJECT_DECLARE_SIMPLE_TYPE(ModavdPresentPort, MODAVD_PRESENT_PORT)
++
++typedef void *(*PresentOpen)(uint32_t role);
++typedef int (*PresentRequest)(void *endpoint, const void *request,
++                              uint32_t request_size, void *response,
++                              uint32_t response_capacity);
++typedef void (*PresentClose)(void *endpoint);
++
++struct ModavdPresentPort {
++    VirtIOSerialPort parent_obj;
++    uint32_t role;
++    bool enabled;
++    bool guest_session;
++    bool hello;
++    bool poisoned;
++    HMODULE module;
++    void *endpoint;
++    PresentRequest request;
++    PresentClose close;
++    uint8_t rx[MODAVD_PRESENT_BYTES];
++    uint8_t tx[MODAVD_PRESENT_BYTES];
++    size_t rx_used;
++    size_t tx_used;
++    size_t tx_offset;
++};
++
++/* Only the two ports on the sole virtio serial controller are accepted.
++ * One QEMU process owns one paired renderer instance. These are accessed
++ * from the same VirtIOSerialPort callbacks under QEMU's device lock. */
++static ModavdPresentPort *ports[2];
++
++static void reset_endpoint(ModavdPresentPort *s)
++{
++    if (s->endpoint) {
++        s->close(s->endpoint);
++    }
++    if (s->module) {
++        FreeLibrary(s->module);
++    }
++    s->endpoint = NULL;
++    s->module = NULL;
++    s->request = NULL;
++    s->close = NULL;
++    s->hello = false;
++    s->rx_used = s->tx_used = s->tx_offset = 0;
++    memset(s->rx, 0, sizeof(s->rx));
++    memset(s->tx, 0, sizeof(s->tx));
++}
++
++static void reset_pair(void)
++{
++    for (unsigned i = 0; i < 2; ++i) {
++        if (ports[i]) {
++            reset_endpoint(ports[i]);
++        }
++    }
++}
++
++static bool open_endpoint(ModavdPresentPort *s)
++{
++    if (s->endpoint) {
++        return true;
++    }
++    HMODULE module = NULL;
++    PresentOpen open;
++    PresentRequest request;
++    PresentClose close;
++    FARPROC proc;
++
++    /* Never load a DLL named by the guest or search arbitrary directories.
++     * Only bind the already loaded renderer in this instance's process. Hold
++     * a module reference for the endpoint lifetime. */
++    if (!GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++        return false;
++    }
++    QEMU_BUILD_BUG_ON(sizeof(open) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(request) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(close) != sizeof(proc));
++
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_open");
++    memcpy(&open, &proc, sizeof(open));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_request");
++    memcpy(&request, &proc, sizeof(request));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_close");
++    memcpy(&close, &proc, sizeof(close));
++    if (!open || !request || !close) {
++        FreeLibrary(module);
++        return false;
++    }
++    void *endpoint = open(s->role);
++    if (!endpoint) {
++        FreeLibrary(module);
++        return false;
++    }
++    s->module = module;
++    s->endpoint = endpoint;
++    s->request = request;
++    s->close = close;
++    return true;
++}
++
++static bool open_pair(void)
++{
++    if (!ports[0] || !ports[1] || !ports[0]->enabled ||
++        !ports[1]->enabled || ports[0]->poisoned || ports[1]->poisoned ||
++        ports[0]->parent_obj.vser != ports[1]->parent_obj.vser ||
++        !virtio_serial_is_only_controller(ports[0]->parent_obj.vser)) {
++        reset_pair();
++        return false;
++    }
++    /* Register both roles before the first HELLO, regardless of guest
++     * service startup order. Each guest service still has to negotiate
++     * on its private node; possession of a renderer context is not enough. */
++    if (!open_endpoint(ports[0]) || !open_endpoint(ports[1])) {
++        reset_pair();
++        return false;
++    }
++    return true;
++}
++
++static void poison(ModavdPresentPort *s)
++{
++    reset_pair(); /* broker close cancels the reservation and one-use nonce */
++    s->poisoned = true;
++}
++
++static void flush_reply(ModavdPresentPort *s)
++{
++    if (!s->tx_used) {
++        return;
++    }
++    ssize_t n = virtio_serial_write(&s->parent_obj, s->tx + s->tx_offset,
++                                   s->tx_used - s->tx_offset);
++    if (n < 0 || (size_t)n > s->tx_used - s->tx_offset) {
++        poison(s);
++        return;
++    }
++    s->tx_offset += n;
++    if (s->tx_offset == s->tx_used) {
++        s->tx_used = s->tx_offset = 0;
++        memset(s->tx, 0, sizeof(s->tx));
++    }
++}
++
++static void complete_request(ModavdPresentPort *s)
++{
++    uint8_t packet[MODAVD_PRESENT_BYTES];
++    memcpy(packet, s->rx, sizeof(packet));
++    s->rx_used = 0;
++    memset(s->rx, 0, sizeof(s->rx));
++    if (!modavd_present_request_ok(packet, s->role) || s->tx_used) {
++        poison(s);
++        return;
++    }
++    uint32_t op = modavd_present_le(packet + 6, 2);
++    if (!open_pair()) {
++        return; /* no synthetic HELLO/capability response */
++    }
++    if (op != 0 && !s->hello) {
++        poison(s);
++        return;
++    }
++    int n = s->request(s->endpoint, packet, sizeof(packet),
++                       s->tx, sizeof(s->tx));
++    if (n == (int)MODAVD_PRESENT_BYTES &&
++        modavd_present_reply_ok(s->tx, op, s->role)) {
++        if (op == 0) {
++            s->hello = true;
++        }
++        s->tx_used = (size_t)n;
++        s->tx_offset = 0;
++        flush_reply(s);
++    } else if (n == 0) {
++        /* Commit/cancel are one-way. No ACK means no selection agreed. */
++        memset(s->tx, 0, sizeof(s->tx));
++    } else {
++        poison(s);
++    }
++}
++
++static ssize_t present_have_data(VirtIOSerialPort *port,
++                                 const uint8_t *buf, ssize_t len)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(port);
++    if (len <= 0 || !s->enabled || !s->guest_session ||
++        !port->guest_connected || s->poisoned) {
++        return len;
++    }
++    /* Virtqueues may fragment records. A single bounded record buffer and
++     * a single ACK are sufficient for the synchronous protocol; no unbounded
++     * guest-controlled queue, no partial packet is interpreted as a command. */
++    size_t used = 0;
++    while (used < (size_t)len && !s->poisoned) {
++        size_t chunk = MIN(sizeof(s->rx) - s->rx_used, (size_t)len - used);
++        memcpy(s->rx + s->rx_used, buf + used, chunk);
++        s->rx_used += chunk;
++        used += chunk;
++        if (s->rx_used == sizeof(s->rx)) {
++            complete_request(s);
++        }
++    }
++    return len;
++}
++
++static void present_guest_connected(VirtIOSerialPort *port, int connected)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(port);
++    if (!connected || s->guest_session) {
++        /* Guest close, reset or migration re-notification: invalidate old
++         * broker session and drain no stale nonce/ACK into a new service. */
++        reset_endpoint(s);
++    }
++    s->guest_session = connected != 0;
++    s->poisoned = false;
++    if (s->guest_session) {
++        open_pair();
++    }
++}
++
++static void present_guest_ready(VirtIOSerialPort *port)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(port);
++    if (s->enabled) {
++        open_pair();
++    }
++}
++
++static void present_guest_writable(VirtIOSerialPort *port)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(port);
++    if (s->enabled && s->guest_session && !s->poisoned) {
++        flush_reply(s);
++    }
++}
++
++static void present_enable_backend(VirtIOSerialPort *port, bool enabled)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(port);
++    s->enabled = enabled;
++    if (!enabled) {
++        reset_pair(); /* never migrate/retain renderer pointers or nonces */
++    } else {
++        open_pair();
++    }
++}
++
++static void present_realize(DeviceState *dev, Error **errp)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(dev);
++    VirtIOSerialPort *port = VIRTIO_SERIAL_PORT(dev);
++    if (port->id == 28 && port->name &&
++        !strcmp(port->name, "modavd.present.sf")) {
++        s->role = MODAVD_PRESENT_SF;
++    } else if (port->id == 29 && port->name &&
++               !strcmp(port->name, "modavd.present.hwc")) {
++        s->role = MODAVD_PRESENT_HWC;
++    } else {
++        error_setg(errp, "modavd-present-port requires its fixed nr/name");
++        return;
++    }
++    if (!virtio_serial_is_only_controller(port->vser) || ports[s->role - 1]) {
++        error_setg(errp, "modavd-present-port requires a unique vport0 controller");
++        return;
++    }
++    ports[s->role - 1] = s;
++    s->enabled = true;
++    virtio_serial_open(port);
++}
++
++static void present_unrealize(DeviceState *dev)
++{
++    ModavdPresentPort *s = MODAVD_PRESENT_PORT(dev);
++    reset_pair();
++    if (s->role && ports[s->role - 1] == s) {
++        ports[s->role - 1] = NULL;
++    }
++}
++
++static void present_class_init(ObjectClass *klass, const void *data)
++{
++    VirtIOSerialPortClass *k = VIRTIO_SERIAL_PORT_CLASS(klass);
++    k->realize = present_realize;
++    k->unrealize = present_unrealize;
++    k->have_data = present_have_data;
++    k->set_guest_connected = present_guest_connected;
++    k->enable_backend = present_enable_backend;
++    k->guest_ready = present_guest_ready;
++    k->guest_writable = present_guest_writable;
++}
++
++static const TypeInfo present_info = {
++    .name = TYPE_MODAVD_PRESENT_PORT,
++    .parent = TYPE_VIRTIO_SERIAL_PORT,
++    .instance_size = sizeof(ModavdPresentPort),
++    .class_init = present_class_init,
++};
++
++static void modavd_present_register_types(void)
++{
++    type_register_static(&present_info);
++}
++
++type_init(modavd_present_register_types)
+diff --git a/hw/char/modavd-present-wire.h b/hw/char/modavd-present-wire.h
+new file mode 100644
+index 0000000..834b604
+--- /dev/null
++++ b/hw/char/modavd-present-wire.h
+@@ -0,0 +1,68 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MODAVD_PRESENT_WIRE_H
++#define MODAVD_PRESENT_WIRE_H
++
++/* Private MPR2, fixed-size and explicitly little endian. The renderer broker
++ * independently validates every field against its native registry. */
++#define MODAVD_PRESENT_BYTES 96u
++#define MODAVD_PRESENT_SF 1u
++#define MODAVD_PRESENT_HWC 2u
++
++static inline uint32_t modavd_present_le(const uint8_t *p, unsigned n)
++{
++    uint32_t result = 0;
++    for (unsigned i = 0; i < n; ++i) {
++        result |= (uint32_t)p[i] << (i * 8);
++    }
++    return result;
++}
++
++static inline bool modavd_present_header(const uint8_t *p)
++{
++    return modavd_present_le(p, 4) == 0x3252504d &&
++           modavd_present_le(p + 4, 2) == 2 &&
++           modavd_present_le(p + 8, 4) == MODAVD_PRESENT_BYTES;
++}
++
++static inline bool modavd_present_request_ok(const uint8_t *p, uint32_t role)
++{
++    if (!modavd_present_header(p)) {
++        return false;
++    }
++    for (unsigned i = 72; i < MODAVD_PRESENT_BYTES; ++i) {
++        if (p[i]) {
++            return false; /* guest never supplies a broker nonce */
++        }
++    }
++    uint32_t op = modavd_present_le(p + 6, 2);
++    if (role == MODAVD_PRESENT_SF) {
++        return op == 0 || op == 1 || op == 4 || op == 5;
++    }
++    if (role == MODAVD_PRESENT_HWC) {
++        return op == 0 || op == 2 || op == 3 || op == 5;
++    }
++    return false;
++}
++
++static inline bool modavd_present_reply_ok(const uint8_t *p, uint32_t op,
++                                           uint32_t role)
++{
++    if (!modavd_present_header(p) ||
++        modavd_present_le(p + 6, 2) != (op | 0x8000) ||
++        !(op == 0 || (role == MODAVD_PRESENT_SF && op == 1) ||
++          (role == MODAVD_PRESENT_HWC && op == 2))) {
++        return false;
++    }
++    for (unsigned i = 72; i < 80; ++i) {
++        if (p[i]) {
++            return false;
++        }
++    }
++    bool token = false;
++    for (unsigned i = 80; i < MODAVD_PRESENT_BYTES; ++i) {
++        token |= p[i] != 0;
++    }
++    return token == (role == MODAVD_PRESENT_HWC && op == 2 &&
++                     modavd_present_le(p + 12, 4) == 1);
++}
++#endif
+diff --git a/hw/char/virtio-serial-bus.c b/hw/char/virtio-serial-bus.c
+index cd234dc..a00a195 100644
+--- a/hw/char/virtio-serial-bus.c
++++ b/hw/char/virtio-serial-bus.c
+@@ -36,6 +36,12 @@ static struct VirtIOSerialDevices {
+     QLIST_HEAD(, VirtIOSerial) devices;
+ } vserdevices;
+ 
++bool virtio_serial_is_only_controller(const VirtIOSerial *vser)
++{
++    return vser && QLIST_FIRST(&vserdevices.devices) == vser &&
++           QLIST_NEXT(vser, next) == NULL;
++}
++
+ static VirtIOSerialPort *find_port_by_id(VirtIOSerial *vser, uint32_t id)
+ {
+     VirtIOSerialPort *port;
+diff --git a/include/hw/virtio/virtio-serial.h b/include/hw/virtio/virtio-serial.h
+index da0c91e..4b87890 100644
+--- a/include/hw/virtio/virtio-serial.h
++++ b/include/hw/virtio/virtio-serial.h
+@@ -190,6 +190,9 @@ struct VirtIOSerial {
+ 
+ /* Interface to the virtio-serial bus */
+ 
++/* A privileged vport0 endpoint must not be attached to a second controller. */
++bool virtio_serial_is_only_controller(const VirtIOSerial *vser);
++
+ /*
+  * Open a connection to the port
+  *   Returns 0 on success (always).

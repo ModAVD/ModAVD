@@ -1,0 +1,94 @@
+name: Capture-V4 metadata, lock, and wire validation (PR 806)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'incoming/windows-gfxstream-owned-render-metadata/**'
+      - 'incoming/windows-next-upscale-framegen-dlss-input/**'
+      - 'incoming/windows-next-goldfish-present/**'
+      - 'incoming/windows-next-qemu-present/**'
+      - 'incoming/windows-fishtank-fsr-frame-generation/**'
+      - '.github/workflows/guest-hal-qa.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capture-v4-checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      V4_TESTS_DIR: incoming/windows-gfxstream-owned-render-metadata/tests
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run repository metadata and privacy checks
+        run: |
+          python3 scripts/checks.py metadata --root .
+          python3 scripts/privacy.py .
+
+      - name: Verify host-present-build-lock.json schema and SHA-256 references
+        run: |
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          root = Path('.')
+          lock_path = root / 'incoming/windows-gfxstream-owned-render-metadata/tests/host-present-build-lock.json'
+          lock = json.loads(lock_path.read_text(encoding='utf-8'))
+
+          required_top = {'bazel', 'streamline_sdk', 'next_maintained_series_sha256', 'window_source_lock_sha256', 'next_sources', 'window'}
+          assert required_top.issubset(lock.keys()), f'Missing lock keys: {required_top - set(lock.keys())}'
+
+          def sha256(rel):
+              p = root / rel
+              assert p.is_file(), f'Missing referenced file: {rel}'
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          assert sha256('patches/series.json') == lock['next_maintained_series_sha256'].lower(), 'series.json SHA-256 mismatch'
+          assert sha256('tools/build/window-source-lock.json') == lock['window_source_lock_sha256'].lower(), 'window-source-lock.json SHA-256 mismatch'
+
+          obsolete = ('qa-059', 'guest-hal', 'guest-companion', 'mesa-', 'android17-', 'capture-v3', 'stage-a-capture-v2', 'qa-v3')
+          patch_count = 0
+          for group in list(lock['next_sources']) + [lock['window']]:
+              for item in group['patches']:
+                  rel = item['file']
+                  assert not any(tok in rel for tok in obsolete), f'Obsolete V1/V2/V3/QA entry in lock: {rel}'
+                  assert sha256(rel) == item['sha256'].lower(), f'Patch SHA-256 mismatch: {rel}'
+                  patch_count += 1
+          print(f'Lock schema and {patch_count} patch references OK')
+          PY
+
+      - name: Compile and run platform-independent C++17 wire and math tests
+        run: |
+          set -euo pipefail
+          wire_work="$RUNNER_TEMP/capture-v4-wire"
+          rm -rf "$wire_work"
+          git init -q "$wire_work"
+          git -C "$wire_work" apply --include="host/common/include/gfxstream/host/capture-v4-wire.h" "$(pwd)/incoming/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch"
+          wire_inc="$wire_work/host/common/include/gfxstream/host"
+          test -f "$wire_inc/capture-v4-wire.h"
+
+          g++ -std=c++17 -Wall -Wextra -Werror "$V4_TESTS_DIR/v4_unit_tests/v4_math_test.cpp" -o "$RUNNER_TEMP/v4_math_test"
+          "$RUNNER_TEMP/v4_math_test"
+
+          if grep -q "kHostFlowDoubleCopy" "$wire_inc/capture-v4-wire.h"; then
+            g++ -std=c++17 -Wall -Wextra -Werror -I"$wire_inc" "$V4_TESTS_DIR/v4_unit_tests/v4_wire_test.cpp" -o "$RUNNER_TEMP/v4_wire_test"
+            "$RUNNER_TEMP/v4_wire_test"
+          else
+            cat > "$RUNNER_TEMP/v4_wire_smoke.cpp" <<'CPP'
+          #include "capture-v4-wire.h"
+          static_assert(modavd::capture_v4::kVersion == 4, "Expected V4 wire header");
+          static_assert(modavd::capture_v4::kHelloMagic == 0x3448434d, "Expected hello magic");
+          static_assert(modavd::capture_v4::kBundleMagic == 0x3444434d, "Expected bundle magic");
+          static_assert(modavd::capture_v4::kAckMagic == 0x3441434d, "Expected ack magic");
+          int main() { return 0; }
+          CPP
+            g++ -std=c++17 -Wall -Wextra -Werror -I"$wire_inc" "$RUNNER_TEMP/v4_wire_smoke.cpp" -o "$RUNNER_TEMP/v4_wire_smoke"
+            "$RUNNER_TEMP/v4_wire_smoke"
+          fi

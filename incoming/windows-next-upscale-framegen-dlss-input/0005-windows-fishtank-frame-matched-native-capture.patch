@@ -1,0 +1,78 @@
+From 9a333665863cdc050e7327b43351b9f0c2f41301 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 06:41:48 +0800
+Subject: [PATCH] fishtank: keep RGB visible and use only frame-owned native
+ inputs
+
+Only authenticated same-post submissions own color, depth, motion, and retirement fence; strict mode keeps the original Qt RGB surface visible instead of entering static-host-plane fallback.
+---
+ .../src/android/skin/qt/dlss-host-presenter.cpp | 17 ++++++++++++++++-
+ .../skin/qt/host-native-frame-window.cpp        | 10 +++++++++-
+ 2 files changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+index 5f2eb649..cf35999e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-presenter.cpp
+@@ -524,7 +524,22 @@ struct modavd::DlssHostPresenter::Impl{
+  }
+ #endif
+  sl::DLSSGState frame(const uint8_t* pixels,size_t stride,bool reset,bool rgb888){
+-  if(!pixels||stride<size_t(inW)*(rgb888?3:4))throw std::runtime_error("invalid host frame");uint32_t i=frameId++;
++  if(!pixels||stride<size_t(inW)*(rgb888?3:4))throw std::runtime_error("invalid host frame");
++  // An RGB callback has no post token. Only frameRenderer() can own the color,
++  // depth, motion, camera and retirement fence of one authenticated submission.
++  // Strict mode must not silently enter the ordinary static-host-plane path.
++  static const bool strictNative=[](){
++   wchar_t f[2]{};
++   return GetEnvironmentVariableW(L"MODAVD_HOST_REQUIRE_RENDERER_INPUT",f,2)==1&&f[0]==L'1';
++  }();
++  if(strictNative){
++#ifdef MODAVD_HOST_DLSS_SR
++   if(lastExplicit){lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
++#endif
++   fprintf(stderr,"HOST_DLSS original_rgb=1 sdk_submit=0 reason=no_same_post_token\n");
++   return {}; // no Streamline token, SDK count, or frameId consumed
++  }
++  uint32_t i=frameId++;
+ #ifdef MODAVD_HOST_DLSS_SR
+   if(lastExplicit){reset=true;lastExplicit=false;if(explicitSession)explicitSession->breakHistory();}
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+index 9c080ea5..af30736b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -167,13 +167,17 @@ struct DlssPresenter final : Presenter {
+     }
+     bool submit(const QImage& image,float,bool reset) override {
+         const auto r=context.present(image.constBits(),size_t(image.bytesPerLine()),reset,image.format()==QImage::Format_RGB888);
++        // No SDK call was made: a default-constructed SDK status is irrelevant.
++        if(!r.submitted)return false;
+         if(r.status)throw std::runtime_error("DLSS frame generation status: "+std::to_string(r.status));
++        if(!r.presented)return false; // keep the RGB surface until a successful SDK presentation
+         ++counts.accepted;counts.output+=r.presented;return true;
+     }
+     bool submitRenderer(const std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>& frame) override {
+         const auto r=context.presentRenderer(frame);
+         if(!r)return false;
+         if(r->status)throw std::runtime_error("DLSS renderer generation status: "+std::to_string(r->status));
++        if(!r->presented)return false; // a zero count cannot make the child visible
+         ++counts.accepted;counts.output+=r->presented;return true;
+     }
+ 
+@@ -784,7 +788,11 @@ bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept {
+ #endif
+ }
+ void HostNativeFrameWindow::notifyDisplay(uint32_t id){m->displayChanged(id);}
+-bool HostNativeFrameWindow::presenting() const noexcept {return m&&m->ready&&!m->failed;}
++bool HostNativeFrameWindow::presenting() const noexcept {
++    if(!m)return false;
++    std::lock_guard<std::mutex> lock(m->mutex);
++    return m->ready&&!m->failed&&m->nativeShown;
++}
+ }
+ #else
+ namespace android::skin {
+-- 
+2.56.1.windows.2
+
