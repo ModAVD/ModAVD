@@ -1,0 +1,22 @@
+Copyright lines of the pixman source files compiled into this engine.
+
+Copyright © 2008 André Tupinambá
+Copyright © 2008 André Tupinambá <andrelrt@gmail.com>
+Copyright 1987, 1988, 1989 by Digital Equipment Corporation, Maynard, Massachusetts.
+Copyright © 1998 Keith Packard
+Copyright © 1999 Keith Packard
+Copyright © 2008 Keith Packard
+Copyright © 2000 Keith Packard, member of The XFree86 Project, Inc.
+Copyright © 2007 Red Hat, Inc.
+Copyright © 2007, 2009 Red Hat, Inc.
+Copyright © 2008 Red Hat, Inc.
+Copyright © 2009 Red Hat, Inc.
+Copyright © 2010, 2012 Red Hat, Inc.
+Copyright © 2011 Red Hat, Inc.
+Copyright © 2013 Red Hat, Inc.
+Copyright © 2008 Rodrigo Kumpera
+Copyright © 2009 Soren Sandmann
+Copyright © 2010, 2012 Soren Sandmann Pedersen
+Copyright © 2013 Soren Sandmann Pedersen
+Copyright © 2000 SuSE, Inc.
+Copyright 1987, 1988, 1989, 1998 The Open Group

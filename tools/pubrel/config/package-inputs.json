@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "version": "0.60.0",
+  "build": "0.53",
+  "content": "4f3a1fcd37ad348d938aed9e77ae092a81f66e56",
+  "keep_incoming": ["window/linux-next-fishtank"],
+  "win-x64": {
+    "engine": {
+      "repo": "ModAVD/ModAVDPrebuilts",
+      "tag": "engine-win-x64-v0.60.0",
+      "files": {
+        "sdk-repo-windows-emulator-developer.zip": "0fb9d94aedc57b0f941610282f9d127b545a8263259184770ee0646412d87b1d",
+        "build-next-manifest.json": "f933c5e0f31d58ff8b7a6a4b074227551d7ab4393787de215476471d624a3dcb"
+      }
+    },
+    "window": {
+      "repo": "ModAVD/ModAVDPrebuilts",
+      "tag": "window-win-x64-v0.60.0",
+      "files": {
+        "window-win-x64.zip": "d030a5a65b9423d4cbc035b4a2b6dc78dfe3e5277361dd3d11b3f6a2d79bd933",
+        "window-runtime-manifest.json": "47841be6804b507e196db3b62758719bf87a2be508cec7bf6e7e1a7bf5d6eef6"
+      }
+    },
+    "shared": {
+      "repo": "ModAVD/ModAVD",
+      "tag": "v0.53.0",
+      "files": {
+        "ModAVD-0.53.0-win-x64.zip": "eb79987987f28a8607504cd628d7499ba0508da030d3b0791344709234759674",
+        "ModAVD-0.53.0-sources.zip": "9680e8273a95b6e14475da68f963238438978ee7e8096d0098c89a7cb2594c4c"
+      }
+    },
+    "sources": {
+      "repo": "ModAVD/ModAVD",
+      "tag": "v37.2.10-mas30",
+      "files": {
+        "ModAVD-37.2.10-mas30-sources.zip": "c8b57c56aea98919237b02a078d1383d7e5c4028524e55477bc3210e60b234dc"
+      }
+    },
+    "next-sources": {
+      "repo": "ModAVD/ModAVD",
+      "tag": "v0.59.0",
+      "files": {
+        "ModAVD-0.59.0-sources.zip": "c9df0d8e0eeb20bc4eafd70242011844118d1f2d56ed14704f2d77cbd2d8bd24"
+      }
+    }
+  }
+}

@@ -1,0 +1,56 @@
+name: Issue in English
+description: Report a problem, tell us how a game or app runs, or suggest a feature.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search for an existing issue first. Email security issues privately to qiyinxi@foxmail.com instead of posting them here.
+        Problems with the AUTO-MAS interface, tasks or scheduling go to [AUTO-MAS](https://github.com/AUTO-MAS-Project/AUTO-MAS/issues).
+  - type: dropdown
+    id: type
+    attributes:
+      label: Type
+      options:
+        - Problem
+        - Game or app compatibility
+        - Feature request
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      description: If you are not sure, pick the last one.
+      options:
+        - "Emulator: startup, graphics, sound, performance, window"
+        - "Manager and CLI: instances, component download, updates, game import, phone access"
+        - "Host IME: typing with your computer's input method"
+        - Docs site
+        - Other or not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Description
+      description: |
+        For a problem: what you were doing, what happened, what you expected, and how to reproduce it.
+        For a game or app: its name, server and version, what you tried and how well it ran.
+        For a feature: what you would like and when you would use it.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration info
+      description: |
+        For problems and compatibility reports. In the manager, open **Problem reports**, click **Copy configuration info** and paste it here. It contains no user name or game account.
+        If the manager does not open, write down the ModAVD version, your OS and your GPU.
+  - type: textarea
+    id: report
+    attributes:
+      label: Problem report
+      description: |
+        Before closing the emulator, open **Problem reports**, select the affected instance and click **Export logs**, or run `tools\modavd.exe collect-info`.
+        **Attachments are public.** Delete the `crash` folder from the ZIP, and any `logs\mas_<number>-crashdumps` folder if diagnostics mode was on. Check the screenshots and logs for private details. Email the full report with crash dumps as described in the [reporting guide](https://modavd.github.io/en/guide/feedback).

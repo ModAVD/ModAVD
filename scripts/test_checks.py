@@ -94,7 +94,7 @@ class ReplayTest(unittest.TestCase):
     def test_isolated_replay(self):
         series, rows, fetches = [], [], []
         projects = {"qemu/0": "platform/a", "qemu/1": "platform/a", "qemu/2": "platform/b",
-                    "next/libslirp/3": "trusty/external/qemu-libslirp"}
+                    "engine/libslirp/3": "trusty/external/qemu-libslirp"}
         for i, (directory, project) in enumerate(projects.items()):
             self.git("checkout", "-q", "--detach", self.base)
             self.commit("same-file", str(i))
@@ -128,7 +128,7 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(git(repo, "show", "HEAD:same-file"), str(i))
 
     def test_replay_only_fetches_known_projects(self):
-        entry = dict(dir="next/libslirp/1", base=self.base, head=self.base, tree=self.base, count=1, platforms=[["all"]])
+        entry = dict(dir="engine/libslirp/1", base=self.base, head=self.base, tree=self.base, count=1, platforms=[["all"]])
         (self.root / "patches").mkdir()
         (self.root / "patches/BASE.md").write_text("", encoding="utf-8")
         for i, project in enumerate(("trusty/external/other", "trusty/external/qemu-libslirp/x", "platform/../x", "x/platform/a")):

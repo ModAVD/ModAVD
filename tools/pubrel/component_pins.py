@@ -12,24 +12,36 @@ import zipfile
 RESOLVED_NAME = "components.resolved.json"
 COMMIT = re.compile(r"[0-9a-f]{40}")
 PIN_PATH = Path(__file__).with_name("config") / "components.json"
+# The community interfaces: only in the full Windows package (ModAVD-<version>-win-x64-full.zip), never in the standard
+# one. To add one: an entry here (key community_*), its repository in config/components.json and its license text as
+# config/notice-community-*.txt. Its Release has <repository>-<version>-win-x64.zip with NOTICE and the AGPL-3.0 full text
+# as LICENSE.
+# prerelease: the suffix of its tags; own: its key in snapshot.json; files: path in the package -> path in that ZIP;
+# tree: a folder taken whole, or None.
+COMMUNITY = {
+    "community_nuxtui": {
+        "repository": "ModAVD-NuxtUI", "prerelease": "nuxtui", "own": "community", "tree": None,
+        "files": {"ModAVD-NuxtUI(beta).exe": "ModAVD-NuxtUI(beta).exe", "LICENSES/ModAVD-NuxtUI-NOTICE.txt": "NOTICE"}},
+    "community_flutter": {
+        "repository": "ModAVD-FlutterUI", "prerelease": "flutterui", "own": "community_flutter", "tree": "ui/flutter/",
+        "files": {"ModAVD-FlutterUI(beta).exe": "ModAVD.exe", "LICENSES/ModAVD-FlutterUI-NOTICE.txt": "NOTICE"}},
+}
+# Every frozen component table has these two; one registered later is missing from the tables frozen before.
+FIRST_COMMUNITY = {"community_nuxtui", "community_flutter"}
 REPOSITORIES = dict(
     manager="ModAVDManager", extras="ModAVDExtras", ime="ModAVDHostIME",
     digitalis="ModAVDDigitalis", kernelsu="ModAVDKernelSU", launcher="ModAVDLauncher", bridge="ModAVDBridge",
-    installerx="ModAVDInstallerX", community_nuxtui="ModAVD-NuxtUI",
-    community_flutter="ModAVD-FlutterUI",
+    installerx="ModAVDInstallerX", **{name: ui["repository"] for name, ui in COMMUNITY.items()},
 )
 VERSION = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-PRERELEASE = dict(community_nuxtui="nuxtui", community_flutter="flutterui")
+PRERELEASE = {name: ui["prerelease"] for name, ui in COMMUNITY.items()}
 # A pattern is allowed only when the component owns an independent versionCode.
 LAUNCHER_ASSET = re.compile(r"com\.modavd\.applist_([1-9][0-9]*)\.apk")
 # Already-published releases from before the tag-derived versionCode.
 LEGACY_LAUNCHER_CODES = {"1.3.0": 4, "1.4.0": 5}
 INSTALLER_ASSET = re.compile(r"InstallerX-Revived-online-[0-9]+(?:\.[0-9]+){1,2}\.apk")
 INSTALLER_TAG = re.compile(r"v?[0-9]{1,6}(?:\.[0-9]{1,6}){1,2}")
-ARCHIVES = {
-    "community_nuxtui": "ModAVD-NuxtUI-{version}-win-x64.zip",
-    "community_flutter": "ModAVD-FlutterUI-{version}-win-x64.zip",
-}
+ARCHIVES = {name: ui["repository"] + "-{version}-win-x64.zip" for name, ui in COMMUNITY.items()}
 DIRECT = {
     "extras": {
         "modavd_extras.dll": "extras/modavd_extras.dll",
@@ -48,7 +60,7 @@ DIRECT = {
 INSTALLER_TARGET = "components/installerx-revived.apk"
 INSTALLER_SOURCE = re.compile(r"InstallerX-Revived-([0-9.]+)-[0-9a-f]{12}\.tar\.gz")
 APK_COMPS = {"ime", "launcher", "installerx"}
-EXTERNAL_COMPONENTS = frozenset({"community_nuxtui", "community_flutter", "installerx"})
+EXTERNAL_COMPONENTS = frozenset({*COMMUNITY, "installerx"})
 
 
 def tag_key(name, tag):
@@ -85,6 +97,8 @@ def load_pins(path=None):
 
 def parse_pins(data):
     validate_table(data, {"schema", "components", "sources"})
+    if missing := set(REPOSITORIES) - set(data["components"]):
+        raise ValueError(f"components.json: missing {', '.join(sorted(missing))}")
     for name, record in data["components"].items():
         if set(record) - {"repo", "tag"}:
             raise ValueError(f"components.json: unexpected fields for {name}")
@@ -95,9 +109,8 @@ def parse_pins(data):
 
 
 def component_names(names, *, historical=False):
-    actual = set(names)
-    expected = set(REPOSITORIES)
-    return actual == expected or historical and actual == expected - {"digitalis"}
+    optional = set(COMMUNITY) - FIRST_COMMUNITY | ({"digitalis"} if historical else set())
+    return set(REPOSITORIES) - optional <= set(names) <= set(REPOSITORIES)
 
 
 def validate_table(data, fields, *, historical=False):

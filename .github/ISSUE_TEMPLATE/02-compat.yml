@@ -1,0 +1,45 @@
+name: 游戏和应用兼容性
+description: 某个游戏、应用或自动化工具在 ModAVD 上能不能用。能正常用的也欢迎报。
+labels: ["kind:compat", "area:emulator"]
+body:
+  - type: input
+    id: app
+    attributes:
+      label: 游戏或应用
+      description: 写明名字、区服和版本。一个 issue 只报一个。
+      placeholder: 明日方舟，官服，2.6.01
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: 结果
+      options:
+        - 能正常用
+        - 能打开，但有问题
+        - 打不开或用不了
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 测了什么
+      description: 手动玩还是用脚本（写明脚本名字和版本）、玩了哪些内容、流不流畅。有问题的写清楚卡在哪一步，并贴上截图。
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: 配置信息
+      description: |
+        在管理器顶栏点「问题反馈」→「复制配置信息」，粘贴到这里，最后两行不用补。里面有版本、系统、显卡和实例，不含用户名和游戏账号。
+        再补一句实例的核数和分辨率。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: 问题包
+      description: |
+        能正常用的不用填。有问题的先别关模拟器，在「问题反馈」里勾选这台实例，点「导出日志」，或运行 `tools\modavd.exe collect-info`。
+        **附件公开可见。** 上传前删掉压缩包里的 `crash` 文件夹，开过诊断模式的再删掉 `logs` 里的 `mas_<编号>-crashdumps` 文件夹，并检查截图和日志里有没有账号、用户名。带崩溃转储的完整问题包按[反馈说明](https://modavd.github.io/guide/feedback)发邮件。

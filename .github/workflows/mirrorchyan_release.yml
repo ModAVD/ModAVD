@@ -29,7 +29,24 @@ jobs:
             # Legacy mas builds and current platform-suffixed main packages.
             filename: 'ModAVD-{*-mas+([0-9]),*-win-x64}.zip'
     steps:
+      # A release may be for other platforms only, and other builds are released here too. Without a Windows package there
+      # is nothing to upload. release-chain.ps1 looks for this step's id on the release branch.
+      - name: Look for the Windows package
+        id: windows-package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          args=(--repo ModAVD/ModAVD --json assets)
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args=("$RELEASE_TAG" "${args[@]}")
+          fi
+          found=$(gh release view "${args[@]}" --jq '[.assets[].name | select(test("^ModAVD-.*-(win-x64|mas[0-9]+)\\.zip$"))] | length > 0')
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
       - uses: MirrorChyan/uploading-action@v1
+        if: ${{ steps.windows-package.outputs.found == 'true' }}
         with:
           filetype: latest-release
           filename: ${{ matrix.filename }}

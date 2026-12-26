@@ -8,9 +8,10 @@ See [RELEASING.en.md](../../RELEASING.en.md) for the full release checklist. The
 
 Run the chain from main. The caller supplies PowerShell, Python, the scanner, component policy and templates. Preflight requires clean `tools/` and `scripts/` directories there. Outside `-DryRun`, HEAD must match `upstream/main`. The release worktree supplies `package/` (including LICENSE and LICENSES), `patches/` (including BASE.md and series.json), `incoming/`, `changelog.d/`, `manifests/`, the window source lock and the runtime inventory. On an existing line, `git diff --quiet <previous-tag> <branch-head> -- package patches incoming changelog.d manifests tools/build/window-source-lock.json tools/build/window-runtime-files.txt` determines whether a PR is needed. Preview with `-DryRun -Until plan` before creating a worktree.
 
-Changes or an SDK window rebuilt for this version require a release PR with records under `release/`. If attachment packaging produces new registrations, manifest changes or incoming deletions, the chain stops. Rerun with `-RequireReleasePr` and a fresh work directory. For an unchanged package checkout, the publisher uploads the following records from the work directory's `release/`, each prefixed with `<version>.`, alongside both ZIPs and the original `SHA256SUMS.txt`.
+Changes or an SDK window rebuilt for this version require a release PR with records under `release/`. If attachment packaging produces new registrations, manifest changes or incoming deletions, the chain stops. Rerun with `-RequireReleasePr` and a fresh work directory. For an unchanged package checkout, the publisher uploads the following records from the work directory's `release/`, each prefixed with `<version>.`, alongside three ZIPs (the standard package, the full package and the source bundle) and the original `SHA256SUMS.txt`.
 
 - `md`, `SHA256SUMS.txt`, `sources.SHA256SUMS.txt`, `assets.json`, `components.json`, `issues.json` and, when present, `engine-sources.json`.
+- `assets.json` is also the list of packages: each has its platform and whether it is the full one, and the attachments are checked against it after publishing. Releases up to 0.59.0 had one package and no such fields.
 - `changelog.json` and `changelog-held.json` preserve version history and deferred entries. Changed records require another regression even at the same head.
 
 The next run selects the preceding tag by version even when tags share a commit. It stages the required assets in `history/v<version>/` and requires both changelog assets when the component record is attached. Readers prefer `ModAVD-<version>-release-record.zip`, then the individual version-prefixed attachments (still the upload format). A bad archive is an error, not a reason to fall back. Without attached records, the chain reads the tagged configuration only if the tag contains that version's `release/<version>.md`. Query or download errors stop the chain. For `-NoFetch`, put the previous version-prefixed records in that directory first. When collecting and packaging separately, pass the same `-Repository`, `-History` and `-Changelog` to both scripts.
@@ -36,13 +37,169 @@ For offline assembly, use `-ComponentsDir` with its `components.resolved.json`, 
 
 Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unless you set a `tag` to hold it back. Test the component before publishing it. Online, both the ZIP and `SHA256SUMS.txt` must match their respective GitHub Release API `digest` values, whether cached or freshly downloaded. Preflight checks `modavd-digitalis-<version>.zip` against `SHA256SUMS.txt`, then verifies the inner `SHA256SUMS`, file set and metadata. The inner manifest must be at most 16 KiB. Uncompressed `system/` files must total at most 32 MiB and include `system/lib64/libberberis_arm64.so` and `system/bin/berberis_program_runner_binfmt_misc_arm64`. If the selected manager commit still declares `DigitalisDigest`, the digest of the inner manifest must also match it. The component is unpacked unchanged under `sdk/emulator/engine-next/digitalis/`; this directory is reserved and must not come from the engine ZIP. The source bundle includes the component tag’s sources and identifies upstream commits from `SOURCES.json`, not an entire AOSP checkout. macOS and Linux packages do not ship this component.
 
+## Assembling from published builds only
+
+Build the engine and the window locally, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). What is not built again is not registered again; later versions go on using the old tag. After that, the Windows package is assembled without a local source tree, and the release chain takes the engine, the window and the shared files from the same table, without paths on its command line:
+
+- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The standard package, the full package, the source bundle and the records are one artifact each, kept for 30 days. The release chain [takes in the records](#continuing-with-a-package-from-github) with `-PackageRun`.
+- **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same. Add `-Rebuild` to assemble a published version again for comparison; in the workflow, tick `compare`.
+
+Where each input comes from:
+
+| Input | Source |
+|---|---|
+| Components | Their releases: as listed in `release/<version>.components.json` when the release commit has it, otherwise the latest |
+| New engine, window | Releases of ModAVDPrebuilts |
+| Shared files such as `qemu-img.exe` | The package and source bundle of v0.53.0 |
+| Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json`; files marked `git-archive` there are made from their public commit |
+| Proof of the window source | Only the commits in `window-source-lock.json` are fetched, about 1 MB, with nothing checked out. If the window's manifest names an earlier version, the window is reused, and the package published for that version is fetched to compare it with |
+
+The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub, and nothing has to be scanned with them locally either: the package is made from releases and commits that are already public, and the release notes were scanned when their pull requests were merged. Only `-Note` and `-NoteEn` are new text; the release chain scans them with the private rules before it commits them.
+
+The path parameters of `release-chain.ps1`, such as `-NextEngine` and `-WindowArchive`, are for offline tests and trial packages. In a real release, files given by path must have the registered hashes.
+
+When a pull request changes these scripts or the pins, the workflow assembles the registered version again and compares it with the published package, file by file. Every program file must be the same, and so must every source file inside `modavd-src.tar.xz`; the license and source texts are generated by the tools, so their differences are only listed, and so are source files that `next-source-lock.json` has got since that release. Up to 0.59.0 the only package had the community UIs in it. It is compared with the rebuilt full package: a manifest that no longer registers them and the extra `LICENSES/ModAVD-community-NOTICE.txt` are expected, while the files of the community UIs are compared like all others. `content` is the release commit that version was packaged from. Leave it out for a version that is not published yet, and pull requests assemble nothing.
+
+This works only for versions released through a release PR. A version whose release records are attachments has no commit with the collected release notes and the component table, so there is nothing to put in `content`: do not register it, and keep the last version that can be assembled again.
+
+## Continuing with a package from GitHub
+
+Instead of assembling the package locally, the release chain can go on with the one that `package-windows.yml` made. It downloads the records only (less than 1 MB); the packages stay on GitHub. The workflow runs once per release:
+
+1. Run the release chain with `-Until changelog`. It commits the collected release notes and the selected component table on the release branch and prints two commands. With `-Note` and `-NoteEn` it scans those two texts with the private rules first.
+2. Run them: they push the commit to your fork and start the workflow. GitHub serves a fork's commit under the main repository's address too, so no pull request is needed yet.
+3. When the workflow is done, run the command of step 1 again without `-Until changelog` and with `-PackageRun <run number>`. Later runs do not need it again. To go back to assembling locally, use a new `-WorkRoot`.
+
+This is checked in the workflow:
+
+- The unpacked content: the standard and the full package equal their folders file by file, the full one without the community UIs is the standard one, and the manifests are the same byte for byte (`verify-zip`, step 3 of `release.ps1`). Steps 6 and 7 write the checksums and the announcement, step 8 scans every file with the public rules.
+- Before the upload (`ci_package.py record`): size and SHA-256 of the three ZIP files are compared with the checksums once more, both `modavd-manifest.json` are taken out of the ZIP files into the records, and the records are compared with each other.
+
+This is checked when the records are taken in, and anything that does not match stops the chain:
+
+- **Origin**: GitHub says that it was `package-windows.yml` of the main repository, started by hand on main and finished successfully; the records have the SHA-256 that GitHub gives; the tools are the same as on main now.
+- **Inputs**: the version, the content commit, the new engine, the window, the component table and the held patches are the ones selected for this release. The components are verified again locally from their own releases.
+- **Records**: the checksums, `release-assets.json`, the announcement, both manifests and `snapshot.json` describe the same package; the announcement is written again from the local release notes and has to be the same byte for byte. Later runs compare the records again.
+
+The hashes in the records are compared with the real files on GitHub when [the draft is made](#making-the-draft-on-github). To use a package locally, download that one with the command that the release chain prints; it checks the hash against the records:
+
+```powershell
+python -B -I tools/pubrel/ci_package.py package --version <version> --run <run number> --output <package output> --folder <where it goes> [--which full]
+```
+
+The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded records stay in `<WorkRoot>/ci/` and can be taken in again after they have expired on GitHub; when the packages have expired, run the workflow again with the same commit.
+
+GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
+
+### Making the draft on GitHub
+
+After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the head of the release branch after the merge and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases, and makes a draft, so nobody has to download the files and upload them again. The maintainer's publish script starts it and waits for it.
+
+- The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the head of the release branch. If one file does not match, no draft is made. The commit has to be the head of the protected release branch.
+- If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
+- It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records and makes the tag on the release commit before making it public. Do not publish the draft on the web page: the tag would end up on main.
+- Each of the three Windows files is in an artifact of its own and is downloaded and checked on its own. It cannot be used when they have expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
+
+## Linux and macOS packages
+
+The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement and checks after publishing. The release chain does not download them; it records their sizes, their hashes and the release they come from. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
+
+What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). If it is too late for this version, nothing has to be made up for: put the next version in `version` and it goes out with that one.
+
+### What to hand over
+
+A folder with exactly two files, one folder for each platform:
+
+| Platform | Package | Sources | Announcement text |
+|---|---|---|---|
+| `linux-x64` | `ModAVD-X.Y.Z-linux-x64.tar.gz` | `ModAVD-X.Y.Z-linux-x64-sources.tar.gz` | `ports/linux/RELEASE-NOTES.md` |
+| `macos-arm64` | `ModAVD-X.Y.Z-macos-arm64.zip` | `ModAVD-X.Y.Z-macos-arm64-sources.tar.gz` | `ports/macos/RELEASE-NOTES.md` |
+
+- **Linux package**: everything is below `ModAVD-X.Y.Z-linux-x64/`, with a `modavd-manifest.json` whose `version` is `X.Y.Z` (no v) and whose `platform` is `linux-x64`.
+- **macOS package**: the update archive that [`ports/macos/release.py`](../../ports/macos/release.py) makes. The manager looks for updates under this file name (see the [macOS release guide](../../docs/macos/RELEASE.md)). The files are at the root of the ZIP, with Unix permissions. In `modavd-update-manifest.json` at the root, `format` is `modavd-macos-update-v1`, `platform` is `macos-arm64`, `version` is `X.Y.Z` (no v), `files` lists every file of the package, and `units` the folders and files that an update replaces as a whole: at least `sdk/emulator`, `ModAVD.app`, `tools` and `modavd-manifest.json`. The `modavd-manifest.json` in the package has the same version and platform. Ad-hoc signatures are enough; Developer ID and notarization are not required (see ModAVD/ModAVD#30). Run `release.py` without `--distribution`, and say in the announcement text how to allow the app when it is opened for the first time.
+- **Sources**: the corresponding source, a tar.gz for both platforms.
+- **Announcement text**: this platform's part of the announcement, with how to install the package and what else is needed. Chinese first, then English, at most 2000 characters, headings of level 4 or below, no HTML comments and no hashes. Get it into main first; it goes into the announcement unchanged.
+
+### Check it yourself
+
+```sh
+python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <folder>
+```
+
+It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and tells the platform by the file names. GitHub runs the same code again when the package is registered, so a package that passes will be taken. It prints the SHA-256 of both files and checks:
+
+- the names; that both are regular files, not empty and below 2 GiB; that both can be read to their end;
+- that the paths in them are safe and not repeated, and that the package has only folders, regular files and relative links that stay in it;
+- the version and the platform in the manifest, for macOS the format too. The other fields of the Linux manifest, and what other files either package has, are up to `ports/`;
+- for macOS only, what the updater checks as well and would refuse otherwise:
+  - every file has Unix permissions without special bits such as setuid; permissions, sizes, contents and link targets are what the manifest says, with nothing missing or left over;
+  - the required `units` are there and none the updater does not know; every file is in one of them and none is empty; the manifest has the `build` of the emulator;
+  - paths are ASCII, and no files or folders differ only in upper and lower case;
+  - relative links in the `.app` are fine; each is followed step by step and must lead to something that exists without leaving its unit;
+- signatures and the architecture of the programs cannot be checked here. `ports/macos/release.py` does that on the Mac when it makes the archive: by default only that signatures are intact and programs are arm64, with `--distribution` also Developer ID and notarization;
+- the announcement text above;
+- the privacy scan with the public rules. A `.tar`, `.tar.gz`, `.tar.xz` or `.tar.bz2` in the sources is opened too, one level deep;
+- home folders. The Linux package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. The macOS package must not have any `/Users/<name>/`, except `runner` and the `you` of an example in the manager's messages. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.
+
+The release does not scan again. Only the maintainer has the private rules, and those do not know who built the package and will not recognise that home folder. Before the registration the maintainer decides whether to scan with them as well; by default not. To do so, set `MODAVD_PRIVATE_RULES` and run the same command. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package (for Linux without the outermost folder), and `rule` and `string_sha256` are as the error says.
+
+### Fetch the inputs
+
+The builds the package is made from are registered in the same section, under names of your choice. Those for macOS go into `macos-arm64` in the same way:
+
+```json
+"linux-x64": {
+  "version": "X.Y.Z",
+  "flutterui": {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "<tag>", "files": {"<file>": "<SHA-256>"}},
+  "window": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "window-linux-x64-vX.Y.Z", "files": {"<file>": "<SHA-256>"}}
+}
+```
+
+```sh
+python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 or macos-arm64> --output <folder>
+```
+
+Each one is downloaded and checked into `<folder>/<name>/`, where the packaging script reads it. Skip this step when there is nothing to register. Builds that GitHub's machines cannot make go to [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), whatever the platform. For those they can make, whoever makes them picks the public ModAVD repository.
+
+### Build and register
+
+Whoever builds the package decides where. Both ways start with the check above and end with the registration. `<platform>` is `linux-x64` or `macos-arm64`:
+
+- **GitHub Actions can build it**: the workflow is in the main repository or the one of your component. In the main repository it is called `.github/workflows/package-linux.yml` or `package-macos.yml`: started by hand, input `version`, read access only. It runs the two commands above to fetch the inputs and check the result, then uploads the artifact `ModAVD-X.Y.Z-<platform>` with just the two files. Download it and publish it in a release of that repository.
+- **Only your own machine can build it**: build it, check it, and publish it in a release of ModAVDPrebuilts whose description has the system, the toolchain versions and the complete commands.
+
+Then:
+
+1. Tag the release `package-<platform>-vX.Y.Z`. Make a draft first, publish it when both files are uploaded and their hashes are right, and do not mark it as latest. In the main repository, mark it as a pre-release so that the in-app update does not see it early.
+2. Add `package` to your section, set `version` to the ModAVD version it goes with, and open a pull request. The `changelog.d` note that announces the package belongs in it too:
+
+   ```json
+   "macos-arm64": {
+     "version": "X.Y.Z",
+     "package": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-macos-arm64-vX.Y.Z", "files": {
+       "ModAVD-X.Y.Z-macos-arm64.zip": "<SHA-256>", "ModAVD-X.Y.Z-macos-arm64-sources.tar.gz": "<SHA-256>"}}
+   }
+   ```
+
+3. [`desktop-package.yml`](../../.github/workflows/desktop-package.yml) runs on the pull request and again on main: it downloads the two registered files, compares their hashes and runs the check. The release chain only takes a package that passed on main and stops otherwise; start the workflow by hand on main to check once more.
+4. That version is then released with the package. Sizes and digests come from the GitHub API and must be the registered ones. For another build, use another tag and register it again; the files of a registered release must not change. The file names have the ModAVD version in them, so a package that moves to the next version is built again for it.
+
+In a version without the package of a platform, the notes of changes that concern only that platform (`ports/linux/` and `tests/linux/`, or `ports/macos/` and `tests/macos/`, and its section of the table; documentation, `.github/` and `tests/contracts/` in the same change make no difference) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms: a note for both platforms is announced as soon as one of them is in.
+
+`-DesktopAssets <folder>` makes the release chain check and take the two files from a local folder instead of the table. It only works with `-DryRun`, for trials. To try both platforms, give both folders, separated by a comma.
+
 ## Assemble and verify
 
 - Releases are Next-only packages: `release.ps1 -Build 0.53 -Version <package version> -NextOnly` with `-NextEngine` and `-NextEngineManifest`, the independent window's `-WindowArchive`, `-WindowManifest` and `-WindowSource`, and `-NextSharedRuntime` and `-NextSharedSources`; to ship a window released by an earlier version unchanged, add `-WindowReusePackage <that release's published bundle ZIP>` (see the [build notes](../build/README.en.md#reusing-a-released-window-no-lock-rotation)). Dual-engine packages with `-Sdk` are no longer released.
+- `packages` in `snapshot.json` lists the packages of a release, and the checksums, the announcement and the release checks follow that list. The rules are in `release_records.py`: Windows always has the two below, every other platform has one; a platform may be missing, but not all of them. File names and extensions are in `EXTENSIONS` there. Another platform also needs its check in `desktop_package.py` and changes in the maintainer's publish tools. The two Windows packages:
+  - `ModAVD-<version>-win-x64.zip`: the standard package with the official manager only, for MirrorChyan, the updater and GitHub.
+  - `ModAVD-<version>-win-x64-full.zip`: the standard package unchanged plus the community UIs, on GitHub only. Both have the same `modavd-manifest.json`, byte for byte, which does not register the community UIs.
+- The full package is a copy of the verified standard one with files added to it. Those are in `release/ModAVD-<version>-win-x64-full/` of the output: only the registered ones and `LICENSES/ModAVD-community-NOTICE.txt`. `verify-zip` checks that the standard package has no trace of a community UI, that the full package without these files equals the standard one, and that their hashes are those of the selected releases.
+- To add a community UI: an entry in `COMMUNITY` in [`component_pins.py`](component_pins.py), its repository in [`config/components.json`](config/components.json), and `config/notice-community-<name>.txt` with its license and where its source is. Its release needs `<repository>-<version>-win-x64.zip` with a NOTICE and the AGPL-3.0 full text as LICENSE.
 - `collect-changelog.ps1` compares the previous package selection with the current one and groups changed components and their fragments at the end of the announcement. The machine comment retains all items. Manual holds carry forward until explicitly released. InstallerX or community-only issue refs do not prove that the fix ships: add a matching first-party fix reference or verify and close it manually.
 - `release-chain.ps1 -Until package` resolves components and collects notes before assembly. Resume with `replay`, `issues`, `release-commit` or `pr`; changed inputs require a new package.
-- `-DryRun` does not write remotely, but may read official release data, download published inputs or query issues. Offline preparation uses `-NoFetch -ComponentsDir ... -Until package`; the existing read-only official transition-release check still applies to Next-only.
-- Source archives use the exact commits behind selected component tags; InstallerX uses the corresponding-source attachment of its own release. `modavd-manifest.json.components` records repository, version, APK-only version code, and actual `size`/`sha256` for each placed file. The publish plan and issues file record the exact selected tags.
+- `-DryRun` does not write remotely, but may read official release data, download published inputs or query issues. Offline preparation uses `-NoFetch -ComponentsDir ... -Until package` together with the paths of the engine, the window and the shared files. Without those paths the registered files are downloaded (about 1.7 GB, once). The existing read-only official transition-release check still applies to Next-only.
+- Source archives use the exact commits behind selected component tags; InstallerX uses the corresponding-source attachment of its own release. `modavd-manifest.json.components` records repository, version, APK-only version code, and actual `size`/`sha256` for each file of the components in the standard package. The publish plan and issues file record the exact selected tags.
 
 ### Reuse an already released Next engine build
 

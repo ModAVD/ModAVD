@@ -4,11 +4,11 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - 'incoming/windows-gfxstream-owned-render-metadata/**'
-      - 'incoming/windows-next-upscale-framegen-dlss-input/**'
-      - 'incoming/windows-next-goldfish-present/**'
-      - 'incoming/windows-next-qemu-present/**'
-      - 'incoming/windows-fishtank-fsr-frame-generation/**'
+      - 'incoming/engine/windows-gfxstream-owned-render-metadata/**'
+      - 'incoming/window/windows-next-upscale-framegen-dlss-input/**'
+      - 'incoming/engine/windows-next-goldfish-present/**'
+      - 'incoming/engine/windows-next-qemu-present/**'
+      - 'incoming/window/windows-fishtank-fsr-frame-generation/**'
       - '.github/workflows/guest-hal-qa.yml'
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
-      V4_TESTS_DIR: incoming/windows-gfxstream-owned-render-metadata/tests
+      V4_TESTS_DIR: incoming/engine/windows-gfxstream-owned-render-metadata/tests
     steps:
       - name: Checkout without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,7 +39,7 @@ jobs:
           from pathlib import Path
 
           root = Path('.')
-          lock_path = root / 'incoming/windows-gfxstream-owned-render-metadata/tests/host-present-build-lock.json'
+          lock_path = root / 'incoming/engine/windows-gfxstream-owned-render-metadata/tests/host-present-build-lock.json'
           lock = json.loads(lock_path.read_text(encoding='utf-8'))
 
           required_top = {'bazel', 'streamline_sdk', 'next_maintained_series_sha256', 'window_source_lock_sha256', 'next_sources', 'window'}
@@ -70,7 +70,7 @@ jobs:
           wire_work="$RUNNER_TEMP/capture-v4-wire"
           rm -rf "$wire_work"
           git init -q "$wire_work"
-          git -C "$wire_work" apply --include="host/common/include/gfxstream/host/capture-v4-wire.h" "$(pwd)/incoming/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch"
+          git -C "$wire_work" apply --include="host/common/include/gfxstream/host/capture-v4-wire.h" "$(pwd)/incoming/engine/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch"
           wire_inc="$wire_work/host/common/include/gfxstream/host"
           test -f "$wire_inc/capture-v4-wire.h"
 

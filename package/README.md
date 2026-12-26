@@ -9,7 +9,7 @@ Release 主包里自带的脚本和许可证文本。包里的 `modavd-bridge.ps
 | 文件 | 做什么 |
 | --- | --- |
 | `modavd-bridge.ps1` | 给安卓 14 老实例装上、卸掉或核对 arm64 执行桥，在包的 `tools\` 里。用法见文件开头的说明。执行桥已停止开发，源码在 [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge)，说明见文档站[归档](https://modavd.github.io/archive/bridge) |
-| `LICENSES/` | 第三方许可证全文，以及 `NOTICE.txt`、`NOTICE.csv` 的底稿。组包时 [`release_tools.py`](../tools/pubrel/release_tools.py) 换上版本号、补上各组件的条目，再放进包的 `LICENSES\`。它按原文查找要替换的段落，改 `NOTICE.txt` 前先看 `extend_texts` 和 `ICON_NOTICE_EDITS`。摘要见 [THIRD_PARTY.md](../THIRD_PARTY.md) |
+| `LICENSES/` | 第三方许可证全文，以及 `NOTICE.txt`、`NOTICE.csv` 的底稿。组包时 [`release_tools.py`](../tools/pubrel/release_tools.py) 换上版本号、补上各组件的条目，再放进包的 `LICENSES\`。社区界面的说明不进 `NOTICE`，单独放在 full 包的 `LICENSES\ModAVD-community-NOTICE.txt`。它按原文查找要替换的段落，改 `NOTICE.txt` 前先看 `extend_texts` 和 `ICON_NOTICE_EDITS`。摘要见 [THIRD_PARTY.md](../THIRD_PARTY.md) |
 | `LICENSE` | AGPL-3.0 全文，本目录脚本的许可证 |
 | `tests/` | `modavd-bridge.ps1` 的离线测试，不随包发出：`pwsh -NoProfile -File package/tests/test-bridge-sync.ps1` |
 
@@ -19,7 +19,7 @@ Release 主包里自带的脚本和许可证文本。包里的 `modavd-bridge.ps
 | --- | --- | --- |
 | 补全组件：先选下载源、显示 Google《Android 软件开发套件许可协议》，同意后下载 adb 和系统镜像，校验后装进 `sdk\`；能断点续传 | 缺组件时，顶栏「组件」页里的「下载组件」 | `tools\modavd.exe components fetch` |
 | 收集问题信息：在桌面生成问题包。哪些能公开贴见文档站的[反馈问题](https://modavd.github.io/guide/feedback) | 顶栏「问题反馈」→「导出日志」 | `tools\modavd.exe collect-info` |
-| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时附上 | 顶栏「问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
+| 复制配置信息：把电脑配置和各实例装的游戏包整理成一段文字，复制到剪贴板，在 [Issues](https://github.com/ModAVD/ModAVD/issues) 新开 issue 时贴到「配置信息」一栏 | 顶栏「问题反馈」→「复制配置信息」 | `tools\modavd.exe report-config` |
 
 ## 写法上的规矩
 

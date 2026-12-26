@@ -32,7 +32,7 @@ NOREPLY_AUTHOR = re.compile(r"[^<>\r\n]+ <(?:[0-9]+\+)?[A-Za-z0-9][A-Za-z0-9-]{0
 UPSTREAM_PICK = re.compile(r"(?m)^\(cherry picked from commit [0-9a-f]{40}\)\r?$")
 PLAIN_AUTHOR = re.compile(r"[^<>@\r\n]+ <[^<>@\s]+@[^<>@\s]+\.[^<>@\s]+>")
 # The AOSP projects a patch series may be based on: platform/..., and the one the new engine takes from elsewhere
-# (next/libslirp, checked out at third_party/libslirp).
+# (engine/libslirp, checked out at third_party/libslirp).
 UPSTREAM_PROJECT = re.compile(r"platform/[a-zA-Z0-9_/-]+|trusty/external/qemu-libslirp")
 
 
@@ -78,17 +78,27 @@ def patch_author(data):
     return f"{addresses[0].display_name} <{addresses[0].addr_spec}>"
 
 
+# incoming/ is split like patches/: the engine's patches, and those of the window program.
+INCOMING_KINDS = ("engine", "window")
+
+
 def check_incoming(root):
-    """incoming/<topic>/*.patch are merged contributions waiting for the next release, which imports them with
-    git am (authorship kept) and removes them. Tests may sit in incoming/<topic>/tests/, never in the patch."""
+    """incoming/<engine|window>/<topic>/*.patch are merged contributions waiting for the next release, which imports them
+    with git am (authorship kept) and removes them. Tests may sit in <topic>/tests/, never in the patch. A topic name is
+    used once in all of incoming/: release records from before the two folders name topics without them."""
     incoming = root / "incoming"
-    count = 0
+    topic = rf"(?P<kind>{'|'.join(INCOMING_KINDS)})/(?P<name>[a-z0-9][a-z0-9._-]*)"
+    count, kinds = 0, {}
     for path in sorted(incoming.rglob("*")) if incoming.is_dir() else []:
         rel = path.relative_to(incoming).as_posix()
-        if path.is_dir() or rel == "README.md" or re.fullmatch(r"[a-z0-9][a-z0-9._-]*/tests/.+", rel):
+        if path.is_dir() or rel == "README.md" or re.fullmatch(topic + r"/tests/.+", rel):
             continue
-        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[^/]+\.patch", rel):
-            raise ValueError(f"incoming/{rel}: only incoming/<topic>/*.patch and incoming/<topic>/tests/ belong here")
+        found = re.fullmatch(topic + r"/[^/]+\.patch", rel)
+        if not found:
+            raise ValueError(f"incoming/{rel}: only <topic>/*.patch and <topic>/tests/ under incoming/engine/ (the engine) "
+                             "or incoming/window/ (the window program) belong here")
+        if kinds.setdefault(found["name"], found["kind"]) != found["kind"]:
+            raise ValueError(f"incoming/{rel}: incoming/{kinds[found['name']]}/ already has a topic of this name")
         data = path.read_bytes()
         message = re.split(rb"(?m)^---\r?$", data, maxsplit=1)[0]
         if not data.startswith(b"From ") or b"\ndiff --git " not in data or re.search(rb"(?im)^co-authored-by:", message):
@@ -518,6 +528,13 @@ NEXT_SHARED_DISK_TOOLS = (
 )
 NEXT_SHARED_PREFETCH = "resources/modavd/modavd-prefetch"
 NEXT_SHARED_FILES = (*NEXT_SHARED_DISK_TOOLS, NEXT_SHARED_PREFETCH)
+QEMU_IMG_MANIFEST = "qemu-img.exe.manifest"
+QEMU_IMG_MANIFEST_SHA256 = "2572d043c1fe388d215e7fbbe66b105f36397f27b7663eb61c4e73306cc641c4"
+
+
+def needs_qemu_img_manifest(version):
+    # Rebuilding a published package for the byte-for-byte PR comparison must keep the old file set.
+    return version_key(version) > (0, 59, 1)
 
 
 def check_next_only_update_policy(data, version):
@@ -536,9 +553,12 @@ def check_next_only(data, files):
     if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
         raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
     check_next_only_update_policy(data, data["version"])
-    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in NEXT_SHARED_FILES):
+    required = NEXT_SHARED_FILES
+    if needs_qemu_img_manifest(data["version"]):
+        required += (QEMU_IMG_MANIFEST,)
+    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in required):
         raise ValueError("Next-only package lacks shared disk tools/runtime or prefetch")
-    shared = {SDK_EMULATOR + n for n in (*NEXT_SHARED_FILES, "NOTICE.txt", "NOTICE.csv")}
+    shared = {SDK_EMULATOR + n for n in (*required, "NOTICE.txt", "NOTICE.csv")}
     for rel in files:
         lower = rel.casefold()
         parts = lower.split("/")
@@ -554,7 +574,7 @@ def check_next_only(data, files):
 
 
 def check_component_manifest(components, files):
-    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx", "community_nuxtui", "community_flutter"}
+    expected = {"manager", "extras", "ime", "launcher", "bridge", "installerx"}
     prefix = "sdk/emulator/engine-next/digitalis/"
     payload = {rel for rel in files if rel.startswith(prefix)}
     if payload:
@@ -566,7 +586,9 @@ def check_component_manifest(components, files):
         sums = entry["files"].get(prefix + "SHA256SUMS")
         if not isinstance(sums, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(sums.get("sha256"))):
             raise ValueError("Manifest Digitalis component requires the SHA256SUMS hash")
-    if set(components) != expected:
+    # Up to 0.59.0 the only package had the two community interfaces and lists both; the standard package has none, and
+    # the full one keeps its manifest. Fixed names: one registered later never belongs in a manifest.
+    if set(components) not in (expected, expected | {"community_nuxtui", "community_flutter"}):
         raise ValueError("Manifest component names differ from the Windows component schema")
     seen = set()
     for name, component in components.items():
@@ -628,6 +650,10 @@ def check_manifest(tree):
         check_component_manifest(data["components"], actual)
     elif any(rel.startswith("sdk/emulator/engine-next/digitalis/") for rel in actual):
         raise ValueError("Manifest omits the Digitalis component")
+    if (data["platform"] == "win-x64" and SDK_EMULATOR + "qemu-img.exe" in actual
+            and needs_qemu_img_manifest(data["version"])):
+        if actual.get(SDK_EMULATOR + QEMU_IMG_MANIFEST, {}).get("sha256") != QEMU_IMG_MANIFEST_SHA256:
+            raise ValueError("Missing or changed qemu-img.exe.manifest for UTF-8 disk paths")
     check_standalone_window(tree, data, actual)
     if set(UPDATER_FIELDS) & data.keys():
         check_next_only(data, actual)
@@ -697,7 +723,7 @@ def metadata(root):
             if path.stem != data["version"][1:]:
                 raise ValueError(f"{path.name}: file name differs from version {data['version']}")
         assets = json.loads(path.with_suffix(".assets.json").read_text(encoding="utf-8"))
-        # Since 0.32.1 the notes list only the two ZIPs; source members stay in <version>.sources.SHA256SUMS.txt.
+        # Since 0.32.1 the notes list only the packages and the source ZIP; source members stay in <version>.sources.SHA256SUMS.txt.
         source_rows = None if text.startswith(MACHINE_PREFIX) else path.with_suffix(".sources.SHA256SUMS.txt")
         check_notes(path, path.with_suffix(".SHA256SUMS.txt"), {name: a["bytes"] for name, a in assets.items()}, source_rows)
         # The size manifest and both checksum files must also agree, independently of notes.
@@ -782,11 +808,11 @@ def replay(root, work):
         check_platforms(s)
         check_base_row(base_text, s)
         directory = s["dir"]
-        # from 0.42 new series directories are named after the version (qemu/0.42.0): the second part may have dots,
-        # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
-        # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
-        # window-only build, under window/ (window/qemu/0.54.0).
-        if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
+        # from 0.42 new series directories are named after the version (qemu/0.53.0): the second part may have dots,
+        # but not start with one (so never . or ..). The engine's series sit one level down, under engine/
+        # (engine/goldfish/17124834), apart from the classic ones; so do the window program's own groups, under
+        # window/ (window/qemu/0.54.0).
+        if not re.fullmatch(r"(?:engine/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         key = (s["upstream"], s["base"])

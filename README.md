@@ -6,13 +6,15 @@
 ![ModAVD](assets/banner.png)
 
 [![最新版本](https://img.shields.io/github/v/release/ModAVD/ModAVD?label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC)](https://github.com/ModAVD/ModAVD/releases/latest) [![下载量](https://img.shields.io/github/downloads/ModAVD/ModAVD/total?label=%E4%B8%8B%E8%BD%BD%E9%87%8F)](https://github.com/ModAVD/ModAVD/releases) [![Stars](https://img.shields.io/github/stars/ModAVD/ModAVD?style=flat)](https://github.com/ModAVD/ModAVD/stargazers)
-[![QQ 群](https://img.shields.io/badge/QQ%E7%BE%A4-1121101737-12B7F5?logo=qq&logoColor=white)](https://qm.qq.com/q/LhFTP5ii4w) [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2) [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
+[![QQ 用户群](https://img.shields.io/badge/QQ%E7%94%A8%E6%88%B7%E7%BE%A4-1075218579-12B7F5?logo=qq&logoColor=white)](https://modavd.github.io/guide/feedback#qq) [![Discord](https://img.shields.io/badge/Discord-%E5%8A%A0%E5%85%A5-5865F2?logo=discord&logoColor=white)](https://discord.gg/jauZQgGBH2) [![Discussions](https://img.shields.io/github/discussions/ModAVD/ModAVD?label=Discussions)](https://github.com/ModAVD/ModAVD/discussions)
 
 ModAVD 是开源的安卓模拟器，在 Windows 上运行 Android 17 应用和游戏，基于 Google 开源的 Android Emulator。macOS 和 Linux [正在支持中，欢迎参与开发](https://github.com/ModAVD/ModAVD/issues/27)。
 
 ~~bug滞销，帮帮我们~~
 
-[下载](https://github.com/ModAVD/ModAVD/releases/latest) | [文档站](https://modavd.github.io/) | [参与开发](CONTRIBUTING.md) | [交流](#反馈隐私和交流)
+[下载](https://github.com/ModAVD/ModAVD/releases/latest) | [文档站](https://modavd.github.io/) | [参与开发](CONTRIBUTING.md) | [交流](#反馈隐私和交流) | [B 站官号](https://space.bilibili.com/3747596036213428)
+
+[![15 秒介绍动图：主持人举着一块屏幕；明日方舟按空格暂停；不开窗口，游戏在后台接着跑](assets/readme/intro.webp)](https://modavd.github.io/)
 
 ## 能做什么
 
@@ -66,7 +68,7 @@ flowchart LR
 | | [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDLibslirp](https://github.com/ModAVD/ModAVDLibslirp) | 图形；用户态网络 | 看编号最大的 `next/release/0.<N>` 分支（[图形](https://github.com/ModAVD/ModAVDGfxstream/branches/all?query=next%2Frelease%2F)、[网络](https://github.com/ModAVD/ModAVDLibslirp/branches/all?query=next%2Frelease%2F)） |
 | | [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) | 崩溃处理，编窗口程序时用 | 不再更新 |
 | 第三方镜像和源码 | [ModAVDInstallerX](https://github.com/ModAVD/ModAVDInstallerX)、[ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg)、[ModAVDx264](https://github.com/ModAVD/ModAVDx264)、[ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip)、[ModAVDQt](https://github.com/ModAVD/ModAVDQt) | 随包安装器 InstallerX-Revived 的原样镜像；整包所用第三方库的对应源码 | 只存放，不改动 |
-| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个随整包附带测试版，Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
+| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个的测试版，0.59.0 及以前就在整包里，之后的版本在 `-win-x64-full.zip` 包里。Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
 | 已停止 | [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge) | 旧的 ARM64 执行桥和启动预读 | 已归档 |
 
 ## 平台
@@ -87,4 +89,4 @@ flowchart LR
 
 - 问题包里的 `crash` 文件夹含本机路径和 Windows 用户名，不要贴到公开的 issue。带崩溃转储的完整问题包请发邮件到 qiyinxi@foxmail.com。
 - 模拟器不向 Google 上传使用统计和崩溃报告。管理器默认发送匿名使用统计，可以在「设置 → 通用」里关掉。详见[隐私](https://modavd.github.io/guide/privacy)。
-- 交流：[QQ 群 1121101737](https://qm.qq.com/q/LhFTP5ii4w)、[Discord](https://discord.gg/jauZQgGBH2)、[Discussions](https://github.com/ModAVD/ModAVD/discussions)。赞赏：[爱发电](https://ifdian.net/a/qiyinxi)。
+- 交流：QQ 用户群 1075218579、开发群 333980661、[Discord](https://discord.gg/jauZQgGBH2)、[Discussions](https://github.com/ModAVD/ModAVD/discussions)。赞赏：[爱发电](https://ifdian.net/a/qiyinxi)。

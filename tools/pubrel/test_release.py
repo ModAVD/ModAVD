@@ -1,6 +1,7 @@
 """Focused failure-path checks. Run with --work pointing to a new task temp dir."""
 import argparse
 import contextlib
+import gzip
 import hashlib
 import importlib
 import io
@@ -23,6 +24,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "scripts"))
 sys.path.insert(0, str(HERE))
 import checks
+import next_engine_notices as engine_notices
 import next_source_closure as next_sources
 import privacy
 import window_source
@@ -103,10 +105,11 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
-                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
-                 "tools/pubrel/digitalis_component.py",
+                 "tools/pubrel/config/qemu-img.exe.manifest",
+                 "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/config/package-inputs.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
+                 "tools/pubrel/digitalis_component.py", "tools/pubrel/next_engine_notices.py",
                  "scripts/window_source.py",
-                 "scripts/checks.py", "scripts/privacy.py", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
+                 "scripts/checks.py", "scripts/privacy.py", "scripts/privacy-allowlist.json", "scripts/launcher_compat.py", "manifests/window.xml", "patches/BASE.md",
                  "patches/series.json", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt"):
         target = fixture / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -337,7 +340,7 @@ class ReleaseChecks(unittest.TestCase):
     def test_goldfish_hunks_keep_blank_context(self):
         # git am accepts a missing space on an empty context line (goldfish 0010).
         # Check the diff, not mail headers or the optional format-patch signature.
-        patches = sorted((release.REPO / "patches/next/goldfish").glob("*/*.patch"))
+        patches = sorted((release.REPO / "patches/engine/goldfish").glob("*/*.patch"))
         self.assertTrue(patches)
         for patch in patches:
             diff = patch.read_bytes().partition(b"\ndiff --git ")[2]
@@ -508,11 +511,26 @@ class ReleaseChecks(unittest.TestCase):
         (engine / "bin").mkdir(parents=True)
         (engine / "share/qemu").mkdir(parents=True)
         (engine / "bin/qemu-system-x86_64.exe").write_bytes(b"synthetic executable")
+        # FFmpeg and x264 are in this module, not in the executable: an engine without it must not get the entry
+        with self.assertRaisesRegex(ValueError, "lib/qemu/goldfish.dll is missing"):
+            release.next_distribution_notices(root)
+        (engine / "lib/qemu").mkdir(parents=True)
+        (engine / "lib/qemu/goldfish.dll").write_bytes(b"synthetic module")
         for rel in ("bios.bin", "efi-virtio.rom"):
             (engine / "share/qemu" / rel).write_bytes(b"synthetic ROM")
-        (engine / "notice.md").write_text("Original license notices\n", encoding="utf-8")
+        libraries = engine_notices.load_registry()
+        for rel in {f for entry in libraries["libraries"] for f in entry["files"]}:
+            (engine / rel).parent.mkdir(parents=True, exist_ok=True)
+            if not (engine / rel).exists():
+                (engine / rel).write_bytes(b"synthetic program")
+        (engine / "notice.md").write_text("Original license notices\n\n" + "".join(
+            f"## {h}\n\n" for h in sorted(set(libraries["covered"].values()))), encoding="utf-8")
         text, rows = release.next_distribution_notices(root)
-        self.assertIn("links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later", text)
+        codec = text[:text.index("The notices is included for the library: SeaBIOS")]
+        self.assertIn("./engine-next/lib/qemu/goldfish.dll\n", codec)
+        self.assertNotIn("qemu-system-x86_64.exe", codec)
+        self.assertIn("distributed as a whole under version 2 of the GPL", codec)
+        self.assertEqual(rows[0][3], "./engine-next/lib/qemu/goldfish.dll")
         self.assertEqual([r[0] for r in rows], ["Windows Next QEMU (FFmpeg and x264 linked)", "SeaBIOS 1.17.0", "iPXE EFI ROMs"])
         self.assertIn("./engine-next/share/qemu/bios.bin", text)
         self.assertIn("./engine-next/share/qemu/efi-virtio.rom", text)
@@ -522,6 +540,74 @@ class ReleaseChecks(unittest.TestCase):
             self.assertIn("../../../LICENSES/" + name, notice)
             self.assertEqual(release.sha(license_root / name), pinned["sha256"])
         self.assertIn("Original license notices", notice)
+        self.assertIn("### Windows Next QEMU (FFmpeg and x264 linked)\n\nFiles: `lib/qemu/goldfish.dll`.\n", notice)
+        self.assertIn("Files: `share/qemu/bios.bin`.", notice)
+
+    def test_engine_library_notices_cover_every_program_and_linked_library(self):
+        root = self.folder()
+        texts, engine = root / "texts", root / "engine"
+        (texts / "alpha").mkdir(parents=True)
+        (texts / "beta").mkdir()
+        (texts / "alpha/LICENSE").write_bytes(b"Shared text\r\n```inner```\r\n")
+        (texts / "beta/COPYING").write_bytes(b"Shared text\r\n```inner```\r\n")
+        (texts / "beta/NOTICE").write_bytes(b"Beta notice\n")
+        digest = lambda rel: hashlib.sha256((texts / rel).read_bytes()).hexdigest()
+        alpha = {"name": "Alpha", "repo": "alpha", "license": "MIT", "source": "https://example.org/alpha",
+                 "files": ["emulator.exe"], "texts": {"alpha/LICENSE": digest("alpha/LICENSE")}}
+        beta = {"name": "beta", "repo": "beta", "license": "Apache-2.0", "source": "https://example.org/beta", "note": "Prebuilt.",
+                "files": ["lib64/beta.dll"], "texts": {t: digest(t) for t in ("beta/COPYING", "beta/NOTICE")}}
+        data = {"schema": 1, "built": ["emulator.exe", "lib64/emulator.exe"], "covered": {"zlib": "zlib+", "png": "libpng"},
+                "toolchain": {"rules": "Bazel rules"}, "libraries": [beta, alpha],
+                "prebuilt": {"lib64/beta.dll": hashlib.sha256(b"beta").hexdigest()}}
+
+        def load(**changes):
+            release.save(root / "registry.json", {**data, **changes})
+            return engine_notices.load_registry(root / "registry.json", texts)
+        registry = load()
+        for broken, message in (
+                ({"schema": 2}, "schema 2"), ({"built": ["../emulator.exe"]}, "built is not a list"),
+                ({"libraries": []}, "needs exactly"), ({"libraries": [alpha, alpha, beta]}, "registered twice"),
+                ({"covered": {"alpha": "alpha"}}, "registered twice"),
+                ({"libraries": [alpha], "prebuilt": {}}, "Unregistered license texts: beta/COPYING, beta/NOTICE"),
+                ({"libraries": [beta, {**alpha, "texts": {"alpha/LICENSE": "0" * 64}}]}, "differs from its registered"),
+                ({"libraries": [beta, {**alpha, "texts": {"alpha/gone": "0" * 64}}]}, "alpha/gone is missing"),
+                ({"prebuilt": {"lib64/beta.dll": "0"}}, "prebuilt is not"), ({"prebuilt": {"new.dll": "0" * 64}}, "prebuilt is not"),
+                ({"libraries": [beta, {**alpha, "source": "http://example.org"}]}, "an https source")):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                load(**broken)
+
+        engine_notices.check_programs(["emulator.exe", "lib64/Beta.dll", "notice.md"], registry)
+        with self.assertRaisesRegex(ValueError, "without a registered license notice: lib64/new.dll"):
+            engine_notices.check_programs(["emulator.exe", "lib64/new.dll"], registry)
+        # lib64/emulator.exe is a copy: one record is enough for both
+        members = ["Emulator.exe", "lib64/emulator.exe", "lib64/beta.dll"]
+        engine_notices.check_linked({"emulator.exe": ["alpha", "rules", "zlib"]}, members, registry)
+        for linked, message in (({"emulator.exe": ["gamma"]}, "gamma in emulator.exe"), ({"emulator.exe": ["beta"]}, "beta in emulator.exe"),
+                                ({"other.exe": ["zlib"]}, "does not have Emulator.exe, lib64/emulator.exe"),
+                                ({"emulator.exe": []}, "no repositories"), ([], "rebuild the engine"), (None, "rebuild the engine")):
+            with self.subTest(linked=linked), self.assertRaisesRegex(ValueError, message):
+                engine_notices.check_linked(linked, members, registry)
+
+        original = "# Notices\n\n## zlib+\r\n\ntext\n"
+        engine_notices.check_notice(original, {"emulator.exe": ["zlib", "alpha"]}, registry)  # png is not linked
+        with self.assertRaisesRegex(ValueError, "links png, but its notice.md no longer has the section"):
+            engine_notices.check_notice(original, {"emulator.exe": ["zlib", "png"]}, registry)
+        engine.mkdir()
+        (engine / "emulator.exe").write_bytes(b"program")
+        section = engine_notices.render(original, engine, registry, texts)
+        self.assertIn("### Alpha", section)
+        self.assertNotIn("beta", section)  # this engine does not have beta.dll
+        (engine / "lib64").mkdir()
+        (engine / "lib64/beta.dll").write_bytes(b"program")
+        section = engine_notices.render(original, engine, registry, texts)
+        self.assertLess(section.index("### Alpha"), section.index("### beta"))
+        self.assertIn("Files: `lib64/beta.dll`.\n\nLicense: Apache-2.0. Texts: beta/COPYING, beta/NOTICE.\n\nSource: https://example.org/beta\n\nPrebuilt.\n", section)
+        self.assertIn("#### alpha/LICENSE, beta/COPYING\n\n````text\nShared text\n```inner```\n````\n", section)
+        self.assertEqual(section.count("Shared text"), 1)
+        both = load(libraries=[alpha, {**beta, "texts": {**beta["texts"], **alpha["texts"]}}])
+        self.assertIn("#### alpha/LICENSE, beta/COPYING\n", engine_notices.render(original, engine, both, texts))  # each name once
+        with self.assertRaisesRegex(ValueError, "already has the section"):
+            engine_notices.render(original + section, engine, registry, texts)
 
     def test_privacy_ascii_fallback_keeps_odd_length_usernames(self):
         path = self.folder()
@@ -969,15 +1055,29 @@ class ReleaseChecks(unittest.TestCase):
             self.assertTrue(privacy.scan_files([(file, "different-path")], allow)["failures"])
 
     def package(self, path):
-        """A tiny release tree with its manifest, as assemble leaves it."""
-        data = {"build": "mas33", "version": "0.33.0", "upstream": "37.2.10", "min_automas": "5.7.0"}
+        """A tiny release tree with its manifest and the community files next to it, as assemble leaves them."""
+        assets, own = self.community_inputs(path / "inputs")
+        data = {"build": "mas33", "version": "0.33.0", "upstream": "37.2.10", "min_automas": "5.7.0", "own": own,
+                "packages": release.release_records.release_packages("0.33.0")}
         release.save(path / "snapshot.json", data)
         tree = path / "release/ModAVD-0.33.0-win-x64"
         (tree / "sdk/emulator").mkdir(parents=True)
         (tree / "sdk/emulator/data").write_bytes(b"correct")
         release.write_manifest(tree, data)
         (path / "removed-files.txt").write_text("excluded\n", encoding="utf-8")
+        release.stage_community(own, assets, release.full_package_folder(path, data))
         return tree
+
+    def write_full_zip(self, out):
+        """`release_tools.py full-package`, with Python in the place of 7-Zip (not on every CI machine)."""
+        def add(program, *args, cwd):
+            self.assertEqual((program, args[0], args[-1]), ("7z", "a", "*"))
+            with zipfile.ZipFile(args[-2], "a") as z:
+                for p in sorted(Path(cwd).rglob("*")):
+                    if p.is_file():
+                        z.write(p, p.relative_to(cwd).as_posix())
+        with mock.patch.object(release, "run", side_effect=add):
+            release.full_package(SimpleNamespace(output=str(out), sevenzip="7z"))
 
     def write_zip(self, archive, tree, prefix, override=None, raw_names=None):
         with zipfile.ZipFile(archive, "w") as z:
@@ -994,6 +1094,7 @@ class ReleaseChecks(unittest.TestCase):
         tree = self.package(path)
         main = path / "ModAVD-0.33.0-win-x64.zip"
         self.write_zip(main, tree, "")
+        self.write_full_zip(path)
         release.verify_zip(SimpleNamespace(output=str(path)))
         # A versioned top-level folder would make every MirrorChyan diff a full package.
         for bad in [lambda: self.write_zip(main, tree, "", raw_names={"sdk/emulator/data": "sdk\\emulator/data"}),
@@ -1002,6 +1103,320 @@ class ReleaseChecks(unittest.TestCase):
             bad()
             with self.assertRaises(ValueError):
                 release.verify_zip(SimpleNamespace(output=str(path)))
+
+    def test_full_package_is_the_standard_one_plus_the_registered_files(self):
+        """ModAVD#781: nothing but the files of the selected community releases and their notice on top, the same manifest."""
+        path = self.folder()
+        tree = self.package(path)
+        data = release.load(path / "snapshot.json")
+        standard, full = (path / p["file"] for p in data["packages"])
+        self.assertEqual([p.name for p in (standard, full)], ["ModAVD-0.33.0-win-x64.zip", "ModAVD-0.33.0-win-x64-full.zip"])
+        self.write_zip(standard, tree, "")
+        args = SimpleNamespace(output=str(path))
+        with self.assertRaises(FileNotFoundError):   # one of the two is missing
+            release.verify_zip(args)
+        self.write_full_zip(path)
+        release.verify_zip(args)
+        with zipfile.ZipFile(standard) as a, zipfile.ZipFile(full) as b:
+            self.assertEqual(a.read(release.MANIFEST), b.read(release.MANIFEST))
+            extra = {n: b.read(n) for n in set(b.namelist()) - set(a.namelist())}
+            self.assertEqual({n: b.read(n) for n in a.namelist()}, {n: a.read(n) for n in a.namelist()})
+        self.assertEqual(sorted(extra), ["LICENSES/ModAVD-FlutterUI-NOTICE.txt", "LICENSES/ModAVD-NuxtUI-NOTICE.txt",
+                                         "LICENSES/ModAVD-community-NOTICE.txt", "ModAVD-FlutterUI(beta).exe",
+                                         "ModAVD-NuxtUI(beta).exe", "ui/flutter/data/app.so", "ui/flutter/flutter_windows.dll"])
+        self.assertEqual(extra["ModAVD-FlutterUI(beta).exe"], b"community_flutter ModAVD.exe")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.write_full_zip(path)
+
+        folder = release.full_package_folder(path, data)
+        good = full.read_bytes()
+        def rewrite(change):
+            with zipfile.ZipFile(io.BytesIO(good)) as z:
+                files = {n: z.read(n) for n in z.namelist()}
+            change(files)
+            with zipfile.ZipFile(full, "w") as z:
+                for name, body in files.items():
+                    z.writestr(name, body)
+        for name, change in {
+                "ModAVD-NuxtUI(beta).exe": lambda f: f.pop("ModAVD-NuxtUI(beta).exe"),
+                "ui/flutter/data/app.so": lambda f: f.update({"ui/flutter/data/app.so": b"other build"}),
+                "tools/modavd-extra.exe": lambda f: f.update({"tools/modavd-extra.exe": b"x"}),
+                "UI/flutter/data/app.so": lambda f: f.update({"UI/flutter/data/app.so": b"x"}),
+                "sdk/emulator/data": lambda f: f.update({"sdk/emulator/data": b"wrong"}),
+                release.MANIFEST: lambda f: f.update({release.MANIFEST: f[release.MANIFEST] + b"\n"}),
+                release.COMMUNITY_NOTICE: lambda f: f.update({release.COMMUNITY_NOTICE: b"other"})}.items():
+            with self.subTest(changed=name):
+                rewrite(change)
+                with self.assertRaisesRegex(ValueError, "is not the standard package plus.*" + re.escape(name)):
+                    release.verify_zip(args)
+        full.write_bytes(good)
+        release.verify_zip(args)
+        # The folder the ZIP is made from (and the privacy scan reads) is held to the same releases.
+        (folder / "ui/flutter/new.dll").write_bytes(b"x")
+        with self.assertRaisesRegex(ValueError, "differ from the selected community releases.*ui/flutter/new.dll"):
+            release.verify_zip(args)
+        (folder / "ui/flutter/new.dll").unlink()
+        for files, error in (({"sdk/emulator/Data": "0" * 64}, "not registered"), ({"ui/flutter/x": "0" * 64}, "differ from")):
+            with self.subTest(files=files):
+                own = {**data["own"], "community": {**data["own"]["community"], "files": {**data["own"]["community"]["files"], **files}}}
+                release.save(path / "snapshot.json", {**data, "own": own})
+                with self.assertRaisesRegex(ValueError, error):
+                    release.verify_zip(args)
+
+    def test_standard_package_has_no_trace_of_a_community_interface(self):
+        path = self.folder()
+        tree = self.package(path)
+        main = path / "ModAVD-0.33.0-win-x64.zip"
+        data = release.load(path / "snapshot.json")
+        self.write_zip(main, tree, "")
+        self.assertIn("sdk/emulator/data", release.verify_standard_zip(path, data))
+        for rel, body, error in (("ModAVD-NuxtUI(beta).exe", b"x", "only the full package may have"),
+                                 ("modavd-flutterui(BETA).exe", b"x", "only the full package may have"),
+                                 ("ui/Flutter/x.dll", b"x", "only the full package may have"),
+                                 ("LICENSES/ModAVD-NuxtUI-NOTICE.txt", b"x", "only the full package may have"),
+                                 (release.COMMUNITY_NOTICE, b"x", "only the full package may have"),
+                                 ("LICENSES/NOTICE.txt", b"ModAVD-NuxtUI community manager", "NOTICE.txt names ModAVD-NuxtUI"),
+                                 ("LICENSES/NOTICE.csv", b"ModAVD-FlutterUI", "NOTICE.csv names ModAVD-FlutterUI"),
+                                 ("sdk/emulator/NOTICE.txt", b"ModAVD-FlutterUI", "emulator/NOTICE.txt names")):
+            with self.subTest(rel=rel):
+                (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+                (tree / rel).write_bytes(body)
+                release.write_manifest(tree, data)
+                self.write_zip(main, tree, "")
+                with self.assertRaisesRegex(ValueError, error):
+                    release.verify_standard_zip(path, data)
+                with self.assertRaisesRegex(ValueError, error):   # so no full package is made from it either
+                    self.write_full_zip(path)
+                self.assertFalse((path / "ModAVD-0.33.0-win-x64-full.zip").exists())
+                (tree / rel).unlink()
+
+    def test_records_list_every_package(self):
+        path = self.folder()
+        tree = self.package(path)
+        args = SimpleNamespace(output=str(path), changelog=str(path / "changelog.json"))
+        (path / "source").mkdir()
+        (path / "source/a.tar").write_bytes(b"source")
+        (path / "source/SHA256SUMS.txt").write_text(self.sums_line("a.tar", b"source"), encoding="utf-8")
+        (path / "ModAVD-0.33.0-sources.zip").write_bytes(b"sources")
+        self.write_zip(path / "ModAVD-0.33.0-win-x64.zip", tree, "")
+        with self.assertRaisesRegex(ValueError, "exactly these packages and sources: .*-win-x64-full.zip"):
+            release.sums(args)
+        self.write_full_zip(path)
+        (path / "ModAVD-0.33.0-linux-x64.zip").write_bytes(b"not in the list")
+        with self.assertRaisesRegex(ValueError, "exactly these packages"):
+            release.sums(args)
+        (path / "ModAVD-0.33.0-linux-x64.zip").unlink()
+        release.sums(args)
+        assets = release.load(path / "release-assets.json")
+        self.assertEqual({n: (r["platform"], r["full"]) for n, r in assets.items() if "platform" in r},
+                         {"ModAVD-0.33.0-win-x64.zip": ("win-x64", False), "ModAVD-0.33.0-win-x64-full.zip": ("win-x64", True)})
+        packages = release.load(path / "snapshot.json")["packages"]
+        self.assertEqual(release.release_records.recorded_packages("0.33.0", assets), packages)
+        self.assertEqual(set(release.read_sums(path / "SHA256SUMS.txt")), {p["file"] for p in packages} | {"ModAVD-0.33.0-sources.zip"})
+        release.save(path / "changelog.json", [{"version": "v0.33.0", "build": 33, "min_automas": "5.7.0", "changes": {"修复": ["一处"]},
+                                                "changes_en": {"Fixed": ["one"]}}])
+        release.notes(args)
+        text = (path / "release-notes.md").read_text(encoding="utf-8")
+        rows = re.findall(r"(?m)^\| `([^`]+)` \|", text)
+        self.assertEqual(rows, [*(p["file"] for p in packages), "ModAVD-0.33.0-sources.zip"])
+        self.assertIn("不用社区界面就下标准包", text)
+        # An updater before ModAVDManager 1.1.0 (package 0.56.0) deletes them with the old manifest's other files.
+        self.assertIn("从 0.56.0 及以后的版本更新，已有的社区界面原样留着；从更早的版本更新会被移除", text)
+        self.assertNotIn("full 包", text.split(checks.SEPARATOR)[0])
+
+    PORT_NOTES = {"linux": "解压后运行 `./modavd-gui`。\n\nUnpack it and run `./modavd-gui`.\n", "macos": "把 ModAVD 拖进应用程序。\n\nMove ModAVD to Applications.\n"}
+
+    def platform_output(self, windows, platforms=("linux-x64",)):
+        """An output folder up to its announcement, the record of each platform's package, and the arguments."""
+        path = self.folder() / ("windows" if windows else "linux")
+        out, assets = path / "out", [path / f"{platform}.json" for platform in platforms]
+        path.mkdir(parents=True)
+        repo = path / "repo"
+        self.commit_files(repo, {"patches/series.json": b"[]\n", "patches/BASE.md": self.next_engine_base(
+            path, "| 0.32.0 | 0.32.0 | " + "0" * 64 + " | engine/goldfish/1 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |").read_bytes(),
+                                 "release/0.32.0.engine-sources.json": b'{"tag": "v0.31.0"}\n'}, "v0.32.0")
+        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), platform_record=list(map(str, assets)), build="0.53.0", version="0.33.0",
+                               patch=0, repository=str(repo), resolved_components=str(HERE / "fixtures/components.resolved.fixture.json"))
+        release.save(args.changelog, [{"version": "v0.33.0", "build": 33 if windows else "0.53.0",
+                                       "min_automas": "5.7.0" if windows else "5.9.0-beta.1",
+                                       "changes": {"修复": ["一处"]}, "changes_en": {"Fixed": ["one"]}}])
+        if windows:
+            tree = self.package(out)
+            (out / "source").mkdir()
+            (out / "source/a.txt").write_bytes(b"source")
+            (out / "source/SHA256SUMS.txt").write_text(self.sums_line("a.txt", b"source"), encoding="utf-8")
+            (out / "ModAVD-0.33.0-sources.zip").write_bytes(b"sources")
+            self.write_zip(out / "ModAVD-0.33.0-win-x64.zip", tree, "")
+            self.write_full_zip(out)
+            release.sums(args)
+            release.notes(args)
+        for platform, path in zip(platforms, assets):
+            names = release.release_records.release_files("0.33.0", [release.release_records.platform_package("0.33.0", platform)])
+            release.save(path, {"platform": platform, "repo": "ModAVD/ModAVDPrebuilts", "tag": f"package-{platform}-v0.33.0",
+                                "files": {n: {"bytes": 1000 + i, "sha256": hashlib.sha256(n.encode()).hexdigest()} for i, n in enumerate(names)}})
+        return out, assets, args
+
+    @contextlib.contextmanager
+    def port_notes(self):
+        import desktop_package
+        root = WORK / f"{self._testMethodName}-notes"
+        for port, text in self.PORT_NOTES.items():
+            path = root / "ports" / port / "RELEASE-NOTES.md"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        with mock.patch.object(desktop_package, "REPO", root):
+            yield
+
+    def test_linux_package_joins_the_windows_ones_and_leaves_again(self):
+        out, (record,), args = self.platform_output(True)
+        published = ("SHA256SUMS.txt", "release-assets.json", "release-notes.md")
+
+        def state():
+            return {p.name: p.read_bytes() for p in out.iterdir() if p.is_file()}
+        windows = state()
+        with self.port_notes():
+            release.platforms(args)
+            both = state()
+            release.platforms(args)
+            self.assertEqual(state(), both)
+            files = [*(p["file"] for p in release.release_records.release_packages("0.33.0")), "ModAVD-0.33.0-sources.zip",
+                     "ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
+            text = both["release-notes.md"].decode("utf-8")
+            self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), files)
+            self.assertEqual(set(release.read_sums(out / "SHA256SUMS.txt")), set(files))
+            records = json.loads(both["release-assets.json"])
+            self.assertEqual([p["file"] for p in release.release_records.recorded_packages("0.33.0", records)], files[:2] + files[3:4])
+            self.assertNotIn("platform", records[files[4]])
+            self.assertIn("### Linux x64\n\n解压后运行 `./modavd-gui`。", text.replace("\r\n", "\n"))
+            self.assertNotIn("Linux", text.split(checks.SEPARATOR)[0])
+            for name in windows.keys() - {*published, "snapshot.json"}:
+                self.assertEqual(both[name], windows[name])
+            self.assertEqual(release.load(out / "logs/platforms.json"),
+                             {"linux-x64": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-v0.33.0"}})
+            # Another build of the Linux package replaces the first one.
+            data = release.load(record)
+            data["files"][files[3]] = {"bytes": 7, "sha256": "7" * 64}
+            release.save(record, data)
+            release.platforms(args)
+            self.assertEqual(release.read_sums(out / "SHA256SUMS.txt")[files[3]], "7" * 64)
+            self.assertIn(f"| `{files[3]}` | 7 字节 | `{'7' * 64}` |", (out / "release-notes.md").read_text(encoding="utf-8"))
+            args.platform_record = None
+            release.platforms(args)
+            self.assertEqual(state(), windows)   # byte for byte what a release for Windows alone publishes
+            args.platform_record = [str(record)]
+            for name in ("ModAVD-0.33.1-linux-x64.tar.gz", "ModAVD-0.33.0-win-x64.zip"):
+                release.save(record, {**data, "files": {**data["files"], name: {"bytes": 1, "sha256": "1" * 64}}})
+                with self.assertRaisesRegex(ValueError, "is not the record of ModAVD-0.33.0-linux-x64.tar.gz"):
+                    release.platforms(args)
+            self.assertEqual(state(), windows)
+
+    def test_every_combination_of_platforms(self):
+        """Windows with neither, either or both of the others: the table, the checksums, the records and the announcement
+        follow, and what is not in this release is gone from its records."""
+        out, (linux, mac), args = self.platform_output(True, ("linux-x64", "macos-arm64"))
+        windows = [*(p["file"] for p in release.release_records.release_packages("0.33.0")), "ModAVD-0.33.0-sources.zip"]
+        files = {str(linux): ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"],
+                 str(mac): ["ModAVD-0.33.0-macos-arm64.zip", "ModAVD-0.33.0-macos-arm64-sources.tar.gz"]}
+        headings = {str(linux): "### Linux x64\n\n" + self.PORT_NOTES["linux"], str(mac): "### macOS arm64\n\n" + self.PORT_NOTES["macos"]}
+        with self.port_notes():
+            for folders in ([str(mac)], [str(mac), str(linux)], [str(linux)], [], [str(linux), str(mac)], None):
+                args.platform_record = folders
+                release.platforms(args)
+                chosen = [f for f in files if f in (folders or [])]   # Linux first, whatever the order of the folders
+                names = windows + [n for f in chosen for n in files[f]]
+                text = (out / "release-notes.md").read_text(encoding="utf-8")
+                with self.subTest(folders=folders):
+                    self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), names)
+                    self.assertEqual(set(release.read_sums(out / "SHA256SUMS.txt")), set(names))
+                    self.assertEqual({p.name for p in out.glob("ModAVD-*")}, set(windows))   # the others stay on GitHub
+                    self.assertEqual([p["file"] for p in release.release_records.recorded_packages("0.33.0", release.load(out / "release-assets.json"))],
+                                     windows[:2] + [files[f][0] for f in chosen])
+                    self.assertEqual([h in text for h in headings.values()], [f in chosen for f in headings])
+                    self.assertEqual(text.count("本页其余的包内容和源码说明针对 Windows 的包"), bool(chosen))
+                    self.assertNotRegex(text.split(checks.SEPARATOR)[0], "Linux|macOS")
+            args.platform_record = [str(mac), str(mac)]
+            with self.assertRaisesRegex(ValueError, "two records for macos-arm64"):
+                release.platforms(args)
+
+    def test_release_without_windows(self):
+        out, (assets,), args = self.platform_output(False)
+        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.port_notes():
+            release.platforms_only(args)
+            data = release.load(out / "snapshot.json")
+            self.assertEqual((data["packages"], data["upstream"], data["component_resolution_sha256"]),
+                             ([], "0.32.0", release.sha(args.resolved_components)))
+            self.assertEqual((out / "patches/series.json").read_bytes(), b"[]\n")
+            self.assertEqual(release.load(out / "source/engine-sources.json"), {"tag": "v0.31.0"})
+            args.platform_record = None
+            with self.assertRaisesRegex(ValueError, "needs --platform-record"):
+                release.platforms(args)
+            args.platform_record = [str(assets)]
+            release.platforms(args)
+        text = (out / "release-notes.md").read_text(encoding="utf-8")
+        files = ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
+        self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), files)
+        self.assertEqual(list(release.read_sums(out / "SHA256SUMS.txt")), sorted(files))
+        for absent in ("win-x64", "Mirror酱", ".zip", "右键"):
+            self.assertNotIn(absent, text)
+        self.assertIn("没有 Windows 的更新", text)
+        self.assertEqual(checks.check_announcement(text, "v0.33.0", "0.53.0")["upstream"], "0.32.0")
+
+    def check_macos_without_windows(self, platforms):
+        out, _, args = self.platform_output(False, platforms)
+        with mock.patch.object(release, "HISTORY", out.parent / "history"), self.port_notes():
+            release.platforms_only(args)
+            release.platforms(args)
+        text = (out / "release-notes.md").read_text(encoding="utf-8")
+        packages = [release.release_records.platform_package("0.33.0", p) for p in platforms]
+        self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), release.release_records.release_files("0.33.0", packages))
+        self.assertEqual(release.release_records.recorded_packages("0.33.0", release.load(out / "release-assets.json")), packages)
+        self.assertIn("### macOS arm64\n\n" + self.PORT_NOTES["macos"], text)
+        self.assertIn("源码 / Sources: `ModAVD-0.33.0-macos-arm64-sources.tar.gz`", text)
+        self.assertEqual("### Linux x64" in text, "linux-x64" in platforms)
+        self.assertNotIn("win-x64", text)
+        self.assertIn("没有 Windows 的更新", text)
+
+    def test_release_for_macos_alone(self):
+        self.check_macos_without_windows(["macos-arm64"])
+
+    def test_release_for_linux_and_macos(self):
+        self.check_macos_without_windows(["linux-x64", "macos-arm64"])
+
+    def test_archives_inside_archives_are_scanned(self):
+        """What may stay in one is recognised as in an archive of its own."""
+        path = self.folder()
+
+        def archive(name, member, content, mode):
+            with tarfile.open(name, mode) as tar:
+                info = tarfile.TarInfo(member)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        archive(path / "up.tar.xz", "up/AUTHORS", b"Plon" + b"kett", "w:xz")
+        outer = path / "ModAVD-0.33.0-linux-x64-sources.tar.gz"
+        archive(outer, "src/up.tar.xz", (path / "up.tar.xz").read_bytes(), "w:gz")
+        allow, cache, files = path / "allow.json", path / "cache.json", [(outer, outer.name)]
+        release.save(allow, {"exceptions": []})
+        with self.private_rules():
+            entry = release.cached_privacy_scan(privacy, files, allow, cache)["failures"][0]
+            self.assertEqual((entry["file"], entry["path"]), (f"{outer.name}!src/up.tar.xz!up/AUTHORS", "up/AUTHORS"))
+            release.save(allow, {"exceptions": [{k: entry[k] for k in ("path", "rule", "string_sha256")}]})
+            for hits in (0, 1):
+                report = release.cached_privacy_scan(privacy, files, allow, cache)
+                self.assertEqual((report["failures"], len(report["allowed"]), report["files_scanned"], report["cache"]["hits"]), ([], 1, 2, hits))
+
+    def test_privacy_scan_reads_the_community_files(self):
+        path = self.folder()
+        self.package(path)
+        for name in ("patches/a", "source/a", "SHA256SUMS.txt", "release-assets.json", "release-notes.md"):
+            (path / name).parent.mkdir(exist_ok=True)
+            (path / name).write_text("x\n", encoding="utf-8")
+        with self.private_rules() as rules:
+            args = SimpleNamespace(output=str(path), private_rules=str(rules))
+            release.privacy_release(args)
+            (path / "release/ModAVD-0.33.0-win-x64-full/ui/flutter/data/app.so").write_bytes(b"Third Party Plon" + b"kett")
+            with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                release.privacy_release(args)
+        self.assertIn("-full/ui/flutter/data/app.so", release.load(path / "logs/privacy.json")["failures"][0]["file"])
 
     def test_manifest_covers_every_file_exactly(self):
         path = self.folder()
@@ -1044,17 +1459,17 @@ class ReleaseChecks(unittest.TestCase):
         return next((g["base"] for g in release.next_series() if g["repo"] == "hardware/google/gfxstream"), "2" * 40)
 
     def libslirp_upstream(self):
-        """The upstream entry build-next.ps1 adds when this checkout has a next/libslirp group."""
+        """The upstream entry build-next.ps1 adds when this checkout has a engine/libslirp group."""
         return [{"name": "libslirp", "path": g["repo"], "commit": g["base"]}
                 for g in release.next_series() if g["repo"] == "third_party/libslirp"]
 
     def engine_artifact(self, root, version="0.50.0", files=None, marker=None, with_marker=True,
                         groups=None, stock_only=False, upstream=None):
         """A small stand-in for the new engine's built ZIP (the emulator/ layer) and its build-next-manifest.json
-        (schema 2: each group's head and the upstream commits). Its groups are this checkout's planned next/
+        (schema 2: each group's head and the upstream commits). Its groups are this checkout's planned engine/
         series unless `groups` gives others."""
         files = {"emulator.exe": b"next-emulator", "bin/qemu-system-x86_64.exe": b"next-qemu",
-                 "lib/extra.dll": b"extra"} if files is None else dict(files)
+                 "lib/qemu/gfxstream_backend.dll": b"extra"} if files is None else dict(files)
         if groups is None:
             groups = [{**g, "replayed": True, "head": "c" * 40} for g in release.next_series()]
         if marker is None:
@@ -1062,6 +1477,8 @@ class ReleaseChecks(unittest.TestCase):
             marker = {"version": version, "base_commit": base,
                       "sha256": {n: hashlib.sha256(d).hexdigest() for n, d in files.items() if n in release.ENGINE_MARKER_FILES}}
         entries = dict(files)
+        libraries = engine_notices.load_registry()
+        entries.setdefault("notice.md", "".join(f"## {h}\n" for h in sorted(set(libraries["covered"].values()))).encode())
         if with_marker:
             entries[release.ENGINE_MARKER] = json.dumps(marker).encode()
         zip_name = "sdk-repo-windows-emulator-developer.zip"
@@ -1074,7 +1491,7 @@ class ReleaseChecks(unittest.TestCase):
                         {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": self.gfxstream_base()},
                         *self.libslirp_upstream()]
         manifest = {"schema": 2, "engine": "emu-main-next", "stockOnly": stock_only, "groups": groups,
-                    "upstream": upstream,
+                    "upstream": upstream, "linkedLibraries": {f: ["zlib"] for f in libraries["built"] if f in files},
                     "artifact": {"name": zip_name, "size": archive.stat().st_size, "sha256": release.sha(archive),
                                  "removedEntries": ["bin/android.exe"],
                                  "marker": {"path": "emulator/" + release.ENGINE_MARKER, "version": version}}}
@@ -1847,6 +2264,42 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse((different / "source").exists())
 
 
+    def assert_qemu_img_manifest(self, tree, data):
+        path = tree / "sdk/emulator/qemu-img.exe.manifest"
+        original = path.read_bytes()
+        self.assertEqual(original, (HERE / "config/qemu-img.exe.manifest").read_bytes())
+        code_page = ET.fromstring(original).find(".//{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage")
+        self.assertEqual(code_page.text, "UTF-8")
+        # Recalculate the package checksums as well. A self-consistent package is not sufficient.
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "qemu-img.exe.manifest"):
+            release.write_manifest(tree, data)
+        path.write_bytes(original.replace(b">UTF-8<", b">Legacy<"))
+        with self.assertRaisesRegex(ValueError, "qemu-img.exe.manifest"):
+            release.write_manifest(tree, data)
+        path.write_bytes(original)
+        release.write_manifest(tree, data)
+
+    def test_dual_sdk_disk_tool_manifest_and_historical_rebuild(self):
+        root = self.folder()
+        sdk, inventory, optional, _ = self.sdk_fixture(root)
+        (sdk / "qemu-img.exe").write_bytes(b"shared")
+        with inventory.open("a", encoding="utf-8") as f:
+            f.write('"qemu-img.exe","可以发"\n')
+        for version in ("0.59.1", "0.59.2"):
+            tree = root / version
+            engine = self.engine_artifact(root, version=version)
+            _, meta = release.copy_sdk(sdk, tree, version, *engine, inventory=inventory,
+                                       optional_inventory=optional)
+            data = {"version": version, "build": "0.53.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
+            self.assertFalse((sdk / "qemu-img.exe.manifest").exists())
+            self.assertEqual((tree / "sdk/emulator/qemu-img.exe").read_bytes(), b"shared")
+            if version == "0.59.1":
+                self.assertFalse((tree / "sdk/emulator/qemu-img.exe.manifest").exists())
+                release.write_manifest(tree, data)
+            else:
+                self.assert_qemu_img_manifest(tree, data)
+
     def test_independent_window_dual_sdk_and_next_only_manifest(self):
         root = self.folder()
         sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)
@@ -1878,6 +2331,7 @@ class ReleaseChecks(unittest.TestCase):
         data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
         release.write_manifest(tree, data)
         self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        self.assertFalse((tree / "sdk/emulator/qemu-img.exe.manifest").exists())
         # The same window reused from the published 0.50.0 bundle: the unchanged entry plus an explicit marker.
         marker = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40,
                   "package": "ModAVD-0.50.0-win-x64.zip", "package_sha256": "d" * 64}
@@ -1915,11 +2369,10 @@ class ReleaseChecks(unittest.TestCase):
         (out / "removed-files.txt").write_text("fishtank.exe\n", encoding="utf8")
         self.write_zip(out / (name + ".zip"), packaged, "")
         with mock.patch.object(release, "check_bundled_ksu"):
-            release.verify_zip(SimpleNamespace(output=out))
-            release.save(out / "snapshot.json", {**data, "own": {}, "window_runtime": {
-                **data["window_runtime"], "manifest_sha256": "1" * 64}})
+            release.verify_standard_zip(out, release.load(out / "snapshot.json"))
             with self.assertRaisesRegex(ValueError, "identity differs"):
-                release.verify_zip(SimpleNamespace(output=out))
+                release.verify_standard_zip(out, {**data, "own": {}, "window_runtime": {
+                    **data["window_runtime"], "manifest_sha256": "1" * 64}})
         (tree / "sdk/emulator/source.properties").unlink()
         with self.assertRaisesRegex(ValueError, "incomplete classic runtime"):
             release.write_manifest(tree, data)
@@ -2041,6 +2494,10 @@ class ReleaseChecks(unittest.TestCase):
     def test_next_only_assemble_and_zip_without_classic_snapshot_or_tree(self):
         root = self.folder()
         with self.next_only_fixture(root) as (args, current, registration):
+            community, own = self.community_inputs(root / "community")
+            for path in (HERE / "config").glob("notice-community-*.txt"):
+                shutil.copyfile(path, release.HERE / "config" / path.name)
+
             def licenses(*_):
                 return {"NOTICE.txt": b"(package root) LICENSES/NOTICE.txt\n"
                                       b"(package root) LICENSES/NOTICE.csv\n"
@@ -2052,14 +2509,13 @@ class ReleaseChecks(unittest.TestCase):
             with (mock.patch.object(release, "read_changelog", return_value=[current]),
                   mock.patch.object(release, "checked_sources", return_value={
                       "manager": {"go": "go-fixture", "tag": "v0.50.0"}, "ime": None,
-                      "modavd": {"commit": "f" * 40}, "bridge": BRIDGE_SOURCE}),
+                      "modavd": {"commit": "f" * 40}, "bridge": BRIDGE_SOURCE, **own}),
                   mock.patch.object(release, "require_window_manager"),
                   mock.patch.object(release, "copy_public_files"),
                   mock.patch.object(release, "stage_component_files"),
                   mock.patch.object(release, "component_manifest", return_value=None),
                   mock.patch.object(release, "component_inputs", return_value=({}, {
-                      "manager": {"fake.zip": "unused"}, "community_nuxtui": {"fake.zip": "unused"},
-                      "community_flutter": {"fake.zip": "unused"}, "bridge": {"modavd-prefetch": args.prefetch},
+                      "manager": {"fake.zip": "unused"}, **community, "bridge": {"modavd-prefetch": args.prefetch},
                   }, {})),
                   mock.patch.object(release, "package_licenses", side_effect=licenses),
                   mock.patch.object(release, "extend_texts")):
@@ -2080,11 +2536,15 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(snapshot["series"], [])
             sdk = tree / "sdk/emulator"
             self.assertEqual({p.name for p in sdk.iterdir() if p.is_file()},
-                             {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv"})
+                             {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv",
+                              "qemu-img.exe.manifest"})
             self.assertTrue((sdk / checks.NEXT_SHARED_PREFETCH).is_file())
             self.assertNotIn("./emulator.exe", (tree / "LICENSES/NOTICE.txt").read_text(encoding="utf-8"))
+            self.assertEqual(snapshot["packages"], release.release_records.release_packages("1.0.0"))
+            self.assertFalse([n for n in release.map_files(tree) if release.in_full_package_only(n)])
             self.write_zip(args.output / (name + ".zip"), tree, "")
             with mock.patch.object(release, "check_bundled_ksu"):
+                self.write_full_zip(args.output)
                 release.verify_zip(args)
                 release.save(args.output / "snapshot.json", {**snapshot, "min_updater": "0.54.1"})
                 with self.assertRaisesRegex(ValueError, "policy differs"):
@@ -2160,7 +2620,7 @@ class ReleaseChecks(unittest.TestCase):
                 meta = release.place_next_only_sdk(args, dest, args.version, registration, data)
             data.update(version=args.version, upstream=args.version, min_automas=current["min_automas"], **meta)
             sdk = dest / "sdk/emulator"
-            release.write_manifest(dest, data)
+            self.assert_qemu_img_manifest(dest, data)
             for name in ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
                          "engine-next/qemu/classic.exe", "sdk/system-images/android-34/google_apis/x86_64/system.img",
                          "unmanaged.dll", "outside/emulator.exe", "outside/qemu-system-x86_64.exe"):
@@ -2318,7 +2778,12 @@ class ReleaseChecks(unittest.TestCase):
                    "-Build", "1.0", "-Version", "1.0.0", "-WorkRoot", str(work)]
         for flags, problem in [
                 (["-NextOnly"], "requires -MinUpdater"),
-                (["-NextOnly", "-MinUpdater", "0.99.0"], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-MinUpdater", "0.99.0", "-NextEngine", str(root / "engine.zip")], "requires Next engine and window archive pairs"),
+                (["-NextOnly", "-PackageRun", "7", "-MinUpdater", "0.99.0", "-WindowSource", str(root)], "requires Next engine and window archive pairs"),
+                (["-WithoutWindows", "-NextOnly"], "-WithoutWindows"),
+                (["-WithoutWindows", "-PackageRun", "7"], "-WithoutWindows"),
+                (["-WithoutWindows", "-Note", "x"], "-NoteEn"),
+                (["-DesktopAssets", str(root)], "-DryRun"),
                 (["-NextOnly", "-MinUpdater", "v0.53.0"], "must be newer than 0.53.0"),
                 (["-NextOnly", "-MinUpdater", "1.0.0"], "must be strictly older"),
                 (["-NextOnly", "-Sdk", str(root)], "does not use a Classic"),
@@ -2555,9 +3020,9 @@ class ReleaseChecks(unittest.TestCase):
         release.git(root, "init", "-q")
         release.git(root, "config", "user.name", "Fixture")
         release.git(root, "config", "user.email", "fixture@example.invalid")
-        gold = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+        gold = {"dir": "engine/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
                 "head": "b" * 40, "count": 1, "tree": "c" * 40}
-        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
+        qemu = {"dir": "engine/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
                 "head": "2" * 40, "count": 2, "tree": "3" * 40}
         record_path = root / "patches/series.json"
         for record in (gold, qemu):
@@ -2617,17 +3082,18 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no earlier released tag"):
             release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
 
-    def test_community_notice_preflight_checks_dynamic_supplements_and_bad_files(self):
-        own = {"launcher": {"filename": "test.apk"}, "community": {"tag": "public"},
-               "community_flutter": {"files": {"unlisted.exe": "test"}}}
-        files = [p for p in release.component_package_files(own)
-                 if not p.startswith(("sdk/", "LICENSES/")) and p not in (release.COMMUNITY_EXE, "unlisted.exe")]
+    def test_component_notice_preflight_keeps_the_two_notices_apart(self):
+        _, community = self.community_inputs(self.folder())
+        own = {"launcher": {"filename": "test.apk"}, **community}
+        files = [p for p in release.component_package_files(own) if not p.startswith(("sdk/", "LICENSES/"))]
+        self.assertFalse(list(filter(release.in_full_package_only, files)))
         base = "\n".join("(package root) " + f for f in files)
-        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe\n", "")):
-            release.check_component_notice_preflight(base, own)
-        with mock.patch.object(release, "flutter_notices", return_value=("(package root) unlisted.exe.bak\n", "")):
-            with self.assertRaisesRegex(ValueError, "unlisted.exe"):
-                release.check_component_notice_preflight(base, own)
+        release.check_component_notice_preflight(base, own)
+        with self.assertRaisesRegex(ValueError, "no entry for components/test.apk"):
+            release.check_component_notice_preflight(base.replace("components/test.apk", "components/test.apk.bak"), own)
+        with mock.patch.object(Path, "read_text", return_value="(package root) other.exe\n"):
+            with self.assertRaisesRegex(ValueError, "does not name every file of ModAVD/ModAVD-NuxtUI"):
+                release.community_notice(own)
 
     def test_new_engine_zip_is_checked_and_extracted(self):
         root = self.folder()
@@ -2646,6 +3112,73 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual((target / "emulator.exe").read_bytes(), b"next-emulator")
         self.assertEqual((target / "bin/qemu-system-x86_64.exe").read_bytes(), b"next-qemu")
         self.assertTrue((target / release.ENGINE_MARKER).is_file())
+
+    def test_new_engine_programs_and_linked_libraries_need_license_notices(self):
+        root = self.folder()
+        programs = {"emulator.exe": b"e", "bin/qemu-system-x86_64.exe": b"q"}
+        archive, manifest = self.engine_artifact(root, files={**programs, "lib64/new.dll": b"n"})
+        with self.assertRaisesRegex(ValueError, "without a registered license notice: lib64/new.dll"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files={**programs, "notice.md": b"# Notices\n"})
+        with self.assertRaisesRegex(ValueError, "links zlib, but its notice.md no longer has the section"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files={**programs, "bin/netsimd.exe": b"another build"})
+        with self.assertRaisesRegex(ValueError, "other builds of bin/netsimd.exe"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        archive, manifest = self.engine_artifact(root, files=programs)
+        release.next_engine_info(archive, manifest, "0.50.0")
+        data = release.load(manifest)
+        for linked, message in (({**data["linkedLibraries"], "emulator.exe": ["grpc", "newlib"]}, "newlib in emulator.exe"),
+                                ({"emulator.exe": ["zlib"]}, "does not have bin/qemu-system-x86_64.exe"), (None, "rebuild the engine")):
+            release.save(manifest, {**data, "linkedLibraries": linked})
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                release.next_engine_info(archive, manifest, "0.50.0")
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        with self.assertRaisesRegex(ValueError, "rebuild the engine"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+        release.save(manifest, {**data, "linkedlibraries": {}})
+        with self.assertRaisesRegex(ValueError, "noncanonical field 'linkedlibraries'"):
+            release.next_engine_info(archive, manifest, "0.50.0")
+
+    def test_netsim_source_belongs_to_the_shipped_programs(self):
+        lock, registry = next_sources.load_lock(), engine_notices.load_registry()
+        netsim = lock["components"]["netsim"]
+        asset = lock["assets"][netsim["source_archive"]]
+        self.assertEqual(netsim["prebuilt_sha256"], {f: registry["prebuilt"][f] for f in ("bin/netsim.exe", "bin/netsimd.exe")})
+        self.assertEqual((asset["transport"], asset["url"], asset["git_commit"]), ("git-archive", netsim["aosp_repo"], netsim["aosp_commit"]))
+        note = next(e["note"] for e in registry["libraries"] if e["repo"] == "netsim")
+        self.assertIn(f"`{netsim['source_archive']}`", note)
+        info = {"artifact": {"sha256": "1" * 64}, "base_commit": "2" * 40}
+        self.assertIn(f"{asset['url']} (git archive of commit {netsim['aosp_commit']})\n", next_sources.describe(lock, info))
+
+        engine = self.folder() / "engine.zip"
+        programs = {"bin/netsim.exe": b"client", "bin/netsimd.exe": b"daemon"}
+        fixture = {"components": {"netsim": {"prebuilt_sha256": {n: hashlib.sha256(d).hexdigest() for n, d in programs.items()}}}}
+        for files, good in ((programs, True), ({**programs, "bin/netsimd.exe": b"other"}, False), ({"bin/netsimd.exe": b"daemon"}, False)):
+            with zipfile.ZipFile(engine, "w") as z:
+                for name, data in files.items():
+                    z.writestr("emulator/" + name, data)
+            with self.subTest(files=files), contextlib.nullcontext() if good else self.assertRaisesRegex(ValueError, "whose source is registered"):
+                next_sources.check_prebuilt_programs_zip(engine, fixture)
+
+    def test_released_engine_is_packaged_again_without_a_license_check(self):
+        root = self.folder()
+        archive, manifest = self.engine_artifact(root)
+        data = release.load(manifest)
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        (root / "patches").mkdir()
+
+        def package_again(digest):
+            row = (f"| 0.50.0 | 0.50.0 | {digest} | engine/goldfish/17124834 | " + self.qemu_base() + " | "
+                   + self.gfxstream_base() + " |")
+            (root / "patches/BASE.md").write_bytes(self.next_engine_base(root, row).read_bytes())
+            with mock.patch.object(release, "REPO", root):
+                return release.next_engine_info(archive, manifest, "0.50.0")["version"]
+        self.assertEqual(package_again(release.sha(archive)), "0.50.0")
+        with self.assertRaisesRegex(ValueError, "rebuild the engine with the current build-next.ps1"):
+            package_again("0" * 64)
 
     def test_new_engine_zip_hash_must_match_the_manifest(self):
         root = self.folder()
@@ -2718,11 +3251,16 @@ class ReleaseChecks(unittest.TestCase):
         digest = release.sha(archive)
 
         def row(sha256, built="0.49.0"):
-            return (f"| 0.49.0（`Pkg.BuildId=0.49.0`） | {built} | {sha256} | next/goldfish/17124834 | "
+            return (f"| 0.49.0（`Pkg.BuildId=0.49.0`） | {built} | {sha256} | engine/goldfish/17124834 | "
                     + self.qemu_base() + " | " + self.gfxstream_base() + " |")
 
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         self.assertEqual((info["version"], info["artifact"]["sha256"]), ("0.49.0", digest))
+        # its licenses were checked when it was released: a manifest without linkedLibraries is fine here
+        data = release.load(manifest)
+        del data["linkedLibraries"]
+        release.save(manifest, data)
+        release.next_engine_info(archive, manifest, "0.50.0", base_md=self.next_engine_base(root, row(digest)))
         # the table has no row for that build
         with self.assertRaisesRegex(ValueError, "no row for an engine built as 0.49.0"):
             release.next_engine_info(archive, manifest, "0.50.0",
@@ -2747,7 +3285,7 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         archive, manifest = self.engine_artifact(root, version="0.51.9")
         digest = release.sha(archive)
-        base = self.next_engine_base(root, f"| 0.51.9（`Pkg.BuildId=0.51.9`） | 0.51.9 | {digest} | next/goldfish/17124834 | "
+        base = self.next_engine_base(root, f"| 0.51.9（`Pkg.BuildId=0.51.9`） | 0.51.9 | {digest} | engine/goldfish/17124834 | "
                                           + self.qemu_base() + " | " + self.gfxstream_base() + " |")
         self.assertEqual(release.next_engine_info(archive, manifest, "0.51.10", base_md=base)["version"], "0.51.9")
         archive, manifest = self.engine_artifact(root, version="0.51.10")
@@ -2774,11 +3312,68 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "was not replayed"):
                 release.next_engine_info(archive, manifest, "0.50.0")
 
+    def test_engine_published_under_the_old_folder_name(self):
+        """Up to 0.59.1 patches/engine/ was patches/next/: an engine of that time is found in its tag, its source offer names the
+        folder it was published in, and moving the folder is not what introduced a patch."""
+        root = self.folder()
+        patch = lambda name: (f"From {'0' * 40} Mon Sep 17 00:00:00 2001\nFrom: Fixture <fixture@example.invalid>\nSubject: [PATCH] {name}\n\n"
+                              f"---\ndiff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+{name}\n").encode()
+        gold = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40, "head": "b" * 40, "count": 1, "tree": "c" * 40}
+        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "head": "2" * 40, "count": 1, "tree": "3" * 40}
+        record_path = root / "patches/series.json"
+        self.commit_files(root, {"patches/next/goldfish/42/0001.patch": patch("gold"), "patches/next/qemu/42/0001.patch": patch("qemu"),
+                                 "patches/series.json": json.dumps([gold, qemu]).encode()})
+        groups = [dict(g, replayed=True, head="8" * 40) for g in release.next_series(record_path)]
+        self.assertEqual([g["dir"] for g in groups], [gold["dir"], qemu["dir"]])
+        archive, manifest = self.engine_artifact(root, groups=groups, upstream=[
+            {"name": "qemu", "path": qemu["repo"], "commit": qemu["base"]},
+            {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "4" * 40}])
+        base = self.next_engine_base(root)
+        lines = base.read_text("utf-8").splitlines()
+        release.merge_next_engine_version(lines, release.next_engine_info(archive, manifest, "0.50.0", record_path, base, repository=root), "0.50.0")
+        row = next(line for line in lines if line.startswith("| 0.50.0 "))
+        self.assertIn("| next/goldfish/42 |", row)
+        self.commit_files(root, {"patches/BASE.md": "\n".join(lines).encode()}, "v0.50.0")
+        self.commit_files(root, {"patches/next/qemu/42/0002.patch": patch("later"), "changelog.d/later.fix.md": "以后\nLater\n".encode()},
+                          message="Later (#7)")
+
+        # The folder is renamed; the later patch waits for the next engine build.
+        now = [dict(gold, dir="engine/goldfish/42"), dict(qemu, dir="engine/qemu/42", count=2, tree="9" * 40)]
+        release.git(root, "mv", "patches/next", "patches/engine")
+        self.commit_files(root, {"patches/series.json": json.dumps(now).encode(),
+                                 "patches/BASE.md": "\n".join(lines).replace("next/goldfish", "engine/goldfish").encode()}, message="Folders (#8)")
+        base = root / "patches/BASE.md"
+        reused = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        self.assertEqual(reused["reuse"]["tag"], "v0.50.0")
+        self.assertEqual([g["dir"] for g in reused["series"]], [gold["dir"], qemu["dir"]])
+        self.assertIn("reused-next-patches.zip 内的 patches/next/qemu/42/", release.engine_next_sources_text(reused, "0.50.1"))
+        out = root / "out"
+        (out / "source").mkdir(parents=True)
+        release.save(out / "snapshot.json", {"engine_next": reused})
+        release.archive_reused_engine_sources(out, out / "source", root)
+        with zipfile.ZipFile(out / "source/reused-next-patches.zip") as z:
+            self.assertEqual(sorted(z.namelist()), ["patches/next/goldfish/42/0001.patch", "patches/next/qemu/42/0001.patch", "patches/series.json"])
+        with mock.patch("builtins.print") as printed:
+            release.next_reuse_plan(SimpleNamespace(repository=root, version="0.50.1", next_engine=archive,
+                                                    next_engine_manifest=manifest, require_rebuilt_engine=False, hold=[]))
+        self.assertEqual(json.loads(printed.call_args.args[0])["omitted"],
+                         [{"path": "patches/engine/qemu/42/0002.patch", "pr": 7, "issues": [], "fragments": ["later.fix.md"]}])
+
+        # The same groups under the new name: nothing to look up, and the row and the offer name the folder of this checkout.
+        release.save(record_path, [now[0], dict(qemu, dir="engine/qemu/42")])
+        same = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        self.assertNotIn("reuse", same)
+        self.assertEqual([g["dir"] for g in same["series"]], ["engine/goldfish/42", "engine/qemu/42"])
+        self.assertIn("patches/engine/goldfish/42/", release.engine_next_sources_text(same, "0.50.1"))
+        lines = base.read_text("utf-8").splitlines()
+        release.merge_next_engine_version(lines, same, "0.50.1")
+        self.assertEqual("\n".join(lines), base.read_text("utf-8"))
+
     def test_new_engine_series_must_be_the_planned_next_series(self):
-        """A correct ZIP hash is not enough: the groups recorded by the build must be patches/series.json's next/ ones."""
+        """A correct ZIP hash is not enough: the groups recorded by the build must be patches/series.json's engine/ ones."""
         root = self.folder()
         planned = release.next_series()
-        for field, value in [("dir", "next/other"), ("repo", "external/qemu"), ("base", "0" * 40),
+        for field, value in [("dir", "engine/other"), ("repo", "external/qemu"), ("base", "0" * 40),
                              ("patches", int(planned[0]["patches"]) + 1), ("tree", "0" * 40)]:
             groups = [{**g, "replayed": True} for g in planned]
             groups[0][field] = value
@@ -2786,7 +3381,7 @@ class ReleaseChecks(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match this repository's", msg=field):
                 release.next_engine_info(archive, manifest, "0.50.0")
         # a group nobody planned, and a planned group left out
-        for groups in (planned + [{**planned[0], "dir": "next/unplanned"}], planned[1:]):
+        for groups in (planned + [{**planned[0], "dir": "engine/unplanned"}], planned[1:]):
             archive, manifest = self.engine_artifact(root, groups=[{**g, "replayed": True} for g in groups])
             with self.assertRaisesRegex(ValueError, "does not match this repository's"):
                 release.next_engine_info(archive, manifest, "0.50.0")
@@ -2796,9 +3391,9 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         (root / "patches").mkdir()
         path = root / "patches/series.json"
-        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+        goldfish = {"dir": "engine/goldfish/42", "repo": "hardware/generic/goldfish", "base": "a" * 40,
                     "head": "b" * 40, "count": 2, "tree": "c" * 40}
-        qemu = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
+        qemu = {"dir": "engine/qemu/42", "repo": "third_party/qemu", "base": "1" * 40,
                 "head": "2" * 40, "count": 1, "tree": "3" * 40}
         upstream = [{"name": "qemu", "path": qemu["repo"], "commit": qemu["base"]},
                     {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "4" * 40}]
@@ -2825,7 +3420,7 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "new engine row"):
             release.next_engine_info(archive, manifest, "0.50.1", path, base)
         text = release.engine_next_sources_text(info, "0.50.1")
-        for part in ["patches/next/qemu/42/", qemu["base"], groups[0]["head"], qemu["tree"], "next-v0.50.1"]:
+        for part in ["patches/engine/qemu/42/", qemu["base"], groups[0]["head"], qemu["tree"], "next-v0.50.1"]:
             self.assertIn(part, text)
         self.assertNotIn("QEMU 11：没有", text)
 
@@ -2855,7 +3450,7 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(release.next_qemu_base(info), qemu["base"])
             text = release.engine_next_sources_text(info)
             self.assertIn("QEMU 11：没有 ModAVD 补丁", text)
-            self.assertNotIn("next/qemu/", text)
+            self.assertNotIn("engine/qemu/", text)
             # Never silently reuse an unpatched legacy build after adding the QEMU series.
             release.save(path, [goldfish, qemu])
             with self.assertRaisesRegex(ValueError, "does not match"):
@@ -2866,9 +3461,9 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         (root / "patches").mkdir()
         path = root / "patches/series.json"
-        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish",
+        goldfish = {"dir": "engine/goldfish/42", "repo": "hardware/generic/goldfish",
                     "base": "a" * 40, "count": 1, "tree": "b" * 40}
-        gfx = {"dir": "next/gfxstream/42", "repo": "hardware/google/gfxstream",
+        gfx = {"dir": "engine/gfxstream/42", "repo": "hardware/google/gfxstream",
                "base": "c" * 40, "count": 1, "tree": "d" * 40}
         upstream = [{"name": "qemu", "path": "third_party/qemu", "commit": "1" * 40},
                     {"name": "gfxstream", "path": gfx["repo"], "commit": gfx["base"]}]
@@ -2882,13 +3477,13 @@ class ReleaseChecks(unittest.TestCase):
         info = release.next_engine_info(archive, manifest, "0.50.0", path, base)
         self.assertEqual(release.next_engine_columns(info)[-1], gfx["base"])
         # A reused engine names the old tags, not the advancing branch, for the gfxstream source too
-        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        qemu_row = {"dir": "engine/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
         reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
                                                    "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
-        self.assertIn("reused-next-patches.zip 内的 patches/next/gfxstream/42/", reused)
+        self.assertIn("reused-next-patches.zip 内的 patches/engine/gfxstream/42/", reused)
         self.assertNotIn("ModAVDGfxstream 的 next/release", reused)
         note = release.engine_next_sources_text(info, "0.50.1")
-        for part in ("patches/next/gfxstream/42/", "github.com/ModAVD/ModAVDGfxstream",
+        for part in ("patches/engine/gfxstream/42/", "github.com/ModAVD/ModAVDGfxstream",
                      "next/release/0.50", "next-v0.50.1", groups[-1]["head"]):
             self.assertIn(part, note)
         self.assertNotIn("gfxstream 没有 ModAVD 补丁", note)
@@ -2915,9 +3510,9 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         (root / "patches").mkdir()
         path = root / "patches/series.json"
-        goldfish = {"dir": "next/goldfish/42", "repo": "hardware/generic/goldfish",
+        goldfish = {"dir": "engine/goldfish/42", "repo": "hardware/generic/goldfish",
                     "base": "a" * 40, "count": 1, "tree": "b" * 40}
-        slirp = {"dir": "next/libslirp/42", "repo": "third_party/libslirp",
+        slirp = {"dir": "engine/libslirp/42", "repo": "third_party/libslirp",
                  "base": "c" * 40, "count": 2, "tree": "d" * 40}
         two = [{"name": "qemu", "path": "third_party/qemu", "commit": "1" * 40},
                {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}]
@@ -2932,14 +3527,14 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.next_engine_columns(info)[2:], [goldfish["dir"], "1" * 40, "2" * 40])
         text = release.engine_next_sources_text(info, "0.50.1")
         for part in ("libslirp：上游项目 trusty/external/qemu-libslirp，提交 " + slirp["base"],
-                     "libslirp 补丁在 patches/next/libslirp/42/，完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 "
+                     "libslirp 补丁在 patches/engine/libslirp/42/，完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 "
                      "next/release/0.50 分支，标签 next-v0.50.1。", "BSD-3-Clause", "COPYRIGHT", slirp["tree"], groups[-1]["head"]):
             self.assertIn(part, text)
         # a reused engine names the old tag and the carried mailboxes
-        qemu_row = {"dir": "next/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
+        qemu_row = {"dir": "engine/qemu/42", "repo": "third_party/qemu", "base": "1" * 40, "patches": 1, "tree": "9" * 40}
         reused = release.engine_next_sources_text({**info, "series": [*info["series"], qemu_row],
                                                    "reuse": {"tag": "v0.50.0", "commit": "f" * 40}}, "0.50.1")
-        self.assertIn("libslirp 沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/next/libslirp/42/，"
+        self.assertIn("libslirp 沿用的 ModAVD 补丁在 reused-next-patches.zip 内的 patches/engine/libslirp/42/，"
                       "完整源码在 https://github.com/ModAVD/ModAVDLibslirp 的 标签 next-v0.50.0。", reused)
 
         good = release.load(manifest)
@@ -2963,12 +3558,12 @@ class ReleaseChecks(unittest.TestCase):
 
     def test_next_series_rejects_unknown_or_ambiguous_destinations(self):
         path = self.folder() / "series.json"
-        valid = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
+        valid = {"dir": "engine/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40,
                  "count": 1, "tree": "b" * 40}
-        for change, error in [({"dir": "next/other/1", "repo": "third_party/other"}, "unknown next/"),
-                              ({"dir": "next/qemu/1"}, "needs repo third_party/qemu"),
-                              ({"dir": "next/libslirp/1", "repo": "external/libslirp"}, "needs repo third_party/libslirp"),
-                              ({"dir": "next/goldfish/2"}, "multiple next/")]:
+        for change, error in [({"dir": "engine/other/1", "repo": "third_party/other"}, "unknown engine/"),
+                              ({"dir": "engine/qemu/1"}, "needs repo third_party/qemu"),
+                              ({"dir": "engine/libslirp/1", "repo": "external/libslirp"}, "needs repo third_party/libslirp"),
+                              ({"dir": "engine/goldfish/2"}, "multiple engine/")]:
             release.save(path, [valid, {**valid, **change}])
             with self.assertRaisesRegex(ValueError, error):
                 release.next_series(path)
@@ -2977,7 +3572,7 @@ class ReleaseChecks(unittest.TestCase):
         """The release chain's reuse check checks the exact artifact and the registered groups."""
         root = self.folder()
         (root / "patches").mkdir()
-        row = {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
+        row = {"dir": "engine/goldfish/1", "repo": "hardware/generic/goldfish", "base": "a" * 40, "count": 5, "tree": "b" * 40}
         release.save(root / "patches/series.json", [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": "a" * 40,
                                                     "count": 9, "tree": "a" * 40}, row])
         group = {k: row[k] for k in ("dir", "repo", "base", "tree")}
@@ -3090,7 +3685,7 @@ class ReleaseChecks(unittest.TestCase):
                      "QEMU：上游项目 platform/external/qemu，提交 " + self.qemu_base(),
                      "gfxstream：上游项目 platform/hardware/google/gfxstream，提交 " + self.gfxstream_base(),
                      "https://github.com/ModAVD/ModAVDQemu 的 next/release/0.50 分支（标签 next-v0.50.0）",
-                     "patches/next/goldfish/17124834/",
+                     "patches/engine/goldfish/17124834/",
                      "https://github.com/ModAVD/ModAVDGoldfish 的 release/0.50 分支"]:
             self.assertIn(part, text)
         # the goldfish branch is the one the release chain replays (release/<0.N>), never named by the whole version
@@ -3100,7 +3695,7 @@ class ReleaseChecks(unittest.TestCase):
         # a reuse release names this release's QEMU branch, not the engine's own build
         archive, manifest = self.engine_artifact(root, version="0.49.0")
         base = self.next_engine_base(root, f"| 0.49.0（`Pkg.BuildId=0.49.0`） | 0.49.0 | {release.sha(archive)} | "
-                                          "next/goldfish/17124834 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |")
+                                          "engine/goldfish/17124834 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |")
         info = release.next_engine_info(archive, manifest, "0.50.0", base_md=base)
         text = release.engine_next_sources_text(info, version="0.50.0")
         self.assertIn("版本 0.49.0", text)
@@ -3157,12 +3752,12 @@ class ReleaseChecks(unittest.TestCase):
         s = {**old, "head": "d" * 40, "dir": "qemu/0.51.0", "count": 3, "tree": "e" * 40,
              "trees": [], "authors": [], "path": "patches/qemu/0.51.0"}
         engine = {"version": "0.51.0", "base_commit": "f" * 40,
-                  "series": [{"repo": "hardware/generic/goldfish", "dir": "next/goldfish/17124834",
+                  "series": [{"repo": "hardware/generic/goldfish", "dir": "engine/goldfish/17124834",
                               "base": "f" * 40, "patches": 6, "tree": "0" * 40}],
                   "upstream": [{"name": "qemu", "path": "external/qemu", "commit": "1" * 40},
                                {"name": "gfxstream", "path": "hardware/google/gfxstream", "commit": "2" * 40}],
                   "artifact": {"name": "sdk.zip", "size": 1, "sha256": "3" * 64}}
-        next_section = ("## 新一代引擎（`patches/next/`）\n\n"
+        next_section = ("## 新一代引擎（`patches/engine/`）\n\n"
                         "新一代引擎的说明。还没有随哪个版本发布，所以上面的版本表里没有它。\n\n"
                         "三个项目都钉在同一个上游快照上。\n\n"
                         "| 项目 | AOSP 仓库 | 基准 | 补丁目录 |\n| --- | --- | --- | --- |\n"
@@ -3177,7 +3772,7 @@ class ReleaseChecks(unittest.TestCase):
         number = release.build_number("0.51")
         with mock.patch.object(release, "leading_same", return_value=0):
             records, text, _ = release.merge_patch_records([s], [old], base_md, root, root, "0.51.0", number, engine=engine)
-        row = ("| 0.51.0 | 0.51.0 | " + "3" * 64 + " | next/goldfish/17124834 | "
+        row = ("| 0.51.0 | 0.51.0 | " + "3" * 64 + " | engine/goldfish/17124834 | "
                + "1" * 40 + " | " + "2" * 40 + " |")
         after = text[text.index("## 新一代引擎"):]
         self.assertIn("| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |", after)
@@ -3228,7 +3823,7 @@ class ReleaseChecks(unittest.TestCase):
     def test_next_engine_history_survives_release_commit_and_cached_rerun(self):
         root = self.folder()
         repo, out = root / "pub", root / "export"
-        old = "| 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | " + "3" * 64 + " | next/goldfish/1 | a | b |"
+        old = "| 0.51.0（`Pkg.BuildId=0.51.0`） | 0.51.0 | " + "3" * 64 + " | engine/goldfish/1 | a | b |"
         before = self.next_engine_base(root, old).read_text(encoding="utf-8")
         self.commit_files(repo, {"patches/BASE.md": before.encode()}, "v0.51.1")
         archive, manifest = self.engine_artifact(root, version="0.51.2")
@@ -3247,6 +3842,15 @@ class ReleaseChecks(unittest.TestCase):
             release.check_next_engine_carried(repo, "0.51.2", True)
             release.sync_next_engine(args)
             self.assertEqual(path.read_text(encoding="utf-8"), exported + note)
+        # The previous tag may be from when patches/engine/ was patches/next/: only the name differs, not the history.
+        self.commit_files(repo, {"patches/BASE.md": before.replace("engine/goldfish", "next/goldfish").encode()}, "v0.51.1-old")
+        with mock.patch.object(release, "previous_release_tag", return_value="v0.51.1-old"):
+            for text in (before, exported):
+                path.write_text(text, encoding="utf-8")
+                release.check_next_engine_carried(repo, "0.51.2", True)
+            path.write_text(exported.replace("3" * 64, "4" * 64), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "history differs from v0.51.1-old"):
+                release.check_next_engine_carried(repo, "0.51.2", True)
         for changed in (old.replace("3" * 64, "4" * 64), old.replace(" | a |", " | c |"), ""):
             path.write_text(exported.replace(old, changed), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "history differs from v0.51.1"):
@@ -3265,7 +3869,7 @@ class ReleaseChecks(unittest.TestCase):
         release.git(repo, "tag", "v0.50.0")
         release.check_next_engine_carried(repo, "0.51.0", False)   # previous release had no engine
         table = ("## 新一代引擎\n\n说明。\n\n| 新引擎版本 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |\n"
-                 "| --- | --- | --- | --- |\n| 0.50.0（`Pkg.BuildId=0.50.0`） | next/goldfish/17124834 | "
+                 "| --- | --- | --- | --- |\n| 0.50.0（`Pkg.BuildId=0.50.0`） | engine/goldfish/17124834 | "
                  + "1" * 40 + " | " + "2" * 40 + " |\n")
         self.commit_files(repo, {"patches/BASE.md": table.encode()})
         release.git(repo, "tag", "v0.50.1")
@@ -3285,7 +3889,7 @@ class ReleaseChecks(unittest.TestCase):
                          {"schema", "version", "build", "upstream", "platform", "min_automas", "files"})
         data = release.load(path / "snapshot.json")
         data["engine_next"] = {"version": "0.50.0", "base_commit": "b" * 40,
-                               "series": [{"repo": "hardware/generic/goldfish", "dir": "next/goldfish/17124834",
+                               "series": [{"repo": "hardware/generic/goldfish", "dir": "engine/goldfish/17124834",
                                            "base": "e" * 40, "patches": 5, "tree": "f" * 40}],
                                "artifact": {"name": "sdk-repo-windows-emulator-developer.zip", "size": 1, "sha256": "c" * 64}}
         data["window"] = {"file": "fishtank.exe", "size": 1, "sha256": "d" * 64}
@@ -3428,7 +4032,7 @@ class ReleaseChecks(unittest.TestCase):
                      "LICENSES\\GPL-3.0.txt", "https://github.com/ModAVD/ModAVDExtras", "ModAVDExtras in modavd-src.tar.xz"]:
             self.assertIn(part, shim)
         for part in ["InstallerX Revived 26.09", "GNU General Public License", "LICENSES\\GPL-3.0.txt",
-                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.xz"]:
+                     "https://github.com/wxxsfxyzm/InstallerX-Revived", "InstallerX-Revived-26.09-816ea54141c4.tar.gz"]:
             self.assertIn(part, installer_notice)
         self.assertEqual(text.count("(package root) mumu-shim/shell/sdk/external_renderer_ipc.dll\n"), 1)
         self.assertEqual(text.count("(package root) components/installerx-revived.apk\n"), 1)
@@ -3502,203 +4106,167 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not have: tools/old.ps1$"):
             release.check_notice_coverage(tree)
 
-    def test_texts_name_the_community_manager_only_when_shipped(self):
-        """extend_texts appends config/notice-community-manager.* (with the release's tag) only for a package that carries
-        the community manager; without it the texts are what they were."""
+    def test_community_texts_are_a_file_of_their_own(self):
+        """The two notices that used to be in NOTICE.txt / NOTICE.csv: neither of them has a trace of it any more, and
+        LICENSES/ModAVD-community-NOTICE.txt names each release, its files and where its source is."""
         root = self.folder()
-        without, shipped = root / "without", root / "with"
-        for tree in (without, shipped):
-            tree.mkdir()
-            self.notice_tree(tree)
-        extend_fixture_notices(without, "go1.26.5")
-        release.check_notice_coverage(without)
-        text = (without / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
-        table = (without / "LICENSES/NOTICE.csv").read_text(encoding="utf-8")
-        self.assertNotIn("NuxtUI", text)
-        self.assertNotIn("NuxtUI", table)
-        # the program at the root without its entry: refused
-        (without / release.COMMUNITY_EXE).write_bytes(b"x")
-        with self.assertRaisesRegex(ValueError, r"no entry for: ModAVD-NuxtUI\(beta\)\.exe$"):
-            release.check_notice_coverage(without)
+        self.notice_tree(root)
+        extend_fixture_notices(root, "go1.26.5")
+        release.check_notice_coverage(root)
+        _, own = self.community_inputs(root / "inputs")
+        text = release.community_notice(own)
+        self.assertNotIn("{{", text)
+        self.assertNotIn("entry above", text)   # there is nothing above it any more
+        for key, ui in release.pins.COMMUNITY.items():
+            part = own[ui["own"]]
+            for ext in ("txt", "csv"):
+                self.assertNotIn(ui["repository"], (root / f"LICENSES/NOTICE.{ext}").read_text(encoding="utf-8"))
+            for expected in [f"{ui['repository']} community manager {part['tag']} (", f"https://github.com/ModAVD/{ui['repository']}",
+                             "GNU Affero General Public License" if key == "community_nuxtui" else "AGPL-3.0-or-later",
+                             f"LICENSES\\{ui['repository']}-NOTICE.txt",
+                             *(f"(package root) {n}\n" for n in part["files"] if not n.startswith("LICENSES/"))]:
+                self.assertIn(expected, text)
 
-        tag = "v0.45.0-nuxtui.1"
-        (shipped / release.COMMUNITY_EXE).write_bytes(b"x")
-        (shipped / release.COMMUNITY_NOTICE).write_bytes(b"notice")
-        extend_fixture_notices(shipped, "go1.26.5", community={"tag": tag})
-        release.check_notice_coverage(shipped)
-        text2 = (shipped / "LICENSES/NOTICE.txt").read_text(encoding="utf-8")
-        block = release.NOTICE_COMMUNITY.read_text(encoding="utf-8").replace("{{COMMUNITY_TAG}}", tag).rstrip("\n") + "\n\n"
-        # the same texts plus its entry, after config/notice-additions.txt and before Part 3
-        self.assertEqual(text2.replace(block, ""), text)
-        self.assertEqual(text2.count(f"(package root) {release.COMMUNITY_EXE}\n"), 1)
-        self.assertLess(text2.index("ModAVD arm64 execution bridge"), text2.index(block))
-        self.assertLess(text2.index(block), text2.index("# PART 3."))
-        for part in [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)", "not by the ModAVD project",
-                     "LICENSES\\ModAVD-NuxtUI-NOTICE.txt", "GNU Affero General Public License", f"at tag {tag}"]:
-            self.assertIn(part, block)
-        self.assertNotIn("{{", text2)
-        rows = list(release.csv.reader(io.StringIO(table)))
-        rows2 = list(release.csv.reader(io.StringIO((shipped / "LICENSES/NOTICE.csv").read_text(encoding="utf-8"))))
-        self.assertEqual(rows2[:-1], rows)
-        self.assertEqual(rows2[-1][:4], [f"ModAVD-NuxtUI community manager {tag} (ModAVD-NuxtUI(beta).exe)",
-                                         "https://www.gnu.org/licenses/agpl-3.0.html", "AGPL-3.0-or-later",
-                                         f"(package root) {release.COMMUNITY_EXE}"])
-        self.assertEqual(len(rows2[-1]), len(rows2[0]))
-        self.assertNotIn("{{", rows2[-1][5])
-
-    def community_zip(self, root, version="0.45.0-nuxtui.1", files=None):
-        """A community manager release asset ModAVD-NuxtUI-<version>-win-x64.zip in `root` (as its release builds it:
-        the program, its own copy of the command line, LICENSE, NOTICE) and that release's SHA256SUMS.txt next to it."""
+    def community_zip(self, root, key, tag, extra=None):
+        """A small release asset of a registered community interface, as its release builds it: every file its entry names,
+        its own copy of the command line, LICENSE, NOTICE. `extra`: more members, or None as content to leave one out."""
+        ui = release.pins.COMMUNITY[key]
         root.mkdir(parents=True, exist_ok=True)
-        if files is None:
-            files = {release.COMMUNITY_EXE: b"nuxt", "tools/modavd.exe": b"cli-community", "modavd-manager.json": b"{}",
-                     "LICENSE": (release.REPO / "package/LICENSE").read_bytes(), "NOTICE": "Copyright 社区\n".encode(),
-                     "LICENSES/Go-LICENSE.txt": b"bsd"}
-        path = root / f"ModAVD-NuxtUI-{version}-win-x64.zip"
+        files = {**{n: f"{key} {n}".encode() for n in ui["files"].values()}, "tools/modavd.exe": b"cli-community",
+                 "modavd-manager.json": b"{}", "LICENSE": (HERE.parents[1] / "package/LICENSE").read_bytes(), "ui/other.exe": b"no"}
+        if ui["tree"]:
+            files.update({ui["tree"] + "flutter_windows.dll": b"engine", ui["tree"] + "data/app.so": b"app"})
+        path = root / f"{ui['repository']}-{tag[1:]}-win-x64.zip"
         with zipfile.ZipFile(path, "w") as z:
-            for name, data in files.items():
-                z.writestr(name, data)
-        (root / "SHA256SUMS.txt").write_text(self.sums_line(release.COMMUNITY_EXE, files.get(release.COMMUNITY_EXE, b"")) +
-                                             self.sums_line("modavd.exe", files.get("tools/modavd.exe", b"")) +
-                                             self.sums_line(path.name, path.read_bytes()), encoding="utf-8")
-        return path
-
-    def flutter_zip(self, root, extra=None):
-        """Tiny stand-ins. Nothing in it is reviewed any more: any font, manifest or runtime file is taken as it is."""
-        root.mkdir(parents=True, exist_ok=True)
-        path = root / "ModAVD-FlutterUI-0.52.0-flutterui.1-win-x64.zip"
-        a = release.FLUTTER_ROOT + "data/flutter_assets/"
-        files = {"ModAVD.exe": b"flutter", "NOTICE": b"notice\r\n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
-                 "tools/modavd.exe": b"not official", "modavd-manager.json": b"{}", "ui/other.exe": b"no",
-                 "ui/flutter/flutter_windows.dll": b"engine", "ui/flutter/modavd_fluent.exe": b"runner",
-                 "ui/flutter/data/app.so": b"app", "ui/flutter/data/icudtl.dat": b"icu",
-                 "ui/flutter/file_selector_windows_plugin.dll": b"plugin", a + "AssetManifest.bin": b"assets",
-                 a + "NOTICES.Z": b"not even gzip",
-                 a + "FontManifest.json": b'[{"fonts":[{"asset":"assets/fonts/GoogleSans.ttf"}]}]',
-                 a + "assets/fonts/GoogleSans.ttf": b"font", a + "assets/fonts/googlesans-OFL.txt": b"ofl",
-                 **(extra or {})}
-        with zipfile.ZipFile(path, "w") as z:
-            for name, data in files.items():
+            for name, data in {**files, **(extra or {})}.items():
                 if data is not None:
                     z.writestr(name, data)
         return path
 
+    def community_inputs(self, root):
+        """(assets, own): what component_inputs and public_sources give for every registered community interface."""
+        assets, own = {}, {}
+        for key, ui in release.pins.COMMUNITY.items():
+            tag = f"v0.52.0-{ui['prerelease']}.1"
+            path = self.community_zip(root / key, key, tag)
+            assets[key], own[ui["own"]] = {path.name: path}, release.community_release(key, path, tag)
+        return assets, own
 
-    def test_flutter_any_font_and_owner_name_are_taken(self):
-        """Whether it works is not checked: unknown fonts, a FontManifest naming them, a NOTICES.Z that is not
-        gzip and a build that only runs under its original ModAVD.exe name are all packaged as they are."""
-        root = self.folder()
-        a = release.FLUTTER_ROOT + "data/flutter_assets/"
-        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed",
-                 a + "packages/fluent_ui/fonts/FluentIcons.ttf": b"unreviewed",
-                 a + "FontManifest.json": b'[{"fonts":[{"asset":"missing.ttf"}]}]',
-                 a + "NOTICES.Z": b"not gzip"}
-        info = release.flutter_release(self.flutter_zip(root / "any", extra))
-        self.assertEqual(info["tag"], "v0.52.0-flutterui.1")
-        for name in extra:
-            self.assertIn(name, info["files"])
-        self.assertEqual(info["files"][release.FLUTTER_EXE], hashlib.sha256(b"flutter").hexdigest())
-
-    def test_flutter_rejects_unsafe_zip(self):
-        root = self.folder()
-        for i, (name, value, error) in enumerate([
-                ("ModAVD.exe", None, "lacks"), ("NOTICE", None, "lacks"),
-                ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"),
-                ("ui/flutter/con.txt", b"x", "unsafe"), ("ui/flutter/Data/APP.SO", b"x", "duplicate"),
-                ("ui/flutter/data", b"x", "collision"), ("ui/flutter/data:a", b"x", "unsafe")]):
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, error):
-                release.flutter_release(self.flutter_zip(root / str(i), {name: value}))
-        path = root / "ModAVD-FlutterUI-0.1-win-x64.zip"
-        with zipfile.ZipFile(path, "w") as z:
-            z.writestr("ModAVD.exe", b"x")
-            z.writestr("NOTICE", b"n")
-        with self.assertRaisesRegex(ValueError, "lacks ui/flutter/"):
-            release.flutter_release(path)
-
-
-
-
-    def test_community_release_checked_against_its_checksums(self):
-        root = self.folder()
-        good = self.community_zip(root / "good")
-        info = release.community_release(str(good))
-        self.assertEqual({k: info[k] for k in ("repo", "version", "tag", "zip", "file", "sha256")},
-                         {"repo": "ModAVD/ModAVD-NuxtUI", "version": "0.45.0-nuxtui.1", "tag": "v0.45.0-nuxtui.1",
-                          "zip": good.name, "file": release.COMMUNITY_EXE, "sha256": hashlib.sha256(b"nuxt").hexdigest()})
-        self.assertEqual(info["zip_sha256"], release.sha(good))
-        self.assertEqual(info["notice_sha256"], hashlib.sha256("Copyright 社区\n".encode()).hexdigest())
+    def test_community_release_takes_any_runtime_file(self):
+        """Whether it works is not checked: unknown fonts and a NOTICES.Z that is not gzip are packaged as they are."""
+        a = "ui/flutter/data/flutter_assets/"
+        extra = {a + "packages/fluent_ui/fonts/SegoeIcons.ttf": b"unreviewed", a + "NOTICES.Z": b"not gzip"}
+        tag = "v0.52.0-flutterui.1"
+        path = self.community_zip(self.folder(), "community_flutter", tag, extra)
+        info = release.community_release("community_flutter", path, tag)
+        self.assertEqual({k: info[k] for k in ("repo", "tag", "zip", "zip_sha256")},
+                         {"repo": "ModAVD/ModAVD-FlutterUI", "tag": tag, "zip": path.name, "zip_sha256": release.sha(path)})
+        self.assertEqual(set(info["files"]), {*extra, "ModAVD-FlutterUI(beta).exe", "LICENSES/ModAVD-FlutterUI-NOTICE.txt",
+                                              "ui/flutter/flutter_windows.dll", "ui/flutter/data/app.so"})
+        self.assertEqual(info["files"]["ModAVD-FlutterUI(beta).exe"], hashlib.sha256(b"community_flutter ModAVD.exe").hexdigest())
         # a plain release version too
-        self.assertEqual(release.community_release(str(self.community_zip(root / "plain", "0.46.0")))["tag"], "v0.46.0")
-        # no ZIP given, or not one named like its release asset
-        for name in [None, "", str(root / "x.zip")]:
-            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
-                release.community_release(name)
-        for name in ["ModAVD-NuxtUI-latest-win-x64.zip", "ModAVD-NuxtUI-0.45-win-x64.zip", "ModAVDManager-0.45.0-win-x64.zip",
-                     "ModAVD-NuxtUI-0.45.0-win-arm64.zip", "ModAVD-NuxtUI-0.45.0-nuxtui.1-win-x64.zip.part"]:
-            other = root / "names" / name
-            other.parent.mkdir(exist_ok=True)
-            other.write_bytes(good.read_bytes())
-            (other.parent / "SHA256SUMS.txt").write_bytes((good.parent / "SHA256SUMS.txt").read_bytes())
-            with self.assertRaisesRegex(ValueError, "must be ModAVD-NuxtUI-<version>-win-x64.zip"):
-                release.community_release(str(other))
-        # the ZIP missing, or its SHA256SUMS.txt not next to it
-        with self.assertRaises(FileNotFoundError):
-            release.community_release(str(root / "gone" / good.name))
-        nosums = self.community_zip(root / "nosums")
-        (nosums.parent / "SHA256SUMS.txt").unlink()
-        with self.assertRaisesRegex(FileNotFoundError, "SHA256SUMS.txt"):
-            release.community_release(str(nosums))
-        # SHA256SUMS.txt lists another program, another ZIP, or not the ZIP at all
-        sums = good.parent / "SHA256SUMS.txt"
-        listed = sums.read_text(encoding="utf-8")
-        for broken, what in [(listed.replace(hashlib.sha256(b"nuxt").hexdigest(), "0" * 64), r"ModAVD-NuxtUI\(beta\)\.exe"),
-                             (listed.replace(release.sha(good), "1" * 64), re.escape(good.name)),
-                             ("".join(l + "\n" for l in listed.splitlines() if not l.endswith(good.name)), re.escape(good.name))]:
-            sums.write_text(broken, encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, what + " in .* does not match its SHA256SUMS.txt"):
-                release.community_release(str(good))
-        sums.write_text(listed, encoding="utf-8")
-        release.community_release(str(good))
-        # a ZIP without the program or its NOTICE; a LICENSE that is not the AGPL-3.0 full text (CRLF is fine)
-        agpl = (release.REPO / "package/LICENSE").read_bytes().replace(b"\r\n", b"\n")
-        base = {release.COMMUNITY_EXE: b"nuxt", "LICENSE": agpl, "NOTICE": b"n"}
-        for drop in [release.COMMUNITY_EXE, "NOTICE", "LICENSE"]:
-            path = self.community_zip(root / ("no-" + drop.replace("(", "").replace(")", "")), files={k: v for k, v in base.items() if k != drop})
-            with self.assertRaisesRegex(ValueError, f"has no {re.escape(drop)}"):
-                release.community_release(str(path))
-        path = self.community_zip(root / "mit", files={**base, "LICENSE": b"MIT License\n"})
-        with self.assertRaisesRegex(ValueError, "LICENSE is not the AGPL-3.0 full text"):
-            release.community_release(str(path))
-        release.community_release(str(self.community_zip(root / "crlf", files={**base, "LICENSE": agpl.replace(b"\n", b"\r\n")})))
+        release.community_release("community_nuxtui", self.community_zip(path.parent, "community_nuxtui", "v0.46.0"), "v0.46.0")
 
-    def test_community_manager_only_program_and_notice_copied(self):
-        """With --community-manager the package gets its program at the root and its NOTICE under LICENSES/, nothing else
-        of its ZIP: tools/modavd.exe stays ModAVD's own, modavd-manager.json and its LICENSE stay out."""
+    def test_community_release_rejects_unsafe_or_incomplete_zip(self):
+        root = self.folder()
+        agpl = (release.REPO / "package/LICENSE").read_bytes()
+        cases = [("community_flutter", {name: value}, error) for name, value, error in [
+            ("ModAVD.exe", None, "lacks ModAVD.exe"), ("NOTICE", None, "lacks NOTICE"), ("LICENSE", None, "lacks LICENSE"),
+            ("ui/flutter/../../ModAVD.exe", b"x", "Unsafe"), ("ui/flutter/con.txt", b"x", "unsafe"),
+            ("ui/flutter/Data/APP.SO", b"x", "duplicate"), ("ui/flutter/data", b"x", "collision"),
+            ("ui/flutter/data:a", b"x", "unsafe")]]
+        cases += [("community_flutter", {"ui/flutter/flutter_windows.dll": None, "ui/flutter/data/app.so": None}, "lacks ui/flutter/"),
+                  ("community_nuxtui", {"ModAVD-NuxtUI(beta).exe": None}, r"lacks ModAVD-NuxtUI\(beta\)\.exe"),
+                  ("community_nuxtui", {"LICENSE": b"MIT License\n"}, "LICENSE is not the AGPL-3.0 full text"),
+                  ("community_nuxtui", {"NOTICE": b"\xff\xfe"}, "NOTICE is not UTF-8")]
+        for i, (key, extra, error) in enumerate(cases):
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, error):
+                release.community_release(key, self.community_zip(root / str(i), key, "v0.52.0", extra), "v0.52.0")
+        path = self.community_zip(root / "crlf", "community_nuxtui", "v0.52.0", {"LICENSE": agpl.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")})
+        release.community_release("community_nuxtui", path, "v0.52.0")
+        with self.assertRaisesRegex(ValueError, "expected ModAVD-NuxtUI-0.53.0-win-x64.zip"):
+            release.community_release("community_nuxtui", path, "v0.53.0")
+
+    def test_only_registered_community_files_are_staged(self):
+        """tools/modavd.exe stays ModAVD's own, modavd-manager.json and LICENSE stay out, and nothing is written into the
+        standard package's folder."""
         root = self.folder()
         manager = root / "manager.zip"
         with zipfile.ZipFile(manager, "w") as archive:
             archive.writestr("ModAVD.exe", b"manager")
             archive.writestr("tools/modavd.exe", b"cli")
-        zip_path = self.community_zip(root / "community")
-        own = {"community": release.community_release(str(zip_path)), "modavd": {"repo": str(release.REPO),
-               "commit": release.git(release.REPO, "rev-parse", "HEAD")}}
-        self.assertEqual((own["community"]["tag"], own["community"]["sha256"]), ("v0.45.0-nuxtui.1", hashlib.sha256(b"nuxt").hexdigest()))
-        dest = root / "tree"
-        release.copy_public_files(own, manager, dest, zip_path)
-        self.assertEqual(sorted(p.relative_to(dest).as_posix() for p in dest.rglob("*") if p.is_file()),
-                         ["LICENSES/ModAVD-NuxtUI-NOTICE.txt", release.COMMUNITY_EXE, "ModAVD.exe",
-                          "tools/modavd-bridge.ps1", "tools/modavd.exe"])
-        self.assertEqual((dest / release.COMMUNITY_EXE).read_bytes(), b"nuxt")
-        self.assertEqual((dest / release.COMMUNITY_NOTICE).read_bytes(), "Copyright 社区\n".encode())
-        self.assertEqual((dest / "tools/modavd.exe").read_bytes(), b"cli")
-        # not checked by public_sources, or the ZIP replaced after it was checked: refused
-        with self.assertRaisesRegex(ValueError, "was not checked"):
-            release.copy_public_files({**own, "community": None}, manager, root / "tree2", zip_path)
-        with zipfile.ZipFile(zip_path, "w") as z:
-            z.writestr(release.COMMUNITY_EXE, b"other")
-            z.writestr("NOTICE", "Copyright 社区\n".encode())
-        with self.assertRaisesRegex(ValueError, r"ModAVD-NuxtUI\(beta\)\.exe in .* changed since it was checked"):
-            release.copy_public_files(own, manager, root / "tree3", zip_path)
+        assets, own = self.community_inputs(root / "inputs")
+        own["modavd"] = {"repo": str(release.REPO), "commit": release.git(release.REPO, "rev-parse", "HEAD")}
+        release.copy_public_files(own, manager, root / "standard")
+        self.assertEqual(sorted(release.map_files(root / "standard")), ["ModAVD.exe", "tools/modavd-bridge.ps1", "tools/modavd.exe"])
+        release.stage_community(own, assets, root / "full")
+        self.assertEqual({n: h for n, h in release.map_files(root / "full").items() if n != release.COMMUNITY_NOTICE},
+                         {**own["community"]["files"], **own["community_flutter"]["files"]})
+        # the ZIP replaced after it was checked: refused
+        path = self.community_zip(root / "inputs/community_nuxtui", "community_nuxtui", own["community"]["tag"],
+                                  {"ModAVD-NuxtUI(beta).exe": b"other"})
+        with self.assertRaisesRegex(ValueError, re.escape(path.name) + " changed since it was checked"):
+            release.stage_community(own, assets, root / "changed")
+
+    def test_another_community_interface_needs_only_its_entry_and_texts(self):
+        """Register a third one in a copy of the tools: every step after that is the unchanged code."""
+        root = self.folder()
+        tools = root / "repo/tools/pubrel"
+        shutil.copytree(HERE.parents[1] / "scripts", root / "repo/scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(HERE, tools, ignore=shutil.ignore_patterns("__pycache__", "test*"))
+        source = (tools / "component_pins.py").read_text(encoding="utf-8")
+        mark = "}\n# Every frozen component table"
+        self.assertEqual(source.count(mark), 1)
+        (tools / "component_pins.py").write_text(source.replace(mark, """    "community_third": {
+        "repository": "ModAVD-ThirdUI", "prerelease": "thirdui", "own": "community_third", "tree": "ui/third/",
+        "files": {"ModAVD-ThirdUI(beta).exe": "ModAVD.exe", "LICENSES/ModAVD-ThirdUI-NOTICE.txt": "NOTICE"}},
+""" + mark), encoding="utf-8")
+        policy = release.load(tools / "config/components.json")
+        policy["components"]["community_third"] = {"repo": "ModAVD/ModAVD-ThirdUI"}
+        release.save(tools / "config/components.json", policy)
+        (tools / "config/notice-community-third.txt").write_text("Notices for file(s):\n{{FILES}}\nThirdUI {{TAG}}\n", encoding="utf-8")
+        package = self.package(root / "out")
+        self.write_zip(root / "out/ModAVD-0.33.0-win-x64.zip", package, "")
+        tag = "v0.60.0-thirdui.2"
+        with zipfile.ZipFile(root / f"ModAVD-ThirdUI-{tag[1:]}-win-x64.zip", "w") as z:
+            for name, body in {"ModAVD.exe": b"third", "NOTICE": b"n", "LICENSE": (release.REPO / "package/LICENSE").read_bytes(),
+                               "ui/third/a.dll": b"a"}.items():
+                z.writestr(name, body)
+        shutil.rmtree(root / "out/release/ModAVD-0.33.0-win-x64-full")
+        script = root / "use.py"
+        script.write_text("""
+import json, shutil, sys, zipfile
+from pathlib import Path
+root, tag = Path(sys.argv[1]), sys.argv[2]
+sys.path[:0] = [str(root / "repo/tools/pubrel"), str(root / "repo/scripts")]
+import component_pins as pins, release_tools as release
+pins.load_pins()
+frozen = pins.read_table(root / "repo/tools/pubrel/fixtures/components.resolved.fixture.json")
+pins.parse_resolved(frozen)   # a table frozen before it was registered still reads
+out = root / "out"
+data = release.load(out / "snapshot.json")
+assets = {key: {p.name: p for p in (out / "inputs" / key).iterdir()} for key in pins.COMMUNITY if key != "community_third"}
+path = root / pins.required_names("community_third", tag)[0]
+assets["community_third"] = {path.name: path}
+data["own"]["community_third"] = release.community_release("community_third", path, tag)
+release.save(out / "snapshot.json", data)
+folder = release.full_package_folder(out, data)
+release.stage_community(data["own"], assets, folder)
+full = out / (folder.name + ".zip")
+shutil.copyfile(out / "ModAVD-0.33.0-win-x64.zip", full)
+with zipfile.ZipFile(full, "a") as z:
+    for p in folder.rglob("*"):
+        if p.is_file():
+            z.write(p, p.relative_to(folder).as_posix())
+release.verify_zip(release.argparse.Namespace(output=str(out)))
+assert "ModAVD-ThirdUI(beta).exe, ui/third/" in release.community_sources_text(data["own"])
+print(json.dumps([sorted(release.map_files(folder)), release.COMPONENT_LABELS["community_third"]]))
+""", encoding="utf-8")
+        result = subprocess.run([sys.executable, "-B", "-I", "-X", "utf8", str(script), str(root), tag], capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        files, label = json.loads(result.stdout.splitlines()[-1])
+        self.assertLess({"ModAVD-ThirdUI(beta).exe", "ui/third/a.dll", "LICENSES/ModAVD-ThirdUI-NOTICE.txt", "ModAVD-NuxtUI(beta).exe"}, set(files))
+        self.assertEqual(label, ["社区 ThirdUI", "Community ThirdUI"])
 
     def test_license_package_needs_agpl_full_text(self):
         package = self.folder()
@@ -3905,7 +4473,7 @@ class ReleaseChecks(unittest.TestCase):
         release.save(out / "snapshot.json", {"build": "mas36", "version": "0.36.0", "upstream": "37.2.10", "series": [s],
                                              "manifest_xml": ET.tostring(expected, encoding="unicode"),
                                              "own": {"modavd": {"repo": str(repo)},
-                                                     "community_flutter": {"repo": release.FLUTTER_REPO, "tag": "v1-beta",
+                                                     "community_flutter": {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "v1-beta",
                                                                            "zip": "flutter.zip", "zip_sha256": "9" * 64}}})
         (tools / "config").mkdir()
         (tools / "config/source-projects.txt").write_text("", encoding="utf-8")
@@ -3923,7 +4491,8 @@ class ReleaseChecks(unittest.TestCase):
               mock.patch.object(release, "own_sources_text", return_value="")):
             release.sources(SimpleNamespace(output=str(out), baseline=str(baseline)))
         sources = (out / "source/SOURCES.txt").read_text(encoding="utf-8")
-        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", release.FLUTTER_EXE, "ui/flutter/", "flutter.zip", "9" * 64):
+        for part in ("ModAVD/ModAVD-FlutterUI/tree/v1-beta", "ModAVD-FlutterUI(beta).exe, ui/flutter/", "only in the -full package",
+                     "flutter.zip", "9" * 64):
             self.assertIn(part, sources)
         for name, revision in [("manifest-mas36.xml", s["head"]), ("manifest-aosp-base.xml", s["base"])]:
             text = (out / "source" / name).read_text(encoding="utf-8")
@@ -3934,9 +4503,9 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(release.sha(out / "source/unchanged.tar.xz"), release.sha(payload))
 
 
-    def test_annotated_manifest_mas36(self):
+    def test_annotated_manifest_classic_release(self):
         root = self.folder()
-        published = release.REPO / "manifests/manifest-mas36.xml"
+        published = release.REPO / "manifests/manifest-0.53.0.xml"
         expected = ET.fromstring(published.read_bytes())
         revisions = {p.get("path"): p.get("revision") for p in expected.findall("project")}
         recorded = release.load(release.REPO / "patches/series.json")
@@ -3945,9 +4514,9 @@ class ReleaseChecks(unittest.TestCase):
         for s in release.load(HERE / "config/mas30.json")["series"]:
             actual = next(r for r in recorded if (r["repo"], r["base"], r["head"]) ==
                           (s["repo"], s["base"], revisions[s["repo"]]))
-            series.append({**actual, "dir": s["dir"].split("/")[0] + "/mas36"})
+            series.append({**actual, "dir": s["dir"].split("/")[0] + "/0.53.0"})
         tracked = [published, release.REPO / "patches/series.json"]
-        tracked += sorted((release.REPO / "release").glob("0.36.0.*"))
+        tracked += sorted((release.REPO / "release").glob("0.53.0.*"))
         patches = []
         for s in series:
             actual = next(r for r in recorded if (r["repo"], r["base"], r["head"]) == (s["repo"], s["base"], s["head"]))
@@ -3962,13 +4531,13 @@ class ReleaseChecks(unittest.TestCase):
             for s in series:
                 if p.get("path") == s["repo"]:
                     p.set("revision", s["base"])
-        manifests = [("manifest-mas36.xml", expected), ("manifest-aosp-base.xml", base)]
+        manifests = [("manifest-0.53.0.xml", expected), ("manifest-aosp-base.xml", base)]
         directories = {s["repo"]: s["dir"] for s in recorded if any(
             (s["repo"], s["base"], s["head"]) == (r["repo"], r["base"], r["head"]) for r in series)}
-        self.assertEqual(directories, {"external/qemu": "qemu/mas36", "hardware/google/gfxstream": "gfxstream/mas35",
+        self.assertEqual(directories, {"external/qemu": "qemu/0.53.0", "hardware/google/gfxstream": "gfxstream/0.53.0",
                                        "external/crashpad": "crashpad/module-version22"})
         for name, tree in manifests:
-            text = release.annotated_manifest(template, tree, "mas36", series, "37.2.10", recorded)
+            text = release.annotated_manifest(template, tree, "0.53.0", series, "37.2.10", recorded)
             (root / name).write_text(text, encoding="utf-8")
             comments = dict(re.findall(r"<!-- (\S+)：AOSP 基准 [0-9a-f]{40}，补丁系列 patches/(\S+) =", text))
             self.assertEqual(comments, directories)
@@ -4514,17 +5083,28 @@ class ReleaseChecks(unittest.TestCase):
                 (repo / rel).parent.mkdir(parents=True, exist_ok=True)
                 (repo / rel).write_bytes(data)
             return checks.check_incoming(repo)
-        self.assertEqual(check({"incoming/README.md": b"x", "incoming/fix-a/0001-fix.patch": good,
-                                "incoming/fix-a/tests/probe.py": b"x"}), 1)
+        self.assertEqual(check({"incoming/README.md": b"x", "incoming/engine/fix-a/0001-fix.patch": good,
+                                "incoming/engine/fix-a/tests/probe.py": b"x"}), 1)
         self.assertEqual(check({}), 0)
-        bad = [{"incoming/fix-a/notes.txt": b"x"},
+        bad = [{"incoming/engine/fix-a/notes.txt": b"x"},
                {"incoming/0001-fix.patch": good},
-               {"incoming/fix-a/0001-fix.patch": b"not a patch"},
-               {"incoming/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "2\n", "local", "W <w@localhost>")},
-               {"incoming/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "3\n", "x\n\nCo-authored-by: S <s@example.com>", self.CONTRIBUTOR)},
-               {"incoming/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "4\n", "x", "名" * 21 + " <1+b@users.noreply.github.com>")}]
+               {"incoming/engine/fix-a/0001-fix.patch": b"not a patch"},
+               {"incoming/engine/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "2\n", "local", "W <w@localhost>")},
+               {"incoming/engine/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "3\n", "x\n\nCo-authored-by: S <s@example.com>", self.CONTRIBUTOR)},
+               {"incoming/engine/fix-a/0001-fix.patch": self.commit_patch(root / "src", "f.txt", "4\n", "x", "名" * 21 + " <1+b@users.noreply.github.com>")}]
         for files in bad:
             with self.assertRaises(ValueError, msg=str(list(files))):
+                check(files)
+
+        # The two folders: the engine's topics and the window program's
+        self.assertEqual(check({"incoming/engine/fix-a/0001-fix.patch": good, "incoming/window/fix-b/0001-fix.patch": good,
+                                "incoming/window/fix-b/tests/probe.py": b"x"}), 2)
+        for files, error in (({"incoming/fix-a/0001-fix.patch": good}, "incoming/engine/"),
+                             ({"incoming/fix-a/tests/probe.py": b"x"}, "incoming/window/"),
+                             ({"incoming/linux/fix-a/0001-fix.patch": good}, "belong here"),
+                             ({"incoming/engine/fix-a/0001-fix.patch": good, "incoming/window/fix-a/0001-fix.patch": good},
+                              "incoming/engine/ already has a topic of this name")):
+            with self.assertRaisesRegex(ValueError, error):
                 check(files)
 
     def test_incoming_found_in_series_and_removed(self):
@@ -4542,9 +5122,9 @@ class ReleaseChecks(unittest.TestCase):
             {"repo": "src", "dir": "test/one", "base": base, "head": release.git(src, "rev-parse", "HEAD"), "upstream": "platform/test"}]})
         release.export_patches(SimpleNamespace(output=str(out), emu_src=str(root)))
         pub = root / "pub"
-        for rel, data in {"README.md": b"# ModAVD\n", "patches/BASE.md": b"x\n", "incoming/fix-a/0001-fix.patch": outside,
-                          "incoming/fix-b/0001-fix.patch": rebased, "incoming/fix-b/tests/probe.py": b"x",
-                          "incoming/fix-c/0001-fix.patch": never}.items():
+        for rel, data in {"README.md": b"# ModAVD\n", "patches/BASE.md": b"x\n", "incoming/engine/fix-a/0001-fix.patch": outside,
+                          "incoming/engine/fix-b/0001-fix.patch": rebased, "incoming/engine/fix-b/tests/probe.py": b"x",
+                          "incoming/engine/fix-c/0001-fix.patch": never}.items():
             (pub / rel).parent.mkdir(parents=True, exist_ok=True)
             (pub / rel).write_bytes(data)
         release.git(pub, "init", "-q")
@@ -4553,15 +5133,15 @@ class ReleaseChecks(unittest.TestCase):
         args = SimpleNamespace(output=str(out), repository=str(pub), keep_incoming=[])
         with self.assertRaises(ValueError):
             release.incoming(args)
-        self.assertTrue((pub / "incoming/fix-a").exists())
-        release.incoming(SimpleNamespace(output=str(out), repository=str(pub), keep_incoming=["fix-c"]))
+        self.assertTrue((pub / "incoming/engine/fix-a").exists())
+        release.incoming(SimpleNamespace(output=str(out), repository=str(pub), keep_incoming=["engine/fix-c"]))
         log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-        self.assertEqual((log["fix-a"]["matched_by"], log["fix-b"]["matched_by"]), ("patch-id", "author+subject"))
-        self.assertTrue(log["fix-c"]["kept"])
-        self.assertEqual(release.load(out / "logs/incoming-author-subject.json"), [log["fix-b"]])
-        self.assertEqual([p.name for p in (pub / "incoming").iterdir()], ["fix-c"])
+        self.assertEqual((log["engine/fix-a"]["matched_by"], log["engine/fix-b"]["matched_by"]), ("patch-id", "author+subject"))
+        self.assertTrue(log["engine/fix-c"]["kept"])
+        self.assertEqual(release.load(out / "logs/incoming-author-subject.json"), [log["engine/fix-b"]])
+        self.assertEqual([p.relative_to(pub).as_posix() for p in (pub / "incoming").glob("*/*")], ["incoming/engine/fix-c"])
         self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
-                         ["incoming/fix-a/0001-fix.patch", "incoming/fix-b/0001-fix.patch", "incoming/fix-b/tests/probe.py"])
+                         ["incoming/engine/fix-a/0001-fix.patch", "incoming/engine/fix-b/0001-fix.patch", "incoming/engine/fix-b/tests/probe.py"])
 
     def next_incoming_fixture(self, root, *, missing=False, duplicate=False, classic_fragment=False):
         pub, src, out = root / "pub", root / "src", root / "out"
@@ -4569,16 +5149,16 @@ class ReleaseChecks(unittest.TestCase):
         engine = self.commit_patch(src, "engine.txt", "engine\n", "engine topic", self.CONTRIBUTOR)
         window = self.commit_patch(src, "window.txt", "window\n", "window topic", self.CONTRIBUTOR)
         other = self.commit_patch(src, "other.txt", "other\n", "unselected topic", self.CONTRIBUTOR)
-        goldfish = {"dir": "next/goldfish/17124834", "repo": release.NEXT_PATCH_REPOS["goldfish"],
+        goldfish = {"dir": "engine/goldfish/17124834", "repo": release.NEXT_PATCH_REPOS["goldfish"],
                     "base": "a" * 40, "tree": "b" * 40, "count": 1}
         classic_group = {"dir": "qemu/0.53.0", "repo": window_source.QEMU, "tree": "c" * 40, "count": 1}
         records = [goldfish, classic_group]
         files = {"README.md": b"# ModAVD\n", "patches/BASE.md": release.PATCH_SERIES.with_name("BASE.md").read_bytes(),
                  f"patches/{goldfish['dir']}/0001-engine.patch": engine,
                  f"patches/{classic_group['dir']}/0001-classic.patch": classic,
-                 "incoming/classic-only/0001-classic.patch": classic,
-                 "incoming/engine/0001-engine.patch": engine,
-                 "incoming/window/0001-window.patch": window}
+                 "incoming/engine/classic-only/0001-classic.patch": classic,
+                 "incoming/engine/fix-engine/0001-engine.patch": engine,
+                 "incoming/window/fix-window/0001-window.patch": window}
         projects = []
         for path, family in window_source.PATCH_ROOTS.items():
             group = f"window/{family}/1.0.0"
@@ -4594,7 +5174,7 @@ class ReleaseChecks(unittest.TestCase):
                 self.commit_patch(src, f"{family}.txt", "selected\n", family, self.CONTRIBUTOR))
             files[f"patches/{group}/0001-{family}.patch"] = patch
             if reuse:
-                files["incoming/window-reuse/0001-gfxstream.patch"] = patch
+                files["incoming/window/window-reuse/0001-gfxstream.patch"] = patch
         # A registered, unselected window group must never discharge an incoming requirement.
         records.append({"dir": "window/qemu/0.54.0", "repo": window_source.QEMU, "tree": "e" * 40, "count": 1})
         files["patches/window/qemu/0.54.0/0001-window.patch"] = window
@@ -4602,8 +5182,8 @@ class ReleaseChecks(unittest.TestCase):
         if classic_fragment:
             fragment = "changelog.d/hold-classic.fix.md"
             # Intro with only the Classic topic and its fragment; the rest of the package comes later.
-            self.commit_files(pub, {"incoming/classic-only/0001-classic.patch":
-                                    files.pop("incoming/classic-only/0001-classic.patch"),
+            self.commit_files(pub, {"incoming/engine/classic-only/0001-classic.patch":
+                                    files.pop("incoming/engine/classic-only/0001-classic.patch"),
                                     fragment: "推迟的经典修复\nDeferred Classic fix\n".encode()},
                               message="Fixture classic (#123)\n\nRefs ModAVD/ModAVD#129")
         self.commit_files(pub, files)
@@ -4661,21 +5241,21 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.load(out / "logs/patch-series.json"), [])
         self.assertEqual(release.load(out / "logs/patch-replay.json"), [])
         log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-        self.assertEqual(log["classic-only"], {"topic": "classic-only", "kept": True,
-                                               "reason": "classic-series-not-shipped"})
-        self.assertEqual(log["window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
-        self.assertEqual(log["engine"]["in"], "next/goldfish/17124834/0001-engine.patch")
-        self.assertEqual(log["window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
+        self.assertEqual(log["engine/classic-only"], {"topic": "engine/classic-only", "kept": True,
+                                                      "reason": "classic-series-not-shipped"})
+        self.assertEqual(log["window/fix-window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
+        self.assertEqual(log["engine/fix-engine"]["in"], "engine/goldfish/17124834/0001-engine.patch")
+        self.assertEqual(log["window/window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
         self.assertEqual(release.git(pub, "diff", "--cached", "--name-only").splitlines(),
-                         ["incoming/engine/0001-engine.patch", "incoming/window-reuse/0001-gfxstream.patch",
-                          "incoming/window/0001-window.patch"])
-        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+                         ["incoming/engine/fix-engine/0001-engine.patch", "incoming/window/fix-window/0001-window.patch",
+                          "incoming/window/window-reuse/0001-gfxstream.patch"])
+        self.assertTrue((pub / "incoming/engine/classic-only/0001-classic.patch").is_file())
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
     def test_incoming_next_only_step_rejects_missing_or_ambiguous_selected_topic(self):
         root = self.folder()
-        for case, flags, expected in (("missing", {"missing": True}, "window/0001-window.patch"),
-                                      ("duplicate", {"duplicate": True}, "engine/0001-engine.patch")):
+        for case, flags, expected in (("missing", {"missing": True}, "window/fix-window/0001-window.patch"),
+                                      ("duplicate", {"duplicate": True}, "engine/fix-engine/0001-engine.patch")):
             with self.subTest(case=case):
                 sub = root / case
                 pub, _, out = self.next_incoming_fixture(sub, **flags)
@@ -4699,14 +5279,14 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertNotEqual(got.returncode, 0, got.stdout)
         self.assertIn("Replayed qemu/0.53.0: 1 commits, every tree equal", got.stdout)
         self.assertIn("Merged incoming patches not found exactly once", got.stdout)
-        self.assertIn("window/0001-window.patch", got.stdout)
+        self.assertIn("window/fix-window/0001-window.patch", got.stdout)
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
     def test_incoming_next_only_rejects_cross_paired_classic_patches(self):
         root = self.folder()
         pub, src, out = self.next_incoming_fixture(root)
-        old = (pub / "incoming/classic-only/0001-classic.patch").read_bytes()
+        old = (pub / "incoming/engine/classic-only/0001-classic.patch").read_bytes()
         new = self.commit_patch(src, "classic-second.txt", "second\n", "another classic title", self.CONTRIBUTOR)
         first_id_wrong_title = old.replace(b"Subject: [PATCH] classic topic", b"Subject: [PATCH] another classic title")
         self.assertNotEqual(first_id_wrong_title, old)
@@ -4714,7 +5294,7 @@ if (-not $stage) { throw 'No release Step 4' }
         group = "patches/qemu/0.53.0"
         self.commit_files(pub, {f"{group}/0001-classic.patch": first_id_wrong_title,
                                 f"{group}/0002-classic.patch": new,
-                                "incoming/classic-only/0002-classic.patch": new})
+                                "incoming/engine/classic-only/0002-classic.patch": new})
         got = self.run_incoming_stage(root, pub, out, next_only=True)
         self.assertNotEqual(got.returncode, 0, got.stdout)
         self.assertIn("classic-only/0001-classic.patch", got.stdout)
@@ -4734,14 +5314,14 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertFalse((out / "logs/incoming.json").exists())
 
         # Retrying the incoming command on the same verified assembly isolates the explicit hold behavior.
-        args = SimpleNamespace(output=out, repository=pub, next_only=True, keep_incoming=["classic-only"],
+        args = SimpleNamespace(output=out, repository=pub, next_only=True, keep_incoming=["engine/classic-only"],
                                require_planned_incoming=True)
         release.incoming(args)
         log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-        self.assertEqual(log["classic-only"], {"topic": "classic-only", "kept": True})
-        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+        self.assertEqual(log["engine/classic-only"], {"topic": "engine/classic-only", "kept": True})
+        self.assertTrue((pub / "incoming/engine/classic-only/0001-classic.patch").is_file())
         changes, _ = release.new_fragments(pub, "HEAD", "ModAVD/ModAVD", version="1.0.0",
-                                          keep_incoming={"classic-only"})
+                                          keep_incoming={"engine/classic-only"})
         self.assertEqual(changes, [])
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
@@ -4792,12 +5372,12 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
 
-        self.assertFalse(any("Deferred Classic fix" in note for note in collect_notes("-KeepIncoming", "classic-only")))
-        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("classic-only",))
+        self.assertFalse(any("Deferred Classic fix" in note for note in collect_notes("-KeepIncoming", "engine/classic-only")))
+        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("engine/classic-only",))
         self.assertEqual(got.returncode, 0, got.stdout)
         holds = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-        self.assertEqual(holds["classic-only"], {"topic": "classic-only", "kept": True})
-        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+        self.assertEqual(holds["engine/classic-only"], {"topic": "engine/classic-only", "kept": True})
+        self.assertTrue((pub / "incoming/engine/classic-only/0001-classic.patch").is_file())
         self.assertTrue((pub / renamed).is_file())
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
@@ -4816,9 +5396,9 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
         # Explicit is still actionable; an unlinked replacement must be held separately in collection.
-        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("classic-only",))
+        got = self.run_incoming_stage(root, pub, out, next_only=True, keep=("engine/classic-only",))
         self.assertEqual(got.returncode, 0, got.stdout)
-        self.assertTrue((pub / "incoming/classic-only/0001-classic.patch").is_file())
+        self.assertTrue((pub / "incoming/engine/classic-only/0001-classic.patch").is_file())
 
     def test_incoming_next_only_rejects_the_hold_plan_changing_between_stages(self):
         root = self.folder()
@@ -4843,7 +5423,7 @@ if (-not $stage) { throw 'No release Step 4' }
               mock.patch.object(release, "verified_window_registration", return_value=snapshot["window_sources"]),
               contextlib.redirect_stdout(got)):
             release.next_only_incoming_plan(args)
-        self.assertEqual(json.loads(got.getvalue()), [{"topic": "classic-only",
+        self.assertEqual(json.loads(got.getvalue()), [{"topic": "engine/classic-only",
                           "fragments": ["changelog.d/hold-classic.fix.md"], "prs": [123], "refs": True}])
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
@@ -4865,11 +5445,11 @@ if (-not $stage) { throw 'No release Step 4' }
 
         # An actually selected Next QEMU group (rather than a known but nonselected patch directory).
         icon = self.commit_patch(src, "icon.txt", "icon\n", "Next taskbar icon", self.CONTRIBUTOR)
-        group = "next/qemu/17124834"
+        group = "engine/qemu/17124834"
         row = {"dir": group, "repo": release.NEXT_PATCH_REPOS["qemu"], "base": "2" * 40, "tree": "6" * 40}
         series = release.load(pub / "patches/series.json") + [row | {"count": 1}]
         self.commit_files(pub, {f"patches/{group}/0001-icon.patch": icon,
-                                "incoming/next-qemu-icon/0001-icon.patch": icon,
+                                "incoming/engine/next-qemu-icon/0001-icon.patch": icon,
                                 "patches/series.json": json.dumps(series).encode()})
         data["engine_next"]["series"].append(row | {"patches": 1})
         release.save(out / "snapshot.json", data)
@@ -4883,35 +5463,35 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(got.returncode, 0, got.stdout)
         self.assertIn("Replayed qemu/0.53.0: 1 commits, every tree equal", got.stdout)
         log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-        self.assertEqual(log["classic-only"]["in"], "qemu/0.53.0/0001-classic-topic.patch")
-        self.assertEqual(log["engine"]["in"], "next/goldfish/17124834/0001-engine.patch")
-        self.assertEqual(log["next-qemu-icon"]["in"], "next/qemu/17124834/0001-icon.patch")
-        self.assertEqual(log["window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
+        self.assertEqual(log["engine/classic-only"]["in"], "qemu/0.53.0/0001-classic-topic.patch")
+        self.assertEqual(log["engine/fix-engine"]["in"], "engine/goldfish/17124834/0001-engine.patch")
+        self.assertEqual(log["engine/next-qemu-icon"]["in"], "engine/qemu/17124834/0001-icon.patch")
+        self.assertEqual(log["window/fix-window"]["in"], "window/qemu/1.0.0/0001-qemu.patch")
         # This source group is both a Classic export and a window input. It is not an ambiguous two-match.
-        self.assertEqual(log["window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
+        self.assertEqual(log["window/window-reuse"]["in"], "gfxstream/0.53.0/0001-gfxstream.patch")
         self.assertEqual(release.load(out / "logs/incoming-author-subject.json"), [])
         self.assertEqual(sorted(release.git(pub, "diff", "--cached", "--name-only").splitlines()),
-                         ["incoming/classic-only/0001-classic.patch", "incoming/engine/0001-engine.patch",
-                          "incoming/next-qemu-icon/0001-icon.patch", "incoming/window-reuse/0001-gfxstream.patch",
-                          "incoming/window/0001-window.patch"])
+                         ["incoming/engine/classic-only/0001-classic.patch", "incoming/engine/fix-engine/0001-engine.patch",
+                          "incoming/engine/next-qemu-icon/0001-icon.patch", "incoming/window/fix-window/0001-window.patch",
+                          "incoming/window/window-reuse/0001-gfxstream.patch"])
 
     @unittest.skipUnless(shutil.which("pwsh"), "needs pwsh")
     def test_incoming_dual_step_rejects_unselected_window_and_preserves_a_hold(self):
         root = self.folder()
-        for case, keep in (("reject", ()), ("hold", ("window",))):
+        for case, keep in (("reject", ()), ("hold", ("window/fix-window",))):
             with self.subTest(case=case):
                 sub = root / case
                 pub, out = self.dual_incoming_fixture(sub, missing=True)
                 got = self.run_incoming_stage(sub, pub, out, next_only=False, emu_src=sub, keep=keep)
-                self.assertTrue((pub / "incoming/window/0001-window.patch").is_file())
+                self.assertTrue((pub / "incoming/window/fix-window/0001-window.patch").is_file())
                 if keep:
                     self.assertEqual(got.returncode, 0, got.stdout)
                     log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
-                    self.assertEqual(log["window"], {"topic": "window", "kept": True})
-                    self.assertFalse((pub / "incoming/engine").exists())
+                    self.assertEqual(log["window/fix-window"], {"topic": "window/fix-window", "kept": True})
+                    self.assertFalse((pub / "incoming/engine/fix-engine").exists())
                 else:
                     self.assertNotEqual(got.returncode, 0, got.stdout)
-                    self.assertIn("window/0001-window.patch", got.stdout)
+                    self.assertIn("window/fix-window/0001-window.patch", got.stdout)
                     self.assertEqual(release.git(pub, "status", "--porcelain"), "")
                     self.assertFalse((out / "logs/incoming.json").exists())
                     self.assertFalse((out / "logs/incoming-author-subject.json").exists())
@@ -4928,12 +5508,12 @@ if (-not $stage) { throw 'No release Step 4' }
         window = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
         self.commit_files(src, {"shared/example.txt": b"1\n"}, message="ambiguous path")
         unknown = release.run("git", "-C", src, "format-patch", "-1", "--stdout")
-        self.commit_files(pub, {"incoming/branding/0001.patch": icon, "incoming/input/0001.patch": window,
-                                "incoming/windows-next-qemu-misleading-name/0001.patch": unknown})
+        self.commit_files(pub, {"incoming/engine/branding/0001.patch": icon, "incoming/window/input/0001.patch": window,
+                                "incoming/engine/windows-next-qemu-misleading-name/0001.patch": unknown})
         subdir = pub / "incoming"
         got = self.run_incoming_stage(root, pub, out, next_only=False, emu_src=root, cwd=subdir)
         self.assertNotEqual(got.returncode, 0, got.stdout)
-        self.assertIn("branding -> Next QEMU group (next/qemu/17124834)", got.stdout)
+        self.assertIn("branding -> Next QEMU group (engine/qemu/17124834)", got.stdout)
         self.assertIn("input -> window QEMU group (window/qemu/1.0.0)", got.stdout)
         self.assertIn("windows-next-qemu-misleading-name -> unknown; inspect the patch paths", got.stdout)
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
@@ -4949,7 +5529,7 @@ if (-not $stage) { throw 'No release Step 4' }
         series = release.load(pub / "patches/series.json")
         old_crashpad = next(r for r in series if r["dir"] == "window/crashpad/1.0.0")
         crashpad = old_crashpad | {"dir": "window/crashpad/0.53.0"}
-        self.commit_files(pub, {"incoming/window-extra/0001.patch": patch,
+        self.commit_files(pub, {"incoming/window/window-extra/0001.patch": patch,
                                 "patches/series.json": json.dumps(series + [crashpad]).encode(),
                                 f"patches/{crashpad['dir']}/0001-crashpad.patch":
                                     (pub / "patches/window/crashpad/1.0.0/0001-crashpad.patch").read_bytes()})
@@ -4969,7 +5549,7 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertNotIn("window-extra -> window QEMU group (window/qemu/0.53.0", got.stdout)
         self.assertEqual(release.git(pub, "status", "--porcelain"), "")
         self.assertFalse((out / "logs/incoming.json").exists())
-        self.assertEqual(release.incoming_group_hint(pub, pub / "incoming/window-extra", {"version": "0.53.0"}),
+        self.assertEqual(release.incoming_group_hint(pub, pub / "incoming/window/window-extra", {"version": "0.53.0"}),
                          "window QEMU group (window/qemu/0.53.0; inferred from version)")
 
     def test_incoming_dual_does_not_count_an_export_alias_as_a_second_group(self):
@@ -4986,7 +5566,7 @@ if (-not $stage) { throw 'No release Step 4' }
         exported, _ = release.incoming_groups(snapshot, pub, False, out)
         ids = [row[0] for row in exported if row[1] == release.patch_identity(copy.read_bytes())]
         self.assertEqual(ids, ["gfxstream/retained/0001-gfxstream.patch"])
-        copy.write_bytes((pub / "incoming/engine/0001-engine.patch").read_bytes())
+        copy.write_bytes((pub / "incoming/engine/fix-engine/0001-engine.patch").read_bytes())
         with self.assertRaisesRegex(ValueError, "exported and registered patches differ"):
             release.incoming_groups(snapshot, pub, False, out)
 
@@ -5004,31 +5584,31 @@ if (-not $stage) { throw 'No release Step 4' }
             {"repo": "src", "dir": "test/one", "base": base, "head": release.git(src, "rev-parse", "HEAD"), "upstream": "platform/test"}]})
         release.export_patches(SimpleNamespace(output=str(out), emu_src=str(root)))
         self.commit_files(root / "pub", {".gitattributes": b"*.patch -text\n", "README.md": b"# ModAVD\n", "patches/BASE.md": b"x\n",
-                                         "incoming/fix-a/0001-fix.patch": outside,
-                                         "incoming/fix-a/tests/probe.py": b"line one\nline two\n"})
+                                         "incoming/engine/fix-a/0001-fix.patch": outside,
+                                         "incoming/engine/fix-a/tests/probe.py": b"line one\nline two\n"})
         clone = root / "clone"
         release.run("git", "-c", "core.autocrlf=true", "clone", "-q", "-c", "core.autocrlf=true", root / "pub", clone,
                     env=release.STATUS_ENV)
-        probe = clone / "incoming/fix-a/tests/probe.py"
+        probe = clone / "incoming/engine/fix-a/tests/probe.py"
         self.assertIn(b"\r\n", probe.read_bytes())
         # make git compare the content instead of trusting the index, as it does for a fresh clone
         later = probe.stat().st_mtime + 60
         os.utime(probe, (later, later))
         release.incoming(SimpleNamespace(output=str(out), repository=str(clone), keep_incoming=[]))
-        self.assertFalse((clone / "incoming/fix-a").exists())
+        self.assertFalse((clone / "incoming/engine/fix-a").exists())
         self.assertEqual(sorted(release.git(clone, "diff", "--cached", "--name-only").splitlines()),
-                         ["incoming/fix-a/0001-fix.patch", "incoming/fix-a/tests/probe.py"])
+                         ["incoming/engine/fix-a/0001-fix.patch", "incoming/engine/fix-a/tests/probe.py"])
         # a real local change still stops the removal
         self.commit_files(root / "pub2", {".gitattributes": b"*.patch -text\n", "README.md": b"# ModAVD\n", "patches/BASE.md": b"x\n",
-                                          "incoming/fix-a/0001-fix.patch": outside,
-                                          "incoming/fix-a/tests/probe.py": b"line one\n"})
+                                          "incoming/engine/fix-a/0001-fix.patch": outside,
+                                          "incoming/engine/fix-a/tests/probe.py": b"line one\n"})
         changed_clone = root / "clone2"
         release.run("git", "-c", "core.autocrlf=true", "clone", "-q", "-c", "core.autocrlf=true", root / "pub2", changed_clone,
                     env=release.STATUS_ENV)
-        (changed_clone / "incoming/fix-a/tests/probe.py").write_bytes(b"edited by hand\r\n")
+        (changed_clone / "incoming/engine/fix-a/tests/probe.py").write_bytes(b"edited by hand\r\n")
         with self.assertRaisesRegex(RuntimeError, "local modifications"):
             release.incoming(SimpleNamespace(output=str(out), repository=str(changed_clone), keep_incoming=[]))
-        self.assertTrue((changed_clone / "incoming/fix-a/tests/probe.py").exists())
+        self.assertTrue((changed_clone / "incoming/engine/fix-a/tests/probe.py").exists())
 
     def notes_text(self, changes=None, upper="## 更新内容\n\n- x", version="v0.33.0", build=None, **extra):
         build = checks.version_key(version)[1] if build is None else build
@@ -5499,7 +6079,7 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(len(notes()), 5)
 
     def test_keep_incoming_pr(self):
-        drag, socket = "windows-keymap-sequence-drag", "windows-socket-inheritance"
+        drag, socket = "window/windows-keymap-sequence-drag", "window/windows-socket-inheritance"
         keep = [drag, socket]
         patch = f"incoming/{drag}/0001-drag.patch"
         tests = [f"incoming/{socket}/0003-retry.patch", "package/tests/test-bridge-sync.ps1"]
@@ -5511,29 +6091,148 @@ if (-not $stage) { throw 'No release Step 4' }
         self.assertEqual(release.kept_topics(["docs/guide.md"], keep), [])
         self.assertEqual(release.kept_topics(tests, []), [])
         self.assertEqual(release.kept_topics(["changelog.d/x.fix.md", tests[1]], keep), [])
-        for other in ["incoming/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
+        for other in ["incoming/window/windows-keymap-sequence-drag-extra/x.patch", "package/modavd-bridge.ps1",
                       "package/LICENSE", "bridge/src/x.c", "prefetch/src/prefetch.c", "bridge/README.md",
                       "tools/pubrel/config/own-sources-NOTICE.txt", "docs-extra/guide.md"]:
             self.assertEqual(release.kept_topics([patch, other], keep), [], other)
         with mock.patch.object(release, "PACKAGE_TOOLS", [tests[1].removeprefix("package/")]):
             self.assertEqual(release.kept_topics(tests, keep), [])
 
-    def test_keep_incoming_renamed_fragment(self):
+    def test_keep_incoming_from_before_the_two_folders(self):
+        """incoming/<topic> became incoming/engine/<topic> and incoming/window/<topic>. A held topic still holds the notes of the
+        commit that brought it in, and the move is not taken for that commit."""
+        keep = ["window/drag", "engine/spin"]
+        self.assertEqual(release.kept_topics(["incoming/drag/0001.patch", "changelog.d/drag.fix.md"], keep), ["window/drag"])
+        self.assertEqual(release.kept_topics(["incoming/drag/0001.patch", "incoming/engine/spin/0001.patch"], keep), ["engine/spin", "window/drag"])
+        # moved to the other folder since, or kept by its plain name as on a release branch from before
+        self.assertEqual(release.kept_topics(["incoming/engine/drag/0001.patch"], keep), ["window/drag"])
+        self.assertEqual(release.kept_topics(["incoming/window/drag/0001.patch"], ["drag"]), ["drag"])
+        self.assertTrue(release.is_kept("drag", keep) and release.is_kept("window/drag", ["drag"]) and release.is_kept("window/spin", keep))
+        self.assertFalse(release.is_kept("drag-more", keep) or release.is_kept("window/other", keep) or release.is_kept("engine", keep))
+        for path in ("incoming/other/0001.patch", "incoming/engine/other/0001.patch", "incoming/window/drag-more/0001.patch",
+                     "incoming/window/drag", "incoming/drag", "incoming/README.txt"):
+            self.assertEqual(release.kept_topics([path], keep), [], path)
         pub = self.folder() / "pub"
         self.commit_files(pub, {"changelog.d/README.md": b"notes"}, "v0.51.1")
         self.commit_files(pub, {"incoming/drag/0001.patch": b"drag", "changelog.d/drag.fix.md": "拖动\nDrag".encode()},
+                          message="拖动 (#549)\n\nRefs ModAVD/ModAVD#5")
+        (pub / "incoming/window").mkdir()
+        release.git(pub, "mv", "incoming/drag", "incoming/window/drag")
+        self.commit_files(pub, {}, message="分目录 (#550)")
+        (pub / "incoming/engine").mkdir()
+        release.git(pub, "mv", "incoming/window/drag", "incoming/engine/drag")
+        self.commit_files(pub, {}, message="放错了 (#551)")
+        release.git(pub, "mv", "incoming/engine/drag", "incoming/window/drag")
+        self.commit_files(pub, {}, message="放回来 (#552)")
+        held = set()
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["window/drag"], auto_held=held), ([], "v0.51.1"))
+        self.assertEqual(held, {"drag.fix.md"})
+        self.assertEqual(release.classic_hold_context(pub, "window/drag"),
+                         {"topic": "window/drag", "fragments": ["changelog.d/drag.fix.md"], "prs": [549], "refs": True})
+        self.assertEqual(list(release.incoming_topics(pub)), ["window/drag"])
+
+    def test_incoming_of_a_release_branch_from_before_the_two_folders(self):
+        """The tools come from main, the package content from release/<X>.<Y> or a registered commit: release/0.59 still has its
+        topics directly in incoming/, and the names given to --keep-incoming are the present ones."""
+        root = self.folder()
+        pub, src, out = self.next_incoming_fixture(root)
+        for kind, topic in (("engine", "classic-only"), ("engine", "fix-engine"), ("window", "fix-window"), ("window", "window-reuse")):
+            release.git(pub, "mv", f"incoming/{kind}/{topic}", f"incoming/{topic}")
+        later = self.commit_patch(src, "later.txt", "later\n", "for a later package", self.CONTRIBUTOR)
+        self.commit_files(pub, {"incoming/linux-window/0001-later.patch": later})
+        args = SimpleNamespace(output=out, repository=pub, next_only=True, keep_incoming=[])
+        with self.assertRaisesRegex(ValueError, r"\['linux-window/0001-later.patch'\]. Import group hints: linux-window -> unknown"):
+            release.incoming(args)
+        args.keep_incoming = ["window/linux-window"]
+        release.incoming(args)
+        log = {e["topic"]: e for e in release.load(out / "logs/incoming.json")}
+        self.assertEqual(log["linux-window"], {"topic": "linux-window", "kept": True})
+        self.assertEqual(log["classic-only"]["reason"], "classic-series-not-shipped")
+        self.assertEqual(sorted(p.parent.name for p in (pub / "incoming").rglob("*.patch")), ["classic-only", "linux-window"])
+        self.assertEqual(release.git(pub, "diff", "--cached", "--name-only").splitlines(),
+                         ["incoming/fix-engine/0001-engine.patch", "incoming/fix-window/0001-window.patch",
+                          "incoming/window-reuse/0001-gfxstream.patch"])
+
+    def test_keep_incoming_renamed_fragment(self):
+        pub = self.folder() / "pub"
+        self.commit_files(pub, {"changelog.d/README.md": b"notes"}, "v0.51.1")
+        self.commit_files(pub, {"incoming/window/drag/0001.patch": b"drag", "changelog.d/drag.fix.md": "拖动\nDrag".encode()},
                           message="拖动 (#549)")
         self.commit_files(pub, {"changelog.d/drag.fix.md": "拖动\nDrag a tap".encode()}, message="改措辞")
         renamed = "keymap.fix.md"
         (pub / "changelog.d/drag.fix.md").rename(pub / "changelog.d" / renamed)
         self.commit_files(pub, {}, message="只改文件名 (#550)")
         held = set()
-        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["drag"], auto_held=held),
+        self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0", keep_incoming=["window/drag"], auto_held=held),
                          ([], "v0.51.1"))
         self.assertEqual(held, {renamed})
         # Shipping the topic later should credit the original PR, not the rename.
         self.assertEqual(release.new_fragments(pub, "HEAD", "", "0.52.0"),
                          ([("修复", "拖动 (#549)", "Drag a tap (#549)")], "v0.51.1"))
+
+    def test_notes_wait_for_the_package_of_their_platform(self):
+        pub = self.folder() / "pub"
+        table = "tools/pubrel/config/package-inputs.json"
+        self.commit_files(pub, {"changelog.d/README.md": b"notes", table: b'{"version": "0.59.0", "win-x64": {"a": 1}}'}, "v0.60.0")
+        pin = lambda windows, linux, mac=None: json.dumps({"version": "0.59.0", "win-x64": {"a": windows}, "linux-x64": {"version": linux},
+                                                           **({"macos-arm64": {"version": mac}} if mac else {})}).encode()
+        for name, files, message in (
+                ("update", {"ports/linux/update.py": b"x", "tests/linux/test_update.py": b"x", ".github/workflows/check.yml": b"x"}, "更新 (#8)"),
+                ("package", {table: pin(1, "0.61.0"), "docs/linux.md": b"x"}, "登记 (#9)"),
+                ("both", {"ports/linux/update.py": b"y", "package/a": b"x"}, "两边 (#10)"),
+                ("engine", {table: pin(2, "0.61.0")}, "引擎 (#11)"),
+                ("pins", {table: pin(3, "0.61.1"), "ports/linux/update.py": b"z"}, "都登记 (#12)"),
+                ("app", {"ports/macos/package.py": b"x", "tests/macos/smoke.py": b"x", "tests/contracts/a.json": b"x", "docs/macos/a.md": b"x"}, "应用 (#14)"),
+                ("dmg", {table: pin(3, "0.61.1", "0.61.0")}, "登记 Mac (#15)"),
+                ("ports", {"ports/macos/package.py": b"y", "ports/linux/update.py": b"y"}, "两个平台 (#16)"),
+                ("docs", {"docs/a.md": b"x"}, "只有文档 (#13)")):
+            self.commit_files(pub, {**files, f"changelog.d/{name}.fix.md": f"{name} 的说明\n{name}".encode()}, message=message)
+        items = lambda **more: {zh.split()[0] for _, zh, _ in release.new_fragments(pub, "HEAD", "", "0.61.0", **more)[0]}
+        always, linux, mac = {"both", "docs", "engine", "pins"}, {"package", "update"}, {"app", "dmg"}
+        for platforms, held_now in ((["win-x64"], linux | mac | {"ports"}), (["win-x64", "linux-x64"], mac), (["win-x64", "macos-arm64"], linux),
+                                    (["win-x64", "linux-x64", "macos-arm64"], set()), (None, set())):
+            held = set()
+            with self.subTest(platforms=platforms):
+                self.assertEqual(items(platforms=platforms, auto_held=held), (always | linux | mac | {"ports"}) - held_now)
+                self.assertEqual(held, {f"{name}.fix.md" for name in held_now})
+
+        # Held by the releases without the package, announced by the first one with it.
+        log = pub.parent / "changelog.json"
+        release.save(log, [{"version": "v0.60.0", "build": "0.51.0", "min_automas": "5.9.0-beta.1", "changes": {"修复": ["旧版"]}}])
+
+        def collect(version, platforms, hold=()):
+            collect_fixture(SimpleNamespace(build="0.51", version=version, changelog=str(log), repository=str(pub), note=[],
+                                            min_automas=None, hold=hold, platforms=platforms))
+            return {zh.split()[0] for zh in release.load(log)[0]["changes"]["修复"]}
+
+        self.assertEqual(collect("0.61.0", ["win-x64"]), always)
+        self.assertEqual(collect("0.61.0", ["win-x64"], ["none"]), always | linux | mac | {"ports"})
+        collect("0.61.0", ["win-x64"])
+        release.git(pub, "tag", "v0.61.0")
+        self.commit_files(pub, {"package/b": b"x"})
+        self.assertEqual(collect("0.61.1", ["win-x64", "linux-x64"]), linux | {"ports"})
+        release.git(pub, "tag", "v0.61.1")
+        self.commit_files(pub, {"package/c": b"x"})
+        self.assertEqual(collect("0.61.2", ["win-x64", "macos-arm64"]), mac)
+
+    def test_incoming_pr_names_the_platforms_it_is_only_for(self):
+        pub = self.folder() / "pub"
+        table = "tools/pubrel/config/package-inputs.json"
+        self.commit_files(pub, {"README.md": b"x"})
+        self.commit_files(pub, {table: b'{"linux-x64": {}}'})
+        head = release.git(pub, "rev-parse", "HEAD")
+
+        def ask(paths, commit=head):
+            with mock.patch.object(sys, "stdin", io.StringIO(json.dumps(paths))), contextlib.redirect_stdout(io.StringIO()) as printed:
+                release.incoming_pr_command(SimpleNamespace(keep_incoming=[], repository=str(pub), commit=commit))
+            return json.loads(printed.getvalue())["platforms"]
+        self.assertEqual(ask([table, "changelog.d/a.feat.md"]), ["linux-x64"])
+        self.assertEqual(ask(["ports/linux/a", "docs/a.md", "README.md"]), ["linux-x64"])
+        self.assertEqual(ask(["ports/macos/a", "tests/macos/b", ".github/workflows/a.yml"]), ["macos-arm64"])
+        self.assertEqual(ask(["ports/macos/a", table]), ["linux-x64", "macos-arm64"])
+        self.assertEqual(ask([table], "f" * 40), [])
+        for paths in (["changelog.d/a.fix.md"], ["tests/contracts/a.json"], ["ports/linux/a", "package/a"], ["ports/macos/a", "package/a"], ["ports/other/a"], ["ports/macos.md"]):
+            self.assertEqual(ask(paths), [], paths)
 
     def test_keep_incoming_changelog(self):
         root = self.folder()
@@ -5541,13 +6240,13 @@ if (-not $stage) { throw 'No release Step 4' }
         held = log.with_name(release.HELD_FILE)
         release.save(log, [{"version": "v0.51.1", "build": "0.51.0", "min_automas": "5.9.0-beta.1",
                             "changes": {"修复": ["旧版"]}}])
-        topic = "windows-keymap-sequence-drag"
+        topic = "window/windows-keymap-sequence-drag"
         fragment = "483-sequence-drag.fix.md"
         self.commit_files(pub, {"changelog.d/README.md": b"readme"}, "v0.51.1")
         self.commit_files(pub, {f"incoming/{topic}/0001-drag.patch": b"drag",
                                 f"changelog.d/{fragment}": "拖动 (#483)\nDrag".encode()}, message="拖动 (#549)")
         self.commit_files(pub, {f"changelog.d/{fragment}": "拖动 (#483)\nDrag a tap".encode()})
-        self.commit_files(pub, {"incoming/windows-socket-inheritance/0003-retry.patch": b"retry",
+        self.commit_files(pub, {"incoming/window/windows-socket-inheritance/0003-retry.patch": b"retry",
                                 "package/tests/test-bridge-sync.ps1": b"test"}, message="重试 (#563)")
         self.commit_files(pub, {f"incoming/{topic}/0002-mixed.patch": b"mixed", "package/modavd-bridge.ps1": b"ship",
                                 "changelog.d/mixed.fix.md": "混合\nMixed".encode()}, message="混合 (#564)")
@@ -5564,7 +6263,7 @@ if (-not $stage) { throw 'No release Step 4' }
         collect()
         self.assertFalse(held.exists())
         self.assertEqual(len(release.load(log)[0]["changes"]["修复"]), 3)
-        keep = [topic, "windows-socket-inheritance"]
+        keep = [topic, "window/windows-socket-inheritance"]
         said = collect(keep=keep, hold=["ModAVD:manual.fix.md"])
         self.assertIn(f"automatically held back {fragment} for v0.52.0: incoming/{topic}", said)
         self.assertEqual(release.load(held)["v0.52.0"]["ModAVD"], [fragment, "manual.fix.md"])
@@ -5993,6 +6692,14 @@ class ChainRelease(unittest.TestCase):
                 f"foreach ($f in $ast.FindAll({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in {','.join(repr(n) for n in names)} }}, $true)) "
                 "{ . ([scriptblock]::Create($f.Extent.Text)) }\n")
 
+    @staticmethod
+    def package_files(out, version="0.50.0"):
+        """The packages of an earlier run and the snapshot that lists them."""
+        packages = release.release_records.release_packages(version)
+        release.save(out / "snapshot.json", {"packages": packages})
+        for p in packages:
+            (out / p["file"]).write_bytes(b"old package")
+
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_tree_hash_follows_every_file(self):
         root = self.folder()
@@ -6062,7 +6769,7 @@ Show 'unset'
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_package_fingerprint_follows_optional_groups(self):
         """Carrying the new engine (and which ZIP/manifest) and the window program (present or not, which file)
-        all change the fingerprint; the same inputs keep it. With the new engine, the planned next/ series is
+        all change the fingerprint; the same inputs keep it. With the new engine, the planned engine/ series is
         an input too: another patch or another replayed tree changes the fingerprint."""
         root = self.folder()
         sdk = root / "sdk"
@@ -6093,7 +6800,7 @@ function F($v) {{ if ("$v") {{ "$v" }} else {{ '-' }} }}
 function Show([string]$n) {{ $r = Get-PackageFingerprint $files $ksuProfile; "$n $($r.hash) $($r.inputs['next-engine']) $($r.inputs['window:fishtank']) $(F $r.inputs['file:NextEngine']) $(F $r.inputs['file:fishtank.exe'])" }}
 function WriteSeries([string]$count, [string]$tree, [string]$repo = 'hardware/generic/goldfish') {{
     $base = 'a' * 40
-    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"next/goldfish/1","repo":"' + $repo + '","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
+    $rows = '[{{"dir":"qemu/0.50.0","base":"' + $base + '","count":9,"tree":"' + $base + '"}},{{"dir":"engine/goldfish/1","repo":"' + $repo + '","base":"' + $base + '","count":' + $count + ',"tree":"' + $tree + '"}}]'
     [IO.File]::WriteAllText('{series}', $rows)
 }}
 Show 'none'
@@ -6210,19 +6917,19 @@ Find-Issues @() | ConvertTo-Json -Compress
     @unittest.skipUnless(PWSH, "needs pwsh")
     def test_package_reuse_is_refused_when_the_patch_plan_changed(self):
         """A matching fingerprint is not the last word: carrying the new engine, the build manifest is checked
-        against the current next/ series again before the old package is reused. Only an unchanged plan reuses."""
+        against the current engine/ series again before the old package is reused. Only an unchanged plan reuses."""
         root = self.folder()
         out = root / "out"
         out.mkdir()
         (out / ".modavd-release.json").write_text("{}", encoding="utf-8")
-        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        self.package_files(out)
         wt = root / "wt"
         (wt / "patches").mkdir(parents=True)
         ReleaseChecks().next_engine_base(wt / "patches")
         series = wt / "patches/series.json"
         base, tree = "a" * 40, "b" * 40
         rows = [{"dir": "qemu/0.50.0", "repo": "external/qemu", "base": base, "count": 9, "tree": base},
-                {"dir": "next/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
+                {"dir": "engine/goldfish/1", "repo": "hardware/generic/goldfish", "base": base, "count": 5, "tree": tree}]
 
         def write_plan(rows):
             series.write_text(json.dumps(rows), encoding="utf-8")
@@ -6285,7 +6992,7 @@ $fp = @{{ hash = 'fp' }}
         out, wt = root / "out", root / "wt"
         out.mkdir()
         (out / ".modavd-release.json").write_bytes(b"{}")
-        (out / "ModAVD-0.50.0-win-x64.zip").write_bytes(b"old package")
+        self.package_files(out)
         self.commit_files(wt, {"patches/BASE.md": b"old", "tools/example": b"old",
                                "manifests/a.xml": b"old", "incoming/a/1.patch": b"old"})
         (wt / "release").mkdir()
@@ -6307,6 +7014,9 @@ Test-Privacy @('body')
 Invoke-Package @{{}} | Out-Null
 "rules $($calls.outer -ceq $PrivateRules -and $calls.inner -ceq $PrivateRules)"
 "clean $(Test-PackageReuse $pk $fp)"
+Rename-Item -LiteralPath '{out / "ModAVD-0.50.0-win-x64-full.zip"}' full
+"without-full $(Test-PackageReuse $pk $fp)"
+Rename-Item -LiteralPath '{out / "full"}' ModAVD-0.50.0-win-x64-full.zip
 [IO.File]::WriteAllText('{wt / "manifests/a.xml"}', 'generated')
 Invoke-Git $Wt rm -q -- incoming/a/1.patch
 "unrecorded $(Test-PackageReuse $pk $fp)"
@@ -6334,7 +7044,7 @@ Invoke-Git $Wt add -- tools/example
         self.assertEqual(code, 0, result)
         for name in ("rules", "clean", "generated", "preserved", "resume"):
             self.assertIn(name + " True", result.splitlines(), result)
-        for name in ("unrecorded", "edited", "extra", "dirty", "staged"):
+        for name in ("unrecorded", "edited", "extra", "dirty", "staged", "without-full"):
             self.assertIn(name + " False", result.splitlines(), result)
 
     def chain_env(self, root, extra=""):
@@ -6368,7 +7078,7 @@ Invoke-Git $Wt add -- tools/example
         # Only the last of two repacks has a cached attachment. Both share a head.
         tags = {f"v0.54.{n}": ((0, 54, n), "a" * 40 if n == 0 else "b" * 40) for n in (0, 3, 4)}
         release.save(history / "v0.54.4/0.54.4.engine-sources.json", {"tag": "v0.54.0"})
-        series = [{"dir": f"next/{name}/42", "repo": repo, "base": "1" * 40, "tree": "2" * 40, "count": 1}
+        series = [{"dir": f"engine/{name}/42", "repo": repo, "base": "1" * 40, "tree": "2" * 40, "count": 1}
                   for name, repo in release.NEXT_PATCH_REPOS.items()]
         groups = [dict(g, replayed=True, head="3" * 40) for g in release.next_series_rows(series, "fixture")]
         with (mock.patch.object(release, "HISTORY", history), mock.patch.object(release, "release_tags", return_value=tags),
@@ -6580,8 +7290,10 @@ Invoke-Git $Wt add -- tools/example
         descriptor["source"].update(repo=qemu["repo"], commit=qemu["commit"])
         release.save(manifest, descriptor)
         (fixture / "tools/pubrel/config/components.json").write_bytes(release.pins.PIN_PATH.read_bytes())
+        shutil.copyfile(engine_notices.REGISTRY, fixture / "tools/pubrel/config" / engine_notices.REGISTRY.name)
+        shutil.copytree(engine_notices.TEXTS, fixture / "tools/pubrel/config" / engine_notices.TEXTS.name)
         (fixture / "tools/pubrel/collect-changelog.ps1").write_text(
-            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History)\n"
+            "param([string]$Build, [string]$Version, [string]$Repository, [string]$Python, [string]$ComponentsDir, [string]$ComponentCache, [string]$ResolvedComponents, [string]$Changelog, [string]$History, [string]$Platforms)\n"
             "[IO.File]::WriteAllText($env:MODAVD_TEST_COMPONENT_SENTINEL, 'entered changelog')\n", encoding="utf-8")
         # Blank folders are not tracked: add a small stand-in to keep each patch group present.
         for record in lock["projects"]:
@@ -6599,8 +7311,8 @@ Invoke-Git $Wt add -- tools/example
         release.save(component_selection, release.load(HERE / "fixtures/components.resolved.fixture.json"))
         # Gate succeeds even if this major release also carries forward an older verified Next build.
         series_path = fixture / "patches/series.json"
-        series = [r for r in release.load(series_path) if not r["dir"].startswith("next/")]
-        gold = {"dir": "next/goldfish/fixture", "repo": "hardware/generic/goldfish", "base": "1" * 40,
+        series = [r for r in release.load(series_path) if not r["dir"].startswith("engine/")]
+        gold = {"dir": "engine/goldfish/fixture", "repo": "hardware/generic/goldfish", "base": "1" * 40,
                 "head": "2" * 40, "tree": "3" * 40, "count": 1}
         release.save(series_path, series + [gold])
         mailbox = fixture / "patches" / gold["dir"] / "0001-fixture.patch"
@@ -6625,6 +7337,7 @@ Invoke-Git $Wt add -- tools/example
                                     "tools/build/window-runtime-files.txt": b"wrong\n"})
         next_src = root / "next-source"
         next_src.mkdir()
+        release.save(root / "rules.json", TEST_RULES)
         exe = fixture / "tools/pubrel/release-chain.ps1"
         modes = {
             "old-new": "独立窗口锁已用实际发版 worktree 核验",
@@ -6642,7 +7355,10 @@ Invoke-Git $Wt add -- tools/example
                 wt = work / "ModAVD"
                 sentinel = case / "entered"
                 env = {**self.chain_env(root, f"Baseline = '{baseline}'\n"),
-                       "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel)}
+                       "GIT_ALLOW_PROTOCOL": "file", "MODAVD_TEST_COMPONENT_SENTINEL": str(sentinel),
+                       # the chain commits the component table; GitHub's machines have no identity of their own
+                       "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+                       "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid"}
                 candidate = dict(files)
                 if mode == "old-new":
                     candidate["tools/pubrel/release.ps1"] = b"throw 'old package tool'\n"
@@ -6713,7 +7429,10 @@ Invoke-Git $Wt add -- tools/example
                     merged = release.git(wt, "rev-parse", "HEAD")
                     code, resumed = self.run_script(root, env, exe, *args)
                     self.assertEqual(code, 0, resumed)
-                    self.assertEqual(release.git(wt, "rev-parse", "HEAD"), merged)
+                    # Only the component table is committed: a package is assembled from it on GitHub.
+                    self.assertEqual(release.git(wt, "rev-parse", "HEAD^"), merged)
+                    self.assertEqual(release.git(wt, "diff", "--name-only", "HEAD^", "HEAD"), "release/1.0.0.components.json")
+                    self.assertEqual((wt / "release/1.0.0.components.json").read_bytes(), (work / "components.resolved.json").read_bytes())
                     self.assertEqual(sentinel.read_text(encoding="utf-8"), "entered changelog")
                 self.assertEqual(release.git(repo, "rev-parse", "HEAD"), repo_before)
                 if mode == "stale-resume":
@@ -6727,6 +7446,7 @@ Invoke-Git $Wt add -- tools/example
         env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
         repo, work = root / "modavd", root / "work"
         self.commit_files(repo, {
+            "release/0.44.0.md": b"Previous fixture release\n",
             "tools/pubrel/config/changelog.json": json.dumps([{"version": "v0.44.0", "build": "0.44.0"}]).encode(),
             "tools/pubrel/config/changelog-held.json": b"{}",
         }, "v0.44.0")
@@ -7002,9 +7722,9 @@ class WindowOnly(unittest.TestCase):
         base = repo / "patches/BASE.md"
         table = lambda *rows: ("# ModAVD 补丁\n\n" + release.WINDOW_HEADING + "\n\n说明。\n\n| 窗口版本 | qemu | fishtank.exe SHA-256 |\n"
                                "| --- | --- | --- |\n" + "".join(f"| {v} | window/qemu/{v} | `{s}` |\n" for v, s in rows) +
-                               "\n## 新一代引擎（`patches/next/`）\n")
+                               "\n## 新一代引擎（`patches/engine/`）\n")
         # no window shipped yet (0.54 is the first): nothing to compare
-        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/next/`）\n", encoding="utf-8")
+        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/engine/`）\n", encoding="utf-8")
         release.check_window_build(data, root / "sdk", "0.54.2", repo)
         # 0.54.1 shipped a newer window: reusing the 0.54.0 one in 0.54.2 is refused
         base.write_text(table(("0.54.1", "9" * 64), ("0.54.0", release.sha(exe))), encoding="utf-8")
@@ -7025,7 +7745,7 @@ class WindowOnly(unittest.TestCase):
         root = self.folder()
         base = root / "patches/BASE.md"
         base.parent.mkdir(parents=True)
-        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/next/`）\n\n说明。\n", encoding="utf-8")
+        base.write_text("# ModAVD 补丁\n\n## 新一代引擎（`patches/engine/`）\n\n说明。\n", encoding="utf-8")
         release.check_window_carried(root)
         release.check_window_carried(None)
         base.write_text("# ModAVD 补丁\n\n" + release.WINDOW_HEADING + "\n\n| 窗口版本 | qemu | fishtank.exe SHA-256 |\n", encoding="utf-8")
@@ -7062,7 +7782,7 @@ class WindowOnly(unittest.TestCase):
         base_md = ("# ModAVD 补丁\n\n| 版本 | qemu |\n| --- | --- |\n| 0.53.0（`Pkg.BuildId=0.53.0`） | qemu/0.53.0 |\n\n"
                    "| 目录 | AOSP 仓库 | 基准 | 补丁数 | 平台 | 回放后的树 | 许可证 |\n| --- | --- | --- | --- | --- | --- | --- |\n"
                    f"| `qemu/0.53.0` | `platform/external/qemu` | `{'a' * 40}` | 2 | windows / all | `{'b' * 40}` | GPL-2.0 |\n\n"
-                   "- `qemu/0.53.0` 的说明。\n\n## 新一代引擎（`patches/next/`）\n\n说明。\n")
+                   "- `qemu/0.53.0` 的说明。\n\n## 新一代引擎（`patches/engine/`）\n\n说明。\n")
         number = release.build_number("0.53")
         with mock.patch.object(release, "leading_same", return_value=2):
             records, text, dirs = release.merge_patch_records([classic, window_series], [published], base_md, root, root,
@@ -7078,7 +7798,7 @@ class WindowOnly(unittest.TestCase):
         self.assertIn("| 窗口版本 | qemu | fishtank.exe SHA-256 |", text)
         self.assertIn("| 0.54.0 | window/qemu/0.54.0 | `" + "9" * 64 + "` |", text)
         self.assertLess(text.index(release.WINDOW_HEADING), text.index(release.NEXT_ENGINE_HEADING))
-        self.assertTrue(re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", "window/qemu/0.54.0"))
+        self.assertTrue(re.fullmatch(r"(?:engine/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", "window/qemu/0.54.0"))
         with mock.patch.object(release, "leading_same", return_value=2):
             records2, text2, dirs2 = release.merge_patch_records([classic, window_series], records, text, root, root,
                                                                  "0.54.0", number, window=window)

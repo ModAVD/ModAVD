@@ -19,8 +19,25 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      # The mirror serves Windows only: the announcement of a release without a Windows package would be shown to users
+      # who cannot update to it. release-chain.ps1 looks for this step's id on the release branch.
+      - name: Look for the Windows package
+        id: windows-package
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          args=(--repo ModAVD/ModAVD --json assets)
+          if [[ -n "$RELEASE_TAG" ]]; then
+            args=("$RELEASE_TAG" "${args[@]}")
+          fi
+          found=$(gh release view "${args[@]}" --jq '[.assets[].name | select(test("^ModAVD-.*-(win-x64|mas[0-9]+)\\.zip$"))] | length > 0')
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
       - name: Read release announcement
         id: release
+        if: ${{ steps.windows-package.outputs.found == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -35,6 +52,7 @@ jobs:
           echo "data=$data" >> "$GITHUB_OUTPUT"
 
       - uses: MirrorChyan/release-note-action@v1
+        if: ${{ steps.windows-package.outputs.found == 'true' }}
         with:
           mirrorchyan_rid: ModAVD
           version_name: ${{ fromJSON(steps.release.outputs.data).tag }}

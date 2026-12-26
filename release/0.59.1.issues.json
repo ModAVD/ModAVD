@@ -1,0 +1,64 @@
+{
+  "version": "0.59.1",
+  "manager": "1.6.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.3",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.6.0"
+  },
+  "issues": [
+    {
+      "issue": 781,
+      "prs": [
+        "ModAVD#788",
+        "ModAVD#900",
+        "ModAVDManager#579"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 785,
+      "prs": [
+        "ModAVDManager#618",
+        "ModAVDManager#623",
+        "ModAVDManager#673"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 881,
+      "prs": [
+        "ModAVDManager#660",
+        "ModAVDManager#662",
+        "ModAVDManager#663"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 897,
+      "prs": [
+        "ModAVDManager#668"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 899,
+      "prs": [
+        "ModAVDManager#669"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}

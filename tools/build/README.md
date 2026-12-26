@@ -167,7 +167,7 @@ python -I tools/build/package-window.py --source <精简根> --install <精简�
 
 ### 沿用已发布的窗口（不换锁）
 
-窗口没有任何改动时，可以不重编、不换锁，把版本 W 已发布的窗口原样放进更新的版本 V：给发版链或 `release.ps1` 同一份 W 的归档、清单和 `-WindowSource`，再加 `-WindowReusePackage <本机的 ModAVD-W-win-x64.zip>`（W 正式发布的整包）。工具核对：归档是为比 V 早的 W 编的；`vW` 是已发布的 tag，这个 ZIP 的 SHA-256 等于该 tag 下 `release/W.SHA256SUMS.txt` 记的值，ZIP 里 `modavd-manifest.json` 的窗口项和 `sdk/emulator/window/` 各文件与这份归档逐个一致；`window-source-lock.json`（`release_version` 仍是 W）、`manifests/window.xml`、`window-runtime-files.txt`、全部 `window/` 补丁组和锁里点名的补丁组（含 `series.json` 条目）与 `vW` 完全相同；W 之后、V 之前发布的版本没有换过窗口锁，`BASE.md` 也没有更新的窗口行。任何一条不满足，或者给了 `-RequireRebuiltEngine`，都要按上一节换锁重编。沿用不新增补丁组、`BASE.md` 行、窗口源码分支或 tag；整包 `modavd-manifest.json` 的 `window` 项多一个 `reuse` 标记，源码包 `SOURCES.txt` 写明窗口沿用自 `vW`。
+窗口没有任何改动时，可以不重编、不换锁，把版本 W 已发布的窗口原样放进更新的版本 V：[`package-inputs.json`](../pubrel/config/package-inputs.json) 里留着 W 的窗口就行，发版链自己取 W 正式发布的整包来核对。单独跑 `release.ps1` 时，给同一份 W 的归档、清单和 `-WindowSource`，再加 `-WindowReusePackage <本机的 ModAVD-W-win-x64.zip>`。工具核对：归档是为比 V 早的 W 编的；`vW` 是已发布的 tag，这个 ZIP 的 SHA-256 等于该 tag 下 `release/W.SHA256SUMS.txt` 记的值，ZIP 里 `modavd-manifest.json` 的窗口项和 `sdk/emulator/window/` 各文件与这份归档逐个一致；`window-source-lock.json`（`release_version` 仍是 W）、`manifests/window.xml`、`window-runtime-files.txt`、全部 `window/` 补丁组和锁里点名的补丁组（含 `series.json` 条目）与 `vW` 完全相同；W 之后、V 之前发布的版本没有换过窗口锁，`BASE.md` 也没有更新的窗口行。任何一条不满足，或者给了 `-RequireRebuiltEngine`，都要按上一节换锁重编。沿用不新增补丁组、`BASE.md` 行、窗口源码分支或 tag；整包 `modavd-manifest.json` 的 `window` 项多一个 `reuse` 标记，源码包 `SOURCES.txt` 写明窗口沿用自 `vW`。
 
 ## 经典引擎（已停用）
 

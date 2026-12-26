@@ -74,7 +74,7 @@ python3 ports/macos/package.py verify --output /path/to/new/ModAVD
 
 装配核对精确 Manager 源码/构建收据、SDK 逐文件摘要、ARM64 Mach-O、代码签名和包清单。拒绝特殊文件、大小写冲突、越出所属目录单元的链接、输入输出嵌套与已有输出路径。文件优先 APFS clone，失败后检查空间再复制；新目录原子发布。`PACKAGE-MANIFEST.json` schema 3 核对随更新替换的程序文件。装配时显式选中的 APK 也纳入清单。已有本地组件和用户数据可独立维护。SDK 在装配时由 Manager 按组件收据验收。旧版 schema 2 仍可用原有整包范围校验。
 
-代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。Developer ID、公证、下载隔离与远端发布须按[公开发行流程](../../docs/macos/RELEASE.md#public-distribution)单独完成。装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
+代码签名使用输入已有签名和 Manager 本地 ad-hoc 签名，校验的是完整性。正式整包也用 ad-hoc 签名（见 ModAVD/ModAVD#30），第一次打开怎么放行、怎么交给发版工具见[公开发行流程](../../docs/macos/RELEASE.md#public-distribution)，Developer ID 和公证是可选的。装配成功不声明这些验收已通过。机器验收结果、截图和日志保存在仓库外并提交对应 issue。
 
 ## 打包测试
 

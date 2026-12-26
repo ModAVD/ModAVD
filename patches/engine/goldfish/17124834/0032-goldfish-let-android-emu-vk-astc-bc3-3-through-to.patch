@@ -1,0 +1,44 @@
+From 24f6eb673ba25a52fe102d674596d02dfe987d31 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:22 +0100
+Subject: [PATCH] launcher: let ANDROID_EMU_VK_ASTC_BC3=3 through to QEMU
+
+3 is the new gfxstream mode that stores emulated ASTC images as BC7. The
+launcher only forwards the values it knows, so it was dropped.
+---
+ emulator/launcher/launch_qemu/env_passthrough_device.cc      | 4 ++--
+ emulator/launcher/launch_qemu/env_passthrough_device_test.cc | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 479b41e..3cc7d4b 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -97,9 +97,9 @@ absl::flat_hash_map<std::string, std::string> EnvPassthroughDevice::getQemuEnv(
+         }
+     }
+ #ifdef _WIN32
+-    // Carry only the supported BC3 modes and diagnostic setting into QEMU.
++    // Carry only the supported BC3 / BC7 modes and diagnostic setting into QEMU.
+     const std::string mode = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3");
+-    if (mode == "0" || mode == "2") env.emplace("ANDROID_EMU_VK_ASTC_BC3", mode);
++    if (mode == "0" || mode == "2" || mode == "3") env.emplace("ANDROID_EMU_VK_ASTC_BC3", mode);
+     const std::string stats = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3_STATS");
+     if (stats == "0" || stats == "1") env.emplace("ANDROID_EMU_VK_ASTC_BC3_STATS", stats);
+     for (const char* name : {"ANDROID_EMU_READBUF_KEEP_LARGE", "ANDROID_EMU_BUMPPOOL_KEEP_LARGE",
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 7c878b1..1bdf1e8 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -162,7 +162,7 @@ TEST(EnvPassthroughDeviceTest, ForwardsWindowsAstcOptionsButNotLegacyModeOne) {
+     FakeEmulator emu;
+     EnvPassthroughDevice dev;
+     EXPECT_OK(dev.initialize(emu.config()));
+-    for (const char* value : {"0", "2"}) {
++    for (const char* value : {"0", "2", "3"}) {
+         sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3", value);
+         sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_STATS", "1");
+         sys.EnvSet("ANDROID_EMU_VK_ASTC_BC3_EXCLUDE_EDGES", "1");
+-- 
+2.56.1.windows.2
+

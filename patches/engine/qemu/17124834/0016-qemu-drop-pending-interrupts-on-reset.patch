@@ -1,0 +1,43 @@
+From a28fadde6b57fe366513f5e36e71de22215ae698 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:26 +0100
+Subject: [PATCH] hpet: drop pending interrupts on reset
+
+hpet_reset() calls hpet_del_timer(), which is made for halting the main
+counter: it leaves the status bit of a level-triggered timer set, and as
+s->config still has the main counter enabled, it even raises the
+interrupt line again. After a reset the guest found the status bit of the
+previous run, and the line stayed high.
+
+It usually went unnoticed. The comparators are ~0 after a reset, which is
+in the past for hpet_arm(). Once the guest starts the main counter, every
+timer therefore expires at once, and because it is edge-triggered with
+its interrupt disabled by then, update_irq() clears the bit. The next
+commit stops running such timers.
+
+Clear the bit and lower the line while the routing is still the old one.
+
+Test: hpet_test, which comes with the next commit.
+---
+ hw/timer/hpet.c | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/hw/timer/hpet.c b/hw/timer/hpet.c
+index 42285cf..3dde679 100644
+--- a/hw/timer/hpet.c
++++ b/hw/timer/hpet.c
+@@ -657,7 +657,10 @@ static void hpet_reset(DeviceState *d)
+     for (i = 0; i < s->num_timers; i++) {
+         HPETTimer *timer = &s->timer[i];
+ 
+-        hpet_del_timer(timer);
++        timer_del(timer->qemu_timer);
++        if (s->isr & (1 << i)) {
++            update_irq(timer, 0);
++        }
+         timer->cmp = ~0ULL;
+         timer->config = HPET_TN_PERIODIC_CAP | HPET_TN_SIZE_CAP;
+         if (s->flags & (1 << HPET_MSI_SUPPORT)) {
+-- 
+2.56.1.windows.2
+

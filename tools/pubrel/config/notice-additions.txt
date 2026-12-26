@@ -220,7 +220,7 @@ components/installerx-revived.apk is the unmodified upstream release APK
 into the instance's writable system overlay as its package installer. Source
 code: https://github.com/wxxsfxyzm/InstallerX-Revived (tag 26.09, commit
 816ea54141c452934de71f40813872ad88079e79); the corresponding source archive is
-InstallerX-Revived-26.09-816ea54141c4.tar.xz, in the sources ZIP of the same
+InstallerX-Revived-26.09-816ea54141c4.tar.gz, in the sources ZIP of the same
 GitHub Release.
 
 Copyright (C) iamr0s and InstallerX Revived Contributors

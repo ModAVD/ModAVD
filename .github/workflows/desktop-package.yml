@@ -1,0 +1,76 @@
+# Checks a finished Linux or macOS package when a pull request or main registers it in tools/pubrel/config/package-inputs.json:
+# downloads the registered files, holds them against the registered hashes and runs desktop_package.py on them. A release
+# only takes in a package whose job on main passed, and does not download it again (tools/pubrel/platform_packages.py
+# finds the job by its name). Run it by hand on main to check every registered package once more.
+name: Linux and macOS packages
+run-name: Linux and macOS packages ${{ github.event_name == 'pull_request' && format('of PR {0}', github.event.pull_request.number) || github.sha }}
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/desktop-package.yml'
+      - 'tools/pubrel/config/package-inputs.json'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/pubrel/config/package-inputs.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-package-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  registered:
+    name: Newly registered packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.pick.outputs.packages }}
+    steps:
+      - name: Checkout with history, without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Compare the registrations
+        id: pick
+        shell: bash
+        env:
+          BEFORE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          packages=$(python3 -B -I tools/pubrel/platform_packages.py changed --before "$BEFORE")
+          echo "packages=$packages" | tee -a "$GITHUB_OUTPUT"
+
+  check:
+    name: ${{ matrix.package.platform }} ${{ matrix.package.version }}
+    needs: registered
+    if: ${{ needs.registered.outputs.packages != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.registered.outputs.packages) }}
+    steps:
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Download the registered files, check their hashes and their content
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.package.platform }}
+          VERSION: ${{ matrix.package.version }}
+        run: |
+          set -euo pipefail
+          python3 -B -I tools/pubrel/package_inputs.py --version "$VERSION" --platform "$PLATFORM" --parts package --output "$RUNNER_TEMP/assets"
+          python3 -B -I tools/pubrel/desktop_package.py --version "$VERSION" --assets "$RUNNER_TEMP/assets/package" | tee "$RUNNER_TEMP/hashes.txt"
+          { echo '```'; cat "$RUNNER_TEMP/hashes.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

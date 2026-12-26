@@ -34,12 +34,12 @@ param(
     [string]$ResolvedComponents,
     [switch]$RefreshComponents, # refresh this saved online selection, never an explicit/offline table
     # ModAVD release checkout: the bundled scripts (package/) are taken from its HEAD,
-    # its manifests/manifest-*.xml are synced and the incoming/<topic> folders this release takes in are removed
+    # its manifests/manifest-*.xml are synced and the incoming/ topics this release takes in are removed
     # (the patches and the release notes go to the output folder). Default: the checkout these tools are in.
     [string]$Repository,
     [string]$History,
     [switch]$AttachmentRelease,
-    # merged incoming\<topic> held for a later release; every other merged topic must be in the new series
+    # merged incoming/ topics held for a later release, named engine/<topic> or window/<topic>; every other merged topic must be in the new series
     [string[]]$KeepIncoming = @(),
     [switch]$RequirePlannedIncoming, # release-chain has already planned the shared changelog/issues holds
     [string]$Changelog = (Join-Path $PSScriptRoot 'config\changelog.json'),
@@ -47,6 +47,9 @@ param(
     # privacy-private-rules.json, kept outside this repository (PrivateRules, else MODAVD_PRIVATE_RULES): the release
     # privacy scan refuses to run without it
     [string]$PrivateRules,
+    # scan with the public rules only, where the private ones must not be (GitHub Actions). The report says so, and a
+    # package scanned this way needs the full scan before it is published; not with -DraftRelease.
+    [switch]$PublicRulesOnly,
     # step 8 skips files that the last scan found clean and that have not changed since (same SHA-256 at the same path,
     # same scanner and rules, every exception they need still in the allowlist). The cache is local, outside the
     # repository and the output: PrivacyCache in the local configuration, else <OutputRoot>\privacy-cache.json.
@@ -167,9 +170,12 @@ if (-not $Package) { $Package = Join-Path $Repository 'package' }
 if (-not $MinFreeGB) { $MinFreeGB = [int](Use-Local MinFreeGB $null '-MinFreeGB' -Optional) }
 if (-not $MinFreeGB) { $MinFreeGB = 120 }
 # 私有规则在第 8 步才用，先确认有，免得跑完前七步才停
-if (-not $PrivateRules) { $PrivateRules = Use-Local PrivateRules $null '-PrivateRules' -Optional }
-if (-not $PrivateRules) { $PrivateRules = $env:MODAVD_PRIVATE_RULES }
-if (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType Leaf)) {
+if ($PublicRulesOnly -and ($PrivateRules -or $DraftRelease)) { throw '-PublicRulesOnly 不能和 -PrivateRules、-DraftRelease 一起用' }
+if (-not $PublicRulesOnly) {
+    if (-not $PrivateRules) { $PrivateRules = Use-Local PrivateRules $null '-PrivateRules' -Optional }
+    if (-not $PrivateRules) { $PrivateRules = $env:MODAVD_PRIVATE_RULES }
+}
+if (-not $PublicRulesOnly -and (-not $PrivateRules -or -not (Test-Path -LiteralPath $PrivateRules -PathType Leaf))) {
     throw "找不到私有隐私规则（-PrivateRules、本机配置 PrivateRules 或环境变量 MODAVD_PRIVATE_RULES）：$PrivateRules"
 }
 
@@ -255,20 +261,23 @@ Step 1 '组装 release 目录并写清单（管理器取它的 Release 包，随
     Run-Python (@('assemble') + $common + $texts + $public + $sdkArgs + @('--build', $Build,
         '--package', $Package, '--baseline', $Baseline) + $componentArgs + $engineArgs)
 }
-# 主包带平台（以后可能有 linux-x64），源码包不带；和 release_tools.py 的 PLATFORM 一致
-$name = "ModAVD-$version-win-x64"
+# 这一版有哪些包：assemble 写进 snapshot.json，后面都按它。标准包给 Mirror 酱、更新器和 GitHub，full 只在 GitHub
+$packages = @((Get-Content -LiteralPath (Join-Path $out 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
+$name = [IO.Path]::GetFileNameWithoutExtension(@($packages | Where-Object { -not $_.full })[0].file)
 $zip = Join-Path $out "$name.zip"
-$sourcesZip = Join-Path $out "ModAVD-$version-sources.zip"
-Step 2 '打主包 ZIP（没有顶层目录，UTF-8 文件名）' {
+Step 2 '打标准包 ZIP（没有顶层目录，UTF-8 文件名）' {
     # 包根就是 ModAVD 根目录：Mirror 酱按路径比文件，带版本号的顶层目录会让增量等于全量。
     # 「全部解压缩」/ 7-Zip「解压到 <包名>\」照样会建同名文件夹。
     Push-Location (Join-Path $out "release\$name")
     try {
         & $SevenZip a -tzip -mcu=on -mx=6 -mmt=8 $zip '*'
-        if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（主包）" }
+        if ($LASTEXITCODE -ne 0) { throw "7-Zip 返回 $LASTEXITCODE（标准包）" }
     } finally { Pop-Location }
 }
-Step 3 'verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' { Run-Python (@('verify-zip', '--repository', $Repository) + $common) }
+Step 3 '核对标准包，在它的副本上加社区界面打成 full 包，两份一起 verify-zip：内容、条目路径、UTF-8 标志、排除文件、清单' {
+    Run-Python (@('full-package', '--sevenzip', $SevenZip, '--repository', $Repository) + $common)
+    Run-Python (@('verify-zip', '--repository', $Repository) + $common)
+}
 Step 4 '导出补丁并逐提交回放比对树和作者，核对并移除已收录的 incoming' {
     $classicSourceArgs = @(if (-not $NextOnly) { '--emu-src', $EmuSrc })
     $recordArgs = @(if ($AttachmentRelease) { '--attachment-release' })
@@ -290,11 +299,12 @@ Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则
     $cacheArgs = if ($PrivacyCache) { @('--privacy-cache', $PrivacyCache) } else { @() }
     # 真要上传的这一轮不信缓存：照格式写的「干净」记录（手改的，或者缓存逻辑以后出了错）不能决定发出去的东西
     if ($DraftRelease -and $PrivacyCache) { $cacheArgs += '--privacy-cache-write-only' }
-    Run-Python (@('privacy-release', '--private-rules', $PrivateRules, '--repository', $Repository) + $cacheArgs + $common)
+    $ruleArgs = if ($PublicRulesOnly) { @('--public-rules-only') } else { @('--private-rules', $PrivateRules) }
+    Run-Python (@('privacy-release') + $ruleArgs + @('--repository', $Repository) + $cacheArgs + $common)
 }
 if ($DraftRelease) {
     Write-Host '[9] 创建 GitHub 草稿（不会发布）'
-    $upload = @($zip, $sourcesZip, (Join-Path $out 'SHA256SUMS.txt'))
+    $upload = @(@($packages.file) + "ModAVD-$version-sources.zip" + 'SHA256SUMS.txt' | ForEach-Object { Join-Path $out $_ })
     & gh release create "v$version" --draft --repo ModAVD/ModAVD --target $releaseBranch --title "ModAVD $version" --notes-file (Join-Path $out 'release-notes.md') @upload
     if ($LASTEXITCODE -ne 0) { throw "步骤 9（创建草稿）失败：gh 返回 $LASTEXITCODE；未自动重试，请检查草稿状态" }
 }

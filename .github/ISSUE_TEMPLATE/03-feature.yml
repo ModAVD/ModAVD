@@ -1,0 +1,29 @@
+name: 提建议
+description: 想要新功能，或者觉得哪里可以改得更好。
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: component
+    attributes:
+      label: 哪个组件
+      description: 拿不准就选最后一项。
+      options:
+        - 模拟器：开机、画面、声音、性能、窗口
+        - 管理器和命令行：新建和设置实例、下载组件、更新、导入游戏、手机访问
+        - 宿主输入法：用电脑的输入法打字
+        - 文档站
+        - 其他或不确定
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: 想要什么
+      description: 想在哪一步做什么，希望得到什么结果。只针对某个系统或引擎的，一并写明。
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: 什么时候会用到，现在怎么做
+      description: 举个实际例子，说说现在的做法哪里不方便。

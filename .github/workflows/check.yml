@@ -26,6 +26,15 @@ jobs:
         run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
       - name: Test independent component resolution
         run: python3 -I tools/pubrel/test_component_pins.py
+      - name: Test assembling from published releases
+        run: python3 -I tools/pubrel/test_package_inputs.py
+      - name: Test taking in packages from GitHub and from other platforms
+        run: |
+          python3 -I tools/pubrel/test_ci_package.py
+          python3 -I tools/pubrel/test_desktop_package.py
+          python3 -I tools/pubrel/test_platform_packages.py
+      - name: Test making the draft release on GitHub
+        run: python3 -I tools/pubrel/test_draft_release.py
       - name: Test the release workflows' checks
         run: python3 -I tools/pubrel/test_release_ci.py
       - name: Test the SDK build helper

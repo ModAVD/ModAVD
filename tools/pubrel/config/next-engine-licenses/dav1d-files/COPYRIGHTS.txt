@@ -1,0 +1,43 @@
+Copyright lines of the dav1d source files compiled into lib/qemu/goldfish.dll. The license text is in license-dav1d above.
+
+Copyright © 2021, Matthias Dressel
+Copyright (c) 2021, Nathan Egge
+Copyright © 2020, Nathan Egge
+Copyright © 2018, Niklas Haas
+Copyright (c) 2017-2021, The rav1e contributors
+Copyright © 2017-2021, The rav1e contributors
+Copyright © 2018, Two Orioles, LLC
+Copyright © 2018-2019, Two Orioles, LLC
+Copyright © 2018-2021, Two Orioles, LLC
+Copyright © 2018-2022, Two Orioles, LLC
+Copyright © 2018-2023, Two Orioles, LLC
+Copyright © 2019, Two Orioles, LLC
+Copyright © 2019-2022, Two Orioles, LLC
+Copyright © 2020, Two Orioles, LLC
+Copyright © 2020-2023, Two Orioles, LLC
+Copyright © 2021, Two Orioles, LLC
+Copyright © 2021-2022, Two Orioles, LLC
+Copyright © 2022, Two Orioles, LLC
+Copyright © 2022-2023, Two Orioles, LLC
+Copyright © 2022-2024, Two Orioles, LLC
+Copyright © 2023, Two Orioles, LLC
+Copyright © 2024, Two Orioles, LLC
+Copyright © 2018, VideoLabs
+Copyright © 2019, VideoLabs
+Copyright © 2018, VideoLAN and dav1d authors
+Copyright © 2018-2019, VideoLAN and dav1d authors
+Copyright © 2018-2021, VideoLAN and dav1d authors
+Copyright © 2018-2022, VideoLAN and dav1d authors
+Copyright © 2018-2023, VideoLAN and dav1d authors
+Copyright © 2019, VideoLAN and dav1d authors
+Copyright © 2019-2021, VideoLAN and dav1d authors
+Copyright © 2019-2022, VideoLAN and dav1d authors
+Copyright © 2020, VideoLAN and dav1d authors
+Copyright © 2020-2023, VideoLAN and dav1d authors
+Copyright © 2021, VideoLAN and dav1d authors
+Copyright © 2021-2022, VideoLAN and dav1d authors
+Copyright © 2022, VideoLAN and dav1d authors
+Copyright © 2022-2023, VideoLAN and dav1d authors
+Copyright © 2022-2024, VideoLAN and dav1d authors
+Copyright © 2023, VideoLAN and dav1d authors
+Copyright © 2024, VideoLAN and dav1d authors

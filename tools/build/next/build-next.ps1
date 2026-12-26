@@ -124,7 +124,7 @@ function Get-NextSeriesGroups {
     param([Parameter(Mandatory)][string]$SeriesFile)
     if (-not (Test-Path -LiteralPath $SeriesFile -PathType Leaf)) { throw "series.json not found: $SeriesFile" }
     $all = Get-Content -LiteralPath $SeriesFile -Raw | ConvertFrom-Json
-    $groups = @($all | Where-Object { $_.dir -match '^next/' })
+    $groups = @($all | Where-Object { $_.dir -match '^engine/' })
     $seen = @{}
     foreach ($s in $groups) {
         foreach ($key in 'dir', 'repo', 'base', 'tree', 'count') {
@@ -133,14 +133,14 @@ function Get-NextSeriesGroups {
         if ($s.dir -match '[:\\]' -or $s.dir -match '\.\.') { throw "Unsafe series directory: $($s.dir)" }
         if ($s.repo -notmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') { throw "Invalid repo in series.json: $($s.repo)" }
         $expected = switch -CaseSensitive -Regex ($s.dir) {
-            '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
-            '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
-            '^next/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
-            '^next/libslirp/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'third_party/libslirp' }
-            default { throw "Unknown next/ patch group: $($s.dir)" }
+            '^engine/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
+            '^engine/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
+            '^engine/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
+            '^engine/libslirp/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'third_party/libslirp' }
+            default { throw "Unknown engine/ patch group: $($s.dir)" }
         }
         if ($s.repo -cne $expected) { throw "Expected $expected for $($s.dir), got $($s.repo)" }
-        if ($seen[$s.repo]) { throw "Multiple next/ patch groups for $($s.repo)" }
+        if ($seen[$s.repo]) { throw "Multiple engine/ patch groups for $($s.repo)" }
         $seen[$s.repo] = $true
         if ($s.base -cnotmatch '^[0-9a-f]{40}$' -or $s.tree -cnotmatch '^[0-9a-f]{40}$') {
             throw "series.json entry $($s.dir) needs 40-hex base and tree"
@@ -174,7 +174,7 @@ function Find-GitBash([string]$Explicit) {
     throw "Git's bash was not found under ${root}; pass -BashPath with bash.exe"
 }
 
-# 回放 next/ 各组补丁。每一组都要么在基准提交上（新开分支回放），要么已经是回放后的树；
+# 回放 engine/ 各组补丁。每一组都要么在基准提交上（新开分支回放），要么已经是回放后的树；
 # 其它情况一律停下，不动工作区。返回每组的结果，供清单使用。
 function Invoke-PatchReplay {
     [CmdletBinding()]
@@ -190,7 +190,7 @@ function Invoke-PatchReplay {
     foreach ($s in $groups) {
         $repo = Join-Path $SourceRoot ($s.repo -replace '/', [IO.Path]::DirectorySeparatorChar)
         $patchDir = Join-Path $PatchesRoot ($s.dir -replace '/', [IO.Path]::DirectorySeparatorChar)
-        $branch = 'modavd-next-' + (($s.dir -replace '^next/', '') -replace '[/\\]', '-')
+        $branch = 'modavd-next-' + (($s.dir -replace '^engine/', '') -replace '[/\\]', '-')
         if ($DryRun) {
             Write-Host "  [$($s.dir)] $repo"
             Write-Host "    git -C '$repo' status --porcelain"
@@ -643,7 +643,7 @@ function Get-UpstreamCommits {
         if ($commit -notmatch '^[0-9a-f]{40}$') {
             throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
         }
-        if ($patches.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
+        if ($patches.Count -gt 1) { throw "Multiple engine/ patch groups for $($project.Path)" }
         if ($patches.Count) {
             $group = $patches[0]
             if ($commit -cne $group.Head) {
@@ -749,6 +749,53 @@ function Get-NextDependencyArguments([string[]]$Common, [string]$Target) {
     $query = 'filter(":(ffmpeg|x264|7za|glib|windows_msvc-x86_64/lib/libx264[.]lib)$", deps(' + $Target + '))'
     $expr = "--starlark:expr='modavd-input|' + target.label.repo_name + '|' + target.label.name if not target.label.package or (target.label.package == 'glib' and target.label.name == 'glib') else ''"
     return @('cquery') + $Common + @('--config=release', '--output=starlark', $expr, $query)
+}
+
+# 成品里从源码编出来的程序（Bazel 目标 -> 包内路径）。它们的链接命令里出现的第三方仓库记进构建清单的 linkedLibraries，
+# 打包时（tools/pubrel/next_engine_notices.py）核对每个都有许可证声明。以后新增的程序漏加在这里，打包时会报错。
+$LinkedPrograms = [ordered]@{
+    'emulator/launcher:emulator' = 'emulator.exe'
+    'emulator/launcher/emulator-check:emulator-check' = 'emulator-check.exe'
+    'emulator/launcher/mksdcard:mksdcard' = 'mksdcard.exe'
+    'emulator/crashreport/tool:crashreport' = 'bin/crashreport.exe'
+    'third_party/sparse:img2simg' = 'bin/img2simg.exe'
+    'handler:crashpad_handler' = 'bin/crashpad_handler.exe'
+    ':qemu-system-x86_64' = 'bin/qemu-system-x86_64.exe'
+    'emulator/plugin:goldfish' = 'lib/qemu/goldfish.dll'
+    'host:gfxstream_backend' = 'lib/qemu/gfxstream_backend.dll'
+    ':libvulkan_lvp.dll' = 'lib64/libvulkan_lvp.dll'
+}
+
+# 只查这几个程序的链接动作：整个发布目标的输出有 1 GB 多。
+function Get-NextLinkArguments([string[]]$Common, [string]$Target) {
+    $labels = ($LinkedPrograms.Keys | ForEach-Object { $_.Replace('.', '[.]') }) -join '|'
+    $query = "mnemonic('CppLink', filter('//($labels)`$', deps($Target)))"
+    return @('aquery') + $Common + @('--config=release', '--output=text', '--include_param_files', $query)
+}
+
+function Read-NextLinkedLibraries([string[]]$Lines) {
+    $found = @{}
+    $repos = $null
+    foreach ($line in $Lines) {
+        if ($line.StartsWith('action ', [StringComparison]::Ordinal)) { $repos = $null; continue }
+        if ($line -cmatch '^  Target: [^/\s]*//(\S+)$') {
+            $program = $LinkedPrograms[$Matches[1]]
+            if (!$program) { throw "Next linked libraries: unexpected program $($Matches[1])" }
+            if ($found.ContainsKey($program)) { throw "Next linked libraries: more than one link command for $program" }
+            $repos = $found[$program] = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+            continue
+        }
+        if ($null -eq $repos) { continue }
+        foreach ($m in [regex]::Matches($line, '(?i)(?<![^\s/"''\[,=:])external/([^/\s"'',]+)/[^\s"'',]+[.](?:lib|obj|o|a)(?![A-Za-z0-9_.])')) {
+            [void]$repos.Add($m.Groups[1].Value.TrimEnd('+'))
+        }
+    }
+    $result = [ordered]@{}
+    foreach ($program in $LinkedPrograms.Values) {
+        if (!$found.ContainsKey($program) -or !$found[$program].Count) { throw "Next linked libraries: no link command for $program" }
+        $result[$program] = [string[]]@($found[$program])
+    }
+    return $result
 }
 
 function Read-NextDependencyRepos([string[]]$Lines) {
@@ -1376,13 +1423,14 @@ if ($MyInvocation.InvocationName -ne '.') {
             Write-Host "  git -C '$dir' rev-parse HEAD   # upstream $($project.Name) ($($project.Path)): $upstream"
         }
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextDependencyArguments $common $target))))
+        Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextLinkArguments $common $target))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextExecutionRootArguments))))
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextArtifactArguments $common $target))))
         Write-Host "  take the single '$ZipName' path from the cquery output (cross-check: the up-to-date: lines in '$logDisplay\4-release.log')"
         Write-Host "  copy it to '$distDisplay\$ZipName'"
         Write-Host "  remove 'emulator\bin\android.exe' from the copy, verify the other entries and that no android.exe is left"
         Write-Host "  add 'modavd-engine.json' next to emulator.exe (version '$Version', base_commit '$dryBase', SHA-256 of emulator.exe and bin/qemu-system-x86_64.exe) and read it back"
-        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, selected third-party inputs, tree, size, SHA-256, marker, durations, Bazel version)"
+        Write-Host "  write '$distDisplay\build-next-manifest.json' (schema 2: base, groups with their head, upstream commits, selected third-party inputs, linked libraries, tree, size, SHA-256, marker, durations, Bazel version)"
 
         Write-Host '[7/7] Finish'
         Write-Host ('  & ' + (Format-Command $bazelDisplay ($startup + (Get-NextShutdownArguments))))
@@ -1489,6 +1537,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         try {
             $dependencyLines = @(Invoke-NextBazelCapture $bazelProgram ($startupArgs + @(Get-NextDependencyArguments $commonArgs $target)))
             $thirdPartyInputs = Get-NextThirdPartyInputs $source $bazelOutputBase $dependencyLines
+            $linkedLibraries = Read-NextLinkedLibraries @(Invoke-NextBazelCapture $bazelProgram ($startupArgs + @(Get-NextLinkArguments $commonArgs $target)))
         } finally {
             Pop-Location
         }
@@ -1513,6 +1562,7 @@ if ($MyInvocation.InvocationName -ne '.') {
             groups = @(Get-NextManifestGroups $groups)
             upstream = @($upstreamCommits)
             thirdPartyInputs = $thirdPartyInputs
+            linkedLibraries = $linkedLibraries
             artifact = [ordered]@{
                 name = $ZipName
                 size = $artifactSize

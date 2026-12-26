@@ -1,0 +1,722 @@
+From 6faf60d0412f2961bde36e88b6c7e6405d080b75 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:24 +0100
+Subject: [PATCH] windows-next: read back only the frames that somebody wants
+
+RESOURCE_FLUSH reads the whole scanout back on the main loop with the BQL
+held. With -share-vid that happened for every frame of a 60 fps game,
+also when no window was open and only 30 frames per second were used.
+
+When a flush comes sooner than the consumers of its console want a frame,
+the device now only counts it for the guest's frame rate and marks the
+scanout. The next flush that is due is read as before. If none comes, a
+timer reads what the scanout shows by then, so the last frame of an
+animation always arrives. Reset and update_display() clear the marks, and
+unrealize frees the timer. Each scanout has its own interval.
+
+A flush up to an eighth of the interval early is on time, and the timer
+waits as long after the end. A plain 33 ms limit also gives 30 reads per
+second at 60 Hz, but the timer and every second flush race for the end of
+the interval. In a simulation with 1 to 2 ms of jitter 5 to 11 % of the
+steps were not two frames long and a picture was 8 ms old when it was
+read. With the margin every second frame is read as it is flushed.
+
+After a read by the timer the next interval begins where the last one
+ended, not at the later time of the read. Otherwise a 30 fps game with
+every tenth frame one vsync late would lose 7 % of its frames; now it
+loses none. Guests with a steady 40, 45, 50, 60, 75, 90 or 120 fps are
+read 30 times per second. A steady 55 or 144 fps gives 27.5 and 29, since
+the flush that is read comes a little after the end of the interval.
+
+A prototype with a fixed 33 ms limit took the main loop from 11.2 to
+8.7 % of a core with a game running and the window hidden, and the
+guest's graphics thread got 2.2 % cheaper.
+
+Test: the marks, intervals and timer times are in a header without QEMU
+code. virtio_gpu_read_back_pacer_test covers it with one and with several
+scanouts, late timers, changed intervals, uneven guests and guests with
+24 to 240 frames per second. It passes with Bazel on Windows.
+
+Test: Android 17 instance with -share-vid, window hidden, 60 fps game: 30.0
+pictures per second, 30 to 36 ms apart (p1 to p99). After each of 25
+scrolls in Settings, and after a guest reboot, the last shared picture
+equals Android's own screenshot.
+---
+ .../hal/virtio_gpu_gfxstream/ARCHITECTURE.md  |   1 +
+ .../hal/virtio_gpu_gfxstream/BUILD.bazel      |  23 ++
+ .../virtio_gpu_gfxstream.c                    |  90 ++++++-
+ .../virtio_gpu_gfxstream_internal.h           |   7 +
+ .../virtio_gpu_read_back_pacer.h              | 117 +++++++++
+ .../virtio_gpu_read_back_pacer_test.cc        | 246 ++++++++++++++++++
+ 6 files changed, 472 insertions(+), 12 deletions(-)
+ create mode 100644 emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer.h
+ create mode 100644 emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer_test.cc
+
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/ARCHITECTURE.md b/emulator/plugin/hal/virtio_gpu_gfxstream/ARCHITECTURE.md
+index 6c538af..6a2f9d6 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/ARCHITECTURE.md
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/ARCHITECTURE.md
+@@ -32,6 +32,7 @@ QEMU's `system/qdev-monitor.c` aliases `virtio-gpu-gfxstream` to the `-pci` / `-
+ ## Critical Infrastructure
+ * **Lazy backend loading.** Neither `qemu-system-*` nor `libgoldfish` links `libgfxstream_backend`. `realize()` calls `gfxstream_init()`, which calls `gfxstream_backend_load()`: it looks for the library in `$ANDROID_EMULATOR_LIBRARY_DIR` (set by the launcher to `<emulator>/lib/qemu`), then next to the plugin itself, and only when the variable is unset on the loader's default path (so a packaged emulator never silently picks up a foreign copy); it fails `realize()` with the loader's error text (missing file, `dlerror()`, missing symbols) if it cannot be used. The library is never unloaded. Emulators that do not instantiate the device (e.g. `-gpu off`) never map EGL/ANGLE/Vulkan through it.
+ * **Command path.** `process_cmd` is QEMU's rutabaga one; each `gfxstream_*` call is one `stream_renderer_*` call. The only additions over the QEMU file are the id checks rutabaga_core used to make (duplicate resource/context ids on create; unknown context on `SUBMIT_3D`, `CTX_DESTROY`, blob create and ring fences; unknown context or resource on `CTX_ATTACH/DETACH_RESOURCE`; gfxstream silently overwrites or ignores unknown table entries), a `nlen` clamp on `CTX_CREATE`, `SUBMIT_3D` sizes that are not a multiple of 4, and empty transfers short-circuited inside `gfxstream_resource_transfer_*`.
++* **Paced read-backs.** `RESOURCE_FLUSH` reads the scanout back on the main loop. When the consumers of its console want fewer frames (`goldfish_get_console_frame_interval_ns()`, set by `QemuDisplay`), a flush that comes too soon only marks the scanout; `read_back_timer` reads it if no later flush does (`virtio_gpu_read_back_pacer.h`).
+ * **Host memory BAR.** `MAP_BLOB` maps the blob with `stream_renderer_resource_map()` and inserts a `MemoryRegion` into the `hostmem` BAR in one of `MAX_SLOTS` (4096, from `hw/virtio/virtio-gpu.h`) slots, hashed by resource id. The slot table is serialized as the `virtio-gpu-gfxstream/slots` VMState subsection and re-mapped in `post_load`.
+ * **Fences.** gfxstream signals fences either synchronously inside `stream_renderer_create_fence()` or from its own render/sync threads. The callback only pushes onto a lock-free `QSLIST` and schedules a BH; the BH retires matching entries of `g->fenceq` with the BQL held. Fences on `ring_idx == 1` are completed immediately without involving gfxstream (gfxstream never queues work on that ring).
+ * **Snapshots.** VMState `virtio-gpu-gfxstream` version 3 follows the `virtio-gpu-rutabaga` v3 stream structure under its own section name (with 64-bit `blob_size` and `iov_len` fields so >= 4 GiB blobs do not truncate): contexts, resources, in-flight fenced commands, the pixels of every console surface, the scanout table and the `virtio-gpu-gfxstream/slots` subsection. The renderer itself is saved with `stream_renderer_snapshot()` into a staging directory that is renamed over `<snapshot_directory>/<snapshot name>/renderer/`, with the files in its `gfxstream/` sub-directory (`gfxstream_renderer.bin`, `gfxstream_frontend.txtproto`, `gfxstream_asg.bin`); the snapshot name comes from `qemu_snapshot_in_flight_name()`. `pre_load` tears down every guest object (re-initializing gfxstream if a previous restore never completed), `load` calls `stream_renderer_restore()` before parsing the stream, and `post_load` re-attaches guest backing, re-maps BAR slots, rebuilds scanout surfaces and completes restored fences. Context/resource attachments are not replayed: gfxstream restores them from its txtproto. Because the VM state section is named differently from `virtio-gpu-rutabaga`, the selected device is encoded in the snapshot version (`SnapshotGpuDevice`, bits 15..14, `libs/snapshot`), so a snapshot saved with the other device is cold-booted with a logged reason instead of failing mid-load.
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel b/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
+index accff19..6e815b9 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/BUILD.bazel
+@@ -78,6 +78,14 @@ cc_library(
+     visibility = ["//visibility:private"],
+ )
+ 
++# Decides which guest flushes virtio-gpu-gfxstream reads back, and when. No QEMU
++# dependency.
++cc_library(
++    name = "virtio_gpu_read_back_pacer",
++    hdrs = ["virtio_gpu_read_back_pacer.h"],
++    visibility = ["//visibility:private"],
++)
++
+ # The virtio-gpu-gfxstream QEMU device (VirtIOGPU subclass) and its PCI transport.
+ cc_library(
+     name = "virtio_gpu_gfxstream",
+@@ -91,7 +99,9 @@ cc_library(
+     includes = ["include"],
+     deps = [
+         ":gfxstream_renderer",
++        ":virtio_gpu_read_back_pacer",
+         ":virtio_gpu_slot_index",
++        "//emulator/libs/display_pipeline:frame_interval",
+         "//emulator/libs/display_pipeline:guest_present_meter",
+         "@pixman//:pixman-1",
+         "@qemu//:qemu-headers-exported",
+@@ -113,6 +123,7 @@ cc_library(
+     linkstatic = True,
+     deps = [
+         ":gfxstream_renderer",
++        ":virtio_gpu_read_back_pacer",
+         ":virtio_gpu_slot_index",
+         "@pixman//:pixman-1",
+         "@qemu//:qemu-headers-exported",
+@@ -257,6 +268,17 @@ cc_test(
+     ],
+ )
+ 
++cc_test(
++    name = "virtio_gpu_read_back_pacer_test",
++    size = "small",
++    srcs = ["virtio_gpu_read_back_pacer_test.cc"],
++    deps = [
++        ":virtio_gpu_read_back_pacer",
++        "//emulator/libs/test:googletest_main",
++        "@googletest//:gtest",
++    ],
++)
++
+ cc_binary_with_manifest(
+     name = "virtio_gpu_slot_index_perf",
+     srcs = ["virtio_gpu_slot_index_perf.cc"],
+@@ -277,6 +299,7 @@ clang_tidy_test(
+         ":virtio_gpu_glue",
+         ":gfxstream_backend_loader_fake_test",
+         ":gfxstream_renderer_test",
++        ":virtio_gpu_read_back_pacer_test",
+         ":virtio_gpu_slot_index_test",
+         ":virtio_gpu_slot_index_perf",
+     ],
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+index 414a7b5..b75814c 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-2.0-or-later */
+ 
+ #include "goldfish/devices/virtio_gpu_gfxstream/virtio_gpu_gfxstream.h"
++#include "goldfish/display/frame_interval_c.h"
+ #include "goldfish/display/guest_present_meter_c.h"
+ 
+ // clang-format off
+@@ -28,6 +29,7 @@
+ 
+ #include "gfxstream_renderer.h"
+ #include "virtio_gpu_gfxstream_internal.h"
++#include "virtio_gpu_read_back_pacer.h"
+ 
+ /*
+  * QEMU's trace events and qemu_log_mask() (VIRTIO_GPU_FILL_CMD) reference
+@@ -500,7 +502,21 @@ static void gfxstream_setup_full_res_transfer(struct virtio_gpu_simple_resource*
+             pixman_image_get_height(res->image) * pixman_image_get_stride(res->image);
+ }
+ 
+-static void virtio_gpu_gfxstream_update_display(VirtIOGPUBase* vb) {
++QEMU_BUILD_BUG_ON(VIRTIO_GPU_MAX_SCANOUTS != VIRTIO_GPU_READ_BACK_PACER_SCANOUTS);
++
++/* Call after every change of read_back_pacer. */
++static void gfxstream_arm_read_back_timer(VirtIOGPUGfxstream* vr) {
++    int64_t next_ns = VirtioGpuReadBackPacerNextRead(&vr->read_back_pacer);
++
++    if (next_ns < 0) {
++        timer_del(vr->read_back_timer);
++    } else if ((uint64_t)next_ns != timer_expire_time_ns(vr->read_back_timer)) {
++        timer_mod_ns(vr->read_back_timer, next_ns);
++    }
++}
++
++/* Reads back what those of `scanouts` that somebody watches show now. */
++static void gfxstream_read_back_scanouts(VirtIOGPUBase* vb, uint32_t scanouts) {
+     VirtIOGPUGfxstream* vr = VIRTIO_GPU_GFXSTREAM(vb);
+     VirtIOGPU* gpu = VIRTIO_GPU(vb);
+     struct virtio_gpu_simple_resource* res;
+@@ -509,13 +525,10 @@ static void virtio_gpu_gfxstream_update_display(VirtIOGPUBase* vb) {
+     struct virtio_gpu_scanout* scanout;
+     int32_t i;
+ 
+-    if (vr->headless) {
+-        return;
+-    }
+-
+     for (i = 0; i < vb->conf.max_outputs; i++) {
+         scanout = &vb->scanout[i];
+-        if (!scanout->con || !qemu_console_is_visible(scanout->con) || !scanout->resource_id) {
++        if (!(scanouts & (1u << i)) || !scanout->con || !qemu_console_is_visible(scanout->con) ||
++            !scanout->resource_id) {
+             continue;
+         }
+         res = virtio_gpu_find_resource(gpu, scanout->resource_id);
+@@ -531,6 +544,33 @@ static void virtio_gpu_gfxstream_update_display(VirtIOGPUBase* vb) {
+     }
+ }
+ 
++static void virtio_gpu_gfxstream_update_display(VirtIOGPUBase* vb) {
++    VirtIOGPUGfxstream* vr = VIRTIO_GPU_GFXSTREAM(vb);
++
++    if (vr->headless) {
++        return;
++    }
++
++    VirtioGpuReadBackPacerOnRead(&vr->read_back_pacer, UINT32_MAX,
++                                 qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
++    gfxstream_arm_read_back_timer(vr);
++    gfxstream_read_back_scanouts(vb, UINT32_MAX);
++}
++
++/*
++ * The interval of the last read-back is over and no flush came that was read
++ * back instead.  Shows what the scanouts hold now, so it does not matter if
++ * the guest has switched or destroyed the flushed resource.  Main loop, BQL.
++ */
++static void virtio_gpu_gfxstream_read_back_timer(void* opaque) {
++    VirtIOGPUGfxstream* vr = VIRTIO_GPU_GFXSTREAM(opaque);
++    uint32_t due = VirtioGpuReadBackPacerOnTimer(&vr->read_back_pacer,
++                                                 qemu_clock_get_ns(QEMU_CLOCK_REALTIME));
++
++    gfxstream_arm_read_back_timer(vr);
++    gfxstream_read_back_scanouts(VIRTIO_GPU_BASE(vr), due);
++}
++
+ static void gfxstream_cmd_resource_flush(VirtIOGPU* g, struct virtio_gpu_ctrl_command* cmd) {
+     int32_t result, i;
+     struct virtio_gpu_scanout* scanout = NULL;
+@@ -538,7 +578,9 @@ static void gfxstream_cmd_resource_flush(VirtIOGPU* g, struct virtio_gpu_ctrl_co
+     struct gfxstream_transfer transfer = {0};
+     struct iovec transfer_iovec;
+     struct virtio_gpu_resource_flush rf;
+-    bool found = false;
++    uint32_t scanouts = 0;
++    bool read_back = false;
++    int64_t now;
+ 
+     VirtIOGPUBase* vb = VIRTIO_GPU_BASE(g);
+     VirtIOGPUGfxstream* vr = VIRTIO_GPU_GFXSTREAM(g);
+@@ -559,16 +601,33 @@ static void gfxstream_cmd_resource_flush(VirtIOGPU* g, struct virtio_gpu_ctrl_co
+         return;
+     }
+ 
++    now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+     for (i = 0; i < vb->conf.max_outputs; i++) {
+         scanout = &vb->scanout[i];
+         if ((res->scanout_bitmask & (1u << i)) && scanout->resource_id == rf.resource_id &&
+             qemu_console_is_visible(scanout->con)) {
+-            found = true;
+-            break;
++            int64_t interval_ns =
++                    goldfish_get_console_frame_interval_ns(qemu_console_get_index(scanout->con));
++
++            scanouts |= 1u << i;
++            read_back |= VirtioGpuReadBackPacerOnFlush(&vr->read_back_pacer, i, interval_ns, now);
+         }
+     }
+ 
+-    if (!found) {
++    if (!scanouts) {
++        return;
++    }
++
++    /*
++     * A read-back holds up the main loop for the whole frame.  When nobody
++     * wants this one, leave it to the next flush or, after the last frame of
++     * an animation, to the timer.
++     */
++    if (!read_back) {
++        if (scanouts & 1u) {
++            goldfish_record_primary_guest_present();
++        }
++        gfxstream_arm_read_back_timer(vr);
+         return;
+     }
+ 
+@@ -579,12 +638,13 @@ static void gfxstream_cmd_resource_flush(VirtIOGPU* g, struct virtio_gpu_ctrl_co
+                                               &transfer_iovec);
+     trace_virtio_gpu_cmd_res_flush_read_end(rf.resource_id, result);
+     CHECK(!result, cmd);
++    VirtioGpuReadBackPacerOnRead(&vr->read_back_pacer, scanouts, now);
++    gfxstream_arm_read_back_timer(vr);
+ 
+     /* One read-back, then repaint every visible scanout showing the resource. */
+     for (i = 0; i < vb->conf.max_outputs; i++) {
+         scanout = &vb->scanout[i];
+-        if ((res->scanout_bitmask & (1u << i)) && scanout->resource_id == rf.resource_id &&
+-            qemu_console_is_visible(scanout->con)) {
++        if (scanouts & (1u << i)) {
+             // Count the guest command once for the primary scanout, before
+             // waking screenshot listeners. Do not count replay/readback paths
+             // or a second scanout showing the same resource.
+@@ -1503,6 +1563,8 @@ static void virtio_gpu_gfxstream_realize(DeviceState* qdev, Error** errp) {
+      */
+     vr->async_signaled_fence_bh =
+             virtio_bh_new_guarded(qdev, virtio_gpu_gfxstream_async_signaled_fence_bh, gpudev);
++    vr->read_back_timer =
++            timer_new_ns(QEMU_CLOCK_REALTIME, virtio_gpu_gfxstream_read_back_timer, gpudev);
+ 
+     if (!virtio_gpu_gfxstream_init(gpudev, errp)) {
+         goto err_bh;
+@@ -1531,6 +1593,7 @@ err_gfxstream:
+     gfxstream_finish(&vr->gfxstream);
+     virtio_gpu_gfxstream_discard_async_signaled_fences(vr);
+ err_bh:
++    g_clear_pointer(&vr->read_back_timer, timer_free);
+     g_clear_pointer(&vr->async_signaled_fence_bh, qemu_bh_delete);
+ }
+ 
+@@ -1547,6 +1610,7 @@ static void virtio_gpu_gfxstream_unrealize(DeviceState* qdev) {
+         qemu_del_vm_change_state_handler(vr->vm_state_entry);
+         vr->vm_state_entry = NULL;
+     }
++    g_clear_pointer(&vr->read_back_timer, timer_free);
+     if (vr->gfxstream) {
+         gfxstream_finish(&vr->gfxstream);
+     }
+@@ -3216,6 +3280,8 @@ static void virtio_gpu_gfxstream_reset(VirtIODevice* vdev) {
+      *    gfxstream_finish() has stopped the producer threads.
+      */
+     virtio_gpu_gfxstream_discard_async_signaled_fences(vgr);
++    vgr->read_back_pacer = (struct VirtioGpuReadBackPacer){0};
++    gfxstream_arm_read_back_timer(vgr);
+ 
+     /* 3. Unmap BAR slots BEFORE virtio_gpu_reset unrefs resources. */
+     gfxstream_unmap_all_slots(vgr);
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream_internal.h b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream_internal.h
+index ebfec37..4c85372 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream_internal.h
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream_internal.h
+@@ -15,6 +15,7 @@
+ 
+ #pragma once
+ 
++#include "virtio_gpu_read_back_pacer.h"
+ #include "virtio_gpu_slot_index.h"
+ 
+ #define TYPE_VIRTIO_GPU_GFXSTREAM "virtio-gpu-gfxstream-device"
+@@ -55,5 +56,11 @@ struct VirtIOGPUGfxstream {
+     bool restore_incomplete;
+     bool headless;
+     uint32_t num_capsets;
++    /*
++     * Pacing of the read-backs, see gfxstream_cmd_resource_flush().  The timer
++     * reads the scanouts whose last flush was left out.
++     */
++    struct VirtioGpuReadBackPacer read_back_pacer;
++    QEMUTimer* read_back_timer;
+     struct gfxstream* gfxstream;
+ };
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer.h b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer.h
+new file mode 100644
+index 0000000..6d25544
+--- /dev/null
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer.h
+@@ -0,0 +1,117 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++/**
++ * @file
++ * @brief Decides which guest flushes virtio-gpu-gfxstream reads back for the
++ *        host, and when.
++ *
++ * Has no QEMU dependency so it can be unit tested. The device owns the timer:
++ * it keeps it at VirtioGpuReadBackPacerNextRead(), and reads back what the
++ * functions tell it to.
++ *
++ * Preconditions: `pacer` is not NULL, `scanout` is below
++ * VIRTIO_GPU_READ_BACK_PACER_SCANOUTS, and `now_ns` never goes back. Zeroed
++ * storage is a pacer that has not read anything yet.
++ *
++ * Thread safety: none. The device uses its pacer only with the BQL held.
++ */
++
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++/** @brief Number of scanouts of a pacer. Must equal VIRTIO_GPU_MAX_SCANOUTS. */
++#define VIRTIO_GPU_READ_BACK_PACER_SCANOUTS 16U
++
++/** @brief The read-backs of all scanouts of one device. */
++struct VirtioGpuReadBackPacer {
++    /** When the current interval of each scanout began. */
++    int64_t start_ns[VIRTIO_GPU_READ_BACK_PACER_SCANOUTS];
++    /** Length of that interval, as of the last flush that was left out. */
++    int64_t interval_ns[VIRTIO_GPU_READ_BACK_PACER_SCANOUTS];
++    /** Bit `i` is set iff scanout `i` has a flush that was not read back. */
++    uint32_t unread;
++};
++
++/**
++ * @brief Decides about a guest flush of `scanout`.
++ *
++ * The consumers' interval and the guest's vsync are not in step. A flush up to
++ * an eighth of the interval early is therefore on time, and the timer waits as
++ * long for a late one. With 60 frames per second and consumers that want 30,
++ * every second frame is then read right when it is flushed. Without the margin
++ * the timer and that flush would race for the end of the interval, and the
++ * consumers would get now the one frame, now the other.
++ *
++ * @param interval_ns The smallest time between two frames that the scanout's
++ *        consumers want; 0 for every frame.
++ * @return true to read the scanout back now and report it with
++ *         VirtioGpuReadBackPacerOnRead(). Otherwise the flush is left to the
++ *         next one, or to the timer.
++ */
++static inline bool VirtioGpuReadBackPacerOnFlush(struct VirtioGpuReadBackPacer* pacer,
++                                                 uint32_t scanout, int64_t interval_ns,
++                                                 int64_t now_ns) {
++    if (now_ns - pacer->start_ns[scanout] >= interval_ns - interval_ns / 8) {
++        return true;
++    }
++    pacer->interval_ns[scanout] = interval_ns;
++    pacer->unread |= 1U << scanout;
++    return false;
++}
++
++/** @brief Records that the scanouts in the bit mask `scanouts` were read back. */
++static inline void VirtioGpuReadBackPacerOnRead(struct VirtioGpuReadBackPacer* pacer,
++                                                uint32_t scanouts, int64_t now_ns) {
++    for (uint32_t i = 0; i < VIRTIO_GPU_READ_BACK_PACER_SCANOUTS; i++) {
++        if (scanouts & (1U << i)) {
++            pacer->start_ns[i] = now_ns;
++        }
++    }
++    pacer->unread &= ~scanouts;
++}
++
++/** @brief Returns when the timer reads `scanout`, which has an unread flush. */
++static inline int64_t VirtioGpuReadBackPacerDue(const struct VirtioGpuReadBackPacer* pacer,
++                                                uint32_t scanout) {
++    const int64_t interval_ns = pacer->interval_ns[scanout];
++    return pacer->start_ns[scanout] + interval_ns + interval_ns / 8;
++}
++
++/** @brief Returns when the timer has to fire next, or -1 if it does not. */
++static inline int64_t VirtioGpuReadBackPacerNextRead(const struct VirtioGpuReadBackPacer* pacer) {
++    int64_t next_ns = -1;
++    for (uint32_t i = 0; i < VIRTIO_GPU_READ_BACK_PACER_SCANOUTS; i++) {
++        if (pacer->unread & (1U << i)) {
++            const int64_t due_ns = VirtioGpuReadBackPacerDue(pacer, i);
++            if (next_ns < 0 || due_ns < next_ns) {
++                next_ns = due_ns;
++            }
++        }
++    }
++    return next_ns;
++}
++
++/**
++ * @brief Takes the scanouts that the timer has to read back now.
++ *
++ * Their next interval begins where the last one ended, not at this later time.
++ * Otherwise each read by the timer would push back the ones after it, and the
++ * consumers would get fewer frames than they want.
++ *
++ * @return Bit mask of the scanouts, already recorded as read back.
++ */
++static inline uint32_t VirtioGpuReadBackPacerOnTimer(struct VirtioGpuReadBackPacer* pacer,
++                                                     int64_t now_ns) {
++    uint32_t due = 0;
++    for (uint32_t i = 0; i < VIRTIO_GPU_READ_BACK_PACER_SCANOUTS; i++) {
++        if ((pacer->unread & (1U << i)) && VirtioGpuReadBackPacerDue(pacer, i) <= now_ns) {
++            pacer->start_ns[i] += pacer->interval_ns[i];
++            due |= 1U << i;
++        }
++    }
++    pacer->unread &= ~due;
++    return due;
++}
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer_test.cc b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer_test.cc
+new file mode 100644
+index 0000000..1a3ba94
+--- /dev/null
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_read_back_pacer_test.cc
+@@ -0,0 +1,246 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++#include "virtio_gpu_read_back_pacer.h"
++
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <random>
++#include <utility>
++#include <vector>
++
++#include "gtest/gtest.h"
++
++namespace {
++
++constexpr int64_t kMs = 1'000'000;
++constexpr int64_t kSecond = 1000 * kMs;
++constexpr int64_t kInterval30Fps = 33'333'000;  // What -share-vid asks for.
++constexpr int64_t kTimerLate = kMs;             // QEMU waits whole milliseconds.
++
++struct ReadBack {
++    size_t flush;  // The newest flush of the scanout that it shows.
++    int64_t time_ns;
++};
++
++// Uses the pacer like the device does, with one timer for all scanouts.
++class Device {
++  public:
++    explicit Device(std::vector<int64_t> intervals_ns) : intervals_ns_(std::move(intervals_ns)) {}
++
++    // The guest flushes a resource that the scanouts in `scanouts` show.
++    void Flush(int64_t now_ns, uint32_t scanouts = 1) {
++        RunTimerUntil(now_ns);
++        bool read_back = false;
++        for (uint32_t i = 0; i < intervals_ns_.size(); ++i) {
++            if (scanouts & (1U << i)) {
++                ++flushes_[i];
++                read_back |= VirtioGpuReadBackPacerOnFlush(&pacer_, i, intervals_ns_[i], now_ns);
++            }
++        }
++        if (read_back) {
++            VirtioGpuReadBackPacerOnRead(&pacer_, scanouts, now_ns);
++            Record(scanouts, now_ns);
++        }
++    }
++
++    void RunTimerUntil(int64_t end_ns) {
++        for (int64_t next = VirtioGpuReadBackPacerNextRead(&pacer_);
++             next >= 0 && next + kTimerLate < end_ns;
++             next = VirtioGpuReadBackPacerNextRead(&pacer_)) {
++            const uint32_t due = VirtioGpuReadBackPacerOnTimer(&pacer_, next + kTimerLate);
++            ASSERT_NE(due, 0U);  // Otherwise the timer would fire over and over.
++            Record(due, next + kTimerLate);
++        }
++    }
++
++    void SetInterval(uint32_t scanout, int64_t interval_ns) {
++        intervals_ns_[scanout] = interval_ns;
++    }
++    const std::vector<ReadBack>& reads(uint32_t scanout = 0) const { return reads_[scanout]; }
++
++  private:
++    void Record(uint32_t scanouts, int64_t now_ns) {
++        for (uint32_t i = 0; i < intervals_ns_.size(); ++i) {
++            if (scanouts & (1U << i)) reads_[i].push_back({flushes_[i] - 1, now_ns});
++        }
++    }
++
++    std::vector<int64_t> intervals_ns_;
++    VirtioGpuReadBackPacer pacer_ = {};
++    std::array<size_t, VIRTIO_GPU_READ_BACK_PACER_SCANOUTS> flushes_ = {};
++    std::array<std::vector<ReadBack>, VIRTIO_GPU_READ_BACK_PACER_SCANOUTS> reads_;
++};
++
++std::vector<ReadBack> ReadBacks(const std::vector<int64_t>& flushes, int64_t interval_ns) {
++    Device device({interval_ns});
++    for (const int64_t flush : flushes) device.Flush(flush);
++    device.RunTimerUntil(flushes.back() + kSecond);
++    return device.reads();
++}
++
++std::vector<int64_t> Vsync(int hz, int count, int64_t jitter_ns) {
++    std::mt19937 random(1);
++    std::uniform_int_distribution<int64_t> jitter(-jitter_ns, jitter_ns);
++    std::vector<int64_t> flushes;
++    for (int i = 0; i < count; ++i) flushes.push_back(kSecond + i * kSecond / hz + jitter(random));
++    return flushes;
++}
++
++double ReadsPerSecond(const std::vector<ReadBack>& reads) {
++    return static_cast<double>(reads.size() - 1) * kSecond /
++           static_cast<double>(reads.back().time_ns - reads.front().time_ns);
++}
++
++TEST(VirtioGpuReadBackPacerTest, WithoutAnIntervalEveryFlushIsReadAtOnce) {
++    VirtioGpuReadBackPacer pacer = {};
++    VirtioGpuReadBackPacerOnRead(&pacer, 1, kSecond);
++    EXPECT_TRUE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 0, kSecond));
++    EXPECT_TRUE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 0, kSecond + 1));
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), -1);
++}
++
++TEST(VirtioGpuReadBackPacerTest, AnEarlyFlushIsLeftToTheTimer) {
++    VirtioGpuReadBackPacer pacer = {};
++    // The first flush, and any after a pause.
++    EXPECT_TRUE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond));
++    VirtioGpuReadBackPacerOnRead(&pacer, 1, kSecond);
++
++    EXPECT_FALSE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond));
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), kSecond + 90 * kMs);
++    EXPECT_FALSE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond + 70 * kMs - 1));
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), kSecond + 90 * kMs);
++    // From here on it counts as on time, and the timer is no longer needed.
++    EXPECT_TRUE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond + 70 * kMs));
++    VirtioGpuReadBackPacerOnRead(&pacer, 1, kSecond + 70 * kMs);
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), -1);
++}
++
++TEST(VirtioGpuReadBackPacerTest, TheTimerReadsOnceAndKeepsThePhase) {
++    VirtioGpuReadBackPacer pacer = {};
++    VirtioGpuReadBackPacerOnRead(&pacer, 1, kSecond);
++    EXPECT_FALSE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond + kMs));
++
++    EXPECT_EQ(VirtioGpuReadBackPacerOnTimer(&pacer, kSecond + 90 * kMs - 1), 0U);
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), kSecond + 90 * kMs);
++    EXPECT_EQ(VirtioGpuReadBackPacerOnTimer(&pacer, kSecond + 95 * kMs), 1U);
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), -1);
++    EXPECT_EQ(VirtioGpuReadBackPacerOnTimer(&pacer, kSecond + 95 * kMs), 0U);
++
++    // The next interval began 80 ms after the first one.
++    EXPECT_FALSE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond + 150 * kMs - 1));
++    EXPECT_EQ(VirtioGpuReadBackPacerNextRead(&pacer), kSecond + 170 * kMs);
++    EXPECT_TRUE(VirtioGpuReadBackPacerOnFlush(&pacer, 0, 80 * kMs, kSecond + 150 * kMs));
++}
++
++TEST(VirtioGpuReadBackPacerTest, AShorterIntervalAppliesToTheNextFlush) {
++    Device device({100 * kMs});
++    device.Flush(kSecond);
++    device.Flush(kSecond + 10 * kMs);
++    device.SetInterval(0, 40 * kMs);
++    device.Flush(kSecond + 20 * kMs);
++    device.RunTimerUntil(2 * kSecond);
++    ASSERT_EQ(device.reads().size(), 2U);
++    EXPECT_EQ(device.reads()[1].flush, 2U);
++    EXPECT_EQ(device.reads()[1].time_ns, kSecond + 45 * kMs + kTimerLate);
++
++    device.SetInterval(0, 0);
++    device.Flush(2 * kSecond);
++    device.Flush(2 * kSecond + 1);
++    EXPECT_EQ(device.reads().size(), 4U);
++}
++
++TEST(VirtioGpuReadBackPacerTest, ScanoutsArePacedOnTheirOwn) {
++    // Two displays at 60 fps: one that only -share-vid watches and one whose
++    // consumers want 10 fps. A third one has a window.
++    Device device({kInterval30Fps, 100 * kMs, 0});
++    const std::vector<int64_t> flushes = Vsync(60, 600, kMs);
++    for (const int64_t flush : flushes) {
++        device.Flush(flush, 1U << 0);
++        device.Flush(flush + 2 * kMs, 1U << 1);
++        device.Flush(flush + 3 * kMs, 1U << 2);
++    }
++    device.RunTimerUntil(flushes.back() + kSecond);
++    EXPECT_NEAR(ReadsPerSecond(device.reads(0)), 30, 0.2);
++    EXPECT_NEAR(ReadsPerSecond(device.reads(1)), 10, 0.2);
++    EXPECT_EQ(device.reads(2).size(), flushes.size());
++    for (uint32_t scanout = 0; scanout < 3; ++scanout) {
++        EXPECT_EQ(device.reads(scanout).back().flush, flushes.size() - 1) << scanout;
++    }
++}
++
++TEST(VirtioGpuReadBackPacerTest, OneReadBackServesEveryScanoutThatShowsTheResource) {
++    Device device({100 * kMs, 40 * kMs});
++    device.Flush(kSecond, 0b11);
++    device.Flush(kSecond + 40 * kMs, 0b11);  // On time for the second one only.
++    device.RunTimerUntil(2 * kSecond);
++    for (uint32_t scanout = 0; scanout < 2; ++scanout) {
++        ASSERT_EQ(device.reads(scanout).size(), 2U) << scanout;
++        EXPECT_EQ(device.reads(scanout)[1].time_ns, kSecond + 40 * kMs) << scanout;
++    }
++}
++
++TEST(VirtioGpuReadBackPacerTest, ThirtyFpsTakesEverySecondFrameOfSixtyWhenItIsFlushed) {
++    const std::vector<int64_t> flushes = Vsync(60, 6001, 2 * kMs);
++    const std::vector<ReadBack> reads = ReadBacks(flushes, kInterval30Fps);
++    ASSERT_EQ(reads.size(), 3001U);
++    for (size_t i = 0; i < reads.size(); ++i) {
++        ASSERT_EQ(reads[i].flush, 2 * i);
++        ASSERT_EQ(reads[i].time_ns, flushes[2 * i]);
++    }
++}
++
++TEST(VirtioGpuReadBackPacerTest, ASlowGuestIsReadAtEveryFlush) {
++    EXPECT_EQ(ReadBacks(Vsync(30, 901, 2 * kMs), kInterval30Fps).size(), 901U);
++    EXPECT_EQ(ReadBacks(Vsync(24, 901, 2 * kMs), kInterval30Fps).size(), 901U);
++}
++
++TEST(VirtioGpuReadBackPacerTest, SingleLateFramesOfAThirtyFpsGuestCostNoFrame) {
++    // Every tenth frame misses its vsync: 50 ms, then 17 ms.
++    std::vector<int64_t> flushes = Vsync(30, 6000, kMs);
++    for (size_t i = 5; i < flushes.size(); i += 10) flushes[i] += kSecond / 60;
++    EXPECT_EQ(ReadBacks(flushes, kInterval30Fps).size(), flushes.size());
++}
++
++TEST(VirtioGpuReadBackPacerTest, EveryRateKeepsTheLimitAndTheLastFrame) {
++    struct {
++        int hz;
++        int64_t jitter_ns;
++        double min_fps;
++    } const kGuests[] = {
++        {40, kMs, 29.9},
++        {45, kMs, 29.9},
++        {50, kMs, 29.9},
++        // Every second flush falls between the end of the interval and the
++        // timer, so it is the one that is read.
++        {55, kMs, 27.4},
++        {60, 6 * kMs, 29.9},
++        {75, kMs, 29.9},
++        {90, kMs, 29.9},
++        {120, kMs, 29.9},
++        {144, kMs, 28.8},
++        {165, kMs, 29.9},
++        {240, kMs, 29.9},
++    };
++    for (const auto& [hz, jitter_ns, min_fps] : kGuests) {
++        SCOPED_TRACE(hz);
++        for (int count = 10 * hz; count < 10 * hz + 8; ++count) {
++            const std::vector<int64_t> flushes = Vsync(hz, count, jitter_ns);
++            const std::vector<ReadBack> reads = ReadBacks(flushes, kInterval30Fps);
++            for (size_t i = 1; i < reads.size(); ++i) {
++                ASSERT_GT(reads[i].flush, reads[i - 1].flush);
++                // Shortest from a late timer to a flush that is just on time.
++                ASSERT_GE(reads[i].time_ns - reads[i - 1].time_ns,
++                          kInterval30Fps / 4 * 3 - kTimerLate);
++                ASSERT_LE(reads[i].time_ns - reads[i - 1].time_ns, 45 * kMs);
++            }
++            EXPECT_GE(ReadsPerSecond(reads), min_fps);
++            EXPECT_LE(ReadsPerSecond(reads), 30.0 / 7 * 8);
++            EXPECT_EQ(reads.back().flush, flushes.size() - 1);
++            EXPECT_LE(reads.back().time_ns - flushes.back(), kInterval30Fps / 8 * 9 + kTimerLate);
++        }
++    }
++}
++
++}  // namespace
+-- 
+2.56.1.windows.2
+

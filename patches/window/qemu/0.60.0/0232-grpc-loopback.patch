@@ -1,0 +1,306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:38:17 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E8=BF=9E=E6=8E=A5=E5=BC=95?=
+ =?UTF-8?q?=E6=93=8E=E6=97=B6=E4=B8=8D=E5=86=8D=E5=85=88=E7=AD=89=20IPv6?=
+ =?UTF-8?q?=20=E7=9A=84=20250=20=E6=AF=AB=E7=A7=92?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窗口按发现文件连接 localhost:<端口>。gRPC 先试 ::1，过 250 毫秒才试
+127.0.0.1。引擎只在 127.0.0.1 上监听，Windows 又不会马上报告本机端口没有
+人监听，所以每次开窗都在界面线程里白等这 250 毫秒。
+
+- 建连接前查系统的监听表。这个端口只有 127.0.0.1（或 0.0.0.0）在监听、::1
+  上没有时，直接连 127.0.0.1。::1 上有人监听、查不到或者两边都没有时仍用
+  localhost，连到的程序和以前一样。
+- 本机凭据按连接的实际地址和目标名判断，两种写法都通过；令牌照样发送。
+- 用户设了 http_proxy、no_proxy 里只写 localhost 时，127.0.0.1 会被送去
+  代理，所以这种目标不走代理。
+- Linux 和 macOS 会马上拒绝连接，没有这段等待，仍用 localhost。
+---
+ android/android-grpc/client/CMakeLists.txt    |  7 ++
+ .../control/utils/EmulatorGrpcClient.cpp      | 13 ++-
+ .../control/utils/LoopbackTarget.cpp          | 95 +++++++++++++++++++
+ .../emulation/control/utils/LoopbackTarget.h  | 34 +++++++
+ .../control/utils/LoopbackTargetTest.cpp      | 68 +++++++++++++
+ 5 files changed, 215 insertions(+), 2 deletions(-)
+ create mode 100644 android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.cpp
+ create mode 100644 android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.h
+ create mode 100644 android/android-grpc/client/test/android/emulation/control/utils/LoopbackTargetTest.cpp
+
+diff --git a/android/android-grpc/client/CMakeLists.txt b/android/android-grpc/client/CMakeLists.txt
+index 6408d536..7286eab7 100644
+--- a/android/android-grpc/client/CMakeLists.txt
++++ b/android/android-grpc/client/CMakeLists.txt
+@@ -15,9 +15,16 @@ android_add_library(
+   SOURCE_DIR
+   src
+   SRC android/emulation/control/utils/EmulatorGrpcClient.cpp
++      android/emulation/control/utils/LoopbackTarget.cpp
+   DEPS android-emu-base-headers android-emu-studio-config android-grpc-security)
+ target_link_libraries(
+   android-grpc-client
+   PUBLIC android-emu-base android-emu-base-headers android-grpc-utils
+          absl::statusor android-grpc-endpoint grpc++)
+ target_include_directories(android-grpc-client PUBLIC include PRIVATE src)
++
++android_add_test(
++  TARGET android-grpc-client_unittest SOURCE_DIR test
++  SRC android/emulation/control/utils/LoopbackTargetTest.cpp
++  DEPS android-grpc-client gmock_main)
++target_include_directories(android-grpc-client_unittest PRIVATE src)
+diff --git a/android/android-grpc/client/src/android/emulation/control/utils/EmulatorGrpcClient.cpp b/android/android-grpc/client/src/android/emulation/control/utils/EmulatorGrpcClient.cpp
+index 78193dbd..8725bccb 100644
+--- a/android/android-grpc/client/src/android/emulation/control/utils/EmulatorGrpcClient.cpp
++++ b/android/android-grpc/client/src/android/emulation/control/utils/EmulatorGrpcClient.cpp
+@@ -32,6 +32,7 @@
+ #include "android/base/files/IniFile.h"
+ #include "android/emulation/control/EmulatorAdvertisement.h"
+ #include "android/emulation/control/secure/BasicTokenAuth.h"
++#include "android/emulation/control/utils/LoopbackTarget.h"
+ #include "grpc/grpc_security_constants.h"
+ #include "grpc/impl/codegen/connectivity_state.h"
+ #include "grpc/impl/codegen/gpr_types.h"
+@@ -179,6 +180,14 @@ EmulatorGrpcClient::EmulatorGrpcClient(Endpoint dest,
+     }
+     grpc::ChannelArguments maxSize;
+     maxSize.SetMaxReceiveMessageSize(-1);
++#ifdef _WIN32
++    // withDiscoveryFile() may put 127.0.0.1 in the place of localhost. A
++    // no_proxy that names only localhost would not cover that, and the
++    // connection to the engine would go through the user's http_proxy.
++    if (startsWith(address, "127.0.0.1")) {
++        maxSize.SetInt(GRPC_ARG_ENABLE_HTTP_PROXY, 0);
++    }
++#endif
+     mChannel = grpc::experimental::CreateCustomChannelWithInterceptors(
+             address, call_creds, maxSize, std::move(interceptors));
+ }
+@@ -302,8 +311,8 @@ Builder& Builder::withDiscoveryFile(std::string discovery_file) {
+         basicTokenAuth->set_key(BasicTokenAuth::DEFAULT_HEADER);
+         basicTokenAuth->set_value("Bearer " + token);
+     }
+-    mDestination.set_target("localhost:" +
+-                            iniFile.getString("grpc.port", "8554"));
++    mDestination.set_target(
++            loopbackTarget(iniFile.getString("grpc.port", "8554")));
+ 
+     return *this;
+ }
+diff --git a/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.cpp b/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.cpp
+new file mode 100644
+index 00000000..4433ed2d
+--- /dev/null
++++ b/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.cpp
+@@ -0,0 +1,95 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/emulation/control/utils/LoopbackTarget.h"
++
++#ifdef _WIN32
++#include <winsock2.h>
++#include <ws2tcpip.h>
++#include <iphlpapi.h>
++
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++#endif
++
++namespace android {
++namespace emulation {
++namespace control {
++
++#ifdef _WIN32
++namespace {
++
++// Reads the listening TCP sockets of one address family into |buffer|.
++bool readListeners(ULONG family, std::vector<char>* buffer) {
++    DWORD size = 0;
++    DWORD result = ERROR_INSUFFICIENT_BUFFER;
++    // The first call tells the size, and the table can grow between two calls.
++    for (int i = 0; i < 5 && result == ERROR_INSUFFICIENT_BUFFER; ++i) {
++        buffer->resize(size);
++        result = GetExtendedTcpTable(size ? buffer->data() : nullptr, &size,
++                                     FALSE, family,
++                                     TCP_TABLE_OWNER_PID_LISTENER, 0);
++    }
++    return result == NO_ERROR && !buffer->empty();
++}
++
++bool listensOnlyOnIpv4(int port) {
++    std::vector<char> buffer;
++    if (!readListeners(AF_INET6, &buffer)) {
++        return false;
++    }
++    const auto* v6 =
++            reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(buffer.data());
++    for (DWORD i = 0; i < v6->dwNumEntries; ++i) {
++        const auto& row = v6->table[i];
++        IN6_ADDR address;
++        memcpy(&address, row.ucLocalAddr, sizeof(address));
++        if (ntohs(static_cast<u_short>(row.dwLocalPort)) == port &&
++            (IN6_IS_ADDR_LOOPBACK(&address) ||
++             IN6_IS_ADDR_UNSPECIFIED(&address))) {
++            return false;
++        }
++    }
++
++    if (!readListeners(AF_INET, &buffer)) {
++        return false;
++    }
++    const auto* v4 =
++            reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(buffer.data());
++    for (DWORD i = 0; i < v4->dwNumEntries; ++i) {
++        const auto& row = v4->table[i];
++        if (ntohs(static_cast<u_short>(row.dwLocalPort)) == port &&
++            (row.dwLocalAddr == htonl(INADDR_LOOPBACK) ||
++             row.dwLocalAddr == htonl(INADDR_ANY))) {
++            return true;
++        }
++    }
++    return false;
++}
++
++}  // namespace
++#endif
++
++std::string loopbackTarget(const std::string& port) {
++#ifdef _WIN32
++    if (listensOnlyOnIpv4(atoi(port.c_str()))) {
++        return "127.0.0.1:" + port;
++    }
++#endif
++    return "localhost:" + port;
++}
++
++}  // namespace control
++}  // namespace emulation
++}  // namespace android
+diff --git a/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.h b/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.h
+new file mode 100644
+index 00000000..57302f00
+--- /dev/null
++++ b/android/android-grpc/client/src/android/emulation/control/utils/LoopbackTarget.h
+@@ -0,0 +1,34 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <string>
++
++namespace android {
++namespace emulation {
++namespace control {
++
++// The gRPC target for a server on |port| of this machine: "localhost:<port>",
++// or "127.0.0.1:<port>" on Windows when that is where localhost would end up
++// anyway, because something listens on the IPv4 loopback address and nothing
++// on ::1.
++//
++// gRPC tries ::1 first and starts with 127.0.0.1 only 250 ms later, or when
++// ::1 has failed. Windows does not report a closed loopback port at once, it
++// keeps trying for longer than that. Elsewhere the refusal is immediate.
++std::string loopbackTarget(const std::string& port);
++
++}  // namespace control
++}  // namespace emulation
++}  // namespace android
+diff --git a/android/android-grpc/client/test/android/emulation/control/utils/LoopbackTargetTest.cpp b/android/android-grpc/client/test/android/emulation/control/utils/LoopbackTargetTest.cpp
+new file mode 100644
+index 00000000..ece03d9d
+--- /dev/null
++++ b/android/android-grpc/client/test/android/emulation/control/utils/LoopbackTargetTest.cpp
+@@ -0,0 +1,68 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/emulation/control/utils/LoopbackTarget.h"
++
++#include <gtest/gtest.h>
++
++#include <string>
++
++#include "aemu/base/sockets/ScopedSocket.h"
++#include "aemu/base/sockets/SocketUtils.h"
++
++using android::base::ScopedSocket;
++using android::base::socketGetPort;
++using android::base::socketTcp4LoopbackServer;
++using android::base::socketTcp6LoopbackServer;
++using android::emulation::control::loopbackTarget;
++
++#ifdef _WIN32
++constexpr char kIpv4Host[] = "127.0.0.1:";
++#else
++constexpr char kIpv4Host[] = "localhost:";
++#endif
++
++TEST(LoopbackTarget, namesTheIpv4AddressWhenOnlyThatListens) {
++    ScopedSocket v4(socketTcp4LoopbackServer(0));
++    ASSERT_TRUE(v4.valid());
++    const std::string port = std::to_string(socketGetPort(v4.get()));
++    EXPECT_EQ(kIpv4Host + port, loopbackTarget(port));
++}
++
++TEST(LoopbackTarget, keepsLocalhostWhenIpv6ListensToo) {
++    ScopedSocket v4(socketTcp4LoopbackServer(0));
++    ASSERT_TRUE(v4.valid());
++    const int number = socketGetPort(v4.get());
++    ScopedSocket v6(socketTcp6LoopbackServer(number));
++    if (!v6.valid()) {
++        GTEST_SKIP() << "no IPv6 loopback address, or its port is taken";
++    }
++    // localhost reaches ::1 first today; that server stays the one it meets.
++    const std::string port = std::to_string(number);
++    EXPECT_EQ("localhost:" + port, loopbackTarget(port));
++}
++
++TEST(LoopbackTarget, keepsLocalhostWhenNobodyListens) {
++    std::string port;
++    {
++        ScopedSocket v4(socketTcp4LoopbackServer(0));
++        ASSERT_TRUE(v4.valid());
++        port = std::to_string(socketGetPort(v4.get()));
++    }
++    EXPECT_EQ("localhost:" + port, loopbackTarget(port));
++}
++
++TEST(LoopbackTarget, keepsWhatIsNotAPort) {
++    EXPECT_EQ("localhost:", loopbackTarget(""));
++    EXPECT_EQ("localhost:none", loopbackTarget("none"));
++}

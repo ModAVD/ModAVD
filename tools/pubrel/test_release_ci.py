@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from unittest import mock
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import release_ci as ci  # noqa: E402
+import release_records  # noqa: E402
 
 REPO = "ModAVD/ModAVD"
 MGR = "ModAVD/ModAVDManager"
@@ -551,10 +553,21 @@ class VerifyScenario:
         g.refs[(REPO, f"heads/{branch}")] = self.rel
         self.main_bytes, self.src_bytes = b"main zip bytes", b"source zip bytes"
         self.main, self.src = f"ModAVD-{version}-win-x64.zip", f"ModAVD-{version}-sources.zip"
-        self.sums = f"{hashlib.sha256(self.main_bytes).hexdigest()}  {self.main}\n{hashlib.sha256(self.src_bytes).hexdigest()}  {self.src}\n".encode()
+        zips = {self.main: self.main_bytes, self.src: self.src_bytes}
+        # one package up to 0.59.0 and no list of them; two packages, listed in assets.json, after that
+        packages = release_records.release_packages(version) if ci.VERSION_RE.fullmatch(version) and tuple(
+            map(int, version.split("."))) > release_records.LAST_SINGLE_PACKAGE else []
+        self.full = packages[1]["file"] if packages else None
+        if self.full:
+            zips[self.full] = b"full zip bytes"
+        self.assets = {n: {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest(),
+                           **next(({"platform": p["platform"], "full": p["full"]} for p in packages if p["file"] == n), {})}
+                       for n, b in zips.items()}
+        self.sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(zips.items())).encode()
         self.notes = f"# ModAVD {version}\n\n公告\n\n<!-- modavd:github-only -->\n\n哈希\n"
         g.files[(REPO, f"release/{version}.SHA256SUMS.txt", self.rel)] = self.sums
         g.files[(REPO, f"release/{version}.md", self.rel)] = self.notes.encode()
+        g.files[(REPO, f"release/{version}.assets.json", self.rel)] = json.dumps(self.assets).encode()
         pr = {"number": 250, "merged_at": "2026-11-17T10:00:00Z", "merge_commit_sha": self.rel, "base": {"ref": branch},
               "body": f"发版 ModAVD {version}。\r\n\r\nReviewed-Head: {self.head}\r\n\r\nRefs ModAVD/ModAVD#1\r\n"}
         g.pulls[(REPO, 250)] = pr
@@ -562,6 +575,8 @@ class VerifyScenario:
         g.pull_commit_list[(REPO, 250)] = [h("prfirst"), self.head]
         # the asset is the packaging output's CRLF copy of the committed LF file
         self.files = {self.main: self.main_bytes, self.src: self.src_bytes, "SHA256SUMS.txt": self.sums.replace(b"\n", b"\r\n")}
+        if self.full:
+            self.files[self.full] = zips[self.full]
         self.release = {"tag_name": f"v{version}", "name": f"ModAVD {version}", "draft": True, "html_url": "https://example.invalid/r",
                         "target_commitish": self.rel if target == "sha" else branch, "body": self.notes.replace("\n", "\r\n") + "\r\n",
                         "assets": [{"name": n, "size": len(b), "digest": f"sha256:{hashlib.sha256(b).hexdigest()}"} for n, b in self.files.items()]}
@@ -582,7 +597,8 @@ class VerifyRelease(unittest.TestCase):
         selection["version"] = s.version
         selection["components"]["manager"]["tag"] = "v1.0.1"
         tags = {k: v["tag"] for k, v in selection["components"].items()}
-        records = {"1.0.1." + n: b"{}" for n in ("changelog.json", "changelog-held.json", "assets.json", "sources.SHA256SUMS.txt")}
+        records = {"1.0.1." + n: b"{}" for n in ("changelog.json", "changelog-held.json", "sources.SHA256SUMS.txt")}
+        records["1.0.1.assets.json"] = json.dumps(s.assets).encode()
         records.update({"1.0.1.components.json": json.dumps(selection).encode(),
                         "1.0.1.issues.json": ci.dump_issues(dict(version=s.version, manager=s.version, components=tags, issues=[])).encode(),
                         "1.0.1.md": s.notes.encode(), "1.0.1.SHA256SUMS.txt": s.sums})
@@ -754,6 +770,159 @@ class VerifyRelease(unittest.TestCase):
         s.files["SHA256SUMS.txt"] = s.sums
         s.release["assets"][2]["digest"] = None
         self.check(s, "应该正好列")
+
+    def test_both_packages_must_be_recorded_and_attached(self):
+        """ModAVD#781: a release after 0.59.0 has a standard and a full package, as its assets.json lists them."""
+        info = self.check(VerifyScenario(version="0.60.0"))
+        self.assertIn(f"`{hashlib.sha256(b'full zip bytes').hexdigest()}`  ModAVD-0.60.0-win-x64-full.zip", info)
+
+        def record(change):
+            s = VerifyScenario(version="0.60.0")
+            change(s.assets)
+            s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)] = json.dumps(s.assets).encode()
+            return s
+        full, main = "ModAVD-0.60.0-win-x64-full.zip", "ModAVD-0.60.0-win-x64.zip"
+        for change, error in ((lambda a: a.pop(full), f"does not list {full}"),
+                              (lambda a: a.pop(main), f"does not list {main}"),
+                              (lambda a: [a[n].pop(k) for n in (full, main) for k in ("platform", "full")], "lists no package"),
+                              (lambda a: a[full].update(platform="macos-arm64"), "is not named after"),
+                              (lambda a: a[full].update(platform="linux-x64"), "is not named after"),
+                              (lambda a: a[full].update(full=False), "is not named after"),
+                              (lambda a: a[full].pop("full"), "is not named after"),
+                              (lambda a: a.update({"ModAVD-0.60.0-linux-x64.zip": {**a[main], "platform": "linux-x64"}}),
+                               "is not named after"),
+                              (lambda a: a.update({"ModAVD-0.60.0-linux-x64.tar.gz": {**a[main], "platform": "linux-x64"}}),
+                               "应该正好列"),
+                              (lambda a: a.update({"ModAVD-0.60.0-macos-arm64.dmg": {**a[main], "platform": "macos-arm64"}}),
+                               "is not named after"),
+                              (lambda a: a[full].update(sha256="0" * 64), "哈希和校验表不一样")):
+            with self.subTest(error=error):
+                self.check(record(change), error)
+        s = VerifyScenario(version="0.60.0")
+        del s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)]
+        self.check(s, "包列表不对")
+        for name, body, error in ((full, None, "附件应该正好是"), (full, b"tampered", f"附件 {full} 下载下来是"),
+                                  ("ModAVD-0.60.0-linux-x64.zip", b"x", "附件应该正好是")):
+            with self.subTest(name=name, body=body):
+                s = VerifyScenario(version="0.60.0")
+                if body is None:
+                    del s.files[name]
+                else:
+                    s.files[name] = body
+                s.release["assets"] = [{"name": n, "digest": None} for n in s.files]
+                self.check(s, error)
+
+    def test_release_with_the_platforms_it_declares(self):
+        """Every platform may miss a release. The files are the packages that assets.json lists plus the sources of each."""
+        extension = release_records.EXTENSIONS
+
+        def scenario(windows, others):
+            """`others`: the files of these platforms, the package of each first."""
+            s = VerifyScenario(version="0.60.0")
+            if not windows:
+                s.assets.clear()
+                s.files = {}
+            for platform in others:
+                for name, more in ((f"ModAVD-0.60.0-{platform}{extension[platform]}", {"platform": platform, "full": False}),
+                                   (f"ModAVD-0.60.0-{platform}-sources.tar.gz", {})):
+                    s.files[name] = name.encode()
+                    s.assets[name] = {"bytes": len(name), "sha256": hashlib.sha256(name.encode()).hexdigest(), **more}
+            sums = "".join(f"{hashlib.sha256(b).hexdigest()}  {n}\n" for n, b in sorted(s.files.items()) if n != "SHA256SUMS.txt").encode()
+            s.files["SHA256SUMS.txt"] = sums
+            s.gh.files[(REPO, "release/0.60.0.SHA256SUMS.txt", s.rel)] = sums
+            s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)] = json.dumps(s.assets).encode()
+            s.release["assets"] = [{"name": n, "digest": "sha256:" + hashlib.sha256(b).hexdigest()} for n, b in s.files.items()]
+            return s
+        for others in (["linux-x64"], ["macos-arm64"], ["linux-x64", "macos-arm64"]):
+            self.assertFalse([line for line in self.check(scenario(True, others)) if "make_latest" in line])
+            self.assertTrue([line for line in self.check(scenario(False, others)) if "make_latest=false" in line])
+            for windows in (True, False):
+                for name in release_records.release_files("0.60.0", [release_records.platform_package("0.60.0", p) for p in others]):
+                    with self.subTest(others=others, windows=windows, name=name):
+                        s = scenario(windows, others)
+                        del s.files[name]
+                        s.release["assets"] = [a for a in s.release["assets"] if a["name"] != name]
+                        self.check(s, "附件应该正好是")
+        s = scenario(False, ["linux-x64"])   # sources that no package goes with
+        del s.assets["ModAVD-0.60.0-linux-x64.tar.gz"]
+        s.gh.files[(REPO, "release/0.60.0.assets.json", s.rel)] = json.dumps(s.assets).encode()
+        self.check(s, "lists no package")
+
+    def test_a_release_without_windows_closes_no_issue_by_its_pr(self):
+        s = Scenario()
+        linux = {"ModAVD-0.60.0-linux-x64.tar.gz": {"platform": "linux-x64", "full": False}}
+        mac = {"ModAVD-0.60.0-macos-arm64.zip": {"platform": "macos-arm64", "full": False}}
+        windows = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in release_records.release_packages("0.60.0")}
+        tag, version = "v0.60.0", "0.60.0"
+        s.gh.releases[(REPO, tag)] = {"tag_name": tag, "draft": False}
+        s.gh.refs[(REPO, f"tags/{tag}")] = s.rel
+        s.gh.refs[(MGR, f"tags/{tag}")] = s.gtag
+        s.gh.files[(REPO, f"release/{version}.issues.json", s.rel)] = ci.dump_issues(
+            {"version": version, "manager": version, "issues": s.entries}).encode("utf-8")
+
+        def actions(assets):
+            s.gh.files[(REPO, f"release/{version}.assets.json", s.rel)] = json.dumps(assets).encode()
+            code, lines = ci.close_issues(s.gh, REPO, tag, dry_run=True)
+            self.assertEqual(code, 0, lines)
+            return {int(line.split()[1][1:]): line for line in lines if line.startswith("| #")}
+        self.assertIn("关掉", actions({**windows, **linux, **mac})[201])
+        for others in (linux, mac, {**linux, **mac}):
+            only = actions(others)
+            self.assertEqual([n for n, line in only.items() if "关掉" in line], [206])   # the entry without a PR
+            self.assertIn("不带 Windows", only[201])
+        s.gh.files[(REPO, f"release/{version}.assets.json", s.rel)] = b"{}"
+        self.assertEqual(ci.close_issues(s.gh, REPO, tag)[0], 1)
+        self.assertEqual(s.gh.calls, [])
+
+    def test_workflows_skip_a_release_without_a_windows_package(self):
+        folder = HERE.parents[1] / ".github/workflows"
+        for name in ("mirrorchyan_release.yml", "mirrorchyan_release_note.yml"):
+            text = (folder / name).read_text(encoding="utf-8")
+            pattern, = re.findall(r'test\("(.+)"\)', text)
+            rule = re.compile(pattern.replace("\\\\", "\\"))
+            names = [*release_records.release_files("1.2.3", release_records.release_packages("1.2.3")), "ModAVD-37.2.10-mas32.zip",
+                     *release_records.release_files("1.2.3", [release_records.platform_package("1.2.3", p) for p in ("linux-x64", "macos-arm64")]),
+                     "window-win-x64.zip"]
+            self.assertEqual([n for n in names if rule.search(n)], ["ModAVD-1.2.3-win-x64.zip", "ModAVD-37.2.10-mas32.zip"])
+            steps = re.split(r"(?m)^      - ", text)[1:]
+            self.assertIn("id: windows-package", steps[0])
+            for step in steps[1:]:
+                self.assertIn("if: ${{ steps.windows-package.outputs.found == 'true' }}", step)
+        self.assertIn("startsWith(github.event.release.tag_name, 'v')", (folder / "close-released-issues.yml").read_text(encoding="utf-8"))
+
+    def test_published_records_read_as_one_package(self):
+        """Every release so far: one package, no list; the same check has to go on reading them."""
+        root = HERE.parents[1] / "release"
+        read = 0
+        for path in root.glob("*.assets.json"):
+            version = path.name.removesuffix(".assets.json")
+            if ci.VERSION_RE.fullmatch(version) and tuple(map(int, version.split("."))) <= release_records.LAST_SINGLE_PACKAGE:
+                assets = json.loads(path.read_text(encoding="utf-8"))
+                if f"ModAVD-{version}-win-x64.zip" not in assets:
+                    continue   # the first ones had other names
+                self.assertEqual(release_records.recorded_packages(version, assets),
+                                 [{"file": f"ModAVD-{version}-win-x64.zip", "platform": "win-x64", "full": False}])
+                self.assertEqual(set(ci.parse_sums((root / f"{version}.SHA256SUMS.txt").read_text(encoding="utf-8"))),
+                                 {f"ModAVD-{version}-win-x64.zip", f"ModAVD-{version}-sources.zip"})
+                read += 1
+        self.assertGreater(read, 20)
+
+    def test_mirror_takes_only_the_standard_package(self):
+        """The upload action hands this pattern to a release downloader (minimatch) and uploads what it matches."""
+        text = (HERE.parents[1] / ".github/workflows/mirrorchyan_release.yml").read_text(encoding="utf-8")
+        pattern, = re.findall(r"(?m)^\s+filename: '(.+)'$", text)
+        head, options, tail = re.fullmatch(r"([^{]*)\{([^{}]*)\}([^{}]*)", pattern).groups()
+        rules = []
+        for option in options.split(","):
+            glob = head + option + tail
+            self.assertRegex(glob, r"^[A-Za-z0-9.*-]+(\+\(\[0-9\]\)[A-Za-z0-9.*-]+)?$")   # only what is translated here
+            rules.append(re.escape(glob).replace(r"\+\(\[0\-9\]\)", "[0-9]+").replace(r"\*", "[^/]*"))
+        names = [f"ModAVD-1.2.3-{kind}.zip" for kind in ("win-x64", "win-x64-full", "sources", "release-record", "linux-x64", "macos-arm64")]
+        names += ["ModAVD-37.2.10-mas32.zip", "ModAVD-37.2.10-mas32-sources.zip", "SHA256SUMS.txt"]
+        self.assertEqual([n for n in names if any(re.fullmatch(r, n) for r in rules)],
+                         ["ModAVD-1.2.3-win-x64.zip", "ModAVD-37.2.10-mas32.zip"])
+        self.assertEqual({p["full"] for p in release_records.release_packages("1.2.3") if any(re.fullmatch(r, p["file"]) for r in rules)},
+                         {False})
 
     def test_title_tag_notes(self):
         s = VerifyScenario()

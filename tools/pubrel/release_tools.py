@@ -35,6 +35,8 @@ import window_source
 sys.path.insert(0, str(HERE))
 import component_pins as pins
 import digitalis_component as digitalis
+import next_engine_notices as engine_notices
+import release_records
 
 IDENTITY = checks.MAINTAINER
 
@@ -52,8 +54,8 @@ def next_source_support():
 FIRST_NEW_BUILD = 33
 # The build ID: Pkg.BuildId=mas-<N> up to mas41; from the 0.42 rebuild on it is the version the emulator was built for,
 # Pkg.BuildId=0.<N>.0, and the manifest, machine line and changelog.json write that string where they had N (the
-# tools take -Build 0.<N>). Directories named after the build follow: sdk-0.42.0, patches/qemu/0.42.0,
-# manifest-0.42.0.xml; the published masN ones keep their names.
+# tools take -Build 0.<N>). Directories named after the build follow: sdk-0.53.0, patches/qemu/0.53.0,
+# manifest-0.53.0.xml; the published masN ones keep their names.
 LAST_LEGACY_BUILD = 41
 # AUTO-MAS up to 5.8.0 checks Pkg.BuildId=mas-<N> (N >= 25) before it starts an instance and takes anything else for an
 # outdated build, so it cannot start a 0.N.0 build; 5.9.0-beta.1 dropped that check (it runs everything through the
@@ -163,26 +165,10 @@ ICON_CSV_NOTE = ("Added by ModAVD: missing from the AOSP-generated notices. The 
 # The Go programs come from the ModAVDManager release ZIP (--manager), checked against release/<version>.SHA256SUMS.txt
 # at tag v<version> of a ModAVDManager checkout (--manager-repo): path in the ZIP -> package path.
 MODAVD_FILES = {"tools/modavd.exe": "tools/modavd.exe", "ModAVD.exe": "ModAVD.exe"}
-# The community manager (ModAVD/ModAVD-NuxtUI, maintained by the community, not by ModAVD), optional
-# (--community-manager, release.ps1 -CommunityManager): the newest release there, whatever its version, taken as it is.
-# Only its program goes into the package, at the root next to ModAVD.exe, with its NOTICE as COMMUNITY_NOTICE; its own
-# tools/modavd.exe, modavd-manager.json and LICENSE stay out (they would replace ModAVD's). The ZIP and the program are
-# checked against the SHA256SUMS.txt of that release, downloaded next to the ZIP (gh release download puts it there).
-COMMUNITY_ZIP = re.compile(r"ModAVD-NuxtUI-((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z.]+)?)-win-x64\.zip")
-COMMUNITY_EXE = "ModAVD-NuxtUI(beta).exe"
-COMMUNITY_NOTICE = "LICENSES/ModAVD-NuxtUI-NOTICE.txt"
-COMMUNITY_REPO = "ModAVD/ModAVD-NuxtUI"
-# its NOTICE entry, appended after config/notice-additions.* only when the package carries it
-NOTICE_COMMUNITY = HERE / "config/notice-community-manager.txt"
-NOTICE_COMMUNITY_CSV = HERE / "config/notice-community-manager.csv"
-# Independently optional. Only the GUI (renamed), its runtime tree and original NOTICE may leave this ZIP.
-FLUTTER_REPO = "ModAVD/ModAVD-FlutterUI"
-FLUTTER_ZIP = re.compile(r"ModAVD-FlutterUI-([0-9][0-9A-Za-z.+-]*)-win-x64\.zip")
-FLUTTER_TAG = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+_-]*")
-FLUTTER_EXE = "ModAVD-FlutterUI(beta).exe"
-FLUTTER_NOTICE = "LICENSES/ModAVD-FlutterUI-NOTICE.txt"
-FLUTTER_ROOT = "ui/flutter/"
-FLUTTER_INPUTS = {FLUTTER_EXE: "ModAVD.exe", FLUTTER_NOTICE: "NOTICE"}
+# The community interfaces (pins.COMMUNITY, maintained by the community, not by ModAVD), taken as released. Only what the
+# table names goes into the full package, next to the standard package's files; their own tools/modavd.exe,
+# modavd-manager.json and LICENSE stay out (they would replace ModAVD's). Their license texts are this one file there.
+COMMUNITY_NOTICE = "LICENSES/ModAVD-community-NOTICE.txt"
 # The bundled script, read from package/ of the ModAVD release checkout (--repository) at its HEAD, where package/**
 # is stored byte for byte (-text), into tools/. Up to 0.38.1 the package also had three batch files at its root and
 # three more scripts; what they did is in the manager and tools/modavd.exe now (ModAVD/ModAVD#45).
@@ -253,10 +239,10 @@ ENGINE_NEXT_SOURCES_TEXT = """
    版本 {version}，goldfish 基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
    上游项目的公开基准（不是打完补丁的提交）：
 {upstream}
-   goldfish 启动器：ModAVD 的补丁在 patches/next/goldfish/{baseline}/；打完补丁的完整源码在
+   goldfish 启动器：ModAVD 的补丁在 patches/{goldfish_dir}/；打完补丁的完整源码在
    https://github.com/{source_repo} 的 {goldfish_branch} 分支。
    {qemu_patches}
-   补丁系列（来自成品的 build-next-manifest.json，与本仓库 patches/series.json 的 next/ 组逐项核对）：
+   补丁系列（来自成品的 build-next-manifest.json，与本仓库 patches/series.json 的引擎补丁组逐项核对）：
    构建和发布分别回放，提交号可能不同，逐提交的树须一致。
 {series}
    新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
@@ -278,6 +264,7 @@ AUTO_HELD = "_auto_modavd"
 # although the previous version held them; without it a rerun would carry the hold over again
 UNHELD = "_unheld"
 NEXT_BRIDGE_FRAGMENT = "576-next-bridge-release.feat.md"
+PACKAGE_INPUTS = "tools/pubrel/config/package-inputs.json"
 COMPONENT_VERSION_RE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 # ModAVDKernelSU: the module the manager downloads is pinned in its profile (tag, file, size, SHA-256); the repository
 # has only main, and a release tag v0.N.P goes on a commit of main whose targets.json pins the same module.
@@ -486,7 +473,7 @@ def engine_rebuilt_since(engine_version, previous_tag):
 def prepare_history(args):
     """Stage only the prior records needed by the chain. An API error is not a missing attachment."""
     repo = args.repository
-    tag = previous_release_tag(repo, None)
+    tag = previous_release_tag(repo, getattr(args, "version", None))
     if not tag:
         raise ValueError(f"{repo} has no release tag; fetch the tags first")
     root = Path(args.output) / tag
@@ -564,7 +551,7 @@ def next_version_command(args):
 
 
 def package_name(version):
-    """Main ZIP stem and its top-level folder: ModAVD-0.33.0-win-x64."""
+    """Stem of the standard package's ZIP and its folder below release/: ModAVD-0.33.0-win-x64."""
     return f"ModAVD-{version}-{PLATFORM}"
 
 
@@ -662,7 +649,9 @@ def check_next_engine_carried(repo, version, has_next_engine):
     if rows and has_next_engine:
         # A rebuild may prepend a row. Even when shipping a different engine, all rows already
         # published at the previous tag must survive intact, including their artifact hashes.
-        current = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+        # The folder column may have changed its name since (engine_dir).
+        rows, current = ([[engine_dir(cell) for cell in row] for row in table] for table in
+                         (rows, next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))))
         if current != rows and not (current and current[0][1:2] == [version] and current[1:] == rows):
             raise ValueError(f"patches/BASE.md: new engine history differs from {previous}")
     elif rows:
@@ -687,6 +676,23 @@ def fragment_blobs(repo, ref):
     return blobs
 
 
+def incoming_topic(path, keep=()):
+    """The topic a path belongs to, engine/<topic> or window/<topic>, None when it is in none. A kept topic is found by its
+    name alone and returned as `keep` has it: a commit may have it in the other folder, or directly in incoming/ as before
+    those two folders. Names are not used twice (checks.check_incoming)."""
+    parts = path.split("/")
+    size = 3 if parts[1:2] and parts[1] in checks.INCOMING_KINDS else 2
+    if parts[0] != "incoming" or len(parts) <= size:
+        return None
+    topic = "/".join(parts[1:size])
+    return next((name for name in keep if topic_name(name) == topic_name(topic)), topic)
+
+
+def topic_name(topic):
+    """drag for engine/drag, window/drag and drag."""
+    return topic.split("/", 1)[-1]
+
+
 def kept_topics(paths, keep):
     """Topics a ModAVD PR depends on exclusively. The binary and source packages select individual
     files from package/. Ignore known non-shipping files, not e.g. every README: bridge/ and
@@ -699,11 +705,38 @@ def kept_topics(paths, keep):
         if (path.startswith("package/") and path.removeprefix("package/") not in PACKAGE_TOOLS
                 and path not in OWN_SOURCES_ROOT.values()):
             continue
-        parts = path.split("/", 2)
-        if len(parts) != 3 or parts[0] != "incoming" or parts[1] not in keep:
+        topic = incoming_topic(path, keep)
+        if not topic or topic not in keep:
             return []
-        topics.add(parts[1])
+        topics.add(topic)
     return sorted(topics)
+
+
+def other_platforms_only(repo, commit, paths):
+    """The platforms other than Windows that a ModAVD change (its squash merge `commit` and the paths it changed) is for, when
+    it concerns nothing else: it is out only with a release that has the package of one of them. Empty otherwise. In the
+    table of registered files each platform has its own section. A commit that is not in `repo` leaves the table undecided:
+    empty."""
+    def table(ref):
+        try:
+            return json.loads(git(repo, "show", f"{ref}:{PACKAGE_INPUTS}"))
+        except RuntimeError:
+            return {}
+    others = set(release_records.EXTENSIONS) - {release_records.WINDOWS}
+    found = set()
+    for path in paths:
+        # tests/contracts/ has test data shared by the ports; the changes to the macOS window come with some
+        if path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/", "tests/contracts/")) or ("/" not in path and path.endswith(".md")):
+            continue
+        if path == PACKAGE_INPUTS:
+            before, after = table(f"{commit}^"), table(commit)
+            concerned = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        else:
+            concerned = {p for p in others if path.startswith(tuple(f"{top}/{release_records.port(p)}/" for top in ("ports", "tests")))}
+        if not concerned or not concerned <= others:
+            return set()
+        found |= concerned
+    return found
 
 
 def incoming_pr_command(args):
@@ -712,7 +745,8 @@ def incoming_pr_command(args):
     if not paths:
         raise ValueError("No changed paths returned for the PR")
     print(json.dumps({"only_notes": all(p.startswith(checks.FRAGMENT_DIR + "/") for p in paths),
-                      "topics": kept_topics(paths, args.keep_incoming)}))
+                      "topics": kept_topics(paths, args.keep_incoming),
+                      "platforms": sorted(other_platforms_only(args.repository, args.commit, paths)) if args.commit else []}))
 
 
 def fragment_add_history(commit, name):
@@ -721,7 +755,7 @@ def fragment_add_history(commit, name):
 
 
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
-                  hold_next_bridge=False, auto_held=None, previous_pin=...):
+                  hold_next_bridge=False, auto_held=None, previous_pin=..., platforms=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -730,7 +764,8 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
-    With keep_incoming or hold_next_bridge, omit the corresponding new files and record them in auto_held.
+    With keep_incoming, hold_next_bridge or platforms (the ones this release has packages for: what is only for others waits),
+    omit the corresponding new files and record them in auto_held.
     held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
@@ -763,11 +798,14 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
         history = fragment_add_history(commit, name)
-        if keep_incoming:
+        if keep_incoming or platforms is not None:
             added = git(repo, "log", "-1", "--format=%H", *history)
-            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added)
-            if topics := kept_topics(paths.rstrip("\0").split("\0"), keep_incoming):
-                print(f"ModAVD: automatically held back {name} for {hold_for}: incoming/" + ", incoming/".join(topics))
+            paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added).rstrip("\0").split("\0")
+            topics = kept_topics(paths, keep_incoming)
+            others = other_platforms_only(repo, added, paths) if platforms is not None else set()
+            if topics or others and not others & set(platforms):
+                print(f"ModAVD: automatically held back {name} for {hold_for}: "
+                      + (", ".join(f"incoming/{t}" for t in topics) or f"this release has no package for {', '.join(sorted(others))}"))
                 if auto_held is not None:
                     auto_held.add(name)
                 continue
@@ -1021,7 +1059,7 @@ def collect_command(args):
                 holding["ModAVD"] = manual
     # A file the previous release held by hand and still has not announced stays held (ModAVD 0.54.1: the manager's
     # 576-next-keymap-live.fix.md, held in v0.54.0, came back unless held again). Files held only automatically
-    # (-KeepIncoming, -NoNextBridge) are worked out again from this run's options instead. --unhold lets one go; that is
+    # (-KeepIncoming, -NoNextBridge, -Platforms) are worked out again from this run's options instead. --unhold lets one go; that is
     # recorded under this version (UNHELD) so a rerun does not carry it over again. "none" holds nothing at all.
     unheld = set() if clear else (unhold | {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}) - explicit
     carried = {}
@@ -1093,7 +1131,8 @@ def collect_command(args):
         items, since = new_fragments(repo, commit, prefix, released_as, mine, tag,
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
-                                     auto_held=automatic, previous_pin=previous_pin)
+                                     auto_held=automatic, previous_pin=previous_pin,
+                                     platforms=getattr(args, "platforms", None) if name == "ModAVD" and "none" not in given else None)
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
@@ -1489,6 +1528,7 @@ def preflight(args):
             _, lock = next_source_inputs(args.baseline, engine_info,
                                          shared_glib_zip=shared_glib_zip(args, getattr(args, "next_only", False)))
             next_source_support().check_firmware_zip(next_engine, lock)
+            next_source_support().check_prebuilt_programs_zip(next_engine, lock)
     # Once a release shipped the new engine every later one must carry it, or the incremental update deletes it.
     check_next_engine_carried(getattr(args, "repository", None), version, bool(next_engine))
     upstream = engine_info["version"] if next_only else sdk_upstream(args.sdk)
@@ -1545,96 +1585,104 @@ def go_toolchain(gomod):
     return m[1]
 
 
-def community_release(zip_path, *, verify_sums=True):
-    """The community manager's release ZIP (ModAVD-NuxtUI-<version>-win-x64.zip, COMMUNITY_ZIP) and the SHA256SUMS.txt
-    of the same release next to it: the ZIP and COMMUNITY_EXE in it are the ones that list names, the ZIP has its NOTICE,
-    and its LICENSE is the AGPL-3.0 full text (it is a copy of the manager). Nothing pins which release: the one given."""
-    path = Path(zip_path or "")
-    m = COMMUNITY_ZIP.fullmatch(path.name)
-    if not m:
-        raise ValueError(f"--community-manager must be ModAVD-NuxtUI-<version>-win-x64.zip (its GitHub Release asset), got {zip_path!r}")
-    if not path.is_file():
-        raise FileNotFoundError(path)
-    sums_path = path.with_name("SHA256SUMS.txt")
-    if verify_sums and not sums_path.is_file():
-        raise FileNotFoundError(f"{sums_path}: the SHA256SUMS.txt of the same {COMMUNITY_REPO} release goes next to the ZIP")
-    listed = read_sums(sums_path) if verify_sums else None
-    got = {path.name: sha(path)}
-    with zipfile.ZipFile(path) as z:
-        missing = [n for n in (COMMUNITY_EXE, "NOTICE", "LICENSE") if n not in z.namelist()]
-        if missing:
-            raise ValueError(f"{path.name} has no {', '.join(missing)}")
-        got[COMMUNITY_EXE] = hashlib.sha256(z.read(COMMUNITY_EXE)).hexdigest()
-        notice = z.read("NOTICE")
-        license_text = z.read("LICENSE")
-    for name, digest in got.items():
-        if listed is not None and listed.get(name) != digest:
-            raise ValueError(f"{name} in {path} does not match its SHA256SUMS.txt: SHA-256 {digest}, listed {listed.get(name)}")
-    if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
-        raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
-    try:
-        notice.decode("utf-8")
-    except UnicodeDecodeError:
-        raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
-    return {"repo": COMMUNITY_REPO, "version": m[1], "tag": "v" + m[1], "zip": path.name, "zip_sha256": got[path.name],
-            "file": COMMUNITY_EXE, "sha256": got[COMMUNITY_EXE], "notice_sha256": hashlib.sha256(notice).hexdigest()}
-
-
-def flutter_release(path, tag=None, *, verify_sums=True):
-    """Check a standalone FlutterUI release. Record destination hashes, never private input paths.
-    Whether it works is not checked: the ZIP only has to be safe to unpack and carry the two inputs and ui/flutter/."""
-    path = Path(path)
-    match = FLUTTER_ZIP.fullmatch(path.name)
-    if not match:
-        raise ValueError("expected ModAVD-FlutterUI-<version>-win-x64.zip")
-    tag = tag or "v" + match[1]
-    if not FLUTTER_TAG.fullmatch(tag):
-        raise ValueError("unsafe FlutterUI release tag")
-    sums = path.with_name("SHA256SUMS.txt")
-    listed = read_sums(sums) if verify_sums and sums.exists() else {}
-    digest = sha(path)
-    if listed and listed.get(path.name) != digest:
-        raise ValueError(f"{path.name} differs from SHA256SUMS.txt")
+def community_release(key, zip_path, tag):
+    """The release ZIP of a community interface (`key` in pins.COMMUNITY): safe to unpack, with every file its entry names
+    and the AGPL-3.0 full text as LICENSE. Whether it works is not checked. Records where each file goes in the full
+    package and its SHA-256, never private input paths."""
+    ui, path = pins.COMMUNITY[key], Path(zip_path)
+    if path.name != pins.required_names(key, tag)[0]:
+        raise ValueError(f"{pins.REPOSITORIES[key]} {tag}: expected {pins.required_names(key, tag)[0]}, got {path.name}")
     with zipfile.ZipFile(path) as z:
         if sum(i.file_size for i in z.infolist()) > 512 << 20:
-            raise ValueError("oversize FlutterUI release")
+            raise ValueError(f"oversize {path.name}")
         seen, members = set(), {}
         for i in z.infolist():
             name = safe_rel(i.orig_filename).removesuffix("/")
             # Windows aliases, device names, alternate streams and file/directory collisions are not safe to copy.
             if (name.lower() in seen or (i.external_attr >> 16) & 0o170000 == 0o120000 or any(
-                    not re.fullmatch(r"[a-zA-Z0-9_.+@-]+", p) or p.endswith(".") or
+                    not re.fullmatch(r"[a-zA-Z0-9_.+@()-]+", p) or p.endswith(".") or
                     re.fullmatch(r"(?i)(con|prn|aux|nul|com\d|lpt\d)", p.split(".")[0]) for p in name.split("/"))):
-                raise ValueError(f"unsafe or duplicate FlutterUI member: {name}")
+                raise ValueError(f"{path.name}: unsafe or duplicate member {name}")
             seen.add(name.lower())
             if not i.is_dir():
                 with z.open(i) as f:
                     members[name] = hashlib.file_digest(f, "sha256").hexdigest()
-                if name in listed and listed[name] != members[name]:
-                    raise ValueError(f"{name} differs from SHA256SUMS.txt")
-        required = {"ModAVD.exe", "NOTICE"}
-        required.update(n for n in listed if n.startswith(FLUTTER_ROOT))
-        if missing := required - members.keys():
-            raise ValueError(f"FlutterUI release lacks {sorted(missing)}")
-        if not any(n.startswith(FLUTTER_ROOT) for n in members):
-            raise ValueError(f"FlutterUI release lacks {FLUTTER_ROOT}")
-        files = {dest: members[src] for dest, src in FLUTTER_INPUTS.items()}
-        files.update((n, h) for n, h in members.items() if n.startswith(FLUTTER_ROOT))
-        folded = {n.lower() for n in files}
-        if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
-            raise ValueError("FlutterUI file/directory collision")
-    return {"repo": FLUTTER_REPO, "tag": tag, "zip": path.name, "zip_sha256": digest,
-            "sums_sha256": sha(sums) if listed else None, "files": dict(sorted(files.items()))}
+        if missing := {*ui["files"].values(), "LICENSE"} - members.keys():
+            raise ValueError(f"{path.name} lacks {', '.join(sorted(missing))}")
+        license_text = z.read("LICENSE")
+        try:
+            z.read("NOTICE").decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError(f"{path.name}: NOTICE is not UTF-8 text") from None
+    if hashlib.sha256(license_text.replace(b"\r\n", b"\n")).hexdigest() != AGPL_SHA256:
+        raise ValueError(f"{path.name}: LICENSE is not the AGPL-3.0 full text; its NOTICE entry here says AGPL-3.0-or-later")
+    files = {rel: members[built] for rel, built in ui["files"].items()}
+    if ui["tree"]:
+        tree = {n: h for n, h in members.items() if n.startswith(ui["tree"])}
+        if not tree:
+            raise ValueError(f"{path.name} lacks {ui['tree']}")
+        files.update(tree)
+    folded = {n.lower() for n in files}
+    if any(p.as_posix().lower() in folded for n in files for p in Path(n).parents):
+        raise ValueError(f"{path.name}: file/directory collision")
+    return {"repo": f"ModAVD/{pins.REPOSITORIES[key]}", "tag": tag, "zip": path.name, "zip_sha256": sha(path),
+            "files": dict(sorted(files.items()))}
 
 
-def flutter_notices(record):
-    names = ["(package root) " + n for n in record["files"] if n != FLUTTER_NOTICE]
+def community_parts(own):
+    """(key in pins.COMMUNITY, what community_release recorded) of each community interface of this release."""
+    return [(key, own[ui["own"]]) for key, ui in pins.COMMUNITY.items() if own.get(ui["own"])]
 
-    def render(ext, sep):
-        template = (HERE / f"config/notice-community-flutter.{ext}").read_text(encoding="utf-8")
-        return template.replace("{{FLUTTER_TAG}}", record["tag"]).replace("{{FLUTTER_FILES}}", sep.join(names))
 
-    return render("txt", "\n"), render("csv", " ")
+def community_notice(own):
+    """COMMUNITY_NOTICE of the full package: config/notice-community-*.txt of each interface, naming its tag and files."""
+    text = ""
+    for key, part in community_parts(own):
+        names = ["(package root) " + n for n in part["files"] if not n.startswith("LICENSES/")]
+        block = (HERE / f"config/notice-{key.replace('_', '-')}.txt").read_text(encoding="utf-8")
+        block = block.replace("{{TAG}}", part["tag"]).replace("{{FILES}}", "\n".join(names))
+        if "{{" in block or not set(names) <= set(block.splitlines()):
+            raise ValueError(f"{COMMUNITY_NOTICE} does not name every file of {part['repo']}")
+        text += block.rstrip("\n") + "\n\n"
+    return text
+
+
+def in_full_package_only(rel):
+    """Whether `rel` is one of the few paths the full package may have on top of the standard one."""
+    rel = rel.lower()
+    return rel == COMMUNITY_NOTICE.lower() or any(
+        rel in {n.lower() for n in ui["files"]} or ui["tree"] and rel.startswith(ui["tree"].lower()) for ui in pins.COMMUNITY.values())
+
+
+def stage_community(own, assets, dest):
+    """What the full package has on top of the standard one, and nothing else, into `dest`. Checked again against the
+    release that public_sources recorded."""
+    for key, part in community_parts(own):
+        archive = next(iter(assets[key].values()))
+        if sha(archive) != part["zip_sha256"]:
+            raise ValueError(f"{Path(archive).name} changed since it was checked")
+        with zipfile.ZipFile(archive) as z:
+            for rel, digest in part["files"].items():
+                data = z.read(pins.COMMUNITY[key]["files"].get(rel, rel))
+                if hashlib.sha256(data).hexdigest() != digest:
+                    raise ValueError(f"{rel} in {Path(archive).name} changed since it was checked")
+                target = dest / safe_rel(rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as out:
+                    out.write(data)
+    (dest / COMMUNITY_NOTICE).write_bytes(community_notice(own).encode("utf-8"))
+
+
+def community_sources_text(own):
+    """SOURCES.txt: where each community interface comes from."""
+    text = ""
+    for key, part in community_parts(own):
+        ui = pins.COMMUNITY[key]
+        files = [n for n in ui["files"] if not n.startswith("LICENSES/")] + ([ui["tree"]] if ui["tree"] else [])
+        text += (f"\n社区版管理器，只在 full 包里 / Community manager (unofficial), only in the -full package: {', '.join(files)}\n"
+                 f"  {part['repo']} {part['tag']} (AGPL-3.0-or-later); source: https://github.com/{part['repo']}/tree/{part['tag']}\n"
+                 f"  {part['zip']} SHA-256 {part['zip_sha256']}; its command line is not packaged.\n")
+    return text
 
 
 def ksu_attachment(url, name, version, kmi, target, *, profile, legacy_custom_tag=None):
@@ -1783,8 +1831,8 @@ def kernelsu_target_pin(repo, commit, file, profile=None):
 def checked_ksu_release(manager, repo, pin, profile=None):
     tag, file, size, digest = pin
     if not repo:
-        raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}: give "
-                         "its checkout (release.ps1 -KernelsuRepo, local configuration KernelsuRepo)")
+        raise ValueError(f"ModAVDManager {manager['tag']} pins the KernelSU module of {KERNELSU_REPO} {tag}, but no "
+                         "checkout of that repository was prepared for it")
     commit = git(repo, "rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}")
     is_tagged = True
     # the old tags (v3.3.1-a14-6.1) were made by hand before targets.json pinned the release build; v0.N.P ones by its
@@ -1948,14 +1996,11 @@ def public_sources(args):
                             tag=installer_pin["tag"], version=version, asset=apk.name,
                             version_code=pins.apk_manifest_version_code(apk),
                             archive=source.name, archive_path=str(source))
-    community = own["community"] = community_release(next(iter(assets["community_nuxtui"].values())), verify_sums=False)
-    if (community["repo"], community["tag"]) != (records["community_nuxtui"]["repo"], records["community_nuxtui"]["tag"]):
-        raise ValueError("Community NuxtUI release layout does not match the pinned tag")
-    own["community_flutter"] = flutter_release(next(iter(assets["community_flutter"].values())),
-                                                records["community_flutter"]["tag"], verify_sums=False)
-    for key, part in (("community_nuxtui", own["community"]), ("community_flutter", own["community_flutter"])):
-        source, commit = sources[key]
-        part.update(source_checkout=str(source), source_commit=commit)
+    for key, ui in pins.COMMUNITY.items():
+        if key in records:
+            source, commit = sources[key]
+            own[ui["own"]] = {**community_release(key, next(iter(assets[key].values())), records[key]["tag"]),
+                              "source_checkout": str(source), "source_commit": commit}
     if getattr(args, "next_engine", None):
         profile = next_ksu_profile(manager["repo"], manager["commit"])
         own["kernelsu_next"] = profile
@@ -2143,23 +2188,43 @@ SDK_INVENTORY_OPTIONAL = HERE / "config/sdk-inventory-optional.csv"
 ENGINE_NEXT = "engine-next"
 ENGINE_MARKER = "modavd-engine.json"
 ENGINE_MARKER_FILES = ("emulator.exe", "bin/qemu-system-x86_64.exe")
+# The module of the new engine's QEMU that FFmpeg and x264 are linked into statically. qemu-system-x86_64.exe loads it
+# and contains neither.
+ENGINE_CODEC_FILE = "lib/qemu/goldfish.dll"
 # The public repositories of the new engine's source: the patched goldfish (full source of a release on
 # its release/<version> branch) and QEMU 11 (on next/release/<X>.<Y>, tag next-v<version>).
 # Named here once (SOURCES.txt and the release notes both use them).
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
 NEXT_ENGINE_GFXSTREAM_REPO = "ModAVD/ModAVDGfxstream"
-# Only needed by a release whose engine has a next/libslirp group.
+# Only needed by a release whose engine has an engine/libslirp group.
 NEXT_ENGINE_LIBSLIRP_REPO = "ModAVD/ModAVDLibslirp"
 # Paths in the build tree are not AOSP project names. There is one public branch per patched checkout.
 NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu",
                     "gfxstream": "hardware/google/gfxstream", "libslirp": "third_party/libslirp"}
+# The engine's patch groups are patches/engine/<project>/<baseline>. Up to the 0.59 releases that folder was called next/.
+# Their tags, their release branch and the manifests of the engines built then still say so, and these tools work on all of
+# them: compare names with engine_dir, and use a name as it is written to find the files.
+ENGINE_PREFIX = "engine/"
+OLD_ENGINE_PREFIX = "next/"
 # The upstream entries name public base commits. QEMU and gfxstream are always there, whether or not they also have
 # patches; build-next.ps1 lists libslirp only when it has a patch group.
 NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
                           "gfxstream": "platform/hardware/google/gfxstream",
                           "libslirp": "trusty/external/qemu-libslirp"}
 NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
+
+
+def engine_dir(directory):
+    """The folder of an engine patch group under its present name, for comparing: next/qemu/1 is engine/qemu/1."""
+    directory = str(directory or "")
+    if directory.startswith(OLD_ENGINE_PREFIX):
+        return ENGINE_PREFIX + directory.removeprefix(OLD_ENGINE_PREFIX)
+    return directory
+
+
+def is_engine_group(record):
+    return engine_dir(record["dir"]).startswith(ENGINE_PREFIX)
 
 
 def next_engine_branch(version):
@@ -2179,7 +2244,7 @@ def next_engine_tag(version):
     return "next-v" + str(version)
 # Optional window program of the classic engine, at the SDK root.
 WINDOW_PROGRAM = "fishtank.exe"
-# This checkout's planned patch series; its next/ groups are the new engine's. A stock-only or partly
+# This checkout's planned patch series; its engine/ groups are the new engine's. A stock-only or partly
 # replayed build can still produce a ZIP and marker with the right hashes, so the build manifest is
 # checked against these too.
 PATCH_SERIES = REPO / "patches/series.json"
@@ -2233,7 +2298,7 @@ def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
 
 
 def next_series(path=None):
-    """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
+    """The new engine's planned groups in this checkout's patches/series.json (dir engine/...), as
     {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
     path = Path(PATCH_SERIES if path is None else path)
     return next_series_rows(load(path), path)
@@ -2248,16 +2313,16 @@ def next_series_rows(data, path):
         if not isinstance(s, dict):
             raise ValueError(f"{path}: every series entry must be an object")
         directory = str(s.get("dir") or "")
-        if not directory.lower().startswith("next/"):
+        if not directory.lower().startswith((ENGINE_PREFIX, OLD_ENGINE_PREFIX)):
             continue
-        group = re.fullmatch(r"next/([^/]+)/[A-Za-z0-9][A-Za-z0-9_.-]*", directory)
+        group = re.fullmatch(r"engine/([^/]+)/[A-Za-z0-9][A-Za-z0-9_.-]*", engine_dir(directory))
         repo = NEXT_PATCH_REPOS.get(group[1]) if group else None
         if not repo or ".." in directory:
-            raise ValueError(f"{path}: unknown next/ patch group {directory!r}")
+            raise ValueError(f"{path}: unknown engine/ patch group {directory!r}")
         if s.get("repo") != repo:
             raise ValueError(f"{path}: {directory} needs repo {repo}, got {s.get('repo')!r}")
         if repo in seen:
-            raise ValueError(f"{path}: multiple next/ patch groups for {repo}")
+            raise ValueError(f"{path}: multiple engine/ patch groups for {repo}")
         if (type(s.get("count")) is not int or s["count"] < 1
                 or any(not re.fullmatch(r"[0-9a-f]{40}", str(s.get(key))) for key in ("base", "tree"))):
             raise ValueError(f"{path}: invalid base, tree or count for {directory}")
@@ -2265,9 +2330,9 @@ def next_series_rows(data, path):
         rows.append({k: s.get(v) for k, v in
                      (("dir", "dir"), ("repo", "repo"), ("base", "base"), ("patches", "count"), ("tree", "tree"))})
     if not rows:
-        raise ValueError(f"{path}: no next/ series: the new engine has no planned patch groups")
+        raise ValueError(f"{path}: no engine/ series: the new engine has no planned patch groups")
     if NEXT_PATCH_REPOS["goldfish"] not in seen:
-        raise ValueError(f"{path}: missing next/goldfish/ patch group")
+        raise ValueError(f"{path}: missing engine/goldfish/ patch group")
     return rows
 
 
@@ -2308,13 +2373,14 @@ def next_upstream(info, name):
     raise ValueError(f"new engine manifest: no upstream {name}")
 
 
-def next_baseline(info):
-    """The AOSP build number the new engine's goldfish series is named after: next/goldfish/<number>."""
+def next_goldfish_dir(info):
+    """The folder of the new engine's goldfish series, engine/goldfish/<AOSP build number> (next/goldfish/... when it was
+    released under the old name)."""
     for group in info.get("series") or []:
-        parts = str(group.get("dir") or "").split("/")
-        if len(parts) == 3 and parts[0] == "next" and parts[1] == "goldfish" and parts[2]:
-            return parts[2]
-    raise ValueError("new engine manifest: no next/goldfish/<baseline> patch group")
+        directory = str(group.get("dir") or "")
+        if re.fullmatch(r"engine/goldfish/[^/]+", engine_dir(directory)):
+            return directory
+    raise ValueError("new engine manifest: no engine/goldfish/<baseline> patch group")
 
 
 class NextSeriesMismatch(ValueError):
@@ -2322,9 +2388,9 @@ class NextSeriesMismatch(ValueError):
 
 
 def check_next_series(groups, series_path=None, *, planned=None):
-    """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
+    """The new engine manifest's groups must be this checkout's planned engine/ series: every group replayed,
     and directory, repository, base, patch count and tree after replay equal (as a set). Returns the groups as
-    recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
+    recorded in the manifests, with the folder names of the planned series (where their patches are). Used by the package itself and by the release chain before it reuses an old
     package, so both go by the same comparison."""
     series = []
     for g in groups or []:
@@ -2335,12 +2401,16 @@ def check_next_series(groups, series_path=None, *, planned=None):
                              "(replayed is not true): its patches are not in the artifact")
         series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree", "head") if k in g})
     planned = next_series(series_path) if planned is None else planned
+    folders = {engine_dir(g["dir"]): g["dir"] for g in planned}
+    for g in series:
+        if "dir" in g:
+            g["dir"] = folders.get(engine_dir(g["dir"]), g["dir"])
     # A build's replay commits need not have the same committer or timestamp as the exported series.
     built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
     if (any(type(g.get("patches")) is not int for g in built_rows)
             or sorted(built_rows, key=lambda g: str(g.get("dir"))) != sorted(planned, key=lambda g: g["dir"])):
         raise NextSeriesMismatch("new engine manifest: its patch series does not match this repository's "
-                         "patches/series.json next/ groups: "
+                         "patches/series.json engine/ groups: "
                          f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
     # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
     patched_optional = any(g["repo"] != NEXT_PATCH_REPOS["goldfish"] for g in series)
@@ -2369,8 +2439,13 @@ def next_qemu_base(engine):
 
 def next_engine_columns(engine):
     """The five stable columns after the release label in the original six-column table."""
-    return [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
+    return [engine["version"], engine["artifact"]["sha256"], next_goldfish_dir(engine),
             next_qemu_base(engine), next_component_base(engine, "gfxstream")]
+
+
+def same_engine_columns(recorded, columns):
+    """Whether a BASE.md row is this engine's, whichever name its patch folder had when either was written."""
+    return [engine_dir(c) for c in recorded] == [engine_dir(c) for c in columns]
 
 
 def engine_members(archive):
@@ -2412,7 +2487,8 @@ def load_next_build_manifest(path):
         names = set()
         for key, value in pairs:
             folded = key.casefold()
-            if folded in names or (folded == "thirdpartyinputs" and key != "thirdPartyInputs"):
+            if folded in names or key != {"thirdpartyinputs": "thirdPartyInputs",
+                                          "linkedlibraries": "linkedLibraries"}.get(folded, key):
                 raise ValueError(f"new engine manifest: duplicate or noncanonical field {key!r}")
             names.add(folded)
             result[key] = value
@@ -2423,7 +2499,7 @@ def load_next_build_manifest(path):
 def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None, *,
                      repository=None, require_rebuilt=False):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
-    checkout's planned next/ patch series, and return the metadata the package manifests record.
+    checkout's planned engine/ patch series, and return the metadata the package manifests record.
     The marker version may be older than the package's when this release reuses the engine built for an
     earlier one; then patches/BASE.md's new engine table must already record that build and the ZIP's
     SHA-256. Writes nothing."""
@@ -2533,6 +2609,12 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
         info["reuse"] = {key: reuse[key] for key in ("tag", "commit")}
     if "thirdPartyInputs" in manifest:
         info["thirdPartyInputs"] = manifest["thirdPartyInputs"]
+    # An engine that is already released was checked then: one reused by this release, or the same release packaged again to
+    # compare it (package-from-releases.ps1 -Rebuild), which this checkout's BASE.md records with its hash.
+    history = REPO / "patches/BASE.md"
+    row = next_engine_row(history.read_text(encoding="utf-8-sig"), marker_version) if history.is_file() else None
+    if marker_key == package_key and not (row and row[2] == digest):
+        engine_notices.check_engine(archive, members, manifest, engine_notices.load_registry())
     goldfish = next(g for g in series if g["repo"] == NEXT_PATCH_REPOS["goldfish"])
     if goldfish["base"] != base_commit:
         raise ValueError("new engine marker: base_commit does not match the goldfish base")
@@ -2540,7 +2622,7 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     # libslirp has no column of its own in that table
     if any(g["repo"] == NEXT_PATCH_REPOS["libslirp"] for g in series):
         next_component_base(info, "libslirp")
-    if recorded and recorded[1:] != columns:
+    if recorded and not same_engine_columns(recorded[1:], columns):
         raise ValueError(f"patches/BASE.md: the new engine row for {marker_version} does not match the build sources")
     return info
 
@@ -2598,7 +2680,7 @@ def historical_patch_files(repo, commit, record):
 def published_engine_selection(engine, repo):
     """Read the exact groups from the commit already selected at preflight."""
     records = historic_json(repo, engine["reuse"]["commit"], "patches/series.json")
-    return [r for r in records if r["dir"].startswith("next/")]
+    return [r for r in records if is_engine_group(r)]
 
 
 def reused_engine_registration(out, repo):
@@ -2638,7 +2720,9 @@ def deferred_patch_context(repo, omitted, explicit=()):
     fragments = fragment_blobs(repo, "HEAD")
     result = []
     for path, patch in sorted(omitted.items()):
-        commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "HEAD", "--", path)
+        # The commit that wrote the patch, not the one that moved patches/next/ to patches/engine/.
+        old = path.replace(f"patches/{ENGINE_PREFIX}", f"patches/{OLD_ENGINE_PREFIX}", 1)
+        commit = git(repo, "log", "-1", "--find-renames=100%", "--diff-filter=A", "--format=%H", "HEAD", "--", path, old)
         subject = git(repo, "show", "-s", "--format=%s", commit)
         message = git(repo, "show", "-s", "--format=%B", commit)
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
@@ -2681,7 +2765,7 @@ def next_reuse_plan(args):
     if "reuse" in engine:
         records = published_engine_selection(engine, repo)
         omitted = omitted_by_reuse(repo, engine["reuse"]["commit"], records,
-                                   [r for r in current if r["dir"].startswith("next/")])
+                                   [r for r in current if is_engine_group(r)])
         plan = dict(version=engine["version"], **engine["reuse"],
                     omitted=deferred_patch_context(repo, omitted, args.hold))
     print(json.dumps(plan, ensure_ascii=False))
@@ -3182,6 +3266,12 @@ def next_only_notices(dest):
     table.write_text(render_csv(rows), encoding="utf-8")
 
 
+def place_qemu_img_manifest(emulator, version):
+    # This is a package-owned addition, not an input from the Classic SDK or the frozen donor ZIP.
+    if checks.needs_qemu_img_manifest("v" + version):
+        copy(HERE / "config" / checks.QEMU_IMG_MANIFEST, emulator / checks.QEMU_IMG_MANIFEST)
+
+
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
              inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, *, window_input=None,
              window_registration=None, repository=None, require_rebuilt=False):
@@ -3213,6 +3303,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
         copy(sdk / rel, dest / "sdk/emulator" / rel)
         if rel == WINDOW_PROGRAM:
             meta["window"] = {"file": WINDOW_PROGRAM, "size": (sdk / rel).stat().st_size, "sha256": sha(sdk / rel)}
+    if "qemu-img.exe" in actual:
+        place_qemu_img_manifest(dest / "sdk/emulator", version)
     if bool(next_engine) != bool(next_engine_manifest):
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
@@ -3378,6 +3470,7 @@ def place_next_only_sdk(args, dest, version, registration, data):
     emulator = Path(dest) / "sdk/emulator"
     emulator.mkdir(parents=True)
     copy_next_shared(args, emulator)
+    place_qemu_img_manifest(emulator, version)
     _, assets, _ = component_inputs(args)
     copy(assets["bridge"]["modavd-prefetch"], emulator / checks.NEXT_SHARED_PREFETCH)
     series = Path(args.repository) / "patches/series.json"
@@ -3601,7 +3694,8 @@ def assemble(args):
             optional = place_next_only_sdk(args, stage, version, registration, data)
             stage.rename(dest)
         data.update(version=version, patch=checks.version_key("v" + version)[2],
-                    upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own, **optional)
+                    upstream=optional["engine_next"]["version"], min_automas=current["min_automas"], own=own,
+                    packages=release_records.release_packages(version), **optional)
         if reason:
             data["minor_reason"] = reason
         if major_reason:
@@ -3620,7 +3714,7 @@ def assemble(args):
             data["window_sources"] = registration
         # Later steps take the public version and the public sources from the output copy of the snapshot.
         data.update(version=version, patch=checks.version_key("v" + version)[2], upstream=sdk_upstream(args.sdk), min_automas=current["min_automas"],
-                    own=own)
+                    own=own, packages=release_records.release_packages(version))
         if reason:
             data["minor_reason"] = reason
         if major_reason:
@@ -3641,9 +3735,7 @@ def assemble(args):
             save(out / "snapshot.json", data)
     (out / "removed-files.txt").write_text("\n".join(sorted(removed)) + "\n", encoding="utf-8")
     records, assets, _ = component_inputs(args)
-    copy_public_files(own, next(iter(assets["manager"].values())), dest,
-                      next(iter(assets["community_nuxtui"].values())),
-                      next(iter(assets["community_flutter"].values())))
+    copy_public_files(own, next(iter(assets["manager"].values())), dest)
     stage_component_files(args, own, dest, assets)
     (dest / "LICENSES").mkdir(exist_ok=True)
     profile = own.get("kernelsu_next")
@@ -3659,8 +3751,7 @@ def assemble(args):
         content = text.read_text(encoding="utf-8-sig").replace("ModAVD-37.2.10-mas30", name).replace("37.2.10-mas30", version)
         content = content.replace("mas-30", pkg_build_id(number)).replace("mas30", args.build)
         text.write_text(content, encoding="utf-8")
-    extend_texts(dest, own["manager"]["go"], community=own.get("community"), kernelsu=profile,
-                 flutter=own.get("community_flutter"), bridge=own.get("bridge_next"), bridge_source=own["bridge"],
+    extend_texts(dest, own["manager"]["go"], kernelsu=profile, bridge=own.get("bridge_next"), bridge_source=own["bridge"],
                  digitalis_part=own.get("digitalis"))
     if profile:
         check_bundled_ksu(dest, own)
@@ -3681,28 +3772,24 @@ def assemble(args):
         data["component_resolution_sha256"] = sha(resolution)
     save(out / "snapshot.json", data)
     write_manifest(dest, data)
+    # The full package is this finished tree plus the files staged here, so its manifest is the same file.
+    stage_community(own, assets, full_package_folder(out, data))
     print(f"Assembled {sum(p.is_file() for p in dest.rglob('*'))} files including {MANIFEST}; excluded {len(removed)}; "
           f"{describe_sources(own)}")
 
 
 def check_component_notice_preflight(notice, own):
-    # Preflight sees reviewed base NOTICEs before assembly adds the separately rendered community entries.
-    supplements = [NOTICE_ADDITIONS.read_text(encoding="utf-8")]
-    if own.get("community"):
-        supplements.append(NOTICE_COMMUNITY.read_text(encoding="utf-8"))
-    if own.get("community_flutter"):
-        supplements.append(flutter_notices(own["community_flutter"])[0])
-    names = {line.removeprefix("(package root) ") for text in [notice, *supplements]
+    names = {line.removeprefix("(package root) ") for text in [notice, NOTICE_ADDITIONS.read_text(encoding="utf-8")]
              for line in text.splitlines() if line.startswith("(package root) ")}
     for rel in component_package_files(own):
         if not rel.startswith(("sdk/", "LICENSES/")) and rel not in names:
             raise ValueError(f"LICENSES/NOTICE.txt has no entry for {rel}")
+    community_notice(own)
 
 
 def component_package_files(own):
     return [*MODAVD_FILES.values(), *pins.DIRECT["extras"].values(), *pins.DIRECT["ime"].values(),
-            "components/" + own["launcher"]["filename"], pins.INSTALLER_TARGET, COMMUNITY_EXE,
-            COMMUNITY_NOTICE, *own["community_flutter"]["files"]]
+            "components/" + own["launcher"]["filename"], pins.INSTALLER_TARGET]
 
 
 def bridge_payload_paths(own, *, next_only):
@@ -3743,8 +3830,7 @@ def component_manifest(dest, own, records, *, next_only=False):
         "manager": tuple(MODAVD_FILES.values()), "extras": tuple(pins.DIRECT["extras"].values()),
         "ime": tuple(pins.DIRECT["ime"].values()), "launcher": ("components/" + own["launcher"]["filename"],),
         "bridge": tuple(rel for _, rel in bridge_payload_paths(own, next_only=next_only)),
-        "installerx": (pins.INSTALLER_TARGET,), "community_nuxtui": (COMMUNITY_EXE, COMMUNITY_NOTICE),
-        "community_flutter": tuple(own["community_flutter"]["files"]),
+        "installerx": (pins.INSTALLER_TARGET,),
     }
     if part := own.get("digitalis"):
         files["digitalis"] = tuple(f"{digitalis.DIRECTORY}/{name}" for name in part["files"])
@@ -3762,11 +3848,9 @@ def component_manifest(dest, own, records, *, next_only=False):
     return manifest
 
 
-def copy_public_files(own, manager, dest, community=None, flutter=None):
+def copy_public_files(own, manager, dest):
     """Into the package tree `dest`: the bundled script, byte for byte from package/ at the recorded ModAVD commit,
-    and the programs from the manager ZIP (both checked by public_sources); with `community` (the community manager's
-    ZIP, checked by community_release into own["community"]) only COMMUNITY_EXE at the root and its NOTICE as
-    COMMUNITY_NOTICE; with FlutterUI only its recorded files. Check again against the snapshot before writing."""
+    and the programs from the manager ZIP (both checked by public_sources)."""
     scripts = {"tools/" + n: n for n in PACKAGE_TOOLS}
     for rel, name in scripts.items():
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -3776,32 +3860,6 @@ def copy_public_files(own, manager, dest, community=None, flutter=None):
         for built, rel in MODAVD_FILES.items():
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             (dest / rel).write_bytes(z.read(built))
-    if community:
-        recorded = own.get("community")
-        if not recorded:
-            raise ValueError("--community-manager was not checked (public_sources records it)")
-        with zipfile.ZipFile(community) as z:
-            for built, rel, key in [(COMMUNITY_EXE, COMMUNITY_EXE, "sha256"), ("NOTICE", COMMUNITY_NOTICE, "notice_sha256")]:
-                data = z.read(built)
-                if hashlib.sha256(data).hexdigest() != recorded[key]:
-                    raise ValueError(f"{built} in {Path(community).name} changed since it was checked")
-                (dest / rel).parent.mkdir(parents=True, exist_ok=True)
-                (dest / rel).write_bytes(data)
-    if flutter:
-        recorded = own.get("community_flutter")
-        if not recorded or sha(flutter) != recorded["zip_sha256"]:
-            raise ValueError("FlutterUI ZIP not checked or changed since it was checked")
-        with zipfile.ZipFile(flutter) as z:
-            for rel, digest in recorded["files"].items():
-                built = FLUTTER_INPUTS.get(rel, rel)
-                data = z.read(built)
-                if hashlib.sha256(data).hexdigest() != digest:
-                    raise ValueError(f"{built} changed since it was checked")
-                target = dest / safe_rel(rel)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                with target.open("xb") as out:
-                    out.write(data)
-
 
 def package_licenses(package, launcher, own=None):
     """Prepare the same LICENSES for preflight and assembly without editing the reviewed input package."""
@@ -3878,16 +3936,20 @@ def next_distribution_notices(dest):
     engine = dest / "sdk/emulator" / ENGINE_NEXT
     if not (engine / ENGINE_MARKER_FILES[1]).is_file():
         return "", []
+    if not (engine / ENGINE_CODEC_FILE).is_file():
+        raise ValueError(f"New engine: {ENGINE_CODEC_FILE} is missing; find the file FFmpeg and x264 are linked into "
+                         "and update ENGINE_CODEC_FILE, package/LICENSES/NOTICE.txt and THIRD_PARTY.md")
     next_sources = next_source_support()
     lock = next_sources.load_lock()
     firmware = lock["components"]["firmware"]
     offer = "https://github.com/ModAVD/ModAVD/blob/main/tools/pubrel/NEXT-SOURCE-OFFER.md"
     entries = [
-        ("Windows Next QEMU (FFmpeg and x264 linked)", "GPL-2.0-or-later", (ENGINE_MARKER_FILES[1],),
+        ("Windows Next QEMU (FFmpeg and x264 linked)", "GPL-2.0-or-later", (ENGINE_CODEC_FILE,),
          "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html", offer, ("FFmpeg-x264-GPL-2.0.txt",),
-         "This Windows Next binary links FFmpeg and x264 and is distributed as a whole under GPL-2.0-or-later "
-         "for that linked configuration. See SOURCES.txt sections for Next and its third-party sources. "
-         "Individual upstream notices remain applicable."),
+         "FFmpeg, built with its GPL parts and libx264, and x264 are linked statically into this module of the new "
+         "engine's QEMU. Both are licensed under GPL-2.0-or-later. QEMU also contains files licensed under GPL-2.0 "
+         "only, so QEMU together with this module is distributed as a whole under version 2 of the GPL. "
+         "See SOURCES.txt sections for Next and its third-party sources. Individual upstream notices remain applicable."),
     ]
     for name, key, license_name, license_files, link in (
         ("SeaBIOS 1.17.0", "seabios", "LGPL-3.0 (SeaBIOS)", ("SeaBIOS-LGPL-3.0.txt", "SeaBIOS-GPL-3.0.txt"),
@@ -3916,7 +3978,7 @@ def next_distribution_notices(dest):
         references = " ".join(f"LICENSES/{n}" for n in license_files)
         txt.extend(["", "Notices for file(s):", *file_list, f"The notices is included for the library: {name}",
                     f"License: {license_name}; full texts: {references}.", f"Source: {source}", note, ""])
-        md.extend([f"### {name}", "", note, "", "License texts: " +
+        md.extend([f"### {name}", "", "Files: " + ", ".join(f"`{n}`" for n in files) + ".", "", note, "", "License texts: " +
                    ", ".join(f"[{n}](../../../LICENSES/{n})" for n in license_files) + ".", "", f"Source: {source}", ""])
         rows.append([name, link, license_name, " ".join(file_list), source, f"{note} Full texts: {references}."])
     notice = engine / "notice.md"
@@ -3924,19 +3986,17 @@ def next_distribution_notices(dest):
     heading = "## ModAVD Windows Next distribution"
     if heading in original:
         raise ValueError("Next engine notice already contains the package distribution section")
-    notice.write_text(original.rstrip() + "\n\n" + heading + "\n\n" + "\n".join(md), encoding="utf-8")
+    libraries = engine_notices.render(original, engine, engine_notices.load_registry())
+    notice.write_text(original.rstrip() + "\n\n" + heading + "\n\n" + "\n".join(md) + "\n" + libraries, encoding="utf-8")
     return "\n".join(txt) + "\n", rows
 
 
-def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=None, *, bridge_source, digitalis_part=None):
+def extend_texts(dest, go, kernelsu=None, bridge=None, *, bridge_source, digitalis_part=None):
     """Bring the P3-reviewed NOTICE.txt / NOTICE.csv up to what this package ships: ICON_NOTICE_EDITS
     (and the icon entry's name and note in NOTICE.csv), SCRIPT_NOTICE_EDITS (and SCRIPT_CSV_LICENSE), NOTICE_GONE_FILES out of their entries, NOTICE_MORE_FILES into entries already there, config/notice-additions.* at the end of Part 2
-    (`go`: the Go version the manager was built with), and after them config/notice-community-manager.* when the
-    package carries the community manager (`community`: own["community"], whose tag they name). Every anchor has to
-    be there exactly once."""
+    (`go`: the Go version the manager was built with). Every anchor has to be there exactly once."""
     def fill(text):
-        text = fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
-        return text.replace("{{COMMUNITY_TAG}}", community["tag"]) if community else text
+        return fill_bridge_source(text.replace("{{GO_VERSION}}", go), bridge_source)
     path = dest / "LICENSES/NOTICE.txt"
     text = path.read_text(encoding="utf-8-sig")
     for old, new in ICON_NOTICE_EDITS + SCRIPT_NOTICE_EDITS:
@@ -3964,11 +4024,6 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     if len(part3) != 1:
         raise ValueError("NOTICE.txt: the Part 3 heading not found exactly once")
     additions = fill(NOTICE_ADDITIONS.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
-    if community:
-        additions += fill(NOTICE_COMMUNITY.read_text(encoding="utf-8")).rstrip("\n") + "\n\n"
-    if flutter:
-        flutter_txt, flutter_csv = flutter_notices(flutter)
-        additions += flutter_txt.rstrip("\n") + "\n\n"
     if kernelsu:
         ksu_txt, ksu_csv = ksu_notices(kernelsu)
         additions += ksu_txt.rstrip("\n") + "\n\n"
@@ -4016,16 +4071,6 @@ def extend_texts(dest, go, community=None, kernelsu=None, flutter=None, bridge=N
     added = list(csv.reader(io.StringIO(fill(NOTICE_ADDITIONS_CSV.read_text(encoding="utf-8")))))
     if added[0] != rows[0]:
         raise ValueError("config/notice-additions.csv: header differs from NOTICE.csv")
-    if community:
-        more = list(csv.reader(io.StringIO(fill(NOTICE_COMMUNITY_CSV.read_text(encoding="utf-8")))))
-        if more[0] != rows[0]:
-            raise ValueError("config/notice-community-manager.csv: header differs from NOTICE.csv")
-        added += more[1:]
-    if flutter:
-        more = list(csv.reader(io.StringIO(flutter_csv)))
-        if more[0] != rows[0]:
-            raise ValueError("config/notice-community-flutter.csv: header differs from NOTICE.csv")
-        added += more[1:]
     if kernelsu:
         more = list(csv.reader(io.StringIO(ksu_csv)))
         if more[0] != rows[0]:
@@ -4123,9 +4168,19 @@ def zip_members(archive, prefix):
     return got
 
 
-def verify_zip(args):
-    out = Path(args.output)
-    data = load(out / "snapshot.json")
+def full_package_folder(out, data):
+    """Where assemble puts what the full package has on top of the standard one. Below release/, so that the privacy scan
+    reads it like the standard package's folder."""
+    return Path(out) / "release" / Path(next(p["file"] for p in data["packages"] if p["full"])).stem
+
+
+def differing(expected, got):
+    return ", ".join(sorted(path for path in expected.keys() | got.keys() if expected.get(path) != got.get(path))[:10])
+
+
+def verify_standard_zip(out, data):
+    """The standard package: its ZIP against its folder, the manifest, the notices, no trace of a community interface.
+    Returns {path: SHA-256} of its files."""
     name = package_name(data["version"])
     tree = out / "release" / name
     if data.get("engine_next") or (tree / "sdk/emulator" / ENGINE_NEXT).exists():
@@ -4133,27 +4188,19 @@ def verify_zip(args):
     check_bundled_bridge(tree, data.get("own") or {})
     check_bundled_digitalis(tree, data.get("own") or {})
     expected = map_files(tree)
-    flutter = (data.get("own") or {}).get("community_flutter")
-    roots = {n.lower() for n in FLUTTER_INPUTS}
-    found = {n: h for n, h in expected.items() if n.lower() in roots or n.lower().startswith(FLUTTER_ROOT)}
-    if found != (flutter["files"] if flutter else {}):
-        raise ValueError("FlutterUI files differ from snapshot.json")
-    if flutter:
-        txt, table = flutter_notices(flutter)
-        rows = list(csv.reader(io.StringIO(table)))[1:]
-        for folder in ("LICENSES", "sdk/emulator"):
-            notice = (tree / folder / "NOTICE.txt").read_text(encoding="utf-8-sig")
-            csv_rows = list(csv.reader(io.StringIO((tree / folder / "NOTICE.csv").read_text(encoding="utf-8-sig"))))
-            if txt.rstrip() not in notice or not all(row in csv_rows for row in rows):
-                raise ValueError(f"{folder}: missing FlutterUI notices")
+    if extra := sorted(filter(in_full_package_only, expected)):
+        raise ValueError(f"{name}: only the full package may have {', '.join(extra[:10])}")
+    for rel in (MANIFEST, *(f"{folder}/NOTICE.{ext}" for folder in ("LICENSES", "sdk/emulator") for ext in ("txt", "csv"))):
+        if rel in expected and (named := [ui["repository"] for ui in pins.COMMUNITY.values()
+                                          if ui["repository"] in (tree / rel).read_text(encoding="utf-8-sig")]):
+            raise ValueError(f"{name}: {rel} names {', '.join(named)}, which only the full package has")
     removed = (out / "removed-files.txt").read_text(encoding="utf-8").splitlines()
     # The package root is the ModAVD root (no versioned top-level folder): MirrorChyan diffs files by path.
     archive = out / (name + ".zip")
     got = zip_members(archive, "")
     if expected != got:
-        differing = sorted(path for path in expected.keys() | got.keys() if expected.get(path) != got.get(path))
         raise ValueError(f"{archive.name}: file set or contents differ from release directory (a top-level folder is not allowed): "
-                         + ", ".join(differing[:10]))
+                         + differing(expected, got))
     if any("sdk/emulator/" + r in got for r in removed):
         raise ValueError(f"{archive.name}: excluded SDK file is present")
     verified = checks.check_manifest(tree)
@@ -4169,8 +4216,51 @@ def verify_zip(args):
                 or load(path)["archive"] != runtime["archive"] or data["window"] != verified.get("window")):
             raise ValueError("Independent window archive identity differs from packing snapshot")
         check_notice_coverage(tree)
-    save(out / "logs/verify-zip.json", {"files": len(expected), "hash_differences": 0, "excluded": len(removed), "utf8": True, "top_level_folder": False})
     print(f"ZIP verified: {len(expected)} files at the package root; slash paths; UTF-8 flags; excluded files absent; manifest matches")
+    return expected
+
+
+def verify_full_zip(out, data, standard):
+    """The full package: exactly the `standard` files (so also the same manifest, byte for byte) plus the files of the
+    selected community releases and their notice. Nothing else of the community may be in it."""
+    folder = full_package_folder(out, data)
+    archive = out / (folder.name + ".zip")
+    community = {COMMUNITY_NOTICE: hashlib.sha256(community_notice(data["own"]).encode("utf-8")).hexdigest()}
+    for _, part in community_parts(data["own"]):
+        community.update(part["files"])
+    if outside := sorted(n for n in community if not in_full_package_only(n)):
+        raise ValueError(f"{archive.name}: not registered for the full package: {', '.join(outside[:10])}")
+    if {n.lower() for n in community} & {n.lower() for n in standard}:
+        raise ValueError(f"{archive.name}: a community file would replace one of the standard package")
+    if (staged := map_files(folder)) != community:
+        raise ValueError(f"{folder.name}: files differ from the selected community releases: {differing(community, staged)}")
+    expected, got = {**standard, **community}, zip_members(archive, "")
+    if expected != got:
+        raise ValueError(f"{archive.name} is not the standard package plus the community files: {differing(expected, got)}")
+    print(f"ZIP verified: {archive.name} is the standard package plus {len(community)} community files")
+    return len(community)
+
+
+def verify_zip(args):
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    standard = verify_standard_zip(out, data)
+    community = verify_full_zip(out, data, standard)
+    excluded = len((out / "removed-files.txt").read_text(encoding="utf-8").splitlines())
+    save(out / "logs/verify-zip.json", {"files": len(standard), "full_package_adds": community, "hash_differences": 0, "excluded": excluded, "utf8": True, "top_level_folder": False})
+
+
+def full_package(args):
+    """Add the staged community files to a copy of the standard ZIP, once that ZIP is verified."""
+    out = Path(args.output)
+    data = load(out / "snapshot.json")
+    verify_standard_zip(out, data)
+    folder = full_package_folder(out, data)
+    archive = out / (folder.name + ".zip")
+    if archive.exists():
+        raise ValueError(f"{archive} already exists; use a clean owned output")
+    shutil.copyfile(out / (package_name(data["version"]) + ".zip"), archive)
+    run(args.sevenzip, "a", "-tzip", "-mcu=on", "-mx=6", "-mmt=8", archive.resolve(), "*", cwd=folder)
 
 
 def patch_header(header, keep):
@@ -4574,7 +4664,7 @@ def merge_next_engine_version(lines, engine, version):
     want = next_engine_columns(engine)
     row = next_engine_row("\n".join(lines), built)
     if row:
-        if row[1:] != want:
+        if not same_engine_columns(row[1:], want):
             raise ValueError(f"patches/BASE.md: the new engine row for {built} names {row[1:]}, this build exports {want}")
         return
     if built != version:
@@ -4733,8 +4823,8 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
                          f"{PLACEHOLDER}：按所改文件的文件头逐个归许可证，写法照下面几行 |")
         end += 1
 
-    # notes: newest first. The list starts at its first note about a directory (- `qemu/0.43.0` 的 …) or about a
-    # version (- 0.43.0 的 gfxstream 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
+    # notes: newest first. The list starts at its first note about a directory (- `qemu/0.53.0` 的 …) or about a
+    # version (- 0.53.0 的 Crashpad 补丁…), wherever it is after the directory table: since ModAVD/ModAVD#266 a section
     # with a bullet list of its own (## 平台判断和待实测) stands between them. A list without such a note has to be
     # right under the table.
     head, end = base_table(lines, "| 目录 |")
@@ -4784,7 +4874,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         # the newest published window group of the repository, else its classic one (new entries go first)
         previous = (next((p for p in published if p["repo"] == s["repo"] and p["dir"].startswith(WINDOW_PREFIX)), None)
                     or next((p for p in published if p["repo"] == s["repo"]
-                             and not p["dir"].startswith(("next/", WINDOW_PREFIX))), None))
+                             and not is_engine_group(p) and not p["dir"].startswith(WINDOW_PREFIX)), None))
         same = 0
         if previous:
             same = leading_same(sorted(export_dir(out, s).glob("*.patch")),
@@ -4975,21 +5065,37 @@ def incoming_group_hint(repo, topic, snapshot):
             and any(p.startswith(b"platform/BUILD.windows-") for p in paths)):
         engine = snapshot.get("engine_next") or {}
         group = next((g["dir"] for g in engine.get("series", ()) if g["repo"] == NEXT_PATCH_REPOS["qemu"]),
-                     "next/qemu/<this release's registered group>")
+                     "engine/qemu/<this release's registered group>")
         return f"Next QEMU group ({group})"
     return "unknown; inspect the patch paths"
+
+
+def incoming_topics(repo):
+    """{engine/<topic> or window/<topic>: its folder}, in that order. A release branch from before those two folders has its
+    topics directly in incoming/: they keep their plain name. That main has none is up to checks.check_incoming."""
+    root = repo / "incoming"
+    folders = [d for kind in checks.INCOMING_KINDS for d in sorted((root / kind).glob("*"))]
+    folders += [d for d in sorted(root.glob("*")) if d.name not in checks.INCOMING_KINDS]
+    return {d.relative_to(root).as_posix(): d for d in folders if d.is_dir()}
+
+
+def is_kept(topic, keep):
+    """Whether --keep-incoming names this topic, by the same rule as incoming_topic."""
+    return topic_name(topic) in map(topic_name, keep)
 
 
 def incoming_plan(repo, exported, classic, keep, snapshot=None):
     """Check all topics before removing anything; also used before the release chain writes its changelog."""
     log, missing, done, candidates = [], [], [], []
-    for topic in sorted(d for d in (repo / "incoming").glob("*") if d.is_dir()):
-        if topic.name in keep:
-            log.append({"topic": topic.name, "kept": True})
+    topics, failed = incoming_topics(repo), set()
+    for name, topic in topics.items():
+        if is_kept(name, keep):
+            log.append({"topic": name, "kept": True})
             continue
         patches = sorted(topic.glob("*.patch"))
         if not patches:
-            missing.append(topic.name + "/ (no patches)")
+            missing.append(name + "/ (no patches)")
+            failed.add(name)
         matched, unmatched = [], []
         for p in patches:
             ident, author, subject = incoming_patch(p)
@@ -4998,26 +5104,26 @@ def incoming_plan(repo, exported, classic, keep, snapshot=None):
             if len(hits) != 1:
                 unmatched.append((p.name, ident, subject, bool(hits)))
             else:
-                matched.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
+                matched.append({"topic": name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
         if classic and unmatched and not matched and not any(ambiguous for _, _, _, ambiguous in unmatched):
-            candidates.append((topic, unmatched))
+            candidates.append((name, unmatched))
         else:
-            missing.extend(f"{topic.name}/{name}" for name, _, _, _ in unmatched)
+            missing.extend(f"{name}/{file}" for file, _, _, _ in unmatched)
+            failed.update([name] if unmatched else [])
             log.extend(matched)
             done.append(topic)
     if candidates:
         classic_pairs = incoming_classic_pairs(classic, {subject for _, patches in candidates
                                                           for _, _, subject, _ in patches})
         for topic, patches in candidates:
-            absent = [name for name, ident, subject, _ in patches if (subject, ident) not in classic_pairs]
+            absent = [file for file, ident, subject, _ in patches if (subject, ident) not in classic_pairs]
             if absent:
-                missing.extend(f"{topic.name}/{name}" for name in absent)
+                missing.extend(f"{topic}/{file}" for file in absent)
+                failed.add(topic)
             else:
-                log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
+                log.append({"topic": topic, "kept": True, "reason": "classic-series-not-shipped"})
     if missing:
-        topics = sorted({entry.split("/", 1)[0] for entry in missing})
-        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo, repo / 'incoming' / topic, snapshot or {})}"
-                          for topic in topics)
+        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo, topics[topic], snapshot or {})}" for topic in sorted(failed))
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
                          f"--keep-incoming <topic>): {missing}. Import group hints: {hints}")
     return log, done
@@ -5028,8 +5134,11 @@ INCOMING_REFS = re.compile(r"(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)ModAVD/ModAV
 
 def classic_hold_context(repo, topic):
     """Find associated fragments and PRs at the commits that introduced this topic's patches."""
-    commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
-                  f":(glob)incoming/{topic}/*.patch").splitlines()
+    # The commits that wrote the patches: with every folder the topic may have been in, a move is a rename and not one of
+    # them.
+    commits = git(repo, "log", "--find-renames=100%", "--diff-filter=A", "--format=%H", "HEAD", "--",
+                  *(f":(glob)incoming/{folder}{topic_name(topic)}/*.patch"
+                    for folder in ("", *(kind + "/" for kind in checks.INCOMING_KINDS)))).splitlines()
     fragments, prs, refs = set(), set(), False
     missing_fragments = set()
     for commit in commits:
@@ -5197,10 +5306,7 @@ def next_only_sources(out, dest, data, args):
         text += ksu_sources_text(profile)
     if own.get("bridge_next"):
         text += "\nNext arm64 bridge: ModAVDBridge/bridge in modavd-src.tar.xz; build both libraries with -Next.\n"
-    if flutter := own.get("community_flutter"):
-        text += (f"\nCommunity manager (unofficial): {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); "
-                 f"source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}.\n"
-                 f"{flutter['zip']} SHA-256 {flutter['zip_sha256']}; no community CLI.\n")
+    text += community_sources_text(own)
     (dest / "SOURCES.txt").write_text(text, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Next-only sources: {len(summary)} verified shared and current sources; no Classic build export")
@@ -5234,7 +5340,7 @@ def sources(args):
         raise ValueError(f"Other manifest projects changed; review prebuilt source attachments first: {unsupported}")
     replaced = {p.replace("/", "-") + "-" + old[p][:12] + ".tar.xz" for p in source_projects if new[p] != old[p]}
     installer = (data.get("own") or {}).get("installer")
-    flutter = (data.get("own") or {}).get("community_flutter")
+    community = community_sources_text(data.get("own") or {})
     summary = []
     sums = baseline_sums(baseline)
     for name, expected in sums.items():
@@ -5242,7 +5348,7 @@ def sources(args):
             continue
         if data["build"] != "mas30" and name in {"manifest-mas30.xml", "manifest-aosp-base.xml", "SOURCES.txt"}:
             continue
-        if data["build"] == "mas30" and (installer or flutter) and name == "SOURCES.txt":
+        if data["build"] == "mas30" and (installer or community) and name == "SOURCES.txt":
             if sha(baseline / "source" / name) != expected:
                 raise ValueError(f"Reused source hash differs: {name}")
             continue
@@ -5324,13 +5430,10 @@ def sources(args):
         sources_txt = dest / "SOURCES.txt"
         first = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
         sources_txt.write_text(first.rstrip("\n") + "\n" + window_sources_text(window), encoding="utf-8")
-    if flutter:
+    if community:
         sources_txt = dest / "SOURCES.txt"
         base_text = (sources_txt if sources_txt.is_file() else baseline / "source/SOURCES.txt").read_text(encoding="utf-8-sig")
-        section = (f"\n社区版管理器 / Community manager (unofficial): {FLUTTER_EXE} + {FLUTTER_ROOT}\n"
-                   f"  {flutter['repo']} {flutter['tag']} (AGPL-3.0-or-later); source: https://github.com/{flutter['repo']}/tree/{flutter['tag']}\n"
-                   f"  {flutter['zip']} SHA-256 {flutter['zip_sha256']}; ModAVD.exe renamed, no community CLI.\n")
-        sources_txt.write_text(base_text.rstrip("\n") + "\n" + section, encoding="utf-8")
+        sources_txt.write_text(base_text.rstrip("\n") + "\n" + community, encoding="utf-8")
     save(out / "logs/source-assets.json", summary)
     print(f"Source assets: reused {sum(s['action']=='reused' for s in summary)}, archived {sum(s['action']=='archived' for s in summary)}")
 
@@ -5410,9 +5513,8 @@ def own_sources(out, dest, own):
             continue
         part = own[key]
         parts.append((pins.REPOSITORIES[key], part["repo"], part["commit"], []))
-    for folder, key in (("ModAVD-NuxtUI", "community"), ("ModAVD-FlutterUI", "community_flutter")):
-        if part := own.get(key):
-            parts.append((folder, part["source_checkout"], part["source_commit"], []))
+    for key, part in community_parts(own):
+        parts.append((pins.REPOSITORIES[key], part["source_checkout"], part["source_commit"], []))
     if (next_module := own.get("kernelsu_next_module")) and next_module["commit"] != own["kernelsu"]["commit"]:
         parts.append(("ModAVDKernelSU-NextModule", next_module["repo"], next_module["commit"], []))
     work = out / "work/modavd-src"
@@ -5492,7 +5594,7 @@ def engine_next_sources_text(info, version=None):
     text = ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
-                                          baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
+                                          goldfish_dir=next_goldfish_dir(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           qemu_patches=qemu_patches, gfxstream_source=gfxstream_source,
@@ -5503,8 +5605,8 @@ def engine_next_sources_text(info, version=None):
     return (text.replace(f"{next_engine_goldfish_branch(version)} 分支", f"标签 {reuse['tag']}")
             .replace(f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）",
                      f"标签 {next_engine_tag(version)}")
-            .replace("与本仓库 patches/series.json 的 next/ 组逐项核对",
-                     f"与上一发行标签 {reuse['tag']} 的 next/ 组逐项核对")
+            .replace("与本仓库 patches/series.json 的引擎补丁组逐项核对",
+                     f"与上一发行标签 {reuse['tag']} 的引擎补丁组逐项核对")
             + f"   沿用 {info['version']} 成品 / Reused {info['version']} build. "
               "The exact patch group record and mailboxes are in engine-sources.json and reused-next-patches.zip.\n")
 
@@ -5549,24 +5651,40 @@ def annotated_manifest(template, expected, build, series, upstream, published_se
 
 
 def release_assets(out):
-    """Main ZIP (no top-level folder) and source bundle, in table order."""
-    version = load(Path(out) / "snapshot.json")["version"]
-    return [Path(out) / (package_name(version) + ".zip"), Path(out) / f"ModAVD-{version}-sources.zip"]
+    """The packages (no top-level folder in the Windows ones) and the source bundles, in table order."""
+    data = load(Path(out) / "snapshot.json")
+    return [Path(out) / name for name in release_records.release_files(data["version"], data["packages"])]
+
+
+def save_checksums(out, assets):
+    """SHA256SUMS.txt and release-assets.json from {file name: its size and hash}, packages and source bundles first."""
+    data = load(Path(out) / "snapshot.json")
+    names = release_records.release_files(data["version"], data["packages"])
+    (Path(out) / "SHA256SUMS.txt").write_text("".join(f"{assets[n]['sha256']}  {n}\n" for n in sorted(names)), encoding="utf-8")
+    # release_records.recorded_packages reads the package list back from here
+    packages = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in data["packages"]}
+    save(Path(out) / "release-assets.json", {n: {"bytes": r["bytes"], "sha256": r["sha256"], **packages.get(n, {})}
+                                             for n, r in assets.items()})
 
 
 def sums(args):
     out = Path(args.output)
     assets = release_assets(out)
-    if sorted(out.glob("ModAVD-*.zip")) != sorted(assets):
-        raise ValueError("Expected exactly the main and source ZIPs")
-    text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
-    (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
+    if sorted(p for p in out.glob("ModAVD-*") if p.is_file()) != sorted(assets):
+        raise ValueError("Expected exactly these packages and sources: " + ", ".join(p.name for p in assets))
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
-    expected = {p.name: sha(p) for p in files}
-    if read_sums(out / "source/SHA256SUMS.txt") != expected:
+    records = {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)} for p in [*assets, *files]}
+    if read_sums(out / "source/SHA256SUMS.txt") != {p.name: records[p.name]["sha256"] for p in files}:
         raise ValueError("Internal source checksums differ")
-    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)} for p in [*assets, *files]})
+    save_checksums(out, records)
     print(f"Checksums: {len(assets)} outer assets, {len(files)} inner source files")
+
+
+def sync_manifests(source, repo):
+    for p in Path(source).glob("manifest-*.xml"):
+        target = Path(repo) / "manifests" / p.name
+        if not target.exists() or sha(target) != sha(p):
+            copy(p, target)
 
 
 def bundle(args):
@@ -5608,11 +5726,7 @@ def bundle(args):
                 got[e.filename[len(name)+1:]] = hashlib.file_digest(f, "sha256").hexdigest()
     if got != map_files(source):
         raise ValueError("Source bundle members differ")
-    repo = release_repository(args.repository, args.protect)
-    for p in source.glob("manifest-*.xml"):
-        target = repo / "manifests" / p.name
-        if not target.exists() or sha(target) != sha(p):
-            copy(p, target)
+    sync_manifests(source, release_repository(args.repository, args.protect))
     print(f"Stored source bundle: {len(files)} source files + internal SHA256SUMS.txt; manifests synchronized")
 
 
@@ -5641,8 +5755,8 @@ COMPONENT_LABELS = {
     "kernelsu": ("KernelSU 模块", "KernelSU modules"), "bridge": ("执行桥", "Execution bridge"),
     "digitalis": ("Digitalis 转译层", "Digitalis translator"),
     "installerx": ("InstallerX-Revived", "InstallerX-Revived"),
-    "community_nuxtui": ("社区 NuxtUI", "Community NuxtUI"),
-    "community_flutter": ("社区 FlutterUI", "Community FlutterUI"),
+    **{name: tuple(f"{word} {ui['repository'].removeprefix('ModAVD-')}" for word in ("社区", "Community"))
+       for name, ui in pins.COMMUNITY.items()},
 }
 
 
@@ -5707,7 +5821,8 @@ def render_release_changes(entry, english=False):
             version = f"{previous} → {current}"
         else:
             version = f"New: {current}" if english else f"新增 {current}"
-        blocks.append(f"- **{label} {version}**")
+        only = ("" if name not in pins.COMMUNITY else " (only in the -full package)" if english else "（只在 full 包里）")
+        blocks.append(f"- **{label} {version}**{only}")
         for category in checks.CATEGORIES:
             for index in update["items"].get(category, ()):
                 blocks.append(f"  - {get(category)[index]}")
@@ -5743,9 +5858,10 @@ def text_fields(version, number, upstream, changelog, *, log=None):
             "COMPONENT_UPDATES_EN": ("\n\n" + updates_en) if updates_en else ""}
 
 
-def render_notes(fields):
-    text = (HERE / "release-notes.template.md").read_text(encoding="utf-8")
-    for key, value in fields.items():
+def render_notes(fields, *, windows=True):
+    name = "release-notes.template.md" if windows else "release-notes.platforms.template.md"
+    text = (HERE / name).read_text(encoding="utf-8")
+    for key, value in {"PLATFORM_NOTES": "", **fields}.items():
         text = text.replace("{{" + key + "}}", value)
     if "{{" in text:
         raise ValueError("Unfilled template variable")
@@ -5753,8 +5869,8 @@ def render_notes(fields):
 
 
 # A rendered asset row is this long whatever the file: name, size and hash all sit below the separator.
-SAMPLE_ASSETS = {"MAIN_ROW": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
-                 "BUNDLE_ROW": "| `ModAVD-0.0.0-sources.zip` | 1 字节 | `" + "0" * 64 + "` |", "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
+SAMPLE_ASSETS = {"PACKAGE_ROWS": "| `ModAVD-0.0.0-win-x64.zip` | 1 字节 | `" + "0" * 64 + "` |",
+                 "SOURCE_COUNT": "1", "SOURCE_BYTES": "1"}
 
 
 def notes_budget(version, number, upstream, changelog):
@@ -5795,7 +5911,26 @@ def notes_budget_command(args):
           + ("" if args.sdk else "; upstream version assumed 99.99.99 (pass --sdk for the real one)"))
 
 
+def platform_notes(version, packages):
+    """The part of the announcement for each platform other than Windows, which its port writes itself."""
+    import desktop_package as desktop
+    text, others = "", [p for p in packages if p["platform"] != release_records.WINDOWS]
+    for package in others:
+        title = desktop.PLATFORMS[package["platform"]]["title"]
+        name, (sources,) = title.split()[0], release_records.source_files(version, [package])
+        text += f"\n### {title}\n\n{desktop.release_notes(package['platform'])}\n\n"
+        if release_records.has_windows(packages):
+            last = package is others[-1]
+            text += (f"{name} 包的源码在 `{sources}`{'；本页其余的包内容和源码说明针对 Windows 的包' if last else ''}。\n"
+                     f"The sources of the {name} package are in `{sources}`"
+                     f"{'; the other descriptions here are about the Windows packages' if last else ''}.\n")
+        else:
+            text += f"源码 / Sources: `{sources}`\n"
+    return text
+
+
 def notes(args):
+    """The announcement. Sizes and hashes come from release-assets.json: the files need not be here."""
     out = Path(args.output)
     data = load(out / "snapshot.json")
     version, number = data["version"], build_number(data["build"])
@@ -5806,26 +5941,87 @@ def notes(args):
             raise ValueError("Release notes update policy differs from the Next-only package")
     else:
         require_dual_engine_policy(log[0], data)
-    main, archive = release_assets(out)
-    assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
-    def row(p):
-        return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
+    windows, records = release_records.has_windows(data["packages"]), load(out / "release-assets.json")
+    files = release_records.release_files(version, data["packages"])
+    source_sizes = [r["bytes"] for name, r in records.items() if name not in files]
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "MAIN_ROW": row(main), "BUNDLE_ROW": row(archive),
-              "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
-    text = render_notes(fields)
+              "PACKAGE_ROWS": "\n".join(f"| `{n}` | {records[n]['bytes']:,} 字节 | `{records[n]['sha256']}` |" for n in files),
+              "PLATFORM_NOTES": platform_notes(version, data["packages"]),
+              "SOURCE_COUNT": str(len(source_sizes)), "SOURCE_BYTES": f"{sum(source_sizes):,}"}
+    text = render_notes(fields, windows=windows)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in [main, archive]})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {n: records[n]["bytes"] for n in files})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
+
+
+def platforms(args):
+    """Put the records of other platforms' finished packages (platform_packages.py, one --platform-record for each) into this
+    release's, and take out those of an earlier run; then write the checksums and the announcement anew. The packages
+    themselves stay where they were published, and the Windows ones are not touched."""
+    out = Path(args.output)
+    data, assets = load(out / "snapshot.json"), load(out / "release-assets.json")
+    version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
+    packages, others, origins = list(windows), {}, {}
+    for path in args.platform_record or []:
+        record = load(path)
+        package = release_records.platform_package(version, record["platform"])
+        if package in packages:
+            raise ValueError(f"--platform-record has two records for {package['platform']}")
+        if set(record["files"]) != set(release_records.release_files(version, [package])):
+            raise ValueError(f"{path} is not the record of {package['file']} and its sources")
+        packages.append(package)
+        others.update(record["files"])
+        origins[package["platform"]] = {k: record[k] for k in ("repo", "tag")}
+    packages.sort(key=lambda p: list(release_records.EXTENSIONS).index(p["platform"]))
+    if not packages:
+        raise ValueError("A release without a Windows package needs --platform-record")
+    earlier = release_records.release_files(version, data["packages"])
+    inner = {name: record for name, record in assets.items() if name not in earlier}
+    save(out / "snapshot.json", {**data, "packages": packages})
+    known = {**assets, **others}
+    save_checksums(out, {**{name: known[name] for name in release_records.release_files(version, packages)}, **inner})
+    save(out / "logs/platforms.json", origins)   # where the publish script finds what it has to upload itself
+    notes(args)
+
+
+def platforms_only(args):
+    """The output folder of a release without a Windows package, up to its packages, which `platforms` adds. Nothing of
+    what the Windows packages are made from may have changed since the previous release (release-chain.ps1 checks it), so
+    the patch records are the release branch's own, and what the previous one recorded about its engine is carried on."""
+    out, repo = Path(args.output), Path(args.repository)
+    version = public_version(args)
+    rows = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+    if not rows:
+        raise ValueError("patches/BASE.md has no new engine to name in the machine-readable line")
+    for name in ("series.json", "BASE.md"):
+        copy(repo / "patches" / name, out / "patches" / name)
+    save(out / "logs/patch-dirs.json", {})
+    source, previous = out / "source", previous_release_tag(repo, version)
+    source.mkdir()
+    (source / "SOURCES.txt").write_text(f"ModAVD {version}: every package of this release has its sources in the archive "
+                                        "of the same name ending in -sources.tar.gz.\n", encoding="utf-8")
+    record = f"{previous.removeprefix('v')}.engine-sources.json"
+    if (attached := HISTORY / previous / record).is_file():
+        copy(attached, source / "engine-sources.json")
+    elif git(repo, "ls-tree", previous, "--", f"release/{record}"):
+        (source / "engine-sources.json").write_bytes(run("git", "-C", repo, "show", f"{previous}:release/{record}"))
+    (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in sorted(source.iterdir())), encoding="utf-8")
+    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)}
+                                       for p in sorted(source.iterdir()) if p.name != "SHA256SUMS.txt"})
+    save(out / "snapshot.json", {"build": args.build, "version": version, "upstream": rows[0][1], "packages": [],
+                                 "component_resolution_sha256": sha(args.resolved_components)})
 
 
 def privacy_release(args):
     import privacy
     # The private rules never enter this repository: --private-rules (release.ps1 -PrivateRules), else MODAVD_PRIVATE_RULES.
+    public_only = getattr(args, "public_rules_only", False)
+    if public_only and (args.private_rules or privacy.PRIVATE_RULES_LOADED):
+        raise ValueError("--public-rules-only with private rules loaded: the report would not say what was scanned")
     if args.private_rules:
         privacy.use_rules(args.private_rules)
-    if not privacy.PRIVATE_RULES_LOADED:
+    if not public_only and not privacy.PRIVATE_RULES_LOADED:
         raise ValueError(f"Private privacy rules not loaded (release.ps1 -PrivateRules, PrivateRules in the local "
                          f"configuration, or {privacy.PRIVATE_RULES_ENV}); refusing to scan with the public rules only")
     out = Path(args.output)
@@ -5833,10 +6029,13 @@ def privacy_release(args):
     for scope in ["release", "patches", "source"]:
         for p in sorted((out / scope).rglob("*")):
             if p.is_file():
-                # ZIP already verified against release directory; archive members are scanned here.
+                # ZIPs already verified against release directory; archive members are scanned here.
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
+    # Packages of other platforms are not downloaded. One that is here all the same (an output from before, or somebody put
+    # it here) is read as it is.
+    files += [(p, p.name) for p in sorted(out.glob("ModAVD-*")) if privacy.is_source_archive(p.name)]
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
     if cache:
@@ -5849,6 +6048,8 @@ def privacy_release(args):
                                      write_only=bool(getattr(args, "privacy_cache_write_only", False)))
     else:
         report = privacy.scan_files(files, allowlist)
+    if public_only:
+        report["rules"] = "public"
     save(out / "logs/privacy.json", report)
     from_cache = (f" ({report['cache']['hits']} files from the cache {cache}{', ' + report['cache']['note'] if report['cache']['note'] else ''}; "
                   f"{report['cache']['scanned']} scanned)" if cache else " (no cache)")
@@ -6051,12 +6252,13 @@ def main():
     global HISTORY, MANIFEST_MAS30, WINDOW_MANIFEST, WINDOW_SOURCE_LOCK, PATCH_SERIES
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["prepare-history", "snapshot", "window-snapshot", "preflight", "own", "check-owned",
-                                            "assemble", "verify-zip", "patches", "replay", "incoming", "sources",
+                                            "assemble", "full-package", "verify-zip", "patches", "replay", "incoming", "sources",
                                             "bundle", "sums", "notes", "notes-budget", "privacy-release",
                                             "changelog-collect", "incoming-pr", "next-version", "release-version-check",
                                             "next-engine-series", "next-reuse-plan", "sync-next-engine", "reexport-candidate",
                                             "window-source-check", "next-only-input-check", "next-only-min-updater-check",
-                                            "next-only-incoming-plan", "fetch-components", "resolve-components"])
+                                            "next-only-incoming-plan", "fetch-components", "resolve-components",
+                                            "platforms", "platforms-only"])
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
@@ -6071,6 +6273,11 @@ def main():
     parser.add_argument("--attachment-release", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
+    parser.add_argument("--platforms", type=lambda text: text.split(","),
+                        help="changelog-collect: the platforms this release has packages for; hold the notes that are only for others")
+    parser.add_argument("--platform-record", action="append",
+                        help="platforms: record of another platform's package, from platform_packages.py; repeatable")
+    parser.add_argument("--commit", help="incoming-pr: the PR's merge commit, to read what it registers")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order
@@ -6094,6 +6301,8 @@ def main():
     parser.add_argument("--aosp-park", action="append", default=[])
     # privacy-release with --privacy-cache: scan everything and only write the cache (release.ps1 -DraftRelease)
     parser.add_argument("--privacy-cache-write-only", action="store_true")
+    # privacy-release on GitHub Actions, where the private rules must not be; logs/privacy.json records it
+    parser.add_argument("--public-rules-only", action="store_true")
     # Directories the release checkout must not be in (source trees, backups, production); repeatable.
     parser.add_argument("--protect", action="append", default=[])
     parser.add_argument("--min-free-gb", type=int, default=120)
@@ -6110,7 +6319,7 @@ def main():
     args.package = args.package or str(content / "package")
     commands = {"prepare-history": prepare_history, "resolve-components": resolve_components_command, "fetch-components": fetch_components, "snapshot": snapshot_data, "window-snapshot": window_snapshot_data,
                 "preflight": release_preflight, "own": lambda a: owned(a, True), "check-owned": owned,
-                "assemble": assemble, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
+                "assemble": assemble, "full-package": full_package, "verify-zip": verify_zip, "patches": export_patches, "replay": replay,
                 "incoming": incoming, "sources": release_sources, "bundle": bundle, "sums": sums, "notes": notes,
                 "notes-budget": notes_budget_command, "privacy-release": privacy_release, "changelog-collect": collect_command,
                 "incoming-pr": incoming_pr_command, "next-version": next_version_command,
@@ -6118,7 +6327,8 @@ def main():
                 "next-reuse-plan": next_reuse_plan,
                 "sync-next-engine": sync_next_engine, "reexport-candidate": reexport_candidate,
                 "window-source-check": window_source_check, "next-only-input-check": next_only_input_check,
-                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan}
+                "next-only-min-updater-check": next_only_min_updater_check, "next-only-incoming-plan": next_only_incoming_plan,
+                "platforms": platforms, "platforms-only": platforms_only}
     try:
         # -Build 0.42 and 0.42.0 are the same build: every command, the snapshot and the ownership marker see 0.42.0
         if args.build is not None:
