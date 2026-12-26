@@ -100,6 +100,12 @@
       ],
       "kind": "close",
       "note": ""
+    },
+    {
+      "issue": 952,
+      "prs": [],
+      "kind": "hold",
+      "note": "ModAVD/ModAVDManager#708 不在本版组件提交 9514832b73eaba020e030b65f40fbcfd1489b91f；保留到含修复的组件版本发出。"
     }
   ]
 }
