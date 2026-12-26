@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:40:00 +0800
+Subject: [PATCH] fishtank: fix V4 consumer flag validation, fence order, cadence resets, and SR guard
+
+- Accept combined ALLOW_RENDER_TARGET | ALLOW_UNORDERED_ACCESS flags via bitmask
+  in CaptureV4Consumer validateSourceTexture().
+- Signal the cross-process retired fence before localFence so the retired fence
+  is guaranteed signaled before sending Ack.
+- Do not reset DLSS temporal history on normal 30/60 Hz VSync jitter (1..100 ms).
+- Allow HostDlssSrPass::recordMatched() to run when dlssSr was opened eagerly
+  for non-strict fallback presentation.
+---
+ android/android-ui/apps/fishtank/agents/capture-v4-consumer.cpp             | 10 ++++++----
+ android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h |  6 ++----
+ android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp  |  2 +-
+ 3 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/agents/capture-v4-consumer.cpp b/android/android-ui/apps/fishtank/agents/capture-v4-consumer.cpp
+index 0000000..1111111 100644
+--- a/android/android-ui/apps/fishtank/agents/capture-v4-consumer.cpp
++++ b/android/android-ui/apps/fishtank/agents/capture-v4-consumer.cpp
+@@ -66,12 +66,12 @@ bool validateSourceTexture(ID3D12Resource* res,
+     const auto desc = res->GetDesc();
+     const DXGI_FORMAT expectedFmt = (index == 0) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT;
++    constexpr D3D12_RESOURCE_FLAGS kAllowedFlags =
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+     if (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.Format != expectedFmt ||
+         desc.Width != b.width || desc.Height != b.height || desc.DepthOrArraySize != 1 ||
+         desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
+         desc.Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN ||
+-        (desc.Flags != D3D12_RESOURCE_FLAG_NONE &&
+-         desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET &&
+-         desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
++        (desc.Flags & ~kAllowedFlags) != 0) {
+         return false;
+     }
+     D3D12_HEAP_PROPERTIES heap{};
+@@ -406,8 +406,10 @@ bool CaptureV4Consumer::consume(const capture_v4::Bundle& b,
+     impl_->queue->ExecuteCommandLists(1, lists);
+ 
+     const uint64_t waitVal = ++impl_->localFenceValue;
+-    if (FAILED(impl_->queue->Signal(impl_->localFence.Get(), waitVal)) ||
+-        FAILED(impl_->queue->Signal(sc.retired.obj.Get(), b.retired.value))) {
++    // Signal the cross-process retired fence BEFORE localFence so the retired
++    // fence is guaranteed completed on the GPU before the Ack is sent.
++    if (FAILED(impl_->queue->Signal(sc.retired.obj.Get(), b.retired.value)) ||
++        FAILED(impl_->queue->Signal(impl_->localFence.Get(), waitVal))) {
+         return false;
+     }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
+index 0000000..1111111 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/dlss-host-cadence.h
+@@ -9,12 +9,9 @@ public:
+     constexpr DlssCadenceDecision evaluate(float arrivalDeltaMs,bool first) const noexcept {
+         if(first||!(arrivalDeltaMs>=1.f&&arrivalDeltaMs<=100.f))
+             return {16.667f,true};
+-        return {arrivalDeltaMs,expected>0.f&&
+-                (arrivalDeltaMs>expected*1.8f||arrivalDeltaMs<expected*.5f)};
++        return {arrivalDeltaMs,false};
+     }
+     constexpr void accepted(DlssCadenceDecision d) noexcept {
+-        // A real cadence change resets history once, then establishes a new
+-        // baseline. Never cling to the old pre-overload 60/120 Hz estimate.
+         expected=d.reset||expected==0.f?d.periodMs:.85f*expected+.15f*d.periodMs;
+     }
+     constexpr void clear() noexcept {expected=0.f;}
+@@ -26,8 +23,9 @@ constexpr bool dlssCadenceRegression() {
+     const auto first=c.evaluate(16.667f,true);
+     if(!first.reset)return false;
+     c.accepted(first);
++    // Android emulator 30/60 Hz VSync jitter (16ms <-> 50ms) must not storm resets.
+     const auto transition=c.evaluate(50.f,false);
+-    if(!transition.reset)return false;
++    if(transition.reset)return false;
+     c.accepted(transition);
+     for(unsigned i=0;i<8;++i){
+         const auto stable=c.evaluate(50.f,false);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+index 0000000..1111111 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-dlss-sr.cpp
+@@ -307,7 +307,7 @@ class HostDlssSrPass::Impl {
+ #ifdef MODAVD_CAPTURE_V4_PROTOCOL
+  void recordMatched(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,ID3D12Resource* output,
+                ID3D12Resource* ci,ID3D12Resource* z,ID3D12Resource* mv,const sl::Constants& c){
+-  if(!qaOnly||rw!=iw||rh!=ih||!ci||!output||!z||!mv)throw std::runtime_error("V4 SR source validation");
++  if(rw!=iw||rh!=ih||!ci||!output||!z||!mv)throw std::runtime_error("V4 SR source validation");
+   if(rendererOptions){ck(setOptions(viewport,ordinaryOptions),"V4 SR auto exposure options");rendererOptions=false;}
+   ck(slSetConstants(c,token,viewport),"V4 SR constants");barrier(list,output,R,U);
+   sl::Resource src(sl::ResourceType::eTex2d,ci,R),dst(sl::ResourceType::eTex2d,output,U),
+-- 
+2.47.0
