@@ -1,0 +1,26 @@
+From 835e56092631e19dc38f1a9d659229ab905f6c82 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:19:46 +0100
+Subject: [PATCH] launcher: let ANDROID_EMU_WHPX_MAP_ON_TOUCH through to QEMU
+
+---
+ emulator/launcher/launch_qemu/env_passthrough_device.cc | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 479b41e..94f2f7f 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -61,6 +61,9 @@ constexpr std::string_view kAllowedEnvVars[] = {
+     "EOS_OVERLAY_DISABLE_VULKAN_WIN64",
+     "DISABLE_VK_LAYER_VALVE_steam_overlay_1",
+ 
++    // How guest memory enters the WHPX partition, see target/i386/whpx/whpx-all.c in QEMU.
++    "ANDROID_EMU_WHPX_MAP_ON_TOUCH",
++
+     // ModAVD's renderer memory policy; preserve the manager's explicit value.
+     "ANDROID_EMU_VK_HIDE_REBAR",
+     "ANDROID_EMU_ASG_AWAKE_SPIN_US",
+-- 
+2.56.1.windows.2
+
