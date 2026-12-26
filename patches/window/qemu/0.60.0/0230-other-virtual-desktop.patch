@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:41:19 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=AA=97=E5=8F=A3=E5=9C=A8?=
+ =?UTF-8?q?=E5=88=AB=E7=9A=84=E8=99=9A=E6=8B=9F=E6=A1=8C=E9=9D=A2=E6=97=B6?=
+ =?UTF-8?q?=E4=B8=8D=E5=86=8D=E6=8E=A5=E6=94=B6=E7=94=BB=E9=9D=A2?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+换到别的虚拟桌面以后，Windows 只是把窗口遮起来（cloaked），Qt 不知道，画面照样
+一帧帧地收。
+
+- 用 EVENT_OBJECT_CLOAKED / UNCLOAKED 事件得知窗口被遮起来和放出来，再读
+  DWMWA_CLOAKED 确认，平时没有定时检查。
+- 事件不限定进程：遮窗口的是系统外壳，事件不一定算在本进程名下。这类事件很少，
+  只处理自己窗口的。
+- 看不见期间每 2 秒的核对也看这一项。
+
+只是被别的窗口挡住的不算，画面继续更新。
+---
+ .../android/skin/qt/windows-seen-watch.cpp    | 35 +++++++++++++++++-
+ .../src/android/skin/qt/windows-seen-watch.h  | 10 ++++--
+ .../include/android/window-seen.h             |  6 ++--
+ .../test/android/window-seen_unittest.cpp     | 36 ++++++++++++-------
+ 4 files changed, 69 insertions(+), 18 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+index 3c137987..60e0ba37 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+@@ -35,6 +35,8 @@ constexpr GUID kDisplayStatus = {
+         0x2b84c20e, 0xad23, 0x4ddf,
+         {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
+ 
++WindowsSeenWatch* sWatch = nullptr;
++
+ template <typename Fn>
+ Fn systemFunction(const wchar_t* dll, const char* name) {
+     const HMODULE module =
+@@ -43,6 +45,17 @@ Fn systemFunction(const wchar_t* dll, const char* name) {
+                   : nullptr;
+ }
+ 
++bool isCloaked(HWND hwnd) {
++    using Fn = HRESULT(WINAPI*)(HWND, DWORD, PVOID, DWORD);
++    static const auto getAttribute =
++            systemFunction<Fn>(L"dwmapi.dll", "DwmGetWindowAttribute");
++    constexpr DWORD kCloaked = 14;  // DWMWA_CLOAKED
++    DWORD cloaked = 0;
++    return getAttribute &&
++           SUCCEEDED(getAttribute(hwnd, kCloaked, &cloaked, sizeof(cloaked))) &&
++           cloaked != 0;
++}
++
+ void notifySession(HWND hwnd, bool on) {
+     static const auto add = systemFunction<BOOL(WINAPI*)(HWND, DWORD)>(
+             L"wtsapi32.dll", "WTSRegisterSessionNotification");
+@@ -103,19 +116,39 @@ WindowsSeenWatch::WindowsSeenWatch(QWidget* window,
+ }
+ 
+ WindowsSeenWatch::~WindowsSeenWatch() {
++    if (mCloakHook) {
++        UnhookWinEvent(mCloakHook);
++    }
++    sWatch = nullptr;
+     detach();
+ }
+ 
+ void WindowsSeenWatch::start() {
++    sWatch = this;
+     qApp->installNativeEventFilter(this);
+     // The last one installed comes first. The main loop installs its own filter
+     // when it starts, and that keeps the mapped keys: go in front of it.
+     QTimer::singleShot(0, this,
+                        [this] { qApp->installNativeEventFilter(this); });
+     mWindow->installEventFilter(this);
++    // The shell cloaks the window when the virtual desktop changes. The hook
++    // is for all processes, as the event may count as the shell's own; it is
++    // a rare one.
++    mCloakHook = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED,
++                                 nullptr, &WindowsSeenWatch::cloakChanged, 0, 0,
++                                 WINEVENT_OUTOFCONTEXT);
+     attach();
+ }
+ 
++// static
++void CALLBACK WindowsSeenWatch::cloakChanged(HWINEVENTHOOK, DWORD, HWND hwnd,
++                                             LONG object, LONG, DWORD, DWORD) {
++    if (sWatch && hwnd && hwnd == sWatch->mHwnd && object == OBJID_WINDOW) {
++        sWatch->readWindow();
++        sWatch->report();
++    }
++}
++
+ bool WindowsSeenWatch::eventFilter(QObject*, QEvent* event) {
+     if (event->type() == QEvent::WinIdChange) {
+         attach();
+@@ -152,7 +185,7 @@ void WindowsSeenWatch::detach() {
+ }
+ 
+ void WindowsSeenWatch::readWindow() {
+-    mSeen.windowIs(IsWindowVisible(mHwnd));
++    mSeen.windowIs(IsWindowVisible(mHwnd), isCloaked(mHwnd));
+ }
+ 
+ void WindowsSeenWatch::askAgain() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+index 3f61ad9a..8e8e48f7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+@@ -27,11 +27,11 @@ class QWidget;
+ 
+ // Notices when nobody can see a top-level window although Qt takes it for a
+ // visible one: another program hid it (the manager does, for its boss key and
+-// for silent automation), the session is locked or disconnected, or the display
+-// is off. WindowSeen has the rule.
++// for silent automation), it is on another virtual desktop, the session is
++// locked or disconnected, or the display is off. WindowSeen has the rule.
+ //
+ // Windows reports all of it, so nothing runs while the window can be seen.
+-// On the UI thread.
++// One per program, on the UI thread.
+ class WindowsSeenWatch final : public QObject, public QAbstractNativeEventFilter {
+ public:
+     // |changed| is called whenever seen() has changed.
+@@ -48,6 +48,9 @@ protected:
+     bool eventFilter(QObject* target, QEvent* event) override;
+ 
+ private:
++    static void CALLBACK cloakChanged(HWINEVENTHOOK, DWORD, HWND hwnd,
++                                      LONG object, LONG, DWORD, DWORD);
++
+     // Registers the present native window, if there is one.
+     void attach();
+     void detach();
+@@ -63,6 +66,7 @@ private:
+     bool mReported = true;
+     HWND mHwnd = nullptr;
+     HPOWERNOTIFY mDisplayNotify = nullptr;
++    HWINEVENTHOOK mCloakHook = nullptr;
+     // When Windows last said that nobody is there.
+     DWORD mNobodyTick = 0;
+     QTimer mAskAgain;
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+index 85ba67d9..12190f05 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+@@ -40,9 +40,10 @@ public:
+ 
+     // The present state of the window. It counts from when the window was
+     // visible for the first time: until then nobody has hidden it.
+-    void windowIs(bool visible) {
++    void windowIs(bool visible, bool cloaked) {
+         mShown = mShown || visible;
+         mHidden = mShown && !visible;
++        mCloaked = mShown && cloaked;
+     }
+ 
+     // WM_WTSSESSION_CHANGE, with its WTS_* code.
+@@ -105,12 +106,13 @@ public:
+     // Nobody is there, so that used() would change something.
+     bool nobodyThere() const { return sessionAway() || mDisplayOff; }
+     bool seen() const {
+-        return !mHidden && !nobodyThere();
++        return !mHidden && !mCloaked && !nobodyThere();
+     }
+ 
+ private:
+     bool mShown = false;
+     bool mHidden = false;
++    bool mCloaked = false;
+     bool mLocked = false;
+     bool mDisconnected = false;
+     bool mDisplayOff = false;
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+index bbe24903..ae5cac2a 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+@@ -39,7 +39,7 @@ const WindowSeen::Session kLocked = {Answer::Yes, Answer::No};
+ WindowSeen shownWindow() {
+     WindowSeen w;
+     w.newWindow(kInUse);
+-    w.windowIs(true);
++    w.windowIs(true, false);
+     return w;
+ }
+ 
+@@ -50,20 +50,30 @@ TEST(WindowSeen, CountsAsSeenUntilItIsShown) {
+     EXPECT_TRUE(w.seen());
+     w.newWindow(kUnknown);
+     EXPECT_TRUE(w.seen());
+-    w.windowIs(false);
++    w.windowIs(false, false);
+     EXPECT_TRUE(w.seen());
+-    w.windowIs(true);
++    w.windowIs(false, true);
++    EXPECT_TRUE(w.seen());
++    w.windowIs(true, false);
+     EXPECT_TRUE(w.seen());
+ }
+ 
+ TEST(WindowSeen, HiddenFromOutside) {
+     WindowSeen w = shownWindow();
+-    w.windowIs(false);
++    w.windowIs(false, false);
+     EXPECT_FALSE(w.seen());
+     // Input can only come from other windows of the program.
+     w.used();
+     EXPECT_FALSE(w.seen());
+-    w.windowIs(true);
++    w.windowIs(true, false);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, OnAnotherVirtualDesktop) {
++    WindowSeen w = shownWindow();
++    w.windowIs(true, true);
++    EXPECT_FALSE(w.seen());
++    w.windowIs(true, false);
+     EXPECT_TRUE(w.seen());
+ }
+ 
+@@ -117,7 +127,7 @@ TEST(WindowSeen, FirstStateOfTheSession) {
+     WindowSeen w;
+     w.newWindow(kLocked);
+     EXPECT_FALSE(w.seen());
+-    w.windowIs(true);
++    w.windowIs(true, false);
+     EXPECT_FALSE(w.seen());
+     w.sessionChanged(kUnlock);
+     EXPECT_TRUE(w.seen());
+@@ -150,7 +160,7 @@ TEST(WindowSeen, WindowsActivatesItOnALockedPc) {
+     // the foreground. Input may have gone to the lock screen.
+     WindowSeen w;
+     w.newWindow(kLocked);
+-    w.windowIs(true);
++    w.windowIs(true, false);
+     w.activated(false, false);
+     EXPECT_FALSE(w.seen());
+     w.activated(false, true);
+@@ -162,7 +172,7 @@ TEST(WindowSeen, WindowsActivatesItOnALockedPc) {
+ 
+     // The same after a disconnected remote desktop.
+     w.newWindow({Answer::Unknown, Answer::Yes});
+-    w.windowIs(true);
++    w.windowIs(true, false);
+     w.activated(false, false);
+     EXPECT_FALSE(w.seen());
+ 
+@@ -213,22 +223,24 @@ TEST(WindowSeen, EveryReasonCountsOnItsOwn) {
+     WindowSeen w = shownWindow();
+     w.sessionChanged(kLock);
+     w.displayChanged(kOff);
+-    w.windowIs(false);
++    w.windowIs(false, true);
+     w.sessionChanged(kUnlock);
+     EXPECT_FALSE(w.seen());
+     w.displayChanged(kOn);
+     EXPECT_FALSE(w.seen());
+-    w.windowIs(true);
++    w.windowIs(true, true);
++    EXPECT_FALSE(w.seen());
++    w.windowIs(true, false);
+     EXPECT_TRUE(w.seen());
+ }
+ 
+ TEST(WindowSeen, ANewNativeWindowStartsOver) {
+     WindowSeen w = shownWindow();
+-    w.windowIs(false);
++    w.windowIs(false, true);
+     w.displayChanged(kOff);
+     EXPECT_FALSE(w.seen());
+     w.newWindow(kInUse);
+     EXPECT_TRUE(w.seen());
+-    w.windowIs(false);
++    w.windowIs(false, false);
+     EXPECT_TRUE(w.seen());
+ }

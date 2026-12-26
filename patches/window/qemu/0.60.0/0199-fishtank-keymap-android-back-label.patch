@@ -1,0 +1,96 @@
+From 7f70fc25147042f70ff489ace9ff2ed10fe433fa Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 19:59:10 +0100
+Subject: [PATCH] =?UTF-8?q?Fishtank=20=E6=8C=89=E9=94=AE=E6=98=A0=E5=B0=84?=
+ =?UTF-8?q?=E6=98=BE=E7=A4=BA=20Android=20=E8=BF=94=E5=9B=9E?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+只按窗口类型改变操作名。保留协议 1 的 ESCAPE 标识与现有按下、松开事件；经典窗口照旧显示 Esc。
+
+Refs ModAVD/ModAVD#576
+---
+ .../android-ui/apps/fishtank/agents/user_event_agent.cpp | 4 ++--
+ .../src/android/skin/qt/emulator-qt-window.cpp           | 5 +++++
+ .../aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h  | 1 +
+ .../src/android/skin/qt/modavd-keymap-editor.cpp         | 9 ++++++++-
+ 4 files changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
+index 9a2a1930..6d701ca7 100644
+--- a/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
++++ b/android/android-ui/apps/fishtank/agents/user_event_agent.cpp
+@@ -68,8 +68,8 @@ static void grpc_sendKey(unsigned keycode, bool is_down) {
+     writer->Write(*inputEvent);
+ }
+ 
+-// Keymap protocol 1 advertises only ESCAPE. Send the unmodified evdev code
+-// and a distinct down/up edge, not Android Back or a synthesized keypress.
++// Keep the protocol 1 ESCAPE identifier and existing evdev down/up edges.
++// The Next guest Virtio keyboard layout maps this scan code to Android Back.
+ static void grpc_sendKeymapGuestKey(unsigned key, bool down) {
+     if (key == LINUX_KEY_ESC) {
+         grpc_sendKey(key, down);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index bc06edd3..3153faec 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -245,6 +245,11 @@ static bool usesFishtankIme() {
+            getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui;
+ }
+ 
++bool EmulatorQtWindow::keymapGuestKeyIsBack() const {
++    const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
++    return isDecoupledClient() && opts->grpc_ui;
++}
++
+ static std::string resolvedAdbServerPort() {
+     const auto* opts = getConsoleAgents()->settings->android_cmdLineOptions();
+     const char* optPort = opts ? opts->adb_server_port : nullptr;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 121e4134..63dcfed8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -354,6 +354,7 @@ public:
+     int keymapGuestRotation() const;
+     QString keymapStatus() const;
+     bool hasKeymap() const { return mKeymap != nullptr; }
++    bool keymapGuestKeyIsBack() const;
+     void reportKeymapCapabilities();
+     bool keymapHintsVisible() const;
+     const QJsonObject& keymapDocument() const;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 000ffbe7..a219d2d2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -98,7 +98,7 @@ bool joystickAction(const QJsonObject& action) {
+     return type == "joystick" || type == "ldPlayerJoystick";
+ }
+ 
+-QString actionLabel(const QJsonObject& action) {
++QString localizedActionLabel(const QJsonObject& action, bool guestKeyIsBack) {
+     const QString type = action.value("type").toString();
+     if (type == "sequence") return ui("Tap sequence", "连续点按");
+     if (type == "tap") {
+@@ -117,6 +117,10 @@ QString actionLabel(const QJsonObject& action) {
+         return ui("LDPlayer joystick", "雷电摇杆");
+     }
+     if (type == "guestKey" && action.value("key") == "ESCAPE") {
++        if (guestKeyIsBack) {
++            if (action.value("mode") == "hold") return ui("Hold Android Back", "按住 Android 返回");
++            if (action.value("mode") == "pulse") return ui("Press Android Back", "点按 Android 返回");
++        }
+         if (action.value("mode") == "hold") return ui("Hold Android Escape", "按住 Android Esc");
+         if (action.value("mode") == "pulse") return ui("Press Android Escape", "点按 Android Esc");
+     }
+@@ -461,6 +465,9 @@ class KeymapEditor : public QDialog {
+ 
+     QPushButton* button(QHBoxLayout* row, const QString& caption,
+                         const std::function<void()>& click);
++    QString actionLabel(const QJsonObject& action) const {
++        return localizedActionLabel(action, mWindow && mWindow->keymapGuestKeyIsBack());
++    }
+     void closeToGuest(DialogCode result, bool switchToGameControls = false);
+     void reloadDraft();
+     void refresh();

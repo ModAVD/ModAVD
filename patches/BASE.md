@@ -23,6 +23,7 @@
 | `qemu/0.53.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 194 | windows / all | `46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff` | 按所改文件，见下文：100 个 GPL-2.0，48 个 Apache-2.0，46 个两者都有；0055、0120 里的图片另见下文 |
 | `gfxstream/0.53.0` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 117 | windows / all | `0b2a56cca37d7f0d5c397dfe774491e2b9bcd3e7` | Apache-2.0（0107、0112 重新生成的 `Etc2RGB8_2D.inl`、`Etc2RGBA8_2D.inl` 和几个着色器源文件没有文件头，按仓库 `LICENSE` 属 Apache-2.0） |
 | `crashpad/module-version22` | `platform/external/crashpad` | `dd7db6790d73210abaef36a04f2a2bd52cf22b89` | 1 | windows | `377d2d398368c38d43f4ecbca084c89a68c10530` | Apache-2.0 |
+| `window/qemu/0.60.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 249 | windows / all | `022611cd3c73ca0d5733cab6af9c4455d67b0ea9` | 0.59.0 的 247 份补丁，加宏编辑和用显卡显示画面共 2 份；保留原作者和许可证 |
 | `window/qemu/0.59.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 247 | windows / all | `0aba71b44b8d15a803e894630f6d98ebcaded65f` | 0.58.0 的 222 份补丁，加拖放、快捷设置、转屏、滚轮、第二批性能、输入法核对、F11 全屏和关窗收尾共 25 份；保留原作者和许可证 |
 | `window/qemu/0.58.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 222 | windows / all | `4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b` | 0.56.0 的 209 份补丁，加按键映射修复 6 份、新标题栏 3 份、窗口性能 4 份；保留原作者和许可证 |
 | `window/qemu/0.56.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 209 | windows / all | `18e9acf7eb071c51fc0ef6a37422844adc0d02ca` | 0.55.0 的 208 份补丁加标题栏音量与媒体静音；保留原作者和许可证 |
@@ -243,3 +244,7 @@ git am --keep-cr ../patches/engine/libslirp/17124834/*.patch
 ## Windows 0.59.0 独立窗口
 
 窗口源码按 `window/qemu/0.59.0` 回放，共 247 份补丁：0223 拖放 APK 走私有 adb 端口、认大写 `.APK`（ModAVD/ModAVD#853），0224 三点菜单里的快捷设置（ModAVD/ModAVD#854），0225 竖屏打开横屏应用时画面和点击一起转正（ModAVD/ModAVD#847），0226 滚轮（ModAVD/ModAVD#862），0227–0243 放大、看不见、启动和拖动时更省 CPU（ModAVD/ModAVD#859），0244 打字前逐个核对输入法连接（ModAVD/ModAVD#836），0245、0246 F11 全屏（ModAVD/ModAVD#854），0247 超时或关窗时结束等待设备的 adb 客户端（ModAVD/ModAVD#876）。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。
+
+## Windows 0.60.0 独立窗口
+
+窗口源码按 `window/qemu/0.60.0` 回放，共 249 份补丁：0248 在画面上编辑和预演宏（ModAVD/ModAVD#887），0249 用显卡缩放和显示安卓画面，窗口自己少占 CPU，`MODAVD_WINDOW_GPU=0` 用回原来的画法（ModAVD/ModAVD#936）。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。

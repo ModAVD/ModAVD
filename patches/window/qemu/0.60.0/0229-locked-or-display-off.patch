@@ -1,0 +1,658 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:40:35 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E9=94=81=E5=B1=8F=E3=80=81?=
+ =?UTF-8?q?=E4=BC=9A=E8=AF=9D=E6=96=AD=E5=BC=80=E6=88=96=E6=98=BE=E7=A4=BA?=
+ =?UTF-8?q?=E5=99=A8=E5=85=B3=E9=97=AD=E6=97=B6=E4=B8=8D=E5=86=8D=E6=8E=A5?=
+ =?UTF-8?q?=E6=94=B6=E7=94=BB=E9=9D=A2?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+锁屏、断开远程桌面、切换用户或显示器关闭以后，窗口对 Qt 来说仍然看得见，
+整条画面通路照常全速运行。挂机过夜时常常是这样。
+
+- 锁屏和会话断开用 WTSRegisterSessionNotification 得知，开始时先查一次；查不到
+  就当作看得见。显示器状态用 GUID_SESSION_DISPLAY_STATUS，只有「关闭」算，
+  变暗不算。
+- 程序的窗口收到按键、鼠标按键、滚轮或触摸，就说明有人在用，马上恢复画面，直到
+  Windows 再次通知。
+- 激活和鼠标移动 Windows 自己也会发：在锁着的电脑上启动窗口、脚本显示窗口、关掉
+  旁边的窗口时都有。所以只有上次通知以后电脑有过输入才算，激活还要求窗口真的在
+  前台（锁屏时不会在）。不然无人值守时窗口一显示就恢复接收，要到下次通知才会再停。
+- 主循环的事件过滤器后装，排在前面，会拿走映射过的按键；主循环开始后重新排到它
+  前面。
+- 看不见期间每 2 秒核对一次：会话已经解锁、重新连上，或者关闭显示器之后电脑有过
+  输入，就恢复。核对只会恢复画面，不会让它停下。
+- 原生窗口销毁前取消登记，重建后重新登记。
+---
+ .../android/skin/qt/windows-seen-watch.cpp    | 176 ++++++++++++++++-
+ .../src/android/skin/qt/windows-seen-watch.h  |  15 +-
+ .../include/android/window-seen.h             |  88 ++++++++-
+ .../test/android/window-seen_unittest.cpp     | 182 +++++++++++++++++-
+ 4 files changed, 439 insertions(+), 22 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+index f3eab4d6..3c137987 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+@@ -13,18 +13,86 @@
+ // limitations under the License.
+ #include "android/skin/qt/windows-seen-watch.h"
+ 
++#include <wtsapi32.h>
++
+ #include <QApplication>
+ #include <QEvent>
+ #include <QWidget>
+ 
++#include <cstring>
+ #include <utility>
+ 
++using android::WindowSeen;
++
+ namespace {
+ 
+ // How often Windows is asked again while the window cannot be seen, in case a
+ // notification got lost.
+ constexpr int kAskAgainMs = 2000;
+ 
++// GUID_SESSION_DISPLAY_STATUS, which is only declared in winnt.h.
++constexpr GUID kDisplayStatus = {
++        0x2b84c20e, 0xad23, 0x4ddf,
++        {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
++
++template <typename Fn>
++Fn systemFunction(const wchar_t* dll, const char* name) {
++    const HMODULE module =
++            LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    return module ? reinterpret_cast<Fn>(GetProcAddress(module, name))
++                  : nullptr;
++}
++
++void notifySession(HWND hwnd, bool on) {
++    static const auto add = systemFunction<BOOL(WINAPI*)(HWND, DWORD)>(
++            L"wtsapi32.dll", "WTSRegisterSessionNotification");
++    static const auto remove = systemFunction<BOOL(WINAPI*)(HWND)>(
++            L"wtsapi32.dll", "WTSUnRegisterSessionNotification");
++    if (on && add) {
++        add(hwnd, NOTIFY_FOR_THIS_SESSION);
++    } else if (!on && remove) {
++        remove(hwnd);
++    }
++}
++
++WindowSeen::Session askSession() {
++    static const auto query = systemFunction<decltype(&WTSQuerySessionInformationW)>(
++            L"wtsapi32.dll", "WTSQuerySessionInformationW");
++    static const auto release = systemFunction<decltype(&WTSFreeMemory)>(
++            L"wtsapi32.dll", "WTSFreeMemory");
++    WindowSeen::Session session;
++    LPWSTR buffer = nullptr;
++    DWORD bytes = 0;
++    if (!query || !release ||
++        !query(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfoEx,
++               &buffer, &bytes)) {
++        return session;
++    }
++    const auto* info = reinterpret_cast<const WTSINFOEXW*>(buffer);
++    if (bytes >= sizeof(*info) && info->Level == 1) {
++        using Answer = WindowSeen::Answer;
++        const auto& level = info->Data.WTSInfoExLevel1;
++        session.disconnected = level.SessionState == WTSDisconnected
++                                       ? Answer::Yes
++                                       : Answer::No;
++        // A third value says that Windows does not know.
++        if (level.SessionFlags == WTS_SESSIONSTATE_LOCK) {
++            session.locked = Answer::Yes;
++        } else if (level.SessionFlags == WTS_SESSIONSTATE_UNLOCK) {
++            session.locked = Answer::No;
++        }
++    }
++    release(buffer);
++    return session;
++}
++
++bool inputSince(DWORD tick) {
++    LASTINPUTINFO info = {sizeof(info)};
++    // Not known counts as somebody being there.
++    return !GetLastInputInfo(&info) ||
++           static_cast<LONG>(info.dwTime - tick) > 0;
++}
++
+ }  // namespace
+ 
+ WindowsSeenWatch::WindowsSeenWatch(QWidget* window,
+@@ -34,10 +102,16 @@ WindowsSeenWatch::WindowsSeenWatch(QWidget* window,
+     connect(&mAskAgain, &QTimer::timeout, this, [this] { askAgain(); });
+ }
+ 
+-WindowsSeenWatch::~WindowsSeenWatch() = default;
++WindowsSeenWatch::~WindowsSeenWatch() {
++    detach();
++}
+ 
+ void WindowsSeenWatch::start() {
+     qApp->installNativeEventFilter(this);
++    // The last one installed comes first. The main loop installs its own filter
++    // when it starts, and that keeps the mapped keys: go in front of it.
++    QTimer::singleShot(0, this,
++                       [this] { qApp->installNativeEventFilter(this); });
+     mWindow->installEventFilter(this);
+     attach();
+ }
+@@ -50,14 +124,33 @@ bool WindowsSeenWatch::eventFilter(QObject*, QEvent* event) {
+ }
+ 
+ void WindowsSeenWatch::attach() {
++    detach();
+     mHwnd = reinterpret_cast<HWND>(mWindow->internalWinId());
+-    mSeen.newWindow();
++    mSeen.newWindow({});
+     if (mHwnd) {
++        // Registered first, so that no change gets lost in between.
++        notifySession(mHwnd, true);
++        mSeen.newWindow(askSession());
++        mNobodyTick = GetTickCount();
++        // Windows answers with the present status at once.
++        mDisplayNotify = RegisterPowerSettingNotification(
++                mHwnd, &kDisplayStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
+         readWindow();
+     }
+     report();
+ }
+ 
++void WindowsSeenWatch::detach() {
++    if (mDisplayNotify) {
++        UnregisterPowerSettingNotification(mDisplayNotify);
++        mDisplayNotify = nullptr;
++    }
++    if (mHwnd) {
++        notifySession(mHwnd, false);
++        mHwnd = nullptr;
++    }
++}
++
+ void WindowsSeenWatch::readWindow() {
+     mSeen.windowIs(IsWindowVisible(mHwnd));
+ }
+@@ -66,6 +159,9 @@ void WindowsSeenWatch::askAgain() {
+     if (mHwnd) {
+         readWindow();
+     }
++    mSeen.askedAgain(
++            mSeen.sessionAway() ? askSession() : WindowSeen::Session(),
++            mSeen.displayOff() && inputSince(mNobodyTick));
+     report();
+ }
+ 
+@@ -83,22 +179,84 @@ void WindowsSeenWatch::report() {
+     mChanged();
+ }
+ 
++void WindowsSeenWatch::lookForUse(const MSG& msg) {
++    switch (msg.message) {
++        case WM_ACTIVATE:
++            if (LOWORD(msg.wParam) != WA_INACTIVE) {
++                mSeen.activated(GetForegroundWindow() == msg.hwnd,
++                                inputSince(mNobodyTick));
++            }
++            break;
++        case WM_MOUSEMOVE:
++        case WM_NCMOUSEMOVE:
++            mSeen.mouseMoved(inputSince(mNobodyTick));
++            break;
++        case WM_KEYDOWN:
++        case WM_SYSKEYDOWN:
++        case WM_POINTERDOWN:
++        case WM_NCPOINTERDOWN:
++            mSeen.used();
++            break;
++        default:
++            // The mouse buttons and wheels.
++            if ((msg.message > WM_MOUSEMOVE && msg.message <= WM_MOUSELAST) ||
++                (msg.message > WM_NCMOUSEMOVE &&
++                 msg.message <= WM_NCXBUTTONDBLCLK)) {
++                mSeen.used();
++            }
++            break;
++    }
++}
++
++// Before Qt and the window's own handlers, which keep some messages (mapped
++// keys, the title bar's mouse).
+ bool WindowsSeenWatch::nativeEventFilter(const QByteArray& type, void* message,
+                                          qintptr*) {
+     if (type != "windows_generic_MSG") {
+         return false;
+     }
+     const auto& msg = *static_cast<const MSG*>(message);
++    if (mSeen.nobodyThere()) {
++        lookForUse(msg);
++        report();
++    }
+     if (!mHwnd || msg.hwnd != mHwnd) {
+         return false;
+     }
+-    if (msg.message == WM_WINDOWPOSCHANGED) {
+-        // Comes after every way to show or hide a window, and unlike
+-        // WM_SHOWWINDOW when it is done.
+-        readWindow();
+-        report();
+-    } else if (msg.message == WM_DESTROY) {
+-        mHwnd = nullptr;
++    switch (msg.message) {
++        case WM_WINDOWPOSCHANGED:
++            // Comes after every way to show or hide a window, and unlike
++            // WM_SHOWWINDOW when it is done.
++            readWindow();
++            break;
++        case WM_WTSSESSION_CHANGE:
++            mSeen.sessionChanged(static_cast<unsigned long>(msg.wParam));
++            if (mSeen.sessionAway()) {
++                mNobodyTick = GetTickCount();
++            }
++            break;
++        case WM_POWERBROADCAST: {
++            const auto* setting =
++                    reinterpret_cast<const POWERBROADCAST_SETTING*>(msg.lParam);
++            if (msg.wParam != PBT_POWERSETTINGCHANGE || !setting ||
++                !IsEqualGUID(setting->PowerSetting, kDisplayStatus) ||
++                setting->DataLength < sizeof(DWORD)) {
++                return false;
++            }
++            DWORD status;
++            std::memcpy(&status, setting->Data, sizeof(status));
++            mSeen.displayChanged(status);
++            if (mSeen.displayOff()) {
++                mNobodyTick = GetTickCount();
++            }
++            break;
++        }
++        case WM_DESTROY:
++            detach();
++            return false;
++        default:
++            return false;
+     }
++    report();
+     return false;
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+index a95f27a2..3f61ad9a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+@@ -26,10 +26,11 @@
+ class QWidget;
+ 
+ // Notices when nobody can see a top-level window although Qt takes it for a
+-// visible one: another program hid it. The manager does, for its boss key and
+-// for silent automation. WindowSeen has the rule.
++// visible one: another program hid it (the manager does, for its boss key and
++// for silent automation), the session is locked or disconnected, or the display
++// is off. WindowSeen has the rule.
+ //
+-// Windows reports it, so nothing runs while the window can be seen.
++// Windows reports all of it, so nothing runs while the window can be seen.
+ // On the UI thread.
+ class WindowsSeenWatch final : public QObject, public QAbstractNativeEventFilter {
+ public:
+@@ -47,16 +48,22 @@ protected:
+     bool eventFilter(QObject* target, QEvent* event) override;
+ 
+ private:
+-    // Takes over the present native window, if there is one.
++    // Registers the present native window, if there is one.
+     void attach();
++    void detach();
+     void readWindow();
+     void askAgain();
+     void report();
++    // Looks whether |msg| comes from somebody who uses the program.
++    void lookForUse(const MSG& msg);
+ 
+     QWidget* const mWindow;
+     const std::function<void()> mChanged;
+     android::WindowSeen mSeen;
+     bool mReported = true;
+     HWND mHwnd = nullptr;
++    HPOWERNOTIFY mDisplayNotify = nullptr;
++    // When Windows last said that nobody is there.
++    DWORD mNobodyTick = 0;
+     QTimer mAskAgain;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+index fd95b8fe..85ba67d9 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+@@ -15,16 +15,28 @@
+ 
+ namespace android {
+ 
+-// Whether anybody can see the window, from what Windows says about it. Without
+-// any windowing system, so that it can be tested on its own; WindowsSeenWatch
+-// feeds it.
++// Whether anybody can see the window, from what Windows says about the window,
++// the session and the display. Without any windowing system, so that it can be
++// tested on its own; WindowsSeenWatch feeds it.
+ //
+ // A wrong "seen" only costs some work, a wrong "not seen" freezes a picture
+ // that somebody looks at. So whatever is not known counts as seen.
+ class WindowSeen {
+ public:
+-    // The native window is a new one, which has yet to be shown.
+-    void newWindow() { *this = WindowSeen(); }
++    enum class Answer { Unknown, No, Yes };
++
++    // What Windows answers when it is asked about the session.
++    struct Session {
++        Answer locked = Answer::Unknown;
++        Answer disconnected = Answer::Unknown;
++    };
++
++    // The native window is a new one, in |session|. It has yet to be shown.
++    void newWindow(const Session& session) {
++        *this = WindowSeen();
++        mLocked = session.locked == Answer::Yes;
++        mDisconnected = session.disconnected == Answer::Yes;
++    }
+ 
+     // The present state of the window. It counts from when the window was
+     // visible for the first time: until then nobody has hidden it.
+@@ -33,11 +45,75 @@ public:
+         mHidden = mShown && !visible;
+     }
+ 
+-    bool seen() const { return !mHidden; }
++    // WM_WTSSESSION_CHANGE, with its WTS_* code.
++    void sessionChanged(unsigned long code) {
++        switch (code) {
++            case 1:  // WTS_CONSOLE_CONNECT
++            case 3:  // WTS_REMOTE_CONNECT
++                mDisconnected = false;
++                break;
++            case 2:  // WTS_CONSOLE_DISCONNECT
++            case 4:  // WTS_REMOTE_DISCONNECT
++                mDisconnected = true;
++                break;
++            case 7:  // WTS_SESSION_LOCK
++                mLocked = true;
++                break;
++            case 8:  // WTS_SESSION_UNLOCK, by somebody who is connected
++                mLocked = false;
++                mDisconnected = false;
++                break;
++            default:
++                break;
++        }
++    }
++
++    // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed.
++    void displayChanged(unsigned long status) { mDisplayOff = status == 0; }
++
++    // Somebody uses the window, whatever Windows said about the session and
++    // the display. That holds until Windows reports the next change.
++    void used() { mLocked = mDisconnected = mDisplayOff = false; }
++
++    // The window was activated, or got a mouse move. Windows also does both by
++    // itself when it shows, hides or closes a window: with the display off, and
++    // on a locked PC, where an active window is not in the foreground. So it
++    // only counts as use if the computer got input since Windows last said
++    // that nobody is there.
++    void activated(bool inForeground, bool inputSince) {
++        if (inForeground && inputSince) {
++            used();
++        }
++    }
++    void mouseMoved(bool inputSince) {
++        if (inputSince) {
++            used();
++        }
++    }
++
++    // Asked again, in case a notification got lost. This only ends a state,
++    // as used() may have ended it for a good reason. Input turns the display
++    // on.
++    void askedAgain(const Session& session, bool inputSince) {
++        mLocked = mLocked && session.locked != Answer::No;
++        mDisconnected = mDisconnected && session.disconnected != Answer::No;
++        mDisplayOff = mDisplayOff && !inputSince;
++    }
++
++    bool sessionAway() const { return mLocked || mDisconnected; }
++    bool displayOff() const { return mDisplayOff; }
++    // Nobody is there, so that used() would change something.
++    bool nobodyThere() const { return sessionAway() || mDisplayOff; }
++    bool seen() const {
++        return !mHidden && !nobodyThere();
++    }
+ 
+ private:
+     bool mShown = false;
+     bool mHidden = false;
++    bool mLocked = false;
++    bool mDisconnected = false;
++    bool mDisplayOff = false;
+ };
+ 
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+index a15c572e..bbe24903 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+@@ -16,12 +16,29 @@
+ #include <gtest/gtest.h>
+ 
+ using android::WindowSeen;
++using Answer = WindowSeen::Answer;
+ 
+ namespace {
+ 
++constexpr unsigned long kConsoleConnect = 1;
++constexpr unsigned long kConsoleDisconnect = 2;
++constexpr unsigned long kRemoteConnect = 3;
++constexpr unsigned long kRemoteDisconnect = 4;
++constexpr unsigned long kLogon = 5;
++constexpr unsigned long kLock = 7;
++constexpr unsigned long kUnlock = 8;
++
++constexpr unsigned long kOff = 0;
++constexpr unsigned long kOn = 1;
++constexpr unsigned long kDimmed = 2;
++
++const WindowSeen::Session kUnknown;
++const WindowSeen::Session kInUse = {Answer::No, Answer::No};
++const WindowSeen::Session kLocked = {Answer::Yes, Answer::No};
++
+ WindowSeen shownWindow() {
+     WindowSeen w;
+-    w.newWindow();
++    w.newWindow(kInUse);
+     w.windowIs(true);
+     return w;
+ }
+@@ -31,7 +48,7 @@ WindowSeen shownWindow() {
+ TEST(WindowSeen, CountsAsSeenUntilItIsShown) {
+     WindowSeen w;
+     EXPECT_TRUE(w.seen());
+-    w.newWindow();
++    w.newWindow(kUnknown);
+     EXPECT_TRUE(w.seen());
+     w.windowIs(false);
+     EXPECT_TRUE(w.seen());
+@@ -43,6 +60,164 @@ TEST(WindowSeen, HiddenFromOutside) {
+     WindowSeen w = shownWindow();
+     w.windowIs(false);
+     EXPECT_FALSE(w.seen());
++    // Input can only come from other windows of the program.
++    w.used();
++    EXPECT_FALSE(w.seen());
++    w.windowIs(true);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, LockedSession) {
++    WindowSeen w = shownWindow();
++    w.sessionChanged(kLock);
++    EXPECT_FALSE(w.seen());
++    EXPECT_TRUE(w.sessionAway());
++    w.sessionChanged(kLogon);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kUnlock);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, DisconnectedSession) {
++    WindowSeen w = shownWindow();
++    w.sessionChanged(kRemoteDisconnect);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kConsoleConnect);
++    EXPECT_TRUE(w.seen());
++
++    // Taken over by remote desktop, whichever message comes first.
++    w.sessionChanged(kConsoleDisconnect);
++    w.sessionChanged(kLock);
++    w.sessionChanged(kRemoteConnect);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kUnlock);
++    EXPECT_TRUE(w.seen());
++    w.sessionChanged(kLock);
++    w.sessionChanged(kRemoteConnect);
++    w.sessionChanged(kConsoleDisconnect);
++    w.sessionChanged(kUnlock);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, OnlyADisplayThatIsOffCounts) {
++    WindowSeen w = shownWindow();
++    w.displayChanged(kDimmed);
++    EXPECT_TRUE(w.seen());
++    w.displayChanged(kOff);
++    EXPECT_FALSE(w.seen());
++    EXPECT_TRUE(w.displayOff());
++    w.displayChanged(kDimmed);
++    EXPECT_TRUE(w.seen());
++    w.displayChanged(kOff);
++    w.displayChanged(kOn);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, FirstStateOfTheSession) {
++    WindowSeen w;
++    w.newWindow(kLocked);
++    EXPECT_FALSE(w.seen());
++    w.windowIs(true);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kUnlock);
++    EXPECT_TRUE(w.seen());
++
++    w.newWindow({Answer::Unknown, Answer::Yes});
++    EXPECT_FALSE(w.seen());
++    w.newWindow(kUnknown);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, UseEndsWhatWindowsSaidUntilItSaysMore) {
++    WindowSeen w = shownWindow();
++    w.sessionChanged(kLock);
++    w.sessionChanged(kRemoteDisconnect);
++    w.displayChanged(kOff);
++    w.used();
++    EXPECT_TRUE(w.seen());
++    // Asking again must not take the picture away from who uses the window.
++    w.askedAgain({Answer::Yes, Answer::Yes}, false);
++    EXPECT_TRUE(w.seen());
++    w.displayChanged(kOff);
++    EXPECT_FALSE(w.seen());
++    w.used();
++    w.sessionChanged(kLock);
++    EXPECT_FALSE(w.seen());
++}
++
++TEST(WindowSeen, WindowsActivatesItOnALockedPc) {
++    // Started on a locked PC: the first show activates the window, but not in
++    // the foreground. Input may have gone to the lock screen.
++    WindowSeen w;
++    w.newWindow(kLocked);
++    w.windowIs(true);
++    w.activated(false, false);
++    EXPECT_FALSE(w.seen());
++    w.activated(false, true);
++    EXPECT_FALSE(w.seen());
++    w.askedAgain(kLocked, true);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kUnlock);
++    EXPECT_TRUE(w.seen());
++
++    // The same after a disconnected remote desktop.
++    w.newWindow({Answer::Unknown, Answer::Yes});
++    w.windowIs(true);
++    w.activated(false, false);
++    EXPECT_FALSE(w.seen());
++
++    // The unlock message got lost: only the unlocked PC has the window in the
++    // foreground.
++    w.activated(true, true);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, NothingButInputIsUseWhileTheDisplayIsOff) {
++    // Started or activated by a script at night, under a mouse that lies still.
++    WindowSeen w = shownWindow();
++    w.displayChanged(kOff);
++    w.activated(true, false);
++    EXPECT_FALSE(w.seen());
++    w.mouseMoved(false);
++    EXPECT_FALSE(w.seen());
++    w.mouseMoved(true);
++    EXPECT_TRUE(w.seen());
++
++    w.displayChanged(kOff);
++    w.activated(true, true);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, AskingAgainEndsWhatIsOver) {
++    WindowSeen w = shownWindow();
++    w.sessionChanged(kLock);
++    w.askedAgain(kLocked, true);
++    EXPECT_FALSE(w.seen());
++    w.askedAgain(kUnknown, true);
++    EXPECT_FALSE(w.seen());
++    w.askedAgain(kInUse, false);
++    EXPECT_TRUE(w.seen());
++
++    w.sessionChanged(kConsoleDisconnect);
++    w.askedAgain({Answer::Unknown, Answer::No}, false);
++    EXPECT_TRUE(w.seen());
++
++    w.displayChanged(kOff);
++    w.askedAgain(kInUse, false);
++    EXPECT_FALSE(w.seen());
++    w.askedAgain(kUnknown, true);
++    EXPECT_TRUE(w.seen());
++}
++
++TEST(WindowSeen, EveryReasonCountsOnItsOwn) {
++    WindowSeen w = shownWindow();
++    w.sessionChanged(kLock);
++    w.displayChanged(kOff);
++    w.windowIs(false);
++    w.sessionChanged(kUnlock);
++    EXPECT_FALSE(w.seen());
++    w.displayChanged(kOn);
++    EXPECT_FALSE(w.seen());
+     w.windowIs(true);
+     EXPECT_TRUE(w.seen());
+ }
+@@ -50,8 +225,9 @@ TEST(WindowSeen, HiddenFromOutside) {
+ TEST(WindowSeen, ANewNativeWindowStartsOver) {
+     WindowSeen w = shownWindow();
+     w.windowIs(false);
++    w.displayChanged(kOff);
+     EXPECT_FALSE(w.seen());
+-    w.newWindow();
++    w.newWindow(kInUse);
+     EXPECT_TRUE(w.seen());
+     w.windowIs(false);
+     EXPECT_TRUE(w.seen());

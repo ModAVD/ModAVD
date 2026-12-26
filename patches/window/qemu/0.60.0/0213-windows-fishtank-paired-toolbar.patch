@@ -1,0 +1,47 @@
+From 6ab651d9b0764a37a9058a97c1917e84967983fc Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:12:58 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=B7=B2=E6=9C=89=E5=AE=8F=E6=88=96?=
+ =?UTF-8?q?=E8=BF=94=E5=9B=9E=E9=94=AE=E6=96=B9=E6=A1=88=E6=97=B6=EF=BC=8C?=
+ =?UTF-8?q?=E5=BC=80=E7=AA=97=E4=B9=9F=E6=98=BE=E7=A4=BA=E7=BC=96=E8=BE=91?=
+ =?UTF-8?q?=E5=92=8C=E6=80=A5=E5=81=9C=E6=8C=89=E9=92=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../src/android/skin/qt/emulator-qt-window.cpp     | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 74efc8c13c66380fcf5847553ba8fa7f921849a5..189873f6982e9b12ae60455512f76160cefde475 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -914,6 +914,15 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     }
+     mPreviouslyFramed = mFrameAlways;
+
++#ifdef _WIN32
++    // The title bar checks the editor context during construction. A v2
++    // profile or a selected guest key has no legacy document variable.
++    const auto* keymapOptions = getConsoleAgents()->settings->android_cmdLineOptions();
++    const bool visibleClient = keymapOptions->grpc_ui && isDecoupledClient() && !keymapOptions->qt_hide_window;
++    const bool paired = visibleClient && qEnvironmentVariableIsSet("MODAVD_KEYMAP_NEXT");
++    const auto keymapPath = paired ? modavd::keymap::beginNextSession()
++                                   : qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT");
++#endif
+     mToolWindow = new ToolWindow(this, &mContainer, mEventLogger,
+                                  mUserActionsCounter);
+
+@@ -1191,11 +1200,6 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     }
+
+ #ifdef _WIN32
+-    const auto* keymapOptions = getConsoleAgents()->settings->android_cmdLineOptions();
+-    const bool visibleClient = keymapOptions->grpc_ui && isDecoupledClient() && !keymapOptions->qt_hide_window;
+-    const bool paired = visibleClient && qEnvironmentVariableIsSet("MODAVD_KEYMAP_NEXT");
+-    const auto keymapPath = paired ? modavd::keymap::beginNextSession()
+-                                   : qEnvironmentVariable("MODAVD_KEYMAP_DOCUMENT");
+     // Only the visible Fishtank client owns the remote input and VM-state
+     // connections. Leave other gRPC UIs alone and preserve classic snapshots.
+     if (QDir::isAbsolutePath(keymapPath) &&
