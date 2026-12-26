@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import zipfile
 
 HERE = Path(__file__).resolve().parent
@@ -33,7 +34,8 @@ def gh(*args, **options):
 
 
 def check_commit(version, commit):
-    """The records count only as they are at the head of the protected release branch."""
+    """The records count only as they are at the head of the protected release branch. That does not say that anyone
+    reviewed them: the maintainer's script compares with the release PR before it publishes."""
     branch = f"release/{version.rpartition('.')[0]}"
     data = ci.api(f"repos/{REPO}/branches/{branch.replace('/', '%2F')}")
     if data["commit"]["sha"] != commit or data["protected"] is not True:
@@ -108,11 +110,23 @@ def normal(text):
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).rstrip("\n")
 
 
-def check_draft(draft, version, commit, notes, wanted):
+def made_draft(version, attempts=4):
+    """The one release that is there now. A list read right after making it may be behind."""
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(5)
+        found = [r for r in ci.api(f"repos/{REPO}/releases?per_page=30") if r["tag_name"] == f"v{version}"]
+        if len(found) == 1 and all(a["digest"] for a in found[0]["assets"]):
+            return found[0]
+    raise ValueError(f"v{version} has {len(found)} releases after making the draft, expected one with all digests; "
+                     "delete the draft and run the workflow again")
+
+
+def check_draft(draft, version, notes, wanted):
     """What GitHub stored, by its own digests. `wanted` is {name: (bytes, sha256)}."""
     got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in draft["assets"]}
-    if (draft["draft"] is not True or draft["name"] != f"ModAVD {version}" or draft["target_commitish"] != commit
-            or normal(draft["body"]) != normal(notes) or got != wanted or len(draft["assets"]) != len(wanted)):
+    if (draft["draft"] is not True or draft["name"] != f"ModAVD {version}" or normal(draft["body"]) != normal(notes)
+            or got != wanted or len(draft["assets"]) != len(wanted)):
         raise ValueError(f"The draft {draft['html_url']} is not what was uploaded; delete it and run the workflow again")
 
 
@@ -145,13 +159,13 @@ def main():
         (folder / SUMS).write_bytes(sums)
         (folder / "notes.md").write_text(notes, encoding="utf-8", newline="\n")
         wanted = {**files, SUMS: (len(sums), release.sha(folder / SUMS))}
-        gh("release", "create", f"v{version}", "--repo", REPO, "--draft", "--target", commit, "--title", f"ModAVD {version}",
+        # No --target: GitHub may refuse this token a commit whose workflows are not those of main. The maintainer's script
+        # makes the tag on `commit` before it publishes, and then the target of the draft does not count.
+        gh("release", "create", f"v{version}", "--repo", REPO, "--draft", "--title", f"ModAVD {version}",
            "--notes-file", str(folder / "notes.md"), *(str(folder / name) for name in wanted))
-        found = [r for r in ci.api(f"repos/{REPO}/releases?per_page=30") if r["tag_name"] == f"v{version}"]
-        if len(found) != 1:
-            raise ValueError(f"v{version} has {len(found)} releases after making the draft, expected one")
-        check_draft(found[0], version, commit, notes, wanted)
-        print(f"Draft of {version} with {len(wanted)} files: {found[0]['html_url']}")
+        made = made_draft(version)
+        check_draft(made, version, notes, wanted)
+        print(f"Draft of {version} with {len(wanted)} files: {made['html_url']}")
     except (ValueError, OSError, KeyError, TypeError, RuntimeError, zipfile.BadZipFile) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1

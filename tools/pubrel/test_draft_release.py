@@ -36,7 +36,7 @@ class GitHub:
         self.assets["engine-source.tar.xz"] = {"bytes": 3, "sha256": "e" * 64}   # not published on its own
         self.sums = "".join(f"{sha(data)}  {name}\n" for name, data in sorted(files.items()))
         self.branch = {"commit": {"sha": COMMIT}, "protected": True}
-        self.releases, self.created, self.stored = [], [], {}
+        self.releases, self.created, self.stored, self.after = [], [], {}, lambda releases: releases
         raw = io.BytesIO()
         with zipfile.ZipFile(raw, "w") as z:
             for name, data in {".modavd-release.json": b"{}", "logs/built-from.json": b"{}", **artifact}.items():
@@ -63,10 +63,11 @@ class GitHub:
             self.created.append(args)
             paths = [Path(a) for a in args[args.index("--notes-file") + 2:]]
             self.stored = {p.name: p.read_bytes() for p in paths}
-            self.releases = [{"id": 9, "tag_name": f"v{VERSION}", "draft": True, "name": f"ModAVD {VERSION}", "target_commitish": COMMIT,
+            self.releases = [{"id": 9, "tag_name": f"v{VERSION}", "draft": True, "name": f"ModAVD {VERSION}",
                               "body": Path(args[args.index("--notes-file") + 1]).read_text(encoding="utf-8").replace("\n", "\r\n"),
                               "html_url": "https://github.com/ModAVD/ModAVD/releases/9",
                               "assets": [{"name": n, "size": len(d), "digest": "sha256:" + sha(d)} for n, d in self.stored.items()]}]
+            self.releases = self.after(self.releases)
             return b""
         if "--paginate" in args:
             return "".join(json.dumps(r) + "\n" for r in self.releases).encode()
@@ -78,7 +79,7 @@ class GitHub:
 
 
 class Draft(unittest.TestCase):
-    def draft(self, github, run="77", registered=None):
+    def draft(self, github, run="77", registered=None, version=VERSION, commit=COMMIT):
         registered = LINUX if registered is None else registered
 
         def platform_download(parts, root):
@@ -93,10 +94,10 @@ class Draft(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             table = Path(work) / "pins.json"
             table.write_text(json.dumps(pins), encoding="utf-8")
-            argv = ["draft_release.py", "--version", VERSION, "--commit", COMMIT, "--run", run, "--folder", str(Path(work) / "release")]
+            argv = ["draft_release.py", "--version", version, "--commit", commit, "--run", run, "--folder", str(Path(work) / "release")]
             with (mock.patch.object(draft.ci, "api", github.api), mock.patch.object(draft, "gh", github.gh),
                   mock.patch.object(draft.ci, "download", github.download), mock.patch.object(draft.inputs, "download", platform_download),
-                  mock.patch.object(draft.inputs, "PINS", table), mock.patch.object(sys, "argv", argv),
+                  mock.patch.object(draft.inputs, "PINS", table), mock.patch.object(sys, "argv", argv), mock.patch.object(draft.time, "sleep"),
                   contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
                 code = draft.main()
         return code, out.getvalue() + err.getvalue()
@@ -113,7 +114,30 @@ class Draft(unittest.TestCase):
         self.assertEqual({n: d for n, d in github.stored.items() if n != "SHA256SUMS.txt"}, WINDOWS)
         self.assertEqual(github.stored["SHA256SUMS.txt"].decode(), github.sums.replace("\n", "\r\n"))
         args = github.created[0]
-        self.assertEqual(args[:9], ("release", "create", "v1.2.3", "--repo", "ModAVD/ModAVD", "--draft", "--target", COMMIT, "--title"))
+        self.assertEqual(args[:8], ("release", "create", "v1.2.3", "--repo", "ModAVD/ModAVD", "--draft", "--title", "ModAVD 1.2.3"))
+        self.assertNotIn("--target", args)
+
+    def test_what_is_there_after_making_the_draft_is_checked(self):
+        def digest(value):
+            def change(releases):
+                releases[0]["assets"][0]["digest"] = value
+                return releases
+            return change
+
+        for after, message in ((digest("sha256:" + "0" * 64), "not what was uploaded"), (digest(None), "has 1 releases"),
+                               (lambda _: [], "has 0 releases"), (lambda releases: releases * 2, "has 2 releases")):
+            github = GitHub(WINDOWS, WINDOWS)
+            github.after = after
+            code, text = self.draft(github)
+            with self.subTest(message=message):
+                self.assertEqual((code, len(github.created)), (1, 1), text)
+                self.assertRegex(text, message)
+
+    def test_version_and_commit_have_one_form(self):
+        for change in (dict(version="1.2"), dict(version="v1.2.3"), dict(version="1.2.03"), dict(version="1.2.3\n"),
+                       dict(commit="main"), dict(commit="C" * 40), dict(commit="c" * 39)):
+            with self.subTest(change=change):
+                self.refused(GitHub(WINDOWS, WINDOWS), "version is X.Y.Z", **change)
 
     def test_other_platforms_come_from_their_registered_release(self):
         github = GitHub({**WINDOWS, **LINUX}, WINDOWS)
@@ -166,14 +190,14 @@ class Draft(unittest.TestCase):
 
     def test_what_github_stored_is_compared(self):
         wanted = {"a.zip": (3, "1" * 64)}
-        good = {"draft": True, "name": "ModAVD 1.2.3", "target_commitish": COMMIT, "body": "x\r\ny \r\n", "html_url": "u",
+        good = {"draft": True, "name": "ModAVD 1.2.3", "body": "x\r\ny \r\n", "html_url": "u",
                 "assets": [{"name": "a.zip", "size": 3, "digest": "sha256:" + "1" * 64}]}
-        draft.check_draft(good, VERSION, COMMIT, "x\ny\n", wanted)
-        for change in ({"draft": False}, {"name": "other"}, {"target_commitish": "main"}, {"body": "z"}, {"assets": []},
+        draft.check_draft(good, VERSION, "x\ny\n", wanted)
+        for change in ({"draft": False}, {"name": "other"}, {"body": "z"}, {"assets": []},
                        {"assets": [{**good["assets"][0], "digest": None}]}, {"assets": [{**good["assets"][0], "size": 4}]},
                        {"assets": good["assets"] + [{**good["assets"][0], "name": "b.zip"}]}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "not what was uploaded"):
-                draft.check_draft({**good, **change}, VERSION, COMMIT, "x\ny\n", wanted)
+                draft.check_draft({**good, **change}, VERSION, "x\ny\n", wanted)
 
 
 if __name__ == "__main__":

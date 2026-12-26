@@ -86,7 +86,7 @@ After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml
 
 - The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the head of the release branch. If one file does not match, no draft is made. The commit has to be the head of the protected release branch.
 - If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
-- It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records before making it public.
+- It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records and makes the tag on the release commit before making it public. Do not publish the draft on the web page: the tag would end up on main.
 - It cannot be used when the artifact has expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
 
 ## Linux and macOS packages
