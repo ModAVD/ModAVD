@@ -7,7 +7,7 @@
 ## 准备组件和构建输入
 
 1. 确认组件已有可用的正式 Release。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。发版开始时取最新正式 Release，要暂缓就在[组件配置](tools/pubrel/config/components.json)里写 `tag`。不以分支头或本机重编件代替附件。Windows 新引擎必带 ModAVDDigitalis，组件发布前就要测好。在线打包时，ZIP 和 `SHA256SUMS.txt` 都要匹配 GitHub 公布的 SHA-256，缓存也一样。预检还会核对[管理器要求的大小上限和必备文件](tools/pubrel/README.md)。若选中的管理器提交仍声明 `DigitalisDigest`，内层 `SHA256SUMS` 的摘要必须与它一致。
-2. 核对[新引擎](tools/build/next/README.md)和[独立窗口](tools/build/README.md)的成品、源码锁与本版选中的补丁组。重编的要先传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再开 PR 登记进 [`package-inputs.json`](tools/pubrel/config/package-inputs.json)，`keep_incoming` 写上这一版留在 `incoming/` 的主题；没重编的不用动。发版链只按这份登记表取引擎、窗口，以及 0.53.0 的整包和源码包（`qemu-img.exe` 等共享文件和它们的源码从里面取）。补丁的上游基准提交变了，或者改了新的上游项目，同时更新 [NOTICE.txt](package/LICENSES/NOTICE.txt) 的「MODIFIED SOFTWARE」。独立窗口没有任何改动时，登记表留着版本 W 的窗口，就是原样沿用：不换锁、不重编、不建窗口源码分支或 tag，发版链自己取版本 W 发布的整包来核对；条件和核对项见[编译说明](tools/build/README.md#沿用已发布的窗口不换锁)。
+2. 核对[新引擎](tools/build/next/README.md)和[独立窗口](tools/build/README.md)的成品、源码锁与本版选中的补丁组。重编的要先传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再开 PR 登记进 [`package-inputs.json`](tools/pubrel/config/package-inputs.json)，`keep_incoming` 写上这一版留在 `incoming/` 的主题（连上层目录写，如 `window/linux-next-fishtank`）；没重编的不用动。发版链只按这份登记表取引擎、窗口，以及 0.53.0 的整包和源码包（`qemu-img.exe` 等共享文件和它们的源码从里面取）。补丁的上游基准提交变了，或者改了新的上游项目，同时更新 [NOTICE.txt](package/LICENSES/NOTICE.txt) 的「MODIFIED SOFTWARE」。独立窗口没有任何改动时，登记表留着版本 W 的窗口，就是原样沿用：不换锁、不重编、不建窗口源码分支或 tag，发版链自己取版本 W 发布的整包来核对；条件和核对项见[编译说明](tools/build/README.md#沿用已发布的窗口不换锁)。
 3. 配置源码基准、构建源码、回放副本、输出目录、Python、7-Zip 和本机隐私规则。组件和许可证不再需要本机私有目录；许可证文本在 `package/LICENSES/`。参考[组包工具说明](tools/pubrel/README.md)。
 
 ## 整包版本号
@@ -30,7 +30,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
 
-这一版带不带 Linux，看登记表里 `linux-x64` 一节，预检会写明。不带时，只和 Linux 有关的更新说明自动扣下，留给下一个带 Linux 的版本。带的时候，发版链看不出 Linux 包里有没有某个修复，遇到只改 Linux 的修复 PR 会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 整包](tools/pubrel/README.md#linux-整包)。
+这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
 
 `-Build` 是共享文件所属的经典引擎构建号，固定写 0.53。`-MinUpdater` 是能直接升级到本版的最低版本，要填已经正式发布、带两个引擎的整包，现在是 0.54.0。发版工具和组件配置跟随调用方，进包文件取自 `release/<X>.<Y>`。不用为更新工具把 main 并进发版线。
 
@@ -41,7 +41,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 | 阶段 | 做什么 |
 | --- | --- |
 | `changelog` | 写入或复用工作目录的 `components.resolved.json`，按两次实际选版汇总组件更新。核 `-Hold`、`-Unhold`、`-KeepIncoming`。走 PR 时把更新内容和组件表一起提交。 |
-| `package` | 拉取本轮解析结果指定的附件，校验组装清单、来源、许可证、ZIP 及隐私；给了 `-PackageRun` 就接收 GitHub 上拼好的包、重做这些核对。最后放进 Linux 的包。 |
+| `package` | 拉取本轮解析结果指定的附件，校验组装清单、来源、许可证、ZIP 及隐私；给了 `-PackageRun` 就接收 GitHub 上拼好的包、重做这些核对。最后放进 Linux、macOS 的包。 |
 | `replay` | 回放本版重编的源码，与构建逐提交对照。沿用的源码只核旧 tag。 |
 | `issues` | 修复 PR 的合并提交须是本版选中组件 tag 的祖先。未进包的修复保留 pending。 |
 | `release-commit` | 两条路径共用记录生成步骤。走 PR 时提交记录并补完 BASE.md，走附件时记录写到工作目录的 `release/`，发布清单生成后结束。 |
@@ -51,7 +51,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 ## 不带 Windows 的版本
 
-各平台共用版本号。只有 Linux 有东西要发时，可以发一个不带 Windows 的版本：
+各平台共用版本号。只有 Linux、macOS 有东西要发时，可以发一个不带 Windows 的版本，带其中一个或两个都带：
 
 ```powershell
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z> -WithoutWindows `
@@ -61,8 +61,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 - 版本号只能加第三位，发版分支从上一版到现在不能有进包改动。还没发的 Windows 修复和它们的更新说明因此不会被这一版用掉。
 - 发版记录挂在 Release 附件上，tag 打在发版分支原来的提交上，组件表照抄上一版。
 - 发布时不标 Latest：旧管理器只看 Latest，会查不到更新包。Mirror 酱的两个工作流会跳过它。发布时跑的是 tag 上的工作流，所以从 0.59 及以前的发版线上不能这样发，发版链会停。
-- issue 只关 `-IssuesFile` 里列的，每条写明 `Note`、不写 `Prs`。带着修复 PR 的 issue 等下一个带 Windows 的版本。反过来，修复只在 Linux 包里的 issue，在不带 Linux 的版本里也会留着。
-- 更新内容是 `-Note` 手写的，`main` 上对应的说明文件没有用掉。以后发带 Linux 的 Windows 版时，用 `-Hold ModAVD:<文件名>` 扣下已经公布过的。
+- issue 只关 `-IssuesFile` 里列的，每条写明 `Note`、不写 `Prs`。带着修复 PR 的 issue 等下一个带 Windows 的版本。反过来，修复只在 Linux 或 macOS 包里的 issue，在不带那个平台的版本里也会留着；还有修复随 Windows 包发出的照常关。
+- 更新内容是 `-Note` 手写的，`main` 上对应的说明文件没有用掉。以后发带这些平台的 Windows 版时，用 `-Hold ModAVD:<文件名>` 扣下已经公布过的。
 
 ## 合并、回归和发布
 

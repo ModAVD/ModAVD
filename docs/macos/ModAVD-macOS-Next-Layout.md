@@ -25,7 +25,7 @@
 | 所有 Go 同包测试、包内 `testdata/`、特定构建标签文件 | 保留 Go 的白盒测试、覆盖率、条件编译与相对样本路径。拆生产包时连同其对应测试迁到新包，禁止集中到仓库顶层。只把独立执行的跨进程黑盒测试放进 `tests/integration/` |
 | `internal/ui/web`、`internal/i18n/locales`、`internal/bootscreen/art`、`internal/guest/{scripts,proxyd,regional}`、`internal/report/*.ps1`、`internal/uiwindow/modavd.ico` | [Go embed 规则](https://pkg.go.dev/embed) 按所属包解析，不允许 `..`。保持资源与生成器的相对位置，比较嵌入清单和运行时读取结果。两份被嵌入的说明文件分开处理，见第 3 节 |
 | 两仓 `scripts/privacy.py`、各自的隐私白名单、Core `scripts/checks.py` | [shared-scripts](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/.github/workflows/ci.yml#L166-L196) 逐字节对照的是 `privacy.py`，另从 Core 取得 `checks.py` 校验发布片段。当前 Manager 无 `scripts/repo_checks.py` 或 `scripts/test_repo_checks.py`。不凭旧快照增加同步项，不扩大白名单 |
-| Core `patches/`、`manifests/`、`release/`、`changelog.d/`、`incoming/`、生产工具与发布配置 | 构建、发布与元数据检查按路径读取。[补丁收件目录规则](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/scripts/checks.py#L79-L87) 允许 `incoming/<topic>/tests/`。#774 已归档，其随补丁测试不再迁移 |
+| Core `patches/`、`manifests/`、`release/`、`changelog.d/`、`incoming/`、生产工具与发布配置 | 构建、发布与元数据检查按路径读取。[补丁收件目录规则](https://github.com/ModAVD/ModAVD/blob/109991900a92cc2da9a1585787e51050a3503062/scripts/checks.py#L79-L87) 允许 `incoming/<topic>/tests/`。#774 已归档，其随补丁测试不再迁移。后来 `patches/` 和 `incoming/` 里各分出 `engine/`、`window/`，见 [patches/README.md](../../patches/README.md) |
 | 两仓根部现有的 README、AGENTS、CONTRIBUTING、RELEASING、LICENSE、NOTICE 与语言版本 | 保留外链、工具发现和授权声明。各仓按实际已有文件处理。独立交付的 package、bridge、prefetch 等目录保留简短入口 |
 
 ## 3　文档迁移批次

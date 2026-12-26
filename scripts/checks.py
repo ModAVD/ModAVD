@@ -32,7 +32,7 @@ NOREPLY_AUTHOR = re.compile(r"[^<>\r\n]+ <(?:[0-9]+\+)?[A-Za-z0-9][A-Za-z0-9-]{0
 UPSTREAM_PICK = re.compile(r"(?m)^\(cherry picked from commit [0-9a-f]{40}\)\r?$")
 PLAIN_AUTHOR = re.compile(r"[^<>@\r\n]+ <[^<>@\s]+@[^<>@\s]+\.[^<>@\s]+>")
 # The AOSP projects a patch series may be based on: platform/..., and the one the new engine takes from elsewhere
-# (next/libslirp, checked out at third_party/libslirp).
+# (engine/libslirp, checked out at third_party/libslirp).
 UPSTREAM_PROJECT = re.compile(r"platform/[a-zA-Z0-9_/-]+|trusty/external/qemu-libslirp")
 
 
@@ -78,17 +78,27 @@ def patch_author(data):
     return f"{addresses[0].display_name} <{addresses[0].addr_spec}>"
 
 
+# incoming/ is split like patches/: the engine's patches, and those of the window program.
+INCOMING_KINDS = ("engine", "window")
+
+
 def check_incoming(root):
-    """incoming/<topic>/*.patch are merged contributions waiting for the next release, which imports them with
-    git am (authorship kept) and removes them. Tests may sit in incoming/<topic>/tests/, never in the patch."""
+    """incoming/<engine|window>/<topic>/*.patch are merged contributions waiting for the next release, which imports them
+    with git am (authorship kept) and removes them. Tests may sit in <topic>/tests/, never in the patch. A topic name is
+    used once in all of incoming/: release records from before the two folders name topics without them."""
     incoming = root / "incoming"
-    count = 0
+    topic = rf"(?P<kind>{'|'.join(INCOMING_KINDS)})/(?P<name>[a-z0-9][a-z0-9._-]*)"
+    count, kinds = 0, {}
     for path in sorted(incoming.rglob("*")) if incoming.is_dir() else []:
         rel = path.relative_to(incoming).as_posix()
-        if path.is_dir() or rel == "README.md" or re.fullmatch(r"[a-z0-9][a-z0-9._-]*/tests/.+", rel):
+        if path.is_dir() or rel == "README.md" or re.fullmatch(topic + r"/tests/.+", rel):
             continue
-        if not re.fullmatch(r"[a-z0-9][a-z0-9._-]*/[^/]+\.patch", rel):
-            raise ValueError(f"incoming/{rel}: only incoming/<topic>/*.patch and incoming/<topic>/tests/ belong here")
+        found = re.fullmatch(topic + r"/[^/]+\.patch", rel)
+        if not found:
+            raise ValueError(f"incoming/{rel}: only <topic>/*.patch and <topic>/tests/ under incoming/engine/ (the engine) "
+                             "or incoming/window/ (the window program) belong here")
+        if kinds.setdefault(found["name"], found["kind"]) != found["kind"]:
+            raise ValueError(f"incoming/{rel}: incoming/{kinds[found['name']]}/ already has a topic of this name")
         data = path.read_bytes()
         message = re.split(rb"(?m)^---\r?$", data, maxsplit=1)[0]
         if not data.startswith(b"From ") or b"\ndiff --git " not in data or re.search(rb"(?im)^co-authored-by:", message):
@@ -785,10 +795,10 @@ def replay(root, work):
         check_base_row(base_text, s)
         directory = s["dir"]
         # from 0.42 new series directories are named after the version (qemu/0.53.0): the second part may have dots,
-        # but not start with one (so never . or ..). The next-generation engine's series sit one level down, under
-        # next/ (next/goldfish/17124834), apart from the classic ones; so do the window program's own groups of a
-        # window-only build, under window/ (window/qemu/0.54.0).
-        if not re.fullmatch(r"(?:next/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
+        # but not start with one (so never . or ..). The engine's series sit one level down, under engine/
+        # (engine/goldfish/17124834), apart from the classic ones; so do the window program's own groups, under
+        # window/ (window/qemu/0.54.0).
+        if not re.fullmatch(r"(?:engine/|window/)?[a-z0-9_-]+/[a-z0-9][a-z0-9_.-]*", directory):
             raise ValueError("Unsafe series directory")
         repo = work / directory.replace("/", "-")
         key = (s["upstream"], s["base"])

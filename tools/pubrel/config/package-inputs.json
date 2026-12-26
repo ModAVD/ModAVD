@@ -3,7 +3,7 @@
   "version": "0.59.0",
   "build": "0.53",
   "content": "e62aea9911acd83d64a317dfdb7679196bd41e2d",
-  "keep_incoming": ["linux-next-fishtank"],
+  "keep_incoming": ["window/linux-next-fishtank"],
   "win-x64": {
     "engine": {
       "repo": "ModAVD/ModAVDPrebuilts",
