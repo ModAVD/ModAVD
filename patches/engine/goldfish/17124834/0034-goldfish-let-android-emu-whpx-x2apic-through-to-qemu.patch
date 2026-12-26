@@ -1,0 +1,24 @@
+From 95b09d015c7484b7d00f29faa08f03e9dc275c64 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:19:43 +0100
+Subject: [PATCH] launcher: let ANDROID_EMU_WHPX_X2APIC through to QEMU
+
+---
+ emulator/launcher/launch_qemu/env_passthrough_device.cc | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index 479b41e..5d19b58 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -69,6 +69,7 @@ constexpr std::string_view kAllowedEnvVars[] = {
+     // Switches of the WHPX accelerator, see target/i386/whpx/whpx-all.c in QEMU.
+     "ANDROID_EMU_WHPX_INVTSC",
+     "ANDROID_EMU_WHPX_KEEP_XSAVE",
++    "ANDROID_EMU_WHPX_X2APIC",
+ 
+     // TCP keepalive of the guest's connections, see src/tcp_subr.c in libslirp.
+     "ANDROID_EMU_SLIRP_TCP_KEEPALIVE",
+-- 
+2.56.1.windows.2
+

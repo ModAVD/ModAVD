@@ -1,0 +1,198 @@
+From 5e4cda9ed56f400d604bd20926a2692f463d687b Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:19:41 +0100
+Subject: [PATCH] whpx: run the guest's APICs in x2APIC mode
+
+In xAPIC mode, an interrupt to another vCPU takes several accesses to the APIC
+page, each of which the hypervisor intercepts and decodes. In x2APIC mode it is
+one MSR write. Games wake their worker threads thousands of times a second, and
+the thread that does it pays for each wake-up of an idle vCPU.
+
+Linux uses x2APIC without interrupt remapping only on a hypervisor that it
+knows, so take the CPUID signature of KVM, with no feature and no hint. Upstream
+QEMU does the same on WHPX.
+
+Fall back to xAPIC where the property or the partition is refused, and with
+ANDROID_EMU_WHPX_X2APIC=0.
+
+Ryzen AI MAX+ 395, guest kernel 6.12.81: waking a thread on an idle vCPU costs
+the caller 9.4 us instead of 15 us, and the thread runs after 14 us instead of
+21.6 us.
+---
+ target/i386/whpx/whpx-all.c  | 59 +++++++++++++++++++++++++++++++-----
+ target/i386/whpx/whpx-apic.c | 22 ++++++++++----
+ 2 files changed, 68 insertions(+), 13 deletions(-)
+
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 84aff0c..98bb88a 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -48,6 +48,7 @@
+ #include "system/whpx-internal.h"
+ 
+ #define WHPX_CPUID_SIGNATURE 0x40000000
++#define WHPX_CPUID_KVM_FEATURES 0x40000001
+ 
+ static const WHV_REGISTER_NAME whpx_register_names[] = {
+ 
+@@ -232,6 +233,20 @@ static uint32_t whpx_cpuid_80000007_edx(uint64_t default_edx) {
+     return edx;
+ }
+ 
++/*
++ * The guest's local APICs run in x2APIC mode in the hypervisor. An interrupt to
++ * another vCPU is one MSR write then, instead of several accesses to the APIC
++ * page that the hypervisor has to decode, so waking a thread on an idle vCPU
++ * takes the waker a third less time.
++ *
++ * Linux uses x2APIC without interrupt remapping only on a hypervisor it knows, so
++ * say that we are KVM, but offer none of its features. Upstream QEMU reports KVM
++ * for the same reason.
++ *
++ * ANDROID_EMU_WHPX_X2APIC=0 goes back to xAPIC mode and our own signature.
++ */
++static bool whpx_x2apic;
++
+ /*
+  * CPUID 0x80000021 EAX bit 30: the CPU is not affected by SRSO (Speculative
+  * Return Stack Overflow) between user and kernel mode. Zen 5 has the bit, but
+@@ -1278,12 +1293,22 @@ static int whpx_vcpu_run(CPUState* cpu) {
+                 rdx = vcpu->exit_ctx.CpuidAccess.DefaultResultRdx;
+                 break;
+             case WHPX_CPUID_SIGNATURE:
+-                memcpy(signature, "WHPXWHPXWHPX", 12);
+-                rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++                memcpy(signature, whpx_x2apic ? "KVMKVMKVM\0\0" : "WHPXWHPXWHPX", 12);
++                rax = whpx_x2apic ? WHPX_CPUID_KVM_FEATURES
++                                  : vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
+                 rbx = signature[0];
+                 rcx = signature[1];
+                 rdx = signature[2];
+                 break;
++            case WHPX_CPUID_KVM_FEATURES:
++                rax = rbx = rcx = rdx = 0;
++                if (!whpx_x2apic) {
++                    rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
++                    rcx = vcpu->exit_ctx.CpuidAccess.DefaultResultRcx;
++                    rdx = vcpu->exit_ctx.CpuidAccess.DefaultResultRdx;
++                    rbx = vcpu->exit_ctx.CpuidAccess.DefaultResultRbx;
++                }
++                break;
+             case 0x80000001:
+                 rax = vcpu->exit_ctx.CpuidAccess.DefaultResultRax;
+                 /* Remove any support of OSVW */
+@@ -1917,6 +1942,12 @@ static bool whpx_enable_invariant_tsc(struct whpx_state* whpx,
+  * The 'exceptions' argument accepts a bitmask, e.g:
+  * (1 << WHvX64ExceptionTypeDebugTrapOrFault) | (...)
+  */
++static HRESULT whpx_set_apic_mode(WHV_X64_LOCAL_APIC_EMULATION_MODE mode) {
++    return whp_dispatch.WHvSetPartitionProperty(whpx_global.partition,
++                                                WHvPartitionPropertyCodeLocalApicEmulationMode,
++                                                &mode, sizeof(mode));
++}
++
+ static HRESULT whpx_set_exception_exit_bitmap(UINT64 exceptions) {
+     struct whpx_state* whpx = &whpx_global;
+     WHV_PARTITION_PROPERTY prop = {
+@@ -2070,11 +2101,11 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+     }
+ 
+     if (whpx->kernel_irqchip_allowed && kernel_irqchip_available) {
+-        WHV_X64_LOCAL_APIC_EMULATION_MODE mode = WHvX64LocalApicEmulationModeXApic;
++        const char* x2apic = getenv("ANDROID_EMU_WHPX_X2APIC");
+         warn_report("WHPX: setting APIC emulation mode in the hypervisor");
+-        hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+-                                                  WHvPartitionPropertyCodeLocalApicEmulationMode,
+-                                                  &mode, sizeof(mode));
++        whpx_x2apic = (!x2apic || strcmp(x2apic, "0")) &&
++                      SUCCEEDED(whpx_set_apic_mode(WHvX64LocalApicEmulationModeX2Apic));
++        hr = whpx_x2apic ? S_OK : whpx_set_apic_mode(WHvX64LocalApicEmulationModeXApic);
+         if (FAILED(hr)) {
+             error_report("WHPX: Failed to enable kernel irqchip hr=%08lx", hr);
+             if (whpx->kernel_irqchip_required) {
+@@ -2107,7 +2138,8 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+         goto error;
+     }
+ 
+-    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, 0x80000001, 0x80000007, 0x80000021};
++    UINT32 cpuidExitList[] = {1, 7, WHPX_CPUID_SIGNATURE, WHPX_CPUID_KVM_FEATURES,
++                              0x80000001, 0x80000007, 0x80000021};
+     hr = whp_dispatch.WHvSetPartitionProperty(whpx->partition,
+                                               WHvPartitionPropertyCodeCpuidExitList, cpuidExitList,
+                                               RTL_NUMBER_OF(cpuidExitList) * sizeof(UINT32));
+@@ -2150,12 +2182,25 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+             hr = whp_dispatch.WHvSetupPartition(whpx->partition);
+         }
+     }
++    if (FAILED(hr) && whpx_x2apic) {
++        /* The hypervisor creates the partition only now, so it may refuse x2APIC only now. */
++        warn_report("WHPX: no partition with x2APIC, hr=%08lx", hr);
++        whpx_x2apic = false;
++        hr = whpx_set_apic_mode(WHvX64LocalApicEmulationModeXApic);
++        if (SUCCEEDED(hr)) {
++            hr = whp_dispatch.WHvSetupPartition(whpx->partition);
++        }
++    }
+     if (FAILED(hr)) {
+         error_report("WHPX: Failed to setup partition, hr=%08lx", hr);
+         ret = -EINVAL;
+         goto error;
+     }
+ 
++    /* Goldfish filters INFO by default; the launcher captures stderr. */
++    fprintf(stderr, "WHPX: guest APIC mode: %s\n",
++            whpx_x2apic ? "x2APIC" : whpx_irqchip_in_kernel() ? "xAPIC" : "in QEMU");
++
+     whpx_memory_init();
+ 
+     if (whp_dispatch.WHvSuspendPartitionTime) {
+diff --git a/target/i386/whpx/whpx-apic.c b/target/i386/whpx/whpx-apic.c
+index 899504b..50a88c7 100644
+--- a/target/i386/whpx/whpx-apic.c
++++ b/target/i386/whpx/whpx-apic.c
+@@ -30,14 +30,22 @@ struct whpx_lapic_state {
+ static void whpx_put_apic_state(APICCommonState *s,
+                                 struct whpx_lapic_state *kapic)
+ {
++    const bool x2apic = s->apicbase & MSR_IA32_APICBASE_EXTD;
++    const uint32_t id = s->initial_apic_id;
+     int i;
+ 
+     memset(kapic, 0, sizeof(*kapic));
+-    kapic->fields[0x2].data = s->id << 24;
++    kapic->fields[0x2].data = x2apic ? id : s->id << 24;
+     kapic->fields[0x3].data = s->version | ((APIC_LVT_NB - 1) << 16);
+     kapic->fields[0x8].data = s->tpr;
+-    kapic->fields[0xd].data = s->log_dest << 24;
+-    kapic->fields[0xe].data = s->dest_mode << 28 | 0x0fffffff;
++    if (x2apic) {
++        /* Follows from the ID, there is no DFR. The hypervisor refuses other values. */
++        kapic->fields[0xd].data = (id >> 4) << 16 | 1u << (id & 0xf);
++        kapic->fields[0xe].data = 0;
++    } else {
++        kapic->fields[0xd].data = s->log_dest << 24;
++        kapic->fields[0xe].data = s->dest_mode << 28 | 0x0fffffff;
++    }
+     kapic->fields[0xf].data = s->spurious_vec;
+     for (i = 0; i < 8; i++) {
+         kapic->fields[0x10 + i].data = s->isr[i];
+@@ -61,11 +69,13 @@ static void whpx_get_apic_state(APICCommonState *s,
+ {
+     int i, v;
+ 
+-    s->id = kapic->fields[0x2].data >> 24;
++    if (!(s->apicbase & MSR_IA32_APICBASE_EXTD)) {
++        s->id = kapic->fields[0x2].data >> 24;
++        s->log_dest = kapic->fields[0xd].data >> 24;
++        s->dest_mode = kapic->fields[0xe].data >> 28;
++    }
+     s->tpr = kapic->fields[0x8].data;
+     s->arb_id = kapic->fields[0x9].data;
+-    s->log_dest = kapic->fields[0xd].data >> 24;
+-    s->dest_mode = kapic->fields[0xe].data >> 28;
+     s->spurious_vec = kapic->fields[0xf].data;
+     for (i = 0; i < 8; i++) {
+         s->isr[i] = kapic->fields[0x10 + i].data;
+-- 
+2.56.1.windows.2
+
