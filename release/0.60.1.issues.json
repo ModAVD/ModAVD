@@ -1,0 +1,84 @@
+{
+  "version": "0.60.1",
+  "manager": "1.7.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.5",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.7.0"
+  },
+  "issues": [
+    {
+      "issue": 868,
+      "prs": [
+        "ModAVDDigitalis#18",
+        "ModAVDDigitalis#24",
+        "ModAVDDigitalis#8"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 871,
+      "prs": [
+        "ModAVDDigitalis#20",
+        "ModAVDDigitalis#24"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 874,
+      "prs": [
+        "ModAVDDigitalis#18",
+        "ModAVDDigitalis#24"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 952,
+      "prs": [
+        "ModAVDManager#708"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 953,
+      "prs": [
+        "ModAVDManager#708",
+        "ModAVDManager#709",
+        "ModAVDManager#712",
+        "ModAVDManager#713",
+        "ModAVDManager#714",
+        "ModAVDManager#715",
+        "ModAVDManager#716"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 963,
+      "prs": [
+        "ModAVDManager#721"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 969,
+      "prs": [
+        "ModAVDManager#720"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
