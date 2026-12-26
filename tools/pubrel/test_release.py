@@ -7455,6 +7455,7 @@ Invoke-Git $Wt add -- tools/example
         env = {**self.chain_env(root), "GIT_ALLOW_PROTOCOL": "file"}
         repo, work = root / "modavd", root / "work"
         self.commit_files(repo, {
+            "release/0.44.0.md": b"Previous fixture release\n",
             "tools/pubrel/config/changelog.json": json.dumps([{"version": "v0.44.0", "build": "0.44.0"}]).encode(),
             "tools/pubrel/config/changelog-held.json": b"{}",
         }, "v0.44.0")
