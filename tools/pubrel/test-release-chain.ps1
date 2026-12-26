@@ -937,6 +937,19 @@ Write-Host '== Repackage after automatic changelog commits'
         $scan.fails = $false
         Run-To changelog '一'
         Check (@($printed | Where-Object { $_ -match 'push origin|workflow run' }).Count -eq 2) 'both commands are printed after the scan'
+        # 要在 GitHub 上拼的：只扫手写的说明，在提交之前；没有手写的就不扫
+        $OnGitHub = $true
+        $scan.fails = $true; $scan.files = @()
+        $head = Invoke-Git $Wt rev-parse HEAD
+        Check-Throws { Run-To changelog '手写的' } 'private name' 'private names in hand-written notes stop a package from GitHub too'
+        Check ((Invoke-Git $Wt rev-parse HEAD) -ceq $head -and (Split-Path $scan.files -Leaf) -ceq 'notes-by-hand.txt' -and
+            [IO.File]::ReadAllText($scan.files[0]) -ceq "手写的`nNote 手写的") 'only they are scanned, before the commit'
+        $State = @{ stages = @{} }; $Note = @(); $NoteEn = @(); $scan.files = @(); $Until = 'changelog'
+        $PwshExe = { [IO.File]::WriteAllText($changelog, '["collected"]') }
+        & $stages | Out-Null
+        Check (-not $scan.files -and (Invoke-Git $Wt rev-parse HEAD) -cne $head) 'without them nothing is scanned'
+        Invoke-Git $Wt reset -q --hard $head
+        $scan.fails = $false
     }
     Run-To package '一'
     $first = Read-Package
@@ -1001,7 +1014,8 @@ Write-Host '== Package from GitHub'
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'tools/pubrel/tool' 'a' 'tool' | Out-Null
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'a' 'scanner' | Out-Null
     function Use-Local { $null }
-    $NextSharedRuntime = $NextSharedSources = $NextEngine = $NextEngineManifest = $WindowArchive = $WindowManifest = $PrivateRules
+    $NextSharedRuntime = $NextSharedSources = $NextEngine = $NextEngineManifest = $WindowArchive = $WindowManifest = Join-Path $WorkRoot 'input.zip'
+    Write-Lf $NextEngine 'input'
     $KeepIncoming = @('window/later')
     Add-Commit $Wt 'patches/BASE.md' "old`n" 'base' | Out-Null
     Add-Commit $Wt 'patches/series.json' "[]`n" 'series' | Out-Null
@@ -1033,6 +1047,7 @@ Write-Host '== Package from GitHub'
     }
     function Step {}
     function Check-PackageOwn {}
+    $realReuse = ${function:Test-PackageReuse}
     function Test-PackageReuse($pk, $fp) { $pk.data.fingerprint -ceq $fp.hash -and -not $pk.data.repack -and (Test-PackageWorktree $pk) }
     $toolCalls = [Collections.Generic.List[string]]::new()
     $Python = {
@@ -1044,9 +1059,9 @@ Write-Host '== Package from GitHub'
     $toolTree = 'first'
     function Try-Git { if ($args[0] -eq $PSScriptRoot -or $args[0] -eq $ToolRoot) { return $toolTree }; $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest 2>$null; if ($LASTEXITCODE) { return $null }; $o }
 
-    Run-Stage
+    $said = @(Run-Stage 6>&1 | ForEach-Object { "$_" }) -join "`n"
     Check ($calls.imports -eq 1 -and $State.stages.package.data.worktree) 'the package of a run is taken in once'
-    Check ((Get-Scans) -eq 1 -and $toolCalls[-1].Contains("--private-rules $PrivateRules")) 'and scanned with the private rules'
+    Check ($said -match 'ci_package\.py" package --version 0\.60\.0 --run 77 --output "[^"]*0\.53\.0-v0\.60\.0" --folder "[^"]*ci"') 'the command for the package to test is printed'
     # 发版链自己的两个提交，和 main 上工具的变化，都不用重来
     Invoke-Git $Wt commit -q -m 'packaging changes' | Out-Null
     Add-Commit $Wt 'patches/BASE.md' "old`nrow`n" 'records' | Out-Null
@@ -1054,23 +1069,15 @@ Write-Host '== Package from GitHub'
     $State.stages.package.data.worktree = Get-PackageWorktreeKey $false
     $toolTree = 'second'
     Run-Stage
-    Check ($calls.imports -eq 1 -and @($toolCalls | Where-Object { $_ -match 'verify-zip' }).Count -eq 1) 'committing the records and newer tools do not take it in again; it is verified again'
-    Check ((Get-Scans) -eq 1) 'what was scanned with the same rules and scanner is not scanned again'
-    # 扫过以后换了扫描器，或者只换了私有规则（包重新接收，校验表和公告不变）：连别的平台的包一起重扫
-    Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'b' 'newer scanner' | Out-Null
-    Run-Stage
-    Check ((Get-Scans) -eq 2 -and $calls.imports -eq 1) 'a newer scanner scans the package again'
+    Check ($calls.imports -eq 1 -and @($toolCalls | Where-Object { $_ -match 'ci_package\.py check' }).Count -eq 1 -and
+        -not ($toolCalls -match 'verify-zip')) 'committing the records and newer tools do not take it in again; its records are compared again'
+    # 别的平台的包记进来、扫描器或私有规则变了：都不用重新接收，本机也不扫
     $PlatformAssets = @{ 'linux-x64' = 'assets' }
-    Run-Stage; Run-Stage
-    Check ((Get-Scans) -eq 3) 'the package of another platform that joins is scanned once'
-    Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'c' 'newer scanner' | Out-Null
-    Run-Stage
-    Check ((Get-Scans) -eq 4 -and $calls.imports -eq 1) 'a newer scanner scans it again'
-    function Test-PackageReuse { $true }
+    Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'b' 'newer scanner' | Out-Null
     Write-Lf $PrivateRules '{"rules":{}}'
     Run-Stage
-    Check ((Get-Scans) -eq 5) 'so do other private rules'
-    function Test-PackageReuse($pk, $fp) { $pk.data.fingerprint -ceq $fp.hash -and -not $pk.data.repack -and (Test-PackageWorktree $pk) }
+    Check ($calls.imports -eq 1 -and $toolCalls -match 'platforms .*--platform-record assets') 'a package of another platform joins, other rules do not take the package in again'
+    Check ((Get-Scans) -eq 0) 'nothing of a package from GitHub is scanned here'
     Write-Lf $PrivateRules '{}'
     $PlatformAssets = $null
     $records = Invoke-Git $Wt rev-parse HEAD
@@ -1117,7 +1124,25 @@ Write-Host '== Package from GitHub'
         }
     }
 
-    # 真的 Import-CiPackage：每一步都要跑，重做的校验表、公告和 incoming 结果要和运行里的一样
+    # 沿用：GitHub 上拼的看两个包的清单在不在，不要 ZIP
+    & {
+        ${function:Test-PackageReuse} = $realReuse
+        function Test-PackageWorktree { $true }
+        $NextEngine = ''; $WindowArchive = ''; $fp = @{ hash = 'same' }; $pk = @{ data = @{ fingerprint = 'same' } }
+        Get-ChildItem -LiteralPath $Output -Filter '*.zip' | Remove-Item
+        $kept = foreach ($suffix in '', '-full') { Join-Path $Output "release/ModAVD-$Version-win-x64$suffix/modavd-manifest.json" }
+        foreach ($path in $kept) { New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null; Write-Lf $path '{}' }
+        Check (Test-PackageReuse $pk $fp) 'the records of a run are reused without its packages'
+        foreach ($path in $kept) {
+            Remove-Item -LiteralPath $path
+            Check (-not (Test-PackageReuse $pk $fp)) "not without $(Split-Path (Split-Path $path) -Leaf)/modavd-manifest.json"
+            Write-Lf $path '{}'
+        }
+        $CiPackage = $null
+        Check (-not (Test-PackageReuse $pk $fp)) 'a package made here needs its ZIP files'
+    }
+
+    # 真的 Import-CiPackage：每一步都要跑，重做的公告和 incoming 结果要和运行里的一样
     ${function:Import-CiPackage} = $realImport
     Invoke-Git $Wt checkout -q --detach $content
     $ComponentCache = Join-Path $WorkRoot 'cache'
@@ -1135,23 +1160,19 @@ Write-Host '== Package from GitHub'
                 foreach ($n in 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md') { Write-Lf (Join-Path $Output $n) $n }
                 Write-Lf (Join-Path $Output 'logs/incoming.json') (ConvertTo-Json $entries)
             }
-            { $_ -in 'sums', 'notes' } { if ($fake.changes) { Write-Lf (Join-Path $Output $fake.changes) 'other' } }
+            'notes' { if ($fake.changes) { Write-Lf (Join-Path $Output $fake.changes) 'other' } }
             'incoming' { Write-Lf (Join-Path $Output 'logs/incoming.json') (ConvertTo-Json @($fake.incoming)) }
         }
     }
     function Run-Import { $toolCalls.Clear(); Import-CiPackage | Out-Null }
     Remove-Item -LiteralPath $Output -Recurse
     Run-Import
-    Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import verify-zip sums notes incoming') 'taking a package in repeats every check'
-    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming window/later')) 'with this release''s content and holds'
-    $State.platformScan = 'earlier'
+    Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import notes incoming') 'taking a package in repeats what the records allow'
+    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[2].Contains('--keep-incoming window/later')) 'with this release''s content and holds'
     Run-Import
-    Check (-not $State.platformScan) 'one taken in again is scanned again'
     Check (($toolCalls[0] -split ' ')[0] -ceq 'check-owned') 'an earlier output is removed only when it is ours'
-    foreach ($name in 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md') {
-        $fake.changes = $name
-        Check-Throws { Run-Import } "$([regex]::Escape($name)) 重做出来和运行 77 里的不一样" "written again differently: $name"
-    }
+    $fake.changes = 'release-notes.md'
+    Check-Throws { Run-Import } 'release-notes\.md 重做出来和运行 77 里的不一样' 'an announcement that is written again differently'
     $fake.changes = ''
     $fake.incoming = @($entries[0])
     Check-Throws { Run-Import } '收录或扣下的 incoming 补丁和拼包时不同' 'other incoming patches than in the run'
@@ -1212,22 +1233,22 @@ Write-Host '== Registered inputs and platforms'
         Check ((@(Show-Plan) -join '|') -cmatch $c[1]) $c[2]
     }
 
-    # 按登记取来、逐个核过；试包只看目录
+    # 只取登记的包的记录，不下载包；试包只看目录
     & {
-        $ToolRoot = 'tools'; $fetched = [Collections.Generic.List[string]]::new(); $checked = [Collections.Generic.List[string]]::new(); $bad = @{ folder = 'none' }
-        function Get-RegisteredFiles([string[]]$options, [string]$folder) { $fetched.Add("$options $(Split-Path $folder -Leaf)") }
-        $Python = { $checked.Add("$($args[-1])"); $global:LASTEXITCODE = [int]("$($args[-1])" -match $bad.folder) }
+        $ToolRoot = 'tools'; $asked = [Collections.Generic.List[string]]::new(); $bad = @{ platform = 'none' }
+        function Get-RegisteredFiles { throw 'nothing is downloaded' }
+        $Python = { $asked.Add("$($args[5..($args.Count - 1)])"); $global:LASTEXITCODE = [int]("$args" -match "--platform $($bad.platform)") }
         Save-Table @{ 'macos-arm64' = $macReady; 'linux-x64' = $ready }
         $got = Get-PlatformAssets @(Get-PlatformPlan)
-        Check (($got.Keys -join ' ') -ceq 'linux-x64 macos-arm64' -and $got['macos-arm64'] -ceq (Join-Path $WorkRoot 'macos-arm64\package') -and
-            ($fetched -join '|') -ceq '--platform linux-x64 --parts package linux-x64|--platform macos-arm64 --parts package macos-arm64' -and
-            ($checked -join '|') -ceq ($got.Values -join '|')) 'both registered packages are fetched and checked'
-        $bad.folder = 'macos-arm64'
-        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 的包没过核对' 'a package that fails the check stops the chain and is named'
-        $bad.folder = 'none'
+        $record = { param($p) Join-Path $WorkRoot "platforms\$p.json" }
+        Check (($got.Keys -join ' ') -ceq 'linux-x64 macos-arm64' -and $got['macos-arm64'] -ceq (& $record 'macos-arm64') -and
+            ($asked -join '|') -ceq (@('linux-x64', 'macos-arm64' | ForEach-Object { "record --version 0.60.0 --platform $_ --output $(& $record $_)" }) -join '|')) 'both registered packages get a record'
+        $bad.platform = 'macos-arm64'
+        Check-Throws { Get-PlatformAssets @(Get-PlatformPlan) } 'macos-arm64 的包没过核对' 'a package that was not checked stops the chain and is named'
+        $bad.platform = 'none'
         Save-Table @{ 'macos-arm64' = $late }
         Check ((Get-PlatformAssets @(Get-PlatformPlan)).Count -eq 0) 'nothing registered for this version: nothing is taken in'
-        $fetched.Clear()
+        $asked.Clear()
         $trial = foreach ($p in 'macos-arm64', 'linux-x64') {
             $folder = (New-Item -ItemType Directory -Path (Join-Path $WorkRoot "trial-$p")).FullName
             Write-Lf (Join-Path $folder "ModAVD-$Version-$p-sources.tar.gz") 'x'
@@ -1235,7 +1256,7 @@ Write-Host '== Registered inputs and platforms'
         }
         foreach ($c in @(@($trial[0]), 'macos-arm64'), @(@($trial[1]), 'linux-x64'), @($trial, 'macos-arm64 linux-x64')) {
             $DesktopAssets = $c[0]
-            Check (((Get-PlatformAssets @(Get-PlatformPlan)).Keys -join ' ') -ceq $c[1] -and -not $fetched.Count) "folders alone decide in a trial: $($c[1])"
+            Check (((Get-PlatformAssets @(Get-PlatformPlan)).Keys -join ' ') -ceq $c[1] -and $asked[-1].Contains('--assets') -and -not ($asked -match '--platform ')) "folders alone decide in a trial: $($c[1])"
         }
         Check (@(Show-Plan)[0] -match '只能试包') 'and the plan says it is one'
         $DesktopAssets = $trial[0], $trial[0]
@@ -1259,10 +1280,10 @@ Write-Host '== Registered inputs and platforms'
     Check ($seen.Count -eq 0) 'a release for Windows alone goes on as before'
     $PlatformAssets = [ordered]@{ 'linux-x64' = 'a'; 'macos-arm64' = 'b' }
     $scan.fails = $true
-    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the package of another platform stop the chain'
+    Check-Throws { Sync-PlatformPackages } 'private name' 'private names in the new announcement stop the chain'
     $scan.fails = $false; $seen.Clear()
     Sync-PlatformPackages
-    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].EndsWith('--desktop-assets a --desktop-assets b') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
+    Check ($seen.Count -eq 2 -and $seen[0].Contains('platforms') -and $seen[0].EndsWith('--platform-record a --platform-record b') -and $seen[1].StartsWith('privacy-release')) 'a failed scan is repeated'
     $seen.Clear()
     Sync-PlatformPackages
     Check ($seen.Count -eq 1) 'an unchanged one is not scanned again'
@@ -1274,7 +1295,7 @@ Write-Host '== Registered inputs and platforms'
     $snapshot.packages += @{ file = 'ModAVD-0.60.0-macos-arm64.zip'; platform = 'macos-arm64'; full = $false }
     Write-Lf (Join-Path $Output 'snapshot.json') ($snapshot | ConvertTo-Json -Depth 4)
     Sync-PlatformPackages
-    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--desktop-assets')) 'a package that is no longer wanted is taken out'
+    Check ($seen[0].StartsWith('platforms') -and -not $seen[0].Contains('--platform-record')) 'a package that is no longer wanted is taken out'
 
     # issue：只改了别的平台的 PR，不带那个平台时留着
     $IssueNumbers = @('7'); $KeepIncoming = @(); $prevTag = 'v0.59.0'; $changed = @{ files = @('ports/linux/package.py'); second = @() }

@@ -32,6 +32,7 @@ jobs:
         run: |
           python3 -I tools/pubrel/test_ci_package.py
           python3 -I tools/pubrel/test_desktop_package.py
+          python3 -I tools/pubrel/test_platform_packages.py
       - name: Test making the draft release on GitHub
         run: python3 -I tools/pubrel/test_draft_release.py
       - name: Test the release workflows' checks

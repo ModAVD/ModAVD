@@ -28,7 +28,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
   -NextOnly -MinUpdater 0.54.0
 ```
 
-走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
+走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。本机只下载记录，回归要测的标准包照它打印的命令单独下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
 
 这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
 
@@ -41,7 +41,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 | 阶段 | 做什么 |
 | --- | --- |
 | `changelog` | 写入或复用工作目录的 `components.resolved.json`，按两次实际选版汇总组件更新。核 `-Hold`、`-Unhold`、`-KeepIncoming`。走 PR 时把更新内容和组件表一起提交。 |
-| `package` | 拉取本轮解析结果指定的附件，校验组装清单、来源、许可证、ZIP 及隐私；给了 `-PackageRun` 就接收 GitHub 上拼好的包、重做这些核对。最后放进 Linux、macOS 的包。 |
+| `package` | 拉取本轮解析结果指定的附件，校验组装清单、来源、许可证、ZIP 及隐私；给了 `-PackageRun` 就只接收 GitHub 上拼好的包的记录，内容在 GitHub 上核过。最后记进 Linux、macOS 的包，不下载它们。 |
 | `replay` | 回放本版重编的源码，与构建逐提交对照。沿用的源码只核旧 tag。 |
 | `issues` | 修复 PR 的合并提交须是本版选中组件 tag 的祖先。未进包的修复保留 pending。 |
 | `release-commit` | 两条路径共用记录生成步骤。走 PR 时提交记录并补完 BASE.md，走附件时记录写到工作目录的 `release/`，发布清单生成后结束。 |
@@ -68,7 +68,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 - 带 Windows 的版本有两个 Windows 包：标准包 `ModAVD-<版本>-win-x64.zip` 给 Mirror 酱、更新器和 GitHub，`-win-x64-full.zip` 是标准包原样加上社区界面，只在 GitHub。回归用实际候选的标准包，full 包另外解压一次，确认两款社区界面都能打开。至少核 Android 17 新建、独立窗口、按键映射、登录后的游戏主流程，以及版本要求的升级路径。输入法版本码应升级，桌面应是包里的版本，预读应正常运行。
 - 确认标准包、full 包和源码包、摘要和发版说明完全对应。回归后用 `-ReviewedHead` 指定 PR 头或附件路径的发版分支头重跑。换头或重打包后重新回归。只由维护者合并并发布。
-- 查询预检、明确上机结果和隐私扫描通过后，再走维护者发布工具。只有本版重编的源码才推进新分支/tag。检查目标 issue 后按计划发布，组件不在这一步重发。没有 PR 时，发布工具会复核上一版、进包差异、回归头和每份附件的摘要。
+- 查询预检、明确上机结果通过后，再走维护者发布工具；本机打的包还要隐私扫描通过。只有本版重编的源码才推进新分支/tag。检查目标 issue 后按计划发布，组件不在这一步重发。没有 PR 时，发布工具会复核上一版、进包差异、回归头和每份附件的摘要。
 - 发布后在[文档站仓库](https://github.com/ModAVD/modavd.github.io)开一个 PR，中英文一起更新 `docs/develop/` 下的测试结果（`test-results.md`）、已实测的游戏（`testing.md`）、包内容（`architecture.md`）和各平台状态（`platforms.md`）。补丁条数和组件版本不写数字，链接到 [`patches/series.json`](patches/series.json) 和 `release/<版本>.components.json`。
 
 带经典 SDK 的双引擎组包（`-Sdk`）不再用于发版。
