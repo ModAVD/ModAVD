@@ -34,7 +34,7 @@ param(
     # name>, array or comma-separated; remembered for this version, so a rerun without -Unhold keeps announcing them
     [string[]]$Unhold = @(),
     [switch]$NoNextBridge, # hold the unshipped new-engine bridge fragment through the normal Hold mechanism
-    [switch]$WithoutLinux, # this release has no Linux package: hold the notes of changes that concern it alone, likewise
+    [string]$Platforms, # the platforms this release has packages for (win-x64,linux-x64): hold the notes that are only for others, likewise
     [string]$Python,
     [string]$MinorReason = '',
     # the new engine is rebuilt for this release: the minor version advances
@@ -71,7 +71,7 @@ if ($MinAutoMas) { $arguments += @('--min-automas', $MinAutoMas) }
 if ($MinUpdater) { $arguments += @('--min-updater', $MinUpdater) }
 if ($NextOnly) { $arguments += '--next-only' }
 if ($NoNextBridge) { $arguments += '--no-next-bridge' }
-if ($WithoutLinux) { $arguments += '--without-linux' }
+if ($Platforms) { $arguments += @('--platforms', $Platforms) }
 foreach ($item in @($Hold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $arguments += @('--hold', $item) }
 foreach ($item in @($Unhold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })) { $arguments += @('--unhold', $item) }
 foreach ($topic in ($KeepIncoming -split ',')) {

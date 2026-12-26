@@ -6,7 +6,7 @@ config/package-inputs.json pins each release asset by tag and SHA-256. For win-x
   window-source/              the few Git objects that prove where the window comes from, not a full checkout
   window-package/             only for a window built for an earlier release: that release's published package
 
-For linux-x64 every input of its section goes to <output>/<name>/. The names are free, except that `package` is not an
+For linux-x64 and macos-arm64 every input of its section goes to <output>/<name>/. The names are free, except that `package` is not an
 input but the finished package with its sources, which the release tools take in (--parts package). --parts takes some
 of the groups only. Runs on Linux too, with the standard library alone:
   python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform linux-x64 --output <folder>
