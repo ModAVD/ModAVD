@@ -1,0 +1,1014 @@
+From f7bbd9198f28d2c5fcc4bfb991b469e459063ae8 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:23 +0100
+Subject: [PATCH] windows-next: let frame listeners say how often they want a
+ frame
+
+-share-vid keeps a listener on display 0 in every instance. It publishes
+30 frames per second, but nothing told the producer, so each frame of a
+60 fps game was read back and captured for it.
+
+AddFrameListener() has an overload that takes the smallest time between
+two frames the listener wants. DisplayFrames works out the smallest one
+of all listeners and hands it to the producer with SetFrameInterval(),
+whose default does nothing. QemuDisplay stores it where the GPU device
+can read it (frame_interval_c.h); the device uses it in the next commit.
+It does not pass through FrameProducer: set directly, it holds from the
+next flush on, before the RequestFrame() that follows.
+
+Whoever does not state an interval still wants every frame. When such a
+listener joins, for example because a window opens, DisplayFrames also
+requests a frame, since the current one may have been left out.
+WaitForFreshFrame(), the one-shot screenshot, counts as wanting every
+frame and no longer returns a frame that may lag behind the guest: it
+waits for the requested one, and returns the latest frame if that does
+not come before the deadline.
+
+VideoShareWriter states its frame interval. Its own throttle now takes a
+frame that comes up to an eighth of the interval early, and after a late
+timer the next interval begins at the deadline. Otherwise frames that
+already have the right pace would each wait longer than the one before,
+until one is dropped.
+
+Test: core_test, display_unittests and video_share_test, extended for
+this, pass with Bazel on Windows, as do the tests of the screenshot
+services, screen recording and the WebRTC source.
+---
+ emulator/libs/display_pipeline/BUILD.bazel    |   8 +
+ emulator/libs/display_pipeline/DESIGN.md      |  27 ++-
+ .../libs/display_pipeline/display_frames.cc   |  81 ++++++--
+ .../display_pipeline/display_frames_test.cc   | 185 +++++++++++++++++-
+ .../libs/display_pipeline/frame_interval.cc   |  29 +++
+ .../include/goldfish/display/display_frames.h |  25 +++
+ .../include/goldfish/display/frame.h          |  17 ++
+ .../goldfish/display/frame_interval_c.h       |  21 ++
+ emulator/plugin/display/BUILD.bazel           |   2 +
+ .../include/goldfish/display/display.h        |  23 ++-
+ .../include/goldfish/display/video_share.h    |   6 +-
+ emulator/plugin/display/qemu_display.cc       |   9 +
+ emulator/plugin/display/qemu_display.h        |   3 +
+ emulator/plugin/display/qemu_display_test.cc  |  40 ++++
+ emulator/plugin/display/video_share.cc        |  13 +-
+ emulator/plugin/display/video_share_test.cc   |  28 +++
+ 16 files changed, 479 insertions(+), 38 deletions(-)
+ create mode 100644 emulator/libs/display_pipeline/frame_interval.cc
+ create mode 100644 emulator/libs/display_pipeline/include/goldfish/display/frame_interval_c.h
+
+diff --git a/emulator/libs/display_pipeline/BUILD.bazel b/emulator/libs/display_pipeline/BUILD.bazel
+index 3c4f3ca..7951931 100644
+--- a/emulator/libs/display_pipeline/BUILD.bazel
++++ b/emulator/libs/display_pipeline/BUILD.bazel
+@@ -194,3 +194,11 @@ cc_library(
+     includes = ["include"],
+     visibility = ["//visibility:public"],
+ )
++
++cc_library(
++    name = "frame_interval",
++    srcs = ["frame_interval.cc"],
++    hdrs = ["include/goldfish/display/frame_interval_c.h"],
++    includes = ["include"],
++    visibility = ["//visibility:public"],
++)
+diff --git a/emulator/libs/display_pipeline/DESIGN.md b/emulator/libs/display_pipeline/DESIGN.md
+index 5b04c8e..e3756fb 100644
+--- a/emulator/libs/display_pipeline/DESIGN.md
++++ b/emulator/libs/display_pipeline/DESIGN.md
+@@ -499,13 +499,13 @@ the implementation behind `IDisplay`'s consumer frame API.
+ 
+ ### 6.1 Consumer APIs
+ 
+-| API                             | Blocking | Creates demand              | Returns                                                                           |
+-| :------------------------------ | :------- | :-------------------------- | :-------------------------------------------------------------------------------- |
+-| `AcquireLatestFrame()`          | No, O(1) | No                          | `LatestFrame{frame, warm, removed}`                                               |
+-| `WaitForFreshFrame(deadline)`   | Yes      | Yes, while waiting          | Latest frame once `warm`. `NOT_FOUND` if removed, `DEADLINE_EXCEEDED` on timeout. |
+-| `WaitForFrame(deadline, after)` | Yes      | No                          | First frame with `frame_id > after`                                               |
+-| `AddFrameListener(fn)`          | No       | Yes, while the handle lives | `ScopedFrameListener` (RAII)                                                      |
+-| `CurrentFrameId()`              | No       | No                          | Last assigned id                                                                  |
++| API                             | Blocking | Creates demand              | Returns                                                                                                                        |
++| :------------------------------ | :------- | :-------------------------- | :----------------------------------------------------------------------------------------------------------------------------- |
++| `AcquireLatestFrame()`          | No, O(1) | No                          | `LatestFrame{frame, warm, removed}`                                                                                            |
++| `WaitForFreshFrame(deadline)`   | Yes      | Yes, while waiting          | Latest frame once `warm` and current. On timeout the latest frame if `warm`, else `DEADLINE_EXCEEDED`. `NOT_FOUND` if removed. |
++| `WaitForFrame(deadline, after)` | Yes      | No                          | First frame with `frame_id > after`                                                                                            |
++| `AddFrameListener(fn)`          | No       | Yes, while the handle lives | `ScopedFrameListener` (RAII)                                                                                                   |
++| `CurrentFrameId()`              | No       | No                          | Last assigned id                                                                                                               |
+ 
+ `warm == true` means the producer is capturing for the current demand _and_ has
+ published at least one frame (or confirmed there is no content) since demand
+@@ -532,7 +532,8 @@ stateDiagram-v2
+ ```
+ 
+ - `demand_` counts live listeners plus in-progress `WaitForFreshFrame` calls.
+-  `AddDemandLocked` flags `post_update_demand_` only when demand crosses zero.
++  `AddDemandLocked` flags `post_update_demand_` only when demand crosses zero or
++  the wanted frame interval changes.
+ - `UpdateDemand()` runs on the display loop:
+   - If demand is positive and the producer is not capturing: set `capturing_`,
+     clear `warm_`, and call `SetDemand(true)`.
+@@ -547,6 +548,16 @@ stateDiagram-v2
+ - `SetProducer()` replaces the producer. If the old one was capturing, a
+   `SetDemand(false)` for it is posted _before_ the new producer is started, so
+   two producers never capture at once.
++- **Frame interval.** `AddFrameListener(fn, min_interval)` states the smallest
++  time between two frames that a listener wants (without it: every frame).
++  `UpdateDemand()` tells the producer the smallest one of all listeners with
++  `SetFrameInterval()`; a waiting `WaitForFreshFrame` counts as every frame.
++  `QemuDisplay` hands it to the GPU device, which does not read back a flush
++  that comes sooner, but reads the scanout once more when no flush follows.
++  Other displays ignore it. While an interval is set, the latest frame may lag
++  behind the guest (`latest_may_lag_`): `WaitForFreshFrame` then waits for the
++  current content, and a listener that wants frames more often triggers a
++  `RequestFrame()` when it joins.
+ 
+ ### 6.3 Publication semantics
+ 
+diff --git a/emulator/libs/display_pipeline/display_frames.cc b/emulator/libs/display_pipeline/display_frames.cc
+index 9d64287..659556d 100644
+--- a/emulator/libs/display_pipeline/display_frames.cc
++++ b/emulator/libs/display_pipeline/display_frames.cc
+@@ -32,6 +32,17 @@
+ #include "goldfish/perfetto/perfetto_categories.h"
+ 
+ namespace goldfish::display {
++namespace {
++
++// Ends the demand on a producer that is replaced or no longer needed.
++void StopProducer(const std::weak_ptr<IFrameProducer>& producer) {
++    if (const std::shared_ptr<IFrameProducer> live = producer.lock()) {
++        live->SetFrameInterval(absl::ZeroDuration());
++        live->SetDemand(false);
++    }
++}
++
++}  // namespace
+ 
+ // One listener. Callbacks run on the display loop only, so at most one runs at
+ // a time.
+@@ -39,10 +50,15 @@ class DisplayFrames::Listener {
+   public:
+     // @param subscribed_after The latest frame id when it subscribed; it only
+     //        gets newer events, plus catch-ups.
+-    Listener(uint64_t id, FrameListener callback, FrameId subscribed_after)
+-            : id_(id), callback_(std::move(callback)), subscribed_after_(subscribed_after) {}
++    Listener(uint64_t id, FrameListener callback, FrameId subscribed_after,
++             absl::Duration min_interval)
++            : id_(id)
++            , callback_(std::move(callback))
++            , subscribed_after_(subscribed_after)
++            , min_interval_(min_interval) {}
+ 
+     uint64_t Id() const { return id_; }
++    absl::Duration MinInterval() const { return min_interval_; }
+ 
+     // Display loop only. Calls the listener unless it is inactive or has
+     // already seen `event` (or a newer one) with the same rotation. A catch-up
+@@ -81,6 +97,7 @@ class DisplayFrames::Listener {
+     const uint64_t id_;
+     const FrameListener callback_;
+     const FrameId subscribed_after_;
++    const absl::Duration min_interval_;
+     absl::Mutex listener_mutex_;
+     bool active_ ABSL_GUARDED_BY(listener_mutex_) = true;
+     FrameId last_delivered_ ABSL_GUARDED_BY(listener_mutex_) = 0;
+@@ -148,15 +165,14 @@ void DisplayFrames::SetProducer(std::weak_ptr<IFrameProducer> producer) {
+         stop_old = std::exchange(capturing_, false);
+         warm_ = false;
+         needs_frame_on_demand_ = false;
++        interval_ = absl::ZeroDuration();
+         ++cool_down_generation_;
+         if (demand_ > 0) post_update_demand_ = true;
+     }
+     if (stop_old) {
+         // SetDemand runs on the display loop only. Post before PostPendingTasks
+         // so the old producer is stopped before the new one is started.
+-        absl::Status status = loop_->Post([old = std::move(old)] {
+-            if (std::shared_ptr<IFrameProducer> producer = old.lock()) producer->SetDemand(false);
+-        });
++        absl::Status status = loop_->Post([old = std::move(old)] { StopProducer(old); });
+         if (!status.ok()) LOG(WARNING) << "Cannot stop the old producer: " << status;
+     }
+     PostPendingTasks();
+@@ -192,12 +208,18 @@ ImageRotation DisplayFrames::GetRotation() const {
+ }
+ 
+ ScopedFrameListener DisplayFrames::AddFrameListener(FrameListener listener) {
++    return AddFrameListener(std::move(listener), absl::ZeroDuration());
++}
++
++ScopedFrameListener DisplayFrames::AddFrameListener(FrameListener listener,
++                                                    absl::Duration min_interval) {
+     uint64_t id = 0;
+     {
+         absl::MutexLock lock(&frames_mutex_);
+         if (removed_) return {};
+         id = ++last_listener_id_;
+-        listeners_.push_back(std::make_shared<Listener>(id, std::move(listener), last_frame_id_));
++        listeners_.push_back(
++                std::make_shared<Listener>(id, std::move(listener), last_frame_id_, min_interval));
+         AddDemandLocked(1);
+         if (warm_ && latest_ != nullptr) {
+             EnqueueLocked({.type = QueueEntry::Type::kCatchUp, .event = latest_->event()});
+@@ -229,14 +251,14 @@ LatestFrame DisplayFrames::AcquireLatestFrame() const {
+ 
+ absl::StatusOr<FramePtr> DisplayFrames::WaitForFreshFrame(absl::Time deadline) const {
+     auto ready = [this]() ABSL_EXCLUSIVE_LOCKS_REQUIRED(frames_mutex_) {
+-        return removed_ || (warm_ && latest_ != nullptr);
++        return removed_ || (warm_ && latest_ != nullptr && !latest_may_lag_);
+     };
+     {
+         absl::MutexLock lock(&frames_mutex_);
+         if (removed_) return absl::NotFoundError("The display was removed");
+         if (ready()) return FramePtr(latest_);
+         AddDemandLocked(1);
+-        if (capturing_ && needs_frame_on_demand_) post_update_demand_ = true;
++        if (capturing_ && (needs_frame_on_demand_ || latest_may_lag_)) post_update_demand_ = true;
+     }
+     PostPendingTasks();  // Before blocking: it tells the producer.
+ 
+@@ -247,7 +269,7 @@ absl::StatusOr<FramePtr> DisplayFrames::WaitForFreshFrame(absl::Time deadline) c
+         AddDemandLocked(-1);
+         if (removed_) {
+             result = absl::NotFoundError("The display was removed");
+-        } else if (!ready()) {
++        } else if (!warm_ || latest_ == nullptr) {
+             result = absl::DeadlineExceededError("The display did not warm up in time");
+         } else {
+             result = FramePtr(latest_);
+@@ -294,9 +316,7 @@ void DisplayFrames::Remove() {
+                                  .display_id = display_id_}});
+         EnqueueLocked({.type = QueueEntry::Type::kReleaseListeners});
+     }
+-    if (stop_producer) {
+-        if (std::shared_ptr<IFrameProducer> live = producer.lock()) live->SetDemand(false);
+-    }
++    if (stop_producer) StopProducer(producer);
+     latest.reset();
+     DispatchQueue();
+ }
+@@ -309,6 +329,7 @@ void DisplayFrames::PublishFrame(SlotLease lease, absl::Time capture_time) {
+             replaced = PublishLocked(std::move(lease), /*blank=*/false, capture_time);
+             published_since_reset_ = true;
+             needs_frame_on_demand_ = false;
++            if (interval_ == absl::ZeroDuration()) latest_may_lag_ = false;
+             if (capturing_) warm_ = true;
+         }
+     }
+@@ -348,6 +369,7 @@ void DisplayFrames::PublishNoContent() {
+             EnqueueLocked({.type = QueueEntry::Type::kCatchUp, .event = latest_->event()});
+         }
+         needs_frame_on_demand_ = false;
++        if (interval_ == absl::ZeroDuration()) latest_may_lag_ = false;
+         if (capturing_) warm_ = true;
+     }
+     replaced.reset();
+@@ -379,7 +401,21 @@ void DisplayFrames::EnqueueLocked(QueueEntry entry) {
+ void DisplayFrames::AddDemandLocked(int delta) const {
+     const bool had_demand = demand_ > 0;
+     demand_ += delta;
+-    if (had_demand != (demand_ > 0)) post_update_demand_ = true;
++    if (had_demand != (demand_ > 0) || WantedIntervalLocked() != interval_) {
++        post_update_demand_ = true;
++    }
++}
++
++absl::Duration DisplayFrames::WantedIntervalLocked() const {
++    // The demand beyond the listeners' is that of WaitForFreshFrame calls.
++    if (listeners_.empty() || demand_ > static_cast<int>(listeners_.size())) {
++        return absl::ZeroDuration();
++    }
++    absl::Duration interval = listeners_.front()->MinInterval();
++    for (const std::shared_ptr<Listener>& listener : listeners_) {
++        interval = std::min(interval, listener->MinInterval());
++    }
++    return interval;
+ }
+ 
+ void DisplayFrames::PostPendingTasks() const {
+@@ -444,6 +480,8 @@ void DisplayFrames::DispatchQueue() {
+ 
+ void DisplayFrames::UpdateDemand() {
+     std::weak_ptr<IFrameProducer> producer;
++    absl::Duration interval;
++    bool interval_changed = false;
+     bool start = false;
+     bool request_frame = false;
+     {
+@@ -451,26 +489,35 @@ void DisplayFrames::UpdateDemand() {
+         if (removed_ || producer_.expired()) return;
+         producer = producer_;
+         ++cool_down_generation_;
++        interval = WantedIntervalLocked();
+         if (demand_ > 0) {
++            // Whoever wants frames more often than before does not wait for one
++            // that was left out.
++            const bool wants_left_out =
++                    latest_may_lag_ && (interval < interval_ || interval == absl::ZeroDuration());
+             if (!capturing_) {
+                 capturing_ = true;
+                 warm_ = false;
+                 needs_frame_on_demand_ = false;
+                 start = true;
+-            } else if (needs_frame_on_demand_) {
++            } else if (needs_frame_on_demand_ || wants_left_out) {
+                 needs_frame_on_demand_ = false;
+                 request_frame = true;
+             }
+         } else if (capturing_) {
+             armed_cool_down_generation_ = cool_down_generation_;
+             cool_down_timer_->Schedule(kWarmTime);
+-            return;
+         }
++        interval_changed = std::exchange(interval_, interval) != interval;
++        if (interval > absl::ZeroDuration()) latest_may_lag_ = true;
+     }
++    const std::shared_ptr<IFrameProducer> live = producer.lock();
++    if (live == nullptr) return;
++    if (interval_changed) live->SetFrameInterval(interval);
+     if (start) {
+-        if (std::shared_ptr<IFrameProducer> live = producer.lock()) live->SetDemand(true);
++        live->SetDemand(true);
+     } else if (request_frame) {
+-        if (std::shared_ptr<IFrameProducer> live = producer.lock()) live->RequestFrame();
++        live->RequestFrame();
+     }
+ }
+ 
+diff --git a/emulator/libs/display_pipeline/display_frames_test.cc b/emulator/libs/display_pipeline/display_frames_test.cc
+index 077f58c..cb89888 100644
+--- a/emulator/libs/display_pipeline/display_frames_test.cc
++++ b/emulator/libs/display_pipeline/display_frames_test.cc
+@@ -62,6 +62,11 @@ class FakeProducer : public IFrameProducer {
+         demand_calls_.push_back(warm);
+         all_on_loop_ = all_on_loop_ && loop_->IsOnLoopThread();
+     }
++    void SetFrameInterval(absl::Duration interval) override {
++        absl::MutexLock lock(&producer_mutex_);
++        intervals_.push_back(interval);
++        all_on_loop_ = all_on_loop_ && loop_->IsOnLoopThread();
++    }
+     void RequestFrame() override {
+         absl::MutexLock lock(&producer_mutex_);
+         ++request_calls_;
+@@ -71,6 +76,10 @@ class FakeProducer : public IFrameProducer {
+         absl::MutexLock lock(&producer_mutex_);
+         return demand_calls_;
+     }
++    std::vector<absl::Duration> Intervals() const {
++        absl::MutexLock lock(&producer_mutex_);
++        return intervals_;
++    }
+     int RequestCalls() const {
+         absl::MutexLock lock(&producer_mutex_);
+         return request_calls_;
+@@ -88,6 +97,7 @@ class FakeProducer : public IFrameProducer {
+     TestEventLoop* const loop_;
+     mutable absl::Mutex producer_mutex_;
+     std::vector<bool> demand_calls_ ABSL_GUARDED_BY(producer_mutex_);
++    std::vector<absl::Duration> intervals_ ABSL_GUARDED_BY(producer_mutex_);
+     int request_calls_ ABSL_GUARDED_BY(producer_mutex_) = 0;
+     bool all_on_loop_ ABSL_GUARDED_BY(producer_mutex_) = true;
+ };
+@@ -189,6 +199,16 @@ class DisplayFramesTest : public ::testing::Test {
+             std::this_thread::yield();
+         }
+     }
++    // Runs the loop until the producer was asked for a frame `count` times.
++    void RunUntilRequests(int count) {
++        while (producer_->RequestCalls() < count) {
++            loop_->RunAll();
++            std::this_thread::yield();
++        }
++    }
++    ScopedFrameListener AddListenerWithInterval(absl::Duration min_interval) {
++        return frames_->AddFrameListener([](const FrameEvent&) {}, min_interval);
++    }
+ 
+     std::unique_ptr<TestEventLoop> loop_ = TestEventLoop::Create();
+     std::shared_ptr<DisplayFrames> frames_ =
+@@ -336,6 +356,164 @@ TEST_F(DisplayFramesTest, DemandReturningWithinTheWarmTimeKeepsCapturing) {
+     EXPECT_THAT(producer_->DemandCalls(), ElementsAre(true, false));
+ }
+ 
++TEST_F(DisplayFramesTest, ByDefaultEveryFrameIsWanted) {
++    ScopedFrameListener listener = frames_->AddFrameListener([](const FrameEvent&) {});
++    loop_->RunAll();
++    Publish(1);
++    ScopedFrameListener second = frames_->AddFrameListener([](const FrameEvent&) {});
++    loop_->RunAll();
++    EXPECT_TRUE(frames_->WaitForFreshFrame(absl::InfinitePast()).ok());
++    EXPECT_THAT(producer_->Intervals(), IsEmpty());
++    EXPECT_EQ(producer_->RequestCalls(), 0);
++}
++
++TEST_F(DisplayFramesTest, TheProducerIsToldTheSmallestIntervalOfTheListeners) {
++    std::vector<absl::Duration> expected;
++    auto expect_told = [&](absl::Duration interval) {
++        loop_->RunAll();
++        expected.push_back(interval);
++        EXPECT_EQ(producer_->Intervals(), expected);
++    };
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    expect_told(absl::Milliseconds(40));
++    ScopedFrameListener slower = AddListenerWithInterval(absl::Milliseconds(50));
++    loop_->RunAll();
++    EXPECT_EQ(producer_->Intervals(), expected);  // No change.
++    ScopedFrameListener faster = AddListenerWithInterval(absl::Milliseconds(20));
++    expect_told(absl::Milliseconds(20));
++    ScopedFrameListener every = frames_->AddFrameListener([](const FrameEvent&) {});
++    expect_told(absl::ZeroDuration());
++    every.reset();
++    expect_told(absl::Milliseconds(20));
++    slow.reset();
++    loop_->RunAll();
++    EXPECT_EQ(producer_->Intervals(), expected);  // No change.
++    faster.reset();
++    expect_told(absl::Milliseconds(50));
++    slower.reset();
++    expect_told(absl::ZeroDuration());  // Nobody left; cooling down.
++    EXPECT_THAT(producer_->DemandCalls(), ElementsAre(true));
++    EXPECT_TRUE(producer_->AllOnLoop());
++}
++
++TEST_F(DisplayFramesTest, AListenerThatWantsMoreFramesGetsTheCurrentOneAtOnce) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    Publish(1);
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 0);
++
++    // The producer may have left out a frame since: ask for it.
++    EventLog log(loop_.get());
++    ScopedFrameListener every = frames_->AddFrameListener(log.Callback());
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 1);
++    EXPECT_THAT(log.Ids(), ElementsAre(1));  // The catch-up.
++    Publish(2);
++    loop_->RunAll();
++    EXPECT_THAT(log.Ids(), ElementsAre(1, 2));
++
++    // Nothing is left out now, nor when it leaves.
++    ScopedFrameListener second = frames_->AddFrameListener([](const FrameEvent&) {});
++    loop_->RunAll();
++    second.reset();
++    every.reset();
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 1);
++
++    // An interval that is only shorter counts too.
++    ScopedFrameListener faster = AddListenerWithInterval(absl::Milliseconds(20));
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 2);
++    ScopedFrameListener slower = AddListenerWithInterval(absl::Milliseconds(50));
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 2);
++}
++
++TEST_F(DisplayFramesTest, WaitForFreshFrameGetsAFrameThatMayHaveBeenLeftOut) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    Publish(1);
++    loop_->RunAll();
++    ASSERT_TRUE(frames_->AcquireLatestFrame().warm);
++
++    for (uint8_t tag = 2; tag < 4; ++tag) {
++        absl::StatusOr<FramePtr> fresh;
++        std::thread consumer([&] { fresh = frames_->WaitForFreshFrame(absl::InfiniteFuture()); });
++        RunUntilRequests(tag - 1);
++        // Every frame is wanted meanwhile.
++        EXPECT_EQ(producer_->Intervals().back(), absl::ZeroDuration());
++        Publish(tag);
++        consumer.join();
++        ASSERT_TRUE(fresh.ok()) << fresh.status();
++        EXPECT_THAT(ReadTag(**fresh), IsOkAndHolds(tag));
++        loop_->RunAll();
++        EXPECT_EQ(producer_->Intervals().back(), absl::Milliseconds(40));
++    }
++    EXPECT_EQ(producer_->RequestCalls(), 2);
++}
++
++TEST_F(DisplayFramesTest, WaitForFreshFrameEndsWhenThereIsNoContent) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    frames_->PublishNoContent();
++    absl::StatusOr<FramePtr> fresh;
++    std::thread consumer([&] { fresh = frames_->WaitForFreshFrame(absl::InfiniteFuture()); });
++    RunUntilRequests(1);
++    frames_->PublishNoContent();  // Still blank: publishes nothing new.
++    consumer.join();
++    ASSERT_TRUE(fresh.ok()) << fresh.status();
++    EXPECT_EQ((*fresh)->event().frame_id, 1U);
++}
++
++TEST_F(DisplayFramesTest, WaitForFreshFrameFallsBackToTheLatestFrame) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    Publish(1);
++    // The producer does not answer in time.
++    absl::StatusOr<FramePtr> fresh =
++            frames_->WaitForFreshFrame(absl::Now() + absl::Milliseconds(10));
++    ASSERT_TRUE(fresh.ok()) << fresh.status();
++    EXPECT_THAT(ReadTag(**fresh), IsOkAndHolds(1));
++}
++
++TEST_F(DisplayFramesTest, WaitForFreshFrameDuringCoolDownGetsAFrameThatMayHaveBeenLeftOut) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    Publish(1);
++    slow.reset();
++    loop_->RunAll();
++    ASSERT_THAT(producer_->DemandCalls(), ElementsAre(true));
++
++    absl::StatusOr<FramePtr> fresh;
++    std::thread consumer([&] { fresh = frames_->WaitForFreshFrame(absl::InfiniteFuture()); });
++    RunUntilRequests(1);
++    Publish(2);
++    consumer.join();
++    ASSERT_TRUE(fresh.ok()) << fresh.status();
++    EXPECT_THAT(ReadTag(**fresh), IsOkAndHolds(2));
++
++    // Since then every frame has been published: no need to wait again.
++    fresh = frames_->WaitForFreshFrame(absl::InfinitePast());
++    ASSERT_TRUE(fresh.ok()) << fresh.status();
++    loop_->RunAll();
++    EXPECT_EQ(producer_->RequestCalls(), 1);
++}
++
++TEST_F(DisplayFramesTest, AReplacedOrRemovedProducerIsToldThatItsIntervalEnded) {
++    ScopedFrameListener slow = AddListenerWithInterval(absl::Milliseconds(40));
++    loop_->RunAll();
++    auto replacement = std::make_shared<FakeProducer>(loop_.get());
++    frames_->SetProducer(replacement);
++    loop_->RunAll();
++    EXPECT_THAT(producer_->Intervals(), ElementsAre(absl::Milliseconds(40), absl::ZeroDuration()));
++    EXPECT_THAT(replacement->Intervals(), ElementsAre(absl::Milliseconds(40)));
++    RemoveOnLoop();
++    EXPECT_THAT(replacement->Intervals(),
++                ElementsAre(absl::Milliseconds(40), absl::ZeroDuration()));
++    EXPECT_THAT(replacement->DemandCalls(), ElementsAre(true, false));
++}
++
+ TEST_F(DisplayFramesTest, NewProducerIsWarmedUpByExistingDemand) {
+     ScopedFrameListener listener = frames_->AddFrameListener([](const FrameEvent&) {});
+     loop_->RunAll();
+@@ -1227,8 +1405,8 @@ TEST_F(DisplayFramesTest, StressPublishSubscribeReadRotateReset) {
+             for (int round = 0; round == 0 || publishers_running > 0; ++round) {
+                 auto sub = std::make_shared<Subscription>();
+                 sub->self_unsubscribe = (round + s) % 3 == 0;
+-                ScopedFrameListener handle =
+-                        frames_->AddFrameListener([&, sub](const FrameEvent& event) {
++                ScopedFrameListener handle = frames_->AddFrameListener(
++                        [&, sub](const FrameEvent& event) {
+                             if (sub->unsubscribed) ++late_calls;
+                             if (event.frame_id < sub->last_id ||
+                                 (event.frame_id == sub->last_id &&
+@@ -1245,7 +1423,8 @@ TEST_F(DisplayFramesTest, StressPublishSubscribeReadRotateReset) {
+                                 self.reset();
+                                 sub->unsubscribed = true;
+                             }
+-                        });
++                        },
++                        absl::Milliseconds(round % 2));
+                 {
+                     absl::MutexLock lock(&sub->mutex);
+                     sub->handle = std::move(handle);
+diff --git a/emulator/libs/display_pipeline/frame_interval.cc b/emulator/libs/display_pipeline/frame_interval.cc
+new file mode 100644
+index 0000000..bc4c1a9
+--- /dev/null
++++ b/emulator/libs/display_pipeline/frame_interval.cc
+@@ -0,0 +1,29 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++#include <array>
++#include <atomic>
++#include <cstddef>
++
++#include "goldfish/display/frame_interval_c.h"
++
++namespace {
++
++// As many as a virtio-gpu has scanouts.
++std::array<std::atomic<int64_t>, 16> intervals_ns;
++
++bool IsValid(int console_index) {
++    return console_index >= 0 && static_cast<size_t>(console_index) < intervals_ns.size();
++}
++
++}  // namespace
++
++void goldfish_set_console_frame_interval_ns(int console_index, int64_t interval_ns) {
++    if (IsValid(console_index)) {
++        intervals_ns[console_index].store(interval_ns, std::memory_order_relaxed);
++    }
++}
++
++int64_t goldfish_get_console_frame_interval_ns(int console_index) {
++    return IsValid(console_index) ? intervals_ns[console_index].load(std::memory_order_relaxed) : 0;
++}
+diff --git a/emulator/libs/display_pipeline/include/goldfish/display/display_frames.h b/emulator/libs/display_pipeline/include/goldfish/display/display_frames.h
+index 544f63f..81e9cc0 100644
+--- a/emulator/libs/display_pipeline/include/goldfish/display/display_frames.h
++++ b/emulator/libs/display_pipeline/include/goldfish/display/display_frames.h
+@@ -232,6 +232,9 @@ using ScopedFrameListener = goldfish::base::UniqueHandle<uint64_t, 0, FrameListe
+  *   `DisplayFrames` keeps the producer warm for `kWarmTime` (2 seconds) before
+  *   calling `SetDemand(false)`, avoiding repeated cold-start latency for
+  *   polling callers.
++ * - **Frame Interval:** A listener may state the smallest time between two
++ *   frames it wants. The producer is told the smallest one of all listeners;
++ *   a blocked `WaitForFreshFrame()` call wants every frame.
+  * - **Catch-Up Events:** A listener added while the display is already `warm`
+  *   immediately receives a catch-up `FrameEvent` for the current frame on the
+  *   display loop. A listener added while warming up receives the frame that
+@@ -322,6 +325,18 @@ class DisplayFrames final : public IFrameSink, public std::enable_shared_from_th
+      */
+     [[nodiscard]] ScopedFrameListener AddFrameListener(FrameListener listener);
+ 
++    /**
++     * Like `AddFrameListener(listener)`, for a listener that does not want
++     * every frame.
++     *
++     * @param min_interval Smallest time between two frames that `listener`
++     *        wants (zero: every frame). Frames in between may be left out, but
++     *        never the last one. `listener` still gets every frame that is
++     *        captured for others, so it must limit its own rate.
++     */
++    [[nodiscard]] ScopedFrameListener AddFrameListener(FrameListener listener,
++                                                       absl::Duration min_interval);
++
+     /**
+      * Returns a non-blocking O(1) snapshot of the latest published frame,
+      * warmth state, and removal flag without creating demand or triggering a
+@@ -333,6 +348,10 @@ class DisplayFrames final : public IFrameSink, public std::enable_shared_from_th
+      * Waits until the display is warm and returns the latest `SurfaceFrame`,
+      * creating one unit of consumer demand while waiting.
+      *
++     * If frames may have been left out for the listeners' interval, it also
++     * waits for the current content. When that does not come in time, it returns
++     * the latest frame there is.
++     *
+      * Blocking; must not be called on the display event loop or QEMU main loop.
+      *
+      * @param deadline Expiration time for the wait.
+@@ -395,6 +414,8 @@ class DisplayFrames final : public IFrameSink, public std::enable_shared_from_th
+     void EnqueueLocked(QueueEntry entry) ABSL_EXCLUSIVE_LOCKS_REQUIRED(frames_mutex_);
+     // Adds or removes one unit of demand.
+     void AddDemandLocked(int delta) const ABSL_EXCLUSIVE_LOCKS_REQUIRED(frames_mutex_);
++    // The smallest interval that any listener or WaitForFreshFrame call wants.
++    absl::Duration WantedIntervalLocked() const ABSL_EXCLUSIVE_LOCKS_REQUIRED(frames_mutex_);
+     // Posts the tasks that EnqueueLocked and AddDemandLocked asked for.
+     void PostPendingTasks() const ABSL_LOCKS_EXCLUDED(frames_mutex_);
+     void RemoveListener(uint64_t id) ABSL_LOCKS_EXCLUDED(frames_mutex_);
+@@ -423,6 +444,10 @@ class DisplayFrames final : public IFrameSink, public std::enable_shared_from_th
+     bool capturing_ ABSL_GUARDED_BY(frames_mutex_) = false;  // The producer has SetDemand(true).
+     bool warm_ ABSL_GUARDED_BY(frames_mutex_) = false;
+     bool needs_frame_on_demand_ ABSL_GUARDED_BY(frames_mutex_) = false;
++    absl::Duration interval_ ABSL_GUARDED_BY(frames_mutex_);  // Last told to the producer.
++    // The producer may have left out a frame since latest_. Set with an
++    // interval, cleared by the first frame after it ended.
++    bool latest_may_lag_ ABSL_GUARDED_BY(frames_mutex_) = false;
+     std::vector<std::shared_ptr<Listener>> listeners_ ABSL_GUARDED_BY(frames_mutex_);
+     std::deque<QueueEntry> queue_ ABSL_GUARDED_BY(frames_mutex_);
+     bool dispatching_ ABSL_GUARDED_BY(frames_mutex_) = false;
+diff --git a/emulator/libs/display_pipeline/include/goldfish/display/frame.h b/emulator/libs/display_pipeline/include/goldfish/display/frame.h
+index 94c74d9..f7af536 100644
+--- a/emulator/libs/display_pipeline/include/goldfish/display/frame.h
++++ b/emulator/libs/display_pipeline/include/goldfish/display/frame.h
+@@ -578,6 +578,23 @@ class IFrameProducer {
+      */
+     virtual void SetDemand(bool warm) = 0;
+ 
++    /**
++     * Updates the smallest time between two frames that any consumer wants.
++     *
++     * The producer may leave out a frame that the guest presents sooner after
++     * the last captured one, but must capture the current content soon after
++     * the interval is over, so that the last frame of an animation arrives. An
++     * interval that gets shorter does not bring back a frame that was left out;
++     * `DisplayFrames` calls `RequestFrame()` for that.
++     *
++     * Called on the display event loop. The interval is zero (every frame)
++     * until the first call. By default the producer ignores it and captures
++     * every frame.
++     *
++     * @param interval Zero or more, finite.
++     */
++    virtual void SetFrameInterval(absl::Duration /*interval*/) {}
++
+     /**
+      * Requests a fresh capture of the display's current content, even if the
+      * guest has not flushed a new frame.
+diff --git a/emulator/libs/display_pipeline/include/goldfish/display/frame_interval_c.h b/emulator/libs/display_pipeline/include/goldfish/display/frame_interval_c.h
+new file mode 100644
+index 0000000..e15589a
+--- /dev/null
++++ b/emulator/libs/display_pipeline/include/goldfish/display/frame_interval_c.h
+@@ -0,0 +1,21 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// The smallest time between two frames that the consumers of a QEMU console
++// want, in nanoseconds. The console's display sets it and the GPU device reads
++// it for every guest flush. Zero, also before the first call and for a console
++// index that is out of range, stands for every frame. Any thread may call these.
++void goldfish_set_console_frame_interval_ns(int console_index, int64_t interval_ns);
++int64_t goldfish_get_console_frame_interval_ns(int console_index);
++
++#ifdef __cplusplus
++}  // extern "C"
++#endif
+diff --git a/emulator/plugin/display/BUILD.bazel b/emulator/plugin/display/BUILD.bazel
+index 2cc1f11..c8bc331 100644
+--- a/emulator/plugin/display/BUILD.bazel
++++ b/emulator/plugin/display/BUILD.bazel
+@@ -165,6 +165,7 @@ cc_library(
+         "//emulator/libs/base",
+         "//emulator/libs/display_pipeline:core",
+         "//emulator/libs/display_pipeline:cpu_pipeline",
++        "//emulator/libs/display_pipeline:frame_interval",
+         "//emulator/libs/fps_calculator",
+         "//emulator/libs/logging:absl_c_bridge",
+         "//emulator/libs/perfetto:init",
+@@ -386,6 +387,7 @@ cc_test(
+         "//emulator/libs/async:threaded_event_loop",
+         "//emulator/libs/display_pipeline:core",
+         "//emulator/libs/display_pipeline:cpu_pipeline",
++        "//emulator/libs/display_pipeline:frame_interval",
+         "//emulator/libs/hardware_config:fake_hardware_config",
+         "//emulator/libs/sensors:physical_model",
+         "//emulator/libs/status_macros:status_matcher_macros",
+diff --git a/emulator/plugin/display/include/goldfish/display/display.h b/emulator/plugin/display/include/goldfish/display/display.h
+index 7fb4922..7a1f2f2 100644
+--- a/emulator/plugin/display/include/goldfish/display/display.h
++++ b/emulator/plugin/display/include/goldfish/display/display.h
+@@ -256,6 +256,17 @@ class IDisplay : public std::enable_shared_from_this<IDisplay> {
+         return frames_ ? frames_->AddFrameListener(std::move(listener)) : ScopedFrameListener{};
+     }
+ 
++    /**
++     * @brief Adds a listener that wants a frame at most every `min_interval`.
++     *
++     * See DisplayFrames::AddFrameListener(): other frames may still arrive.
++     */
++    [[nodiscard]] ScopedFrameListener AddFrameListener(FrameListener listener,
++                                                       absl::Duration min_interval) {
++        return frames_ ? frames_->AddFrameListener(std::move(listener), min_interval)
++                       : ScopedFrameListener{};
++    }
++
+     /**
+      * @brief Acquires the latest published frame in O(1) without blocking.
+      */
+@@ -433,7 +444,7 @@ class IDisplay : public std::enable_shared_from_this<IDisplay> {
+     EventLoop* loop() const { return loop_; }
+     // The sink the display's producer publishes into. Null without a loop.
+     const std::shared_ptr<DisplayFrames>& frames() const { return frames_; }
+-    // Forwards IFrameProducer calls to OnDemand and OnFrameRequested.
++    // Forwards IFrameProducer calls to the hooks below.
+     std::weak_ptr<IFrameProducer> weak_producer() const { return producer_; }
+     const std::shared_ptr<InputActiveEventSource>& input_active_events() const {
+         return input_active_events_;
+@@ -442,10 +453,11 @@ class IDisplay : public std::enable_shared_from_this<IDisplay> {
+         input_active_events_->FireEvent(generation);
+     }
+ 
+-    // IFrameProducer::SetDemand and RequestFrame, as hooks. Called on the
+-    // threads IFrameProducer allows, never on a display being destroyed once
+-    // StopProducerCalls has returned.
++    // IFrameProducer::SetDemand, SetFrameInterval and RequestFrame, as hooks.
++    // Called on the threads IFrameProducer allows, never on a display being
++    // destroyed once StopProducerCalls has returned.
+     virtual void OnDemand(bool /*warm*/) {}
++    virtual void OnFrameInterval(absl::Duration /*interval*/) {}
+     virtual void OnFrameRequested() {}
+ 
+     // Waits for a hook call in progress and stops new ones. Idempotent.
+@@ -481,6 +493,9 @@ class IDisplay : public std::enable_shared_from_this<IDisplay> {
+         void SetDemand(bool warm) override {
+             Call([warm](IDisplay& display) { display.OnDemand(warm); });
+         }
++        void SetFrameInterval(absl::Duration interval) override {
++            Call([interval](IDisplay& display) { display.OnFrameInterval(interval); });
++        }
+         void RequestFrame() override {
+             Call([](IDisplay& display) { display.OnFrameRequested(); });
+         }
+diff --git a/emulator/plugin/display/include/goldfish/display/video_share.h b/emulator/plugin/display/include/goldfish/display/video_share.h
+index f7e4af1..077ae19 100644
+--- a/emulator/plugin/display/include/goldfish/display/video_share.h
++++ b/emulator/plugin/display/include/goldfish/display/video_share.h
+@@ -221,7 +221,8 @@ class LatestActionThrottle {
+     /**
+      * @brief Runs `action` now or keeps it for the end of the interval.
+      *
+-     * A null action is ignored. While an action is kept, a later Submit()
++     * A null action is ignored. An action that comes up to an eighth of the
++     * interval early runs now. While an action is kept, a later Submit()
+      * replaces it, so only the newest action ever runs. While a retry from
+      * RetryAfter() is waiting, the replacement keeps the retry delay.
+      */
+@@ -233,7 +234,8 @@ class LatestActionThrottle {
+      * Must be called by the task that `schedule` arranged, on the same thread
+      * as Submit(). If the task fires early, the action is kept and scheduled
+      * again for the remainder of its deadline (the interval, or the retry
+-     * delay set by RetryAfter()).
++     * delay set by RetryAfter()). If it fires late, the next interval still
++     * begins at the deadline.
+      */
+     void RunPending();
+ 
+diff --git a/emulator/plugin/display/qemu_display.cc b/emulator/plugin/display/qemu_display.cc
+index 8e0f2f6..b2cde65 100644
+--- a/emulator/plugin/display/qemu_display.cc
++++ b/emulator/plugin/display/qemu_display.cc
+@@ -21,7 +21,9 @@
+ #include "absl/log/log.h"
+ #include "absl/status/status.h"
+ #include "absl/strings/str_cat.h"
++#include "absl/time/time.h"
+ 
++#include "goldfish/display/frame_interval_c.h"
+ #include "goldfish/display/input_handler.h"
+ #include "goldfish/display/multi_display_callbacks.h"
+ 
+@@ -115,6 +117,7 @@ QemuDisplay::QemuDisplay(Private, EventLoop* loop, EventLoop* qemu_loop, QemuCon
+ QemuDisplay::~QemuDisplay() {
+     input_active_tracker_.Reset();
+     ShutdownProducer();  // Its hooks use our state.
++    goldfish_set_console_frame_interval_ns(Id(), 0);
+     // Release ownership so we can unregister and delete on the QEMU event loop.
+     auto cleanup = [dcl = std::move(dcl_)]() {
+         if (dcl->ds != nullptr) {
+@@ -209,6 +212,12 @@ void QemuDisplay::OnDeviceReset() {
+     frame_producer_->RequestFrame();
+ }
+ 
++void QemuDisplay::OnFrameInterval(absl::Duration interval) {
++    // Not through the frame producer: this takes effect with the next flush,
++    // before the RequestFrame that follows a shorter interval.
++    goldfish_set_console_frame_interval_ns(Id(), absl::ToInt64Nanoseconds(interval));
++}
++
+ void QemuDisplay::OnSourceDemandChanged(bool warm) {
+     if (warm) {
+         VLOG(1) << *this << " Executing register_displaychangelistener on qemu_loop_";
+diff --git a/emulator/plugin/display/qemu_display.h b/emulator/plugin/display/qemu_display.h
+index 7f6504b..d0365ca 100644
+--- a/emulator/plugin/display/qemu_display.h
++++ b/emulator/plugin/display/qemu_display.h
+@@ -61,6 +61,9 @@ class QemuDisplay : public PixmanDisplay {
+     void OnDeviceReset();
+ 
+   protected:
++    // Display loop. Lets the GPU device leave out the read-back of a guest
++    // frame that comes sooner than anybody wants it.
++    void OnFrameInterval(absl::Duration interval) override;
+     // QEMU loop: the legacy source's hooks. Refresh transfers the scanout
+     // into the console surface.
+     void RefreshSource() override;
+diff --git a/emulator/plugin/display/qemu_display_test.cc b/emulator/plugin/display/qemu_display_test.cc
+index 49acddd..99443f1 100644
+--- a/emulator/plugin/display/qemu_display_test.cc
++++ b/emulator/plugin/display/qemu_display_test.cc
+@@ -41,6 +41,7 @@
+ #include "goldfish/display/display.h"
+ #include "goldfish/display/display_frames.h"
+ #include "goldfish/display/frame.h"
++#include "goldfish/display/frame_interval_c.h"
+ #include "goldfish/display/test/display_test_peer.h"
+ #include "goldfish/display/virtual_display.h"
+ #include "standard-headers/linux/input-event-codes.h"
+@@ -273,6 +274,45 @@ TEST_F(QemuDisplayConcurrencyTest, MultipleSubscribers_RefCounted) {
+     EXPECT_EQ(qemu_loop_->TaskCount(), 0);
+ }
+ 
++// The GPU device leaves out read-backs by this interval (console index 0).
++TEST_F(QemuDisplayConcurrencyTest, FrameInterval_FollowsTheListeners) {
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 0);
++    auto share = display_->AddFrameListener([](const FrameEvent&) {}, absl::Microseconds(33333));
++    main_loop_->RunAll();
++    qemu_loop_->RunAll();
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 33333000);
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(1), 0);
++
++    // A window: every flush from now on, and the scanout as it is now.
++    static int s_hw_updates = 0;
++    s_hw_updates = 0;
++    SetTestGraphicHwUpdateHook([](QemuConsole* /*con*/) {
++        EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 0);
++        ++s_hw_updates;
++    });
++    auto window = display_->AddFrameListener([](const FrameEvent&) {});
++    main_loop_->RunAll();
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 0);
++    qemu_loop_->RunAll();
++    EXPECT_EQ(s_hw_updates, 1);
++    SetTestGraphicHwUpdateHook(nullptr);
++
++    window = {};
++    main_loop_->RunAll();
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 33333000);
++    EXPECT_EQ(qemu_loop_->TaskCount(), 0);
++
++    display_.reset();
++    EXPECT_EQ(goldfish_get_console_frame_interval_ns(0), 0);
++}
++
++TEST_F(QemuDisplayConcurrencyTest, FrameInterval_OfAnUnknownConsoleIsIgnored) {
++    for (const int console : {-1, 16, 1000}) {
++        goldfish_set_console_frame_interval_ns(console, 5);
++        EXPECT_EQ(goldfish_get_console_frame_interval_ns(console), 0);
++    }
++}
++
+ TEST_F(QemuDisplayConcurrencyTest, Teardown_FromNonLoopThread_RegisteredDCL) {
+     DisplayTestPeer::producer(*display_)->SetDemand(true);
+     qemu_loop_->RunAll();  // DCL is now registered with QEMU
+diff --git a/emulator/plugin/display/video_share.cc b/emulator/plugin/display/video_share.cc
+index 3feb404..1ae4746 100644
+--- a/emulator/plugin/display/video_share.cc
++++ b/emulator/plugin/display/video_share.cc
+@@ -198,7 +198,12 @@ void LatestActionThrottle::Submit(Action action) {
+         return;
+     }
+     const absl::Time now = now_();
+-    if (!retrying_ && (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_)) {
++    // The display paces its frames to the same interval. Holding back those
++    // that come a little early would delay each one more than the one before,
++    // until one is replaced.
++    const absl::Duration margin = interval_ / 8;
++    if (!retrying_ &&
++        (last_run_ == absl::InfinitePast() || now - last_run_ >= interval_ - margin)) {
+         // The interval has ended: run the newest action and supersede an older
+         // one that may still be waiting.
+         pending_ = nullptr;
+@@ -231,8 +236,8 @@ void LatestActionThrottle::RunPending() {
+     Action action = std::move(pending_);
+     pending_ = nullptr;
+     retrying_ = false;
+-    deadline_ = absl::InfiniteFuture();
+-    last_run_ = now;
++    // Not `now`: a late timer must not push back the frames after this one.
++    last_run_ = std::exchange(deadline_, absl::InfiniteFuture());
+     action();
+ }
+ 
+@@ -360,7 +365,7 @@ void VideoShareWriter::OnWorkerTick() {
+         return;
+     }
+     listener_ = locked->AddFrameListener(
+-            [pump = pump_](const FrameEvent& event) { pump->OnEvent(event); });
++            [pump = pump_](const FrameEvent& event) { pump->OnEvent(event); }, frame_interval_);
+     display_ = locked;
+     if (auto latest = locked->AcquireLatestFrame(); latest.frame) {
+         pump_->OnEvent(latest.frame->event());
+diff --git a/emulator/plugin/display/video_share_test.cc b/emulator/plugin/display/video_share_test.cc
+index a572ecc..dacf711 100644
+--- a/emulator/plugin/display/video_share_test.cc
++++ b/emulator/plugin/display/video_share_test.cc
+@@ -638,6 +638,34 @@ TEST(VideoShareTest, ThrottledFrameIsPublishedWhenTheRateLimitWindowEnds) {
+     EXPECT_EQ(std::memcmp(read.bgra.data(), second.data(), second.size()), 0);
+ }
+ 
++// The display delivers 30 frames per second, but not evenly, and the timer
++// only knows whole milliseconds. Every frame must be published.
++TEST(VideoShareTest, FramesPacedToTheIntervalAreAllPublished) {
++    absl::Time now = absl::FromUnixSeconds(1500);
++    absl::Time timer = absl::InfiniteFuture();
++    LatestActionThrottle throttle(
++            absl::Microseconds(33333), [&now] { return now; },
++            [&](absl::Duration delay) { timer = now + absl::Ceil(delay, absl::Milliseconds(1)); });
++    std::mt19937 random(1);
++    std::uniform_int_distribution<int> jitter_us(-6000, 6000);
++    const absl::Time start = now;
++    constexpr int kFrames = 3000;
++    int published = 0;
++    for (int i = 0; i < kFrames; ++i) {
++        const absl::Time arrival =
++                start + absl::Seconds(i) / 30 + absl::Microseconds(jitter_us(random));
++        while (timer <= arrival) {
++            now = std::exchange(timer, absl::InfiniteFuture());
++            throttle.RunPending();
++        }
++        now = arrival;
++        throttle.Submit([&published] { ++published; });
++    }
++    now += absl::Seconds(1);
++    throttle.RunPending();  // The last frame may still wait.
++    EXPECT_EQ(published, kFrames);
++}
++
+ TEST(VideoShareTest, OnlyTheNewestThrottledFrameIsKept) {
+     const std::string name = UniqueName();
+     VideoShareFrameWriter writer(name, 30);
+-- 
+2.56.1.windows.2
+

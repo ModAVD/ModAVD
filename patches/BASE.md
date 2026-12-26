@@ -23,6 +23,7 @@
 | `qemu/0.53.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 194 | windows / all | `46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff` | 按所改文件，见下文：100 个 GPL-2.0，48 个 Apache-2.0，46 个两者都有；0055、0120 里的图片另见下文 |
 | `gfxstream/0.53.0` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 117 | windows / all | `0b2a56cca37d7f0d5c397dfe774491e2b9bcd3e7` | Apache-2.0（0107、0112 重新生成的 `Etc2RGB8_2D.inl`、`Etc2RGBA8_2D.inl` 和几个着色器源文件没有文件头，按仓库 `LICENSE` 属 Apache-2.0） |
 | `crashpad/module-version22` | `platform/external/crashpad` | `dd7db6790d73210abaef36a04f2a2bd52cf22b89` | 1 | windows | `377d2d398368c38d43f4ecbca084c89a68c10530` | Apache-2.0 |
+| `window/qemu/0.60.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 249 | windows / all | `022611cd3c73ca0d5733cab6af9c4455d67b0ea9` | 0.59.0 的 247 份补丁，加宏编辑和用显卡显示画面共 2 份；保留原作者和许可证 |
 | `window/qemu/0.59.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 247 | windows / all | `0aba71b44b8d15a803e894630f6d98ebcaded65f` | 0.58.0 的 222 份补丁，加拖放、快捷设置、转屏、滚轮、第二批性能、输入法核对、F11 全屏和关窗收尾共 25 份；保留原作者和许可证 |
 | `window/qemu/0.58.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 222 | windows / all | `4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b` | 0.56.0 的 209 份补丁，加按键映射修复 6 份、新标题栏 3 份、窗口性能 4 份；保留原作者和许可证 |
 | `window/qemu/0.56.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 209 | windows / all | `18e9acf7eb071c51fc0ef6a37422844adc0d02ca` | 0.55.0 的 208 份补丁加标题栏音量与媒体静音；保留原作者和许可证 |
@@ -109,10 +110,10 @@ QEMU 用的 libslirp 也有补丁，放在 `engine/libslirp/<目录>/`，源码�
 
 | 目录（新一代引擎） | AOSP 仓库 | 基准（AOSP 公开提交） | 补丁数 | 平台 | 回放后的树 = 本地分支头 | 许可证 |
 | --- | --- | --- | --- | --- | --- | --- |
-| `engine/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 28 | windows / all | `ac76c03f0fe1cd4cbc2b940247ba35fc9a0c0c18` | 原 12 份及新增安卓画面呈现计数、空白数据盘 inode 修复，逐件保留原许可证和作者；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；新增只在显式 2 时透传的 ASTC 安全档和诊断变量；透传两个流内存回收退出开关；透传 Windows 线程栈提交退出开关；透传按需图形内存统计开关；新增 vCPU 定时器生命周期、卡死只报告不结束、Windows 会话结束时同步关机、WHPX 和网络开关传递；窗口画面改用两块共享缓冲区，识别对话框遮罩要兼容的镜像，首次建盘写失败时停下并不留残缺文件 |
-| `engine/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 15 | windows | `fbd417a1247c98be529f0ace10b505cd29b1f86f` | 原 3 份及新增 Windows 进程图标、WHPX 客体重启修复，逐件保留原许可证和作者；新增 WHPX 不变 TSC、XSAVE 和暂停计时，主循环网络轮询，磁盘读写和协程栈；标准输入读到结尾就结束线程 |
-| `engine/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 24 | windows / all | `c9b5981b88c0994f9f3edde03fd0092057b77e64` | Apache-2.0；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；统一模拟压缩格式 32/64 位用途限制；显式开启 ASG 统计时将启动与汇总写入默认日志，关闭自旋的对照也统计通知；安全档按图像决定是否转 BC3，默认关闭；按当版源码重建两个 ETC2 二维解码着色器；修正 ASTC 汇总档位为对外的 0 / 2；大包后回收读缓冲和流池；连续大包保温；Windows 显式线程栈改为预留，保留原可用大小；按需每分钟记录图形流内存，计入命令流池；新增原生呈现不留回读缓冲、客体进程中途被杀时结束流等待；新增上游的四处修复：空信号量数组、线程退出时先执行完命令、卡住的进程不挡后续清理、编译管线不挡其他线程；新增上游的两处修复：交换链图像的命令缓冲池、读回前转回队列归属；合成时按客体交出的布局接手画面；还原对话框遮罩的透明度，NVIDIA 显卡上推迟分配图像内存、先导入再交还 |
-| `engine/libslirp/17124834` | `trusty/external/qemu-libslirp` | `aca0267c92fed933999178c601435759e69c027e` | 5 | windows / all | `eec8fbe6f118dc3ce0bf1207ece9636b0ca50eaa` | BSD-3-Clause / MIT，另有一个 Apache-2.0 文件头的 `BUILD.bazel` |
+| `engine/goldfish/17124834` | `platform/hardware/generic/goldfish` | `e5796de409e8e612fa969f313ceabb4a9ea61d93` | 35 | windows / all | `3d6ea5d237c173239589a41bc82e83f1b6ecf003` | 原 12 份及新增安卓画面呈现计数、空白数据盘 inode 修复，逐件保留原许可证和作者；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；新增只在显式 2 时透传的 ASTC 安全档和诊断变量；透传两个流内存回收退出开关；透传 Windows 线程栈提交退出开关；透传按需图形内存统计开关；新增 vCPU 定时器生命周期、卡死只报告不结束、Windows 会话结束时同步关机、WHPX 和网络开关传递；窗口画面改用两块共享缓冲区，识别对话框遮罩要兼容的镜像，首次建盘写失败时停下并不留残缺文件；只读回有人要的画面，传递 BC7、x2APIC、按块映射和本机端口隔离的开关 |
+| `engine/qemu/17124834` | `platform/external/qemu` | `e5999e05bcf002fbb49efe65942849d55b71488a` | 22 | windows / all | `ce195ef2f530d131512b0df50c7c12d48b007bb0` | 原 3 份及新增 Windows 进程图标、WHPX 客体重启修复，逐件保留原许可证和作者；新增 WHPX 不变 TSC、XSAVE 和暂停计时，主循环网络轮询，磁盘读写和协程栈；标准输入读到结尾就结束线程；HPET 空转、Zen 5 的 SRSO 标志、x2APIC、归还内存和第一次映射更快、内核日志按行写 |
+| `engine/gfxstream/17124834` | `platform/hardware/google/gfxstream` | `5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942` | 37 | windows / all | `201bb89b07626d7ef105f9e35d5593fd528ad701` | Apache-2.0；新增安全回退受限的 ReBAR 隐藏与环境传递；新增默认 200 微秒的 ASG 唤醒自旋及诊断开关；统一模拟压缩格式 32/64 位用途限制；显式开启 ASG 统计时将启动与汇总写入默认日志，关闭自旋的对照也统计通知；安全档按图像决定是否转 BC3，默认关闭；按当版源码重建两个 ETC2 二维解码着色器；修正 ASTC 汇总档位为对外的 0 / 2；大包后回收读缓冲和流池；连续大包保温；Windows 显式线程栈改为预留，保留原可用大小；按需每分钟记录图形流内存，计入命令流池；新增原生呈现不留回读缓冲、客体进程中途被杀时结束流等待；新增上游的四处修复：空信号量数组、线程退出时先执行完命令、卡住的进程不挡后续清理、编译管线不挡其他线程；新增上游的两处修复：交换链图像的命令缓冲池、读回前转回队列归属；合成时按客体交出的布局接手画面；还原对话框遮罩的透明度，NVIDIA 显卡上推迟分配图像内存、先导入再交还；整幅画面直接读回，空转时长按通道调整，ASTC 可选存成 BC7（默认关），无效 ASTC 块给错误色，记录显存分配失败，压缩纹理创建失败时收尾，大画面的中转缓冲用到才清零 |
+| `engine/libslirp/17124834` | `trusty/external/qemu-libslirp` | `aca0267c92fed933999178c601435759e69c027e` | 6 | windows / all | `9adefb3d1b4a5da6309b2d2f687d4f6b131da6f2` | BSD-3-Clause / MIT，另有一个 Apache-2.0 文件头的 `BUILD.bazel` |
 
 `engine/goldfish/17124834` 收这几类改动：
 - 隐私（0001–0004，标题以 `MAS local:` 开头，平台 `all`）：启动器不再下载远端特性开关（0001）、不再检查更新（0002）、不再上传使用统计，也不读 Android Studio 的统计授权（0003，`-metrics-to-console`、`-metrics-to-file` 照旧写本地），不再上传崩溃报告，`crashreport --upload` 直接报错（0004）。
@@ -131,8 +132,11 @@ QEMU 用的 libslirp 也有补丁，放在 `engine/libslirp/<目录>/`，源码�
 - 窗口画面共享内存（0026，平台 `windows`，ModAVD/ModAVD#847）：给支持的窗口留两块缓冲区，窗口读一块时只写另一块，转屏时不会读到下一帧；旧窗口照旧用一块。
 - 对话框遮罩（0027，平台 `windows`，ModAVD/ModAVD#846）：按 vbmeta 摘要和只读 vendor 镜像认出合成器把透明度减半的那一版镜像，给宿主打一个标记，配合 `engine/gfxstream/17124834` 的 0022。
 - 首次建盘（0028，平台 `all`，ModAVD/ModAVD#867）：写块、跳过空洞、设长度、关闭文件时的错误逐层返回，建盘失败就停下；Windows 上先写同目录的临时文件，成功后再改名，不覆盖已有的盘。
+- 画面读回（0029–0031，平台 `all`，ModAVD/ModAVD#906）：共享画面分条换色；监听方可以说明多久要一帧，没人要的帧不再读回，动画的最后一帧由定时器补读。配合 `engine/gfxstream/17124834` 的 0025。
+- 开关传递（0032、0034、0035，平台 `windows`，ModAVD/ModAVD#254、ModAVD/ModAVD#932、ModAVD/ModAVD#933）：放行 `ANDROID_EMU_VK_ASTC_BC3=3`、`ANDROID_EMU_WHPX_X2APIC`、`ANDROID_EMU_WHPX_MAP_ON_TOUCH`。
+- 本机端口隔离（0033，平台 `all`，ModAVD/ModAVD#835）：把 `ANDROID_EMU_SLIRP_DENY_HOST_PORTS`、`ANDROID_EMU_SLIRP_MANAGER_PORT_DIR` 传给 QEMU，配合 `engine/libslirp/17124834` 的 0006。
 
-许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`；0011 新增和修改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `BUILD.bazel`。0012 只改 Apache-2.0 文件头的 `env_passthrough_device.cc` 和 `env_passthrough_device_test.cc`。0022–0025 新增和修改的源文件都是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel` 和说明文档。0026–0028 改的源文件都是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel`。
+许可证按所改文件的文件头：0001、0002 只改 Apache-2.0 文件头的 `main_lib.cc`；0003 改 Apache-2.0 文件头的 `main_lib.cc`、`configure_metrics_writer.h`，以及没有文件头的 `help.cc`、`cmdline_options.h`（goldfish 仓库根目录没有 `LICENSE`）；0004 改 GPL-2.0 文件头的 `crash_uploader.cc`，Apache-2.0 文件头的 `crashreport.cc`、`main_lib.cc`；0005 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0006 新增和修改的源文件都是 Apache-2.0 文件头，另改四个没有文件头的 `BUILD.bazel`；0007 改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `DESIGN.md`；0008、0009 改 Apache-2.0 文件头的 `disk_drive.cc`，GPL-2.0 文件头的 `disk_drive_test.cc`；0010 只改 Apache-2.0 文件头的 `third_party/ext4_utils/indirect.c`；0011 新增和修改的源文件都是 Apache-2.0 文件头，另改一个没有文件头的 `BUILD.bazel`。0012 只改 Apache-2.0 文件头的 `env_passthrough_device.cc` 和 `env_passthrough_device_test.cc`。0022–0025 新增和修改的源文件都是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel` 和说明文档。0026–0028 改的源文件都是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel`。0029–0035 改的源文件也是，只有 0031 改的 `virtio_gpu_gfxstream.c`、`virtio_gpu_gfxstream_internal.h` 是 `GPL-2.0-or-later`；另改没有文件头的 `BUILD.bazel` 和说明文档。
 
 `engine/qemu/17124834` 的 0001（Windows，ModAVD/ModAVD#651）让 x86 WHPX 在缺少可选接口时仍能启动，必要时退回软件 APIC。
 
@@ -153,6 +157,16 @@ QEMU 用的 libslirp 也有补丁，放在 `engine/libslirp/<目录>/`，源码�
 这几份改的 `target/i386/whpx/whpx-all.c`、`include/system/whpx-internal.h` 和新增的 `google/tests/main_loop_win32_test.c` 是 GPL-2.0-or-later，`util/main-loop.c`、`block/file-win32.c`、`util/coroutine-windows.c` 是 MIT，另改没有文件头的 `BUILD.bazel`、`google/build/BUILD.common`。
 
 0015（Windows，ModAVD/ModAVD#837）：标准输入接的是空设备或文件时，读到结尾就结束读取线程，以前会一直空转、占满一个 CPU 核。移除标准输入设备时，由主线程取消等待并关闭句柄。
+
+0016、0017（平台 `all`，ModAVD/ModAVD#906）：重启时清掉 HPET 留下的中断；安卓开机后不再用的 HPET 定时器不再每秒叫醒主循环 250 次，读寄存器时再算出当前值。带单元测试 `hpet_test`。
+
+0018、0019（Windows，ModAVD/ModAVD#932）：告诉客体 Zen 5 在用户态和内核态之间不受 SRSO 影响，内核不再给每次函数返回加防护，Zen 3、Zen 4 不变；中断控制器改用 x2APIC，叫醒别的核更省，`ANDROID_EMU_WHPX_X2APIC=0` 或虚拟化层不支持时用回 xAPIC。
+
+0020、0021（Windows，ModAVD/ModAVD#933）：归还空闲页改用 `MEM_RESET` 加 `VirtualUnlock`，不再用很慢的 `DiscardVirtualMemory`；客体内存按 2 MiB 一块、第一次用到时映射并一次填好，`ANDROID_EMU_WHPX_MAP_ON_TOUCH=0` 恢复开机时整段映射。0002 里「优先用 `DiscardVirtualMemory`」的说法从这里起不再适用。
+
+0022（Windows，ModAVD/ModAVD#939）：标准输出不是控制台时，串口输出攒到换行再写，没写完的半行最多等 20 毫秒。
+
+0016、0017 改的 `hw/timer/hpet.c` 是 LGPL-2.1-or-later，新增的 `google/tests/hpet_test.c` 是 GPL-2.0-or-later；0018–0021 改的 `target/i386/whpx/whpx-apic.c` 是 GPL-2.0-only，`hw/virtio/virtio-balloon.c` 是 GPL-2.0-only，`util/oslib-win32.c` 是 MIT，其余 WHPX 文件是 GPL-2.0-or-later；0022 改的 `chardev/char-win-stdio.c` 是 MIT。
 
 `engine/gfxstream/17124834` 的 0003（Windows，ModAVD/ModAVD#754）只加诊断日志：开机时在默认模拟器日志里逐行记下宿主 Vulkan 显卡（名称、厂商和设备编号、驱动版本、Vulkan 版本、是否选中）；宿主拼合的图层组合变化时，记下各层和输出图像的格式、尺寸、tiling、用途和导入导出方式，同一组合每分钟只记一次，至少隔 1 秒，每分钟最多 120 行，超出的只计数。不改选卡、特性开关和建图像的方式。改的文件都是 Apache-2.0 文件头。
 
@@ -176,7 +190,21 @@ QEMU 用的 libslirp 也有补丁，放在 `engine/libslirp/<目录>/`，源码�
 
 0022（Windows，ModAVD/ModAVD#846）：在启动器标记的镜像上，还原对话框背后全屏黑色遮罩的透明度，背景不再过暗。0023、0024（Windows，ModAVD/ModAVD#850）：NVIDIA 显卡上，图像的内存推迟到第一次真正用到时再分配；安卓原生缓冲区第一次导入时，先导入外部内存再等所有权转移。用来减缓进程专用显存读数的异常增长，读数仍会涨。改的文件是 Apache-2.0 文件头。
 
-`engine/libslirp/17124834`（ModAVD/ModAVD#821）：非阻塞连接失败时把结果告诉客体，不再等到超时（0001，Windows）；不能用原始 ICMP 时改走 UDP 的 ping 最多留 64 个、10 秒没回就关（0002）；客体发起的 TCP 连接空闲 3 秒后开始探测、每秒一次、5 次没回就断开（宿主转发进来的不动），`ANDROID_EMU_SLIRP_TCP_KEEPALIVE=空闲,间隔,次数` 可以改，`0` 关闭（0003，Windows）；客体的接收缓冲满时遇到连接错误不再去读，直接重置客体的连接，免得主循环空转、断掉的下载看起来像正常结束（0004）；0005 是 Windows 上的套接字测试 `winsocktest`。改的源文件是 BSD-3-Clause，`src/slirp.c` 是 MIT，`BUILD.bazel` 是 Apache-2.0。
+0025（ModAVD/ModAVD#906）：整幅画面直接读进目标缓冲，不再经 `mLinear` 多拷一次；之后只写一部分时先把 `mLinear` 补齐。带单元测试。
+
+0026–0030（Windows，ModAVD/ModAVD#254）：`ANDROID_EMU_VK_ASTC_BC3=3` 把 ASTC 纹理存成 BC7，默认关闭；同时修正 BC3 档会覆盖应用推送常量、给视图多加用途的两处问题。带单元测试。
+
+0031、0032（Windows，ModAVD/ModAVD#906）：图形通道的消费线程睡前清掉过期的唤醒标记；空档通常很长的通道只空转 50 微秒。`ANDROID_EMU_ASG_AWAKE_SPIN_US` 的含义不变。带单元测试。
+
+0033（平台 `all`，ModAVD/ModAVD#915）：端点位数不够的 ASTC 块按规范显示成错误色，不再越界读。
+
+0034–0036（0035 仅 Windows，ModAVD/ModAVD#904、ModAVD/ModAVD#921）：Vulkan 内存分配失败时记下大小、内存类型和所在的堆，Windows 上再记系统提交量、进程私有内存和显存预算；压缩纹理的任一级创建失败时，清理已建的图像并返回错误。
+
+0037（Windows，ModAVD/ModAVD#940）：1 MiB 以上、只在显卡上用的 RGBA 画面，中转缓冲挂接时只预留，第一次传输时再清零。
+
+0025–0037 改的源文件都是 Apache-2.0 文件头，着色器源文件和重新生成的 `.inl` 没有文件头，按仓库 `LICENSE` 属 Apache-2.0。
+
+`engine/libslirp/17124834`（ModAVD/ModAVD#821）：非阻塞连接失败时把结果告诉客体，不再等到超时（0001，Windows）；不能用原始 ICMP 时改走 UDP 的 ping 最多留 64 个、10 秒没回就关（0002）；客体发起的 TCP 连接空闲 3 秒后开始探测、每秒一次、5 次没回就断开（宿主转发进来的不动），`ANDROID_EMU_SLIRP_TCP_KEEPALIVE=空闲,间隔,次数` 可以改，`0` 关闭（0003，Windows）；客体的接收缓冲满时遇到连接错误不再去读，直接重置客体的连接，免得主循环空转、断掉的下载看起来像正常结束（0004）；0005 是 Windows 上的套接字测试 `winsocktest`；客体经网关地址连本机回环时，拒绝名单里的端口和管理器正在用的端口，应用代理和用户自己的服务照常能连（0006，平台 `all`，ModAVD/ModAVD#835）。改的源文件是 BSD-3-Clause，`src/slirp.c` 是 MIT，`BUILD.bazel` 是 Apache-2.0。
 
 「回放后的树」一栏是本地分支头的提交编号，它不在公开服务器上；核对时比的是树：回放后的树（`git rev-parse HEAD^{tree}`）和这个提交的树相同。
 
@@ -216,3 +244,7 @@ git am --keep-cr ../patches/engine/libslirp/17124834/*.patch
 ## Windows 0.59.0 独立窗口
 
 窗口源码按 `window/qemu/0.59.0` 回放，共 247 份补丁：0223 拖放 APK 走私有 adb 端口、认大写 `.APK`（ModAVD/ModAVD#853），0224 三点菜单里的快捷设置（ModAVD/ModAVD#854），0225 竖屏打开横屏应用时画面和点击一起转正（ModAVD/ModAVD#847），0226 滚轮（ModAVD/ModAVD#862），0227–0243 放大、看不见、启动和拖动时更省 CPU（ModAVD/ModAVD#859），0244 打字前逐个核对输入法连接（ModAVD/ModAVD#836），0245、0246 F11 全屏（ModAVD/ModAVD#854），0247 超时或关窗时结束等待设备的 adb 客户端（ModAVD/ModAVD#876）。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。
+
+## Windows 0.60.0 独立窗口
+
+窗口源码按 `window/qemu/0.60.0` 回放，共 249 份补丁：0248 在画面上编辑和预演宏（ModAVD/ModAVD#887），0249 用显卡缩放和显示安卓画面，窗口自己少占 CPU，`MODAVD_WINDOW_GPU=0` 用回原来的画法（ModAVD/ModAVD#936）。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。
