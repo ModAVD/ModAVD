@@ -92,6 +92,7 @@ def source_state(source, revision):
         "internal/guest/proxyd/modavd-proxyd-arm64",
         "internal/guest/proxyd/modavd-proxyd.gz",
         "internal/guest/proxyd/modavd-proxyd-arm64.gz",
+        "internal/guest/preinit/modavd-preinit",
     }
     if any(path not in generated_guest_files for path in ignored):
         raise RuntimeError("Ignored build inputs exist outside generated guest payloads; choose a clean checkout")
