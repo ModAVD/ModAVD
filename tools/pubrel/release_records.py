@@ -14,9 +14,14 @@ LAST_SINGLE_PACKAGE = (0, 59, 0)
 
 
 WINDOWS = "win-x64"
-# The package of every platform a release may carry, by extension. Only Linux x64 has a check (desktop_package.py) and a
-# way into a release (release-chain.ps1, the maintainer's publish script) so far: another platform needs its own there.
-EXTENSIONS = {WINDOWS: ".zip", "linux-x64": ".tar.gz"}
+# The package of every platform a release may carry, by extension. Those other than Windows are built elsewhere, by ports/<port>/,
+# and taken in: desktop_package.py checks them. Another platform needs its check there and in the maintainer's publish script.
+EXTENSIONS = {WINDOWS: ".zip", "linux-x64": ".tar.gz", "macos-arm64": ".zip"}
+
+
+def port(platform):
+    """The folder of a platform's own files, below ports/ and tests/."""
+    return platform.partition("-")[0]
 
 
 def release_packages(version):

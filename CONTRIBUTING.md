@@ -31,8 +31,8 @@ issue、PR、评论和提交说明用中文或英文都可以。
 |---|---|---|---|
 | 根目录的 `*.md` | 项目总览、参与和发版说明、第三方组件 | 手写 | 直接提 PR |
 | `docs/` | macOS 的规划、验收和发行文档。使用和开发文档在[文档站的仓库](https://github.com/ModAVD/modavd.github.io) | 手写 | 直接提 PR |
-| `incoming/` | 待收录的补丁 | `git format-patch` 导出 | 直接提 PR，见 [incoming/README.md](incoming/README.md) |
-| `patches/` | 已收录的补丁：`next/` 是引擎，`window/` 是窗口程序，其余是经典引擎 | 维护者收录，同时更新 `series.json` 和 `BASE.md` | 新补丁放 `incoming/`；经典引擎固定在 0.53.0，不再改 |
+| `incoming/` | PR 合并了、还没收录的补丁：`engine/` 是引擎，`window/` 是窗口程序 | `git format-patch` 导出 | 直接提 PR，见 [incoming/README.md](incoming/README.md) |
+| `patches/` | 已收录的补丁：`engine/` 是引擎，`window/` 是窗口程序，其余是经典引擎，见 [patches/README.md](patches/README.md) | 维护者收录，同时更新 `series.json` 和 `BASE.md` | 新补丁放 `incoming/`；经典引擎固定在 0.53.0，不再改 |
 | `package/` | 随包脚本和许可证 | 手写 | 直接提 PR，写法见 [package/README.md](package/README.md) |
 | `changelog.d/` | 给用户看的更新说明 | 手写 | 和改动放在同一个 PR，见 [changelog.d/README.md](changelog.d/README.md) |
 | `manifests/` | 源码清单 | 发版工具导出，只有 `window.xml` 手写 | 先开 issue；`window.xml` 见 [tools/build/README.md](tools/build/README.md) |
@@ -45,8 +45,8 @@ issue、PR、评论和提交说明用中文或英文都可以。
 | `bridge/` | 指向 ModAVDBridge 的跳转页 | 手写 | 执行桥已停止开发，不收改动 |
 
 - **中英两版**：`README`、`CONTRIBUTING`、`AGENTS`、`RELEASING` 都有中文（`X.md`）和英文（`X.en.md`），逐节对应，中文是主语言。改了一份，就在同一个 PR 里把另一份也改了。只会写一种语言的，在 PR 里说一声，由维护者补上。
-- **引擎和窗口的补丁**：先开 issue，再按[模拟器本体](https://modavd.github.io/develop/emulator)导出 `.patch`，附在 issue 里，或开一个只加 `incoming/<主题>/*.patch` 的 PR。只收新引擎和窗口程序的补丁。不要求你会编译或跑回归。
-  - 补丁直接就是要收的样子。测试脚本不放进补丁，写在 PR 说明里或放 `incoming/<主题>/tests/`。
+- **引擎和窗口的补丁**：先开 issue，再按[模拟器本体](https://modavd.github.io/develop/emulator)导出 `.patch`，附在 issue 里，或开一个只在 `incoming/` 里加补丁的 PR：引擎的放 `incoming/engine/<主题>/`，窗口程序的放 `incoming/window/<主题>/`，两样都改的各放各的。只收新引擎和窗口程序的补丁。不要求你会编译或跑回归。
+  - 补丁直接就是要收的样子。测试脚本不放进补丁，写在 PR 说明里或放主题目录的 `tests/` 里。
   - 只对某个平台有效的补丁，标题用平台前缀（Windows 的 `whpx:`、`file-win32:`，macOS 的 `hvf:`、`macos:`），主题名也带上平台。
   - 审过就合并，署名保留。Windows 的补丁随下一版发出；Linux、macOS 的留在 `incoming/`，等对应平台出包时收录。
 - **提交前自己跑**：至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`。改了 `tools/pubrel/` 或 `scripts/`，再跑 `python -I tools/pubrel/test_release.py --work <全新临时目录>`。CI 的全部检查见 [check.yml](.github/workflows/check.yml)。

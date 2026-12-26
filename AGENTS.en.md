@@ -8,7 +8,7 @@ AI tools working in this repository (Codex, Claude Code and others) read this fi
 
 ## What to change
 
-- You can open a PR directly for: `README.md`, the bundled scripts in `package/`, and patches under `incoming/<topic>/`.
+- You can open a PR directly for: `README.md`, the bundled scripts in `package/`, and patches under `incoming/` (`incoming/engine/<topic>/` for the engine, `incoming/window/<topic>/` for the window program).
   - `package/` must also run on the PowerShell 5.1 that ships with Windows: save `.ps1` files as UTF-8 with a BOM, and do not change a file's existing line endings or BOM (see `package/README.en.md`). Downloading components, exporting logs and copying the configuration info live in ModAVDManager (the manager and `tools\modavd.exe`); do not write another batch file or PowerShell script for them here.
   - `incoming/` only takes patches for the new engine and the window program; the Classic engine is fixed at 0.53.0 and no longer changes. A patch is already in the shape that will be taken, and test scripts stay out of the patch itself (see [incoming/README.md](incoming/README.md)).
   - `README.md` and `README.en.md`, `CONTRIBUTING.md` and `CONTRIBUTING.en.md`, `AGENTS.md` and `AGENTS.en.md` are the Chinese and the English of the same document and match section by section: if you change one, change the other in the same PR. Write English that follows the meaning, not word for word.

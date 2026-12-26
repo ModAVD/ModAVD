@@ -1,5 +1,124 @@
 [
   {
+    "version": "v0.59.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "安卓 17 实例运行中可以在「⋯」里关闭窗口转为后台运行，也可以随时重新打开窗口，不用重启 (ModAVD/ModAVDManager#673)",
+        "Windows 放大预览支持记忆 15/30/60 帧率上限 (ModAVD/ModAVD#881)",
+        "Windows 的时钟设置会拖慢实例时，开机前检查会提醒并给出改法 (ModAVD/ModAVD#888)",
+        "问题包写明 Windows 时钟选项、时钟变慢的原因和安卓里的 CPU 占用 (ModAVD/ModAVD#888)",
+        "问题包写明显存大小和占用，方便查游戏显存不足闪退 (ModAVD/ModAVD#904)"
+      ],
+      "变更": [
+        "Windows 上安装 APK 直接使用所选文件，不再先复制到 C 盘 (ModAVD/ModAVD#899)",
+        "检查更新以 Mirror 酱为准，不用填 CDK；GitHub 上有更高的版本时另外提示 (ModAVD/ModAVDManager#667)",
+        "点击失败时，报错会区分模拟器没在运行，还是开着但没有回应 (ModAVD/ModAVDExtras#58)",
+        "优化 ARM64 双态间接调用和小块 libc 复制，降低默认诊断开销，并修复 memcmp 长度截断 (ModAVD/ModAVDDigitalis#13)",
+        "优化游戏高频原生桥接、符号注册及 ARM64 字符串、内存、数学辅助路径 (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 应用管理 Vulkan 命令缓冲区时不再多余地加锁，部分整数运算的指令更少 (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 游戏提交 Vulkan 命令时少复制一些数据，常用函数的调用开销更低 (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 游戏使用 Vulkan 新版同步接口（Synchronization2）时也少复制数据 (ModAVD/ModAVDDigitalis#13)"
+      ],
+      "修复": [
+        "客体时钟变慢时不再一律提示重开实例，会指出要改的 Windows 设置 (ModAVD/ModAVD#888)",
+        "第一次开机联网检测不通后，Wi-Fi 不再一直连不上 (ModAVD/ModAVD#897)",
+        "安装包传输失败时会说明原因并写入日志，空间不足会提前提示 (ModAVD/ModAVD#899)",
+        "Windows 的 AMD 显卡上，显存用满后游戏可以继续借用电脑内存 (ModAVD/ModAVD#904)"
+      ],
+      "移除": [
+        "实例的「⋯」不再有「日志」，排查问题统一用顶栏的「问题反馈」导出日志 (ModAVD/ModAVDManager#674)"
+      ],
+      "说明": [
+        "社区界面移到 GitHub 的 full 包；从 0.55.2 及更早版本更新会移除已装的，可从 full 包取回"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "An Android 17 instance can drop its window and run in the background, or get it back, from ⋯ without a restart (ModAVD/ModAVDManager#673)",
+        "Choose and remember a 15, 30 or 60 fps foreground preview cap on Windows (ModAVD/ModAVD#881)",
+        "The system check now warns when a Windows clock setting slows instances down, and says how to fix it (ModAVD/ModAVD#888)",
+        "Problem reports now show Windows clock options, why the guest clock is slow, and CPU use inside Android (ModAVD/ModAVD#888)",
+        "Problem reports now show graphics memory size and use, to help find crashes from running out of it (ModAVD/ModAVD#904)"
+      ],
+      "Changed": [
+        "On Windows, installing an APK uses the chosen file directly instead of copying it to the system drive first (ModAVD/ModAVD#899)",
+        "Update checks go by MirrorChyan (no CDK needed) and tell you when GitHub already has a newer version (ModAVD/ModAVDManager#667)",
+        "Failed taps now tell an emulator that is not running from one that is running but not answering (ModAVD/ModAVDExtras#58)",
+        "Optimize bimorphic ARM64 calls and short libc copies, cut diagnostics overhead, and fix memcmp length truncation (ModAVD/ModAVDDigitalis#13)",
+        "Optimize native calls, symbol lookup, and ARM64 string, memory and math helper paths (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 apps skip needless locking around Vulkan command buffers, and some integer math takes fewer instructions (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 games copy less data when submitting Vulkan work, and common function calls cost less (ModAVD/ModAVDDigitalis#13)",
+        "ARM64 games using Vulkan Synchronization2 also copy less data (ModAVD/ModAVDDigitalis#13)"
+      ],
+      "Fixed": [
+        "Slow guest clock warnings name the Windows setting to change instead of always suggesting a restart (ModAVD/ModAVD#888)",
+        "Wi-Fi no longer stays disconnected after the connectivity check fails on the first start (ModAVD/ModAVD#897)",
+        "A failed package transfer now says why and is logged; low disk space is reported up front (ModAVD/ModAVD#899)",
+        "On Windows with AMD graphics, games can use more system memory once graphics memory is full (ModAVD/ModAVD#904)"
+      ],
+      "Removed": [
+        "The ⋯ page of an instance no longer has Logs; use Problem reports at the top to export logs when troubleshooting (ModAVD/ModAVDManager#674)"
+      ],
+      "Notes": [
+        "Community UIs moved to the full package on GitHub; updating from 0.55.2 or older removes them, get them back from there"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.5.0",
+        "to": "v1.6.0",
+        "items": {
+          "新增": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "修复": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "变更": [
+            0,
+            1
+          ],
+          "移除": [
+            0
+          ]
+        }
+      },
+      "extras": {
+        "from": "v1.0.1",
+        "to": "v1.0.2",
+        "items": {
+          "变更": [
+            2
+          ]
+        }
+      },
+      "digitalis": {
+        "from": "v1.2.2",
+        "to": "v1.2.3",
+        "items": {
+          "变更": [
+            3,
+            4,
+            5,
+            6,
+            7
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.59.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
