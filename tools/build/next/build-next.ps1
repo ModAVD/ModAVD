@@ -124,7 +124,7 @@ function Get-NextSeriesGroups {
     param([Parameter(Mandatory)][string]$SeriesFile)
     if (-not (Test-Path -LiteralPath $SeriesFile -PathType Leaf)) { throw "series.json not found: $SeriesFile" }
     $all = Get-Content -LiteralPath $SeriesFile -Raw | ConvertFrom-Json
-    $groups = @($all | Where-Object { $_.dir -match '^next/' })
+    $groups = @($all | Where-Object { $_.dir -match '^engine/' })
     $seen = @{}
     foreach ($s in $groups) {
         foreach ($key in 'dir', 'repo', 'base', 'tree', 'count') {
@@ -133,14 +133,14 @@ function Get-NextSeriesGroups {
         if ($s.dir -match '[:\\]' -or $s.dir -match '\.\.') { throw "Unsafe series directory: $($s.dir)" }
         if ($s.repo -notmatch '^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$') { throw "Invalid repo in series.json: $($s.repo)" }
         $expected = switch -CaseSensitive -Regex ($s.dir) {
-            '^next/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
-            '^next/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
-            '^next/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
-            '^next/libslirp/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'third_party/libslirp' }
-            default { throw "Unknown next/ patch group: $($s.dir)" }
+            '^engine/goldfish/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/generic/goldfish' }
+            '^engine/qemu/[A-Za-z0-9][A-Za-z0-9_.-]*$'     { 'third_party/qemu' }
+            '^engine/gfxstream/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'hardware/google/gfxstream' }
+            '^engine/libslirp/[A-Za-z0-9][A-Za-z0-9_.-]*$' { 'third_party/libslirp' }
+            default { throw "Unknown engine/ patch group: $($s.dir)" }
         }
         if ($s.repo -cne $expected) { throw "Expected $expected for $($s.dir), got $($s.repo)" }
-        if ($seen[$s.repo]) { throw "Multiple next/ patch groups for $($s.repo)" }
+        if ($seen[$s.repo]) { throw "Multiple engine/ patch groups for $($s.repo)" }
         $seen[$s.repo] = $true
         if ($s.base -cnotmatch '^[0-9a-f]{40}$' -or $s.tree -cnotmatch '^[0-9a-f]{40}$') {
             throw "series.json entry $($s.dir) needs 40-hex base and tree"
@@ -174,7 +174,7 @@ function Find-GitBash([string]$Explicit) {
     throw "Git's bash was not found under ${root}; pass -BashPath with bash.exe"
 }
 
-# 回放 next/ 各组补丁。每一组都要么在基准提交上（新开分支回放），要么已经是回放后的树；
+# 回放 engine/ 各组补丁。每一组都要么在基准提交上（新开分支回放），要么已经是回放后的树；
 # 其它情况一律停下，不动工作区。返回每组的结果，供清单使用。
 function Invoke-PatchReplay {
     [CmdletBinding()]
@@ -190,7 +190,7 @@ function Invoke-PatchReplay {
     foreach ($s in $groups) {
         $repo = Join-Path $SourceRoot ($s.repo -replace '/', [IO.Path]::DirectorySeparatorChar)
         $patchDir = Join-Path $PatchesRoot ($s.dir -replace '/', [IO.Path]::DirectorySeparatorChar)
-        $branch = 'modavd-next-' + (($s.dir -replace '^next/', '') -replace '[/\\]', '-')
+        $branch = 'modavd-next-' + (($s.dir -replace '^engine/', '') -replace '[/\\]', '-')
         if ($DryRun) {
             Write-Host "  [$($s.dir)] $repo"
             Write-Host "    git -C '$repo' status --porcelain"
@@ -537,7 +537,7 @@ function Get-UpstreamCommits {
         if ($commit -notmatch '^[0-9a-f]{40}$') {
             throw "Upstream project $($project.Name) in ${dir} has no 40-hex HEAD commit: '$commit'"
         }
-        if ($patches.Count -gt 1) { throw "Multiple next/ patch groups for $($project.Path)" }
+        if ($patches.Count -gt 1) { throw "Multiple engine/ patch groups for $($project.Path)" }
         if ($patches.Count) {
             $group = $patches[0]
             if ($commit -cne $group.Head) {

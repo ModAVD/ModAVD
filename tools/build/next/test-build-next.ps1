@@ -268,7 +268,7 @@ function New-ReplayFixture([string]$Root, [string]$GroupName = 'goldfish', [stri
     & git -C $repo -c user.name='Patch Author' -c user.email='patch@example.com' commit -qm 'patch one'
     $tree = (Invoke-TestGit $repo @('rev-parse', 'HEAD^{tree}')).Trim()
 
-    $patchDir = Join-Path $Root "patches/next/$GroupName/1"
+    $patchDir = Join-Path $Root "patches/engine/$GroupName/1"
     New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
     & git -C $repo format-patch -1 --output-directory $patchDir | Out-Null
     & git -C $repo checkout -q $baseCommit
@@ -277,7 +277,7 @@ function New-ReplayFixture([string]$Root, [string]$GroupName = 'goldfish', [stri
     $series = Join-Path $Root 'patches\series.json'
     @([ordered]@{
             base = $baseCommit
-            dir = "next/$GroupName/1"
+            dir = "engine/$GroupName/1"
             repo = $Project
             count = 1
             tree = $tree
@@ -314,7 +314,7 @@ if ($gfxResult.Count -ne 1 -or -not $gfxResult[0].Replayed -or $gfxResult[0].Tre
     throw 'Next gfxstream replay did not report the expected tree.'
 }
 $gfxManifest = @(Get-NextManifestGroups $gfxResult)
-if ($gfxManifest[0].dir -cne 'next/gfxstream/1' -or $gfxManifest[0].base -cne $gfxReplay.Base -or
+if ($gfxManifest[0].dir -cne 'engine/gfxstream/1' -or $gfxManifest[0].base -cne $gfxReplay.Base -or
     $gfxManifest[0].head -cne (Invoke-TestGit $gfxReplay.Repo @('rev-parse', 'HEAD')).Trim()) {
     throw 'Next gfxstream manifest did not distinguish the upstream base from the build HEAD.'
 }
@@ -330,7 +330,7 @@ if ($slirpResult.Count -ne 1 -or -not $slirpResult[0].Replayed -or $slirpResult[
     throw 'Next libslirp replay did not report the expected tree.'
 }
 $slirpManifest = @(Get-NextManifestGroups $slirpResult)
-if ($slirpManifest[0].dir -cne 'next/libslirp/1' -or $slirpManifest[0].repo -cne 'third_party/libslirp' -or
+if ($slirpManifest[0].dir -cne 'engine/libslirp/1' -or $slirpManifest[0].repo -cne 'third_party/libslirp' -or
     $slirpManifest[0].base -cne $slirpReplay.Base -or
     $slirpManifest[0].head -cne (Invoke-TestGit $slirpReplay.Repo @('rev-parse', 'HEAD')).Trim()) {
     throw 'Next libslirp manifest did not distinguish the upstream base from the build HEAD.'
@@ -339,16 +339,16 @@ $slirpRow = @(Get-Content $slirpReplay.Series -Raw | ConvertFrom-Json)[0]
 $slirpRow.repo = 'external/libslirp'
 @($slirpRow) | ConvertTo-Json -AsArray | Set-Content $slirpReplay.Series
 Assert-Failure { Get-NextSeriesGroups $slirpReplay.Series } 'Expected third_party/libslirp'
-$slirpRow.dir = 'next/other/1'
+$slirpRow.dir = 'engine/other/1'
 @($slirpRow) | ConvertTo-Json -AsArray | Set-Content $slirpReplay.Series
-Assert-Failure { Get-NextSeriesGroups $slirpReplay.Series } 'Unknown next/ patch group'
+Assert-Failure { Get-NextSeriesGroups $slirpReplay.Series } 'Unknown engine/ patch group'
 
 # base_commit 取 goldfish 组的基准，不是回放后的 HEAD。
 if ((Get-NextBaseCommit -Groups $result) -ne $replay.Base) { throw 'Get-NextBaseCommit did not return the goldfish base.' }
 Assert-Failure {
     Get-NextBaseCommit -Groups @(
-        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'next/goldfish/1' },
-        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'next/goldfish/2' }
+        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'engine/goldfish/1' },
+        [pscustomobject]@{ Repo = 'hardware/generic/goldfish'; Base = $replay.Base; Dir = 'engine/goldfish/2' }
     )
 } 'Expected exactly one'
 
@@ -415,7 +415,7 @@ foreach ($entry in $upstream) {
 }
 
 # libslirp 只在声明了补丁组时才记，记的是公开基线，不是回放后的头；前两项不变。
-$slirpGroup = [pscustomobject]@{ Dir = 'next/libslirp/1'; Repo = 'third_party/libslirp'; Base = 'a' * 40; Head = $upstreamFixture.Commits['libslirp'] }
+$slirpGroup = [pscustomobject]@{ Dir = 'engine/libslirp/1'; Repo = 'third_party/libslirp'; Base = 'a' * 40; Head = $upstreamFixture.Commits['libslirp'] }
 $patchedUpstream = @(Get-UpstreamCommits $upstreamFixture.Source -Groups $slirpGroup)
 if (($patchedUpstream[0..1] | ConvertTo-Json -Compress) -cne ($upstream | ConvertTo-Json -Compress)) { throw 'A libslirp group changed the other upstream entries.' }
 $slirpUpstream = $patchedUpstream[2]
@@ -424,7 +424,7 @@ if ($patchedUpstream.Count -ne 3 -or $slirpUpstream.name -cne 'libslirp' -or $sl
     throw "Unexpected libslirp upstream entry: $($patchedUpstream | ConvertTo-Json -Compress)"
 }
 $slirpGroup.Head = 'b' * 40
-Assert-Failure { Get-UpstreamCommits $upstreamFixture.Source -Groups $slirpGroup } 'HEAD changed after replay of next/libslirp/1'
+Assert-Failure { Get-UpstreamCommits $upstreamFixture.Source -Groups $slirpGroup } 'HEAD changed after replay of engine/libslirp/1'
 
 # 上一次构建回放过 libslirp、这一次没有它的补丁组：停下，不把清单上没有的补丁编进去。
 Invoke-TestGit (Join-Path $upstreamFixture.Source 'third_party/libslirp') @('checkout', '-q', '-b', 'modavd-next-libslirp-1') | Out-Null

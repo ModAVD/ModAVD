@@ -2,7 +2,7 @@
 
 **简体中文** | [English](README.en.md)
 
-Windows 整包里的新引擎由这里编出。`build-next.ps1` 从 `emu-main-next` 源码树回放 [`patches/next/`](../../../patches/next/) 的补丁，用 Bazel 编译、跑单测、出包，产物是成品 ZIP 和 `build-next-manifest.json`，一起传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)、[登记](../../pubrel/README.md#只用已发布的成品拼包)以后，发版链从那里取。源码树单独检出，不和[编窗口程序](../README.md)的那份共用。
+Windows 整包里的新引擎由这里编出。`build-next.ps1` 从 `emu-main-next` 源码树回放 [`patches/engine/`](../../../patches/engine/) 的补丁，用 Bazel 编译、跑单测、出包，产物是成品 ZIP 和 `build-next-manifest.json`，一起传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts)、[登记](../../pubrel/README.md#只用已发布的成品拼包)以后，发版链从那里取。源码树单独检出，不和[编窗口程序](../README.md)的那份共用。
 
 第一次编按这个顺序：[准备独立源码树](#准备独立源码树)，[一条命令编出来](#一条命令编出来)。出错先看[常见问题](#常见问题)。
 
@@ -90,15 +90,15 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 大小和 SHA-256、标记文件的 SHA-256、版本和逐文件哈希、各段用时、Bazel 版本号。
 `linkedLibraries` 记着每个程序的链接命令里有哪些第三方仓库，打包时据此核对许可证声明（见[新引擎的第三方源码](../../pubrel/NEXT-SOURCE-OFFER.md#引擎里多了库或程序)）。
 
-`upstream` 中的 QEMU 提交取 `next/qemu/` 组的 `base`，不用打过补丁的本机提交。
+`upstream` 中的 QEMU 提交取 `engine/qemu/` 组的 `base`，不用打过补丁的本机提交。
 
-按 `patches\series.json` 里的 `next/` 组回放：`next/goldfish/` 对应 `hardware/generic/goldfish`，`next/qemu/` 对应 `third_party/qemu`。未知组、仓库不符或同仓库多组都会报错。
+按 `patches\series.json` 里的 `engine/` 组回放：`engine/goldfish/` 对应 `hardware/generic/goldfish`，`engine/qemu/` 对应 `third_party/qemu`。未知组、仓库不符或同仓库多组都会报错。
 仓库在基准提交上时新开一个 `modavd-next-` 开头的分支再 `git am --keep-cr`；已经在回放后的树上时，核过基准是祖先且提交数一致才沿用。工作区不干净或停在别的提交上
 都直接停下，不动你的改动。
 
-可选的 `next/gfxstream/<目录>` 对应 `hardware/google/gfxstream`。声明该组时，构建清单在 `upstream` 记公开基线，在 `groups` 记实际回放的 HEAD 和树；没有该组时照旧。
+可选的 `engine/gfxstream/<目录>` 对应 `hardware/google/gfxstream`。声明该组时，构建清单在 `upstream` 记公开基线，在 `groups` 记实际回放的 HEAD 和树；没有该组时照旧。
 
-可选的 `next/libslirp/<目录>` 对应 `third_party/libslirp`（AOSP 项目名是 `trusty/external/qemu-libslirp`）。只有声明了该组，构建清单才在 `upstream` 记它的公开基线、在 `groups` 记实际回放的 HEAD 和树；没有该组时清单里不出现 libslirp。
+可选的 `engine/libslirp/<目录>` 对应 `third_party/libslirp`（AOSP 项目名是 `trusty/external/qemu-libslirp`）。只有声明了该组，构建清单才在 `upstream` 记它的公开基线、在 `groups` 记实际回放的 HEAD 和树；没有该组时清单里不出现 libslirp。
 
 ## 常见问题
 

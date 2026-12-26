@@ -239,10 +239,10 @@ ENGINE_NEXT_SOURCES_TEXT = """
    版本 {version}，goldfish 基线提交 {base_commit}，成品 {name}（SHA-256 {sha256}）。
    上游项目的公开基准（不是打完补丁的提交）：
 {upstream}
-   goldfish 启动器：ModAVD 的补丁在 patches/next/goldfish/{baseline}/；打完补丁的完整源码在
+   goldfish 启动器：ModAVD 的补丁在 patches/{goldfish_dir}/；打完补丁的完整源码在
    https://github.com/{source_repo} 的 {goldfish_branch} 分支。
    {qemu_patches}
-   补丁系列（来自成品的 build-next-manifest.json，与本仓库 patches/series.json 的 next/ 组逐项核对）：
+   补丁系列（来自成品的 build-next-manifest.json，与本仓库 patches/series.json 的引擎补丁组逐项核对）：
    构建和发布分别回放，提交号可能不同，逐提交的树须一致。
 {series}
    新引擎的源码归档不在随包的源码里：goldfish 的完整源码在 https://github.com/{source_repo} 的 {goldfish_branch} 分支，
@@ -649,7 +649,9 @@ def check_next_engine_carried(repo, version, has_next_engine):
     if rows and has_next_engine:
         # A rebuild may prepend a row. Even when shipping a different engine, all rows already
         # published at the previous tag must survive intact, including their artifact hashes.
-        current = next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))
+        # The folder column may have changed its name since (engine_dir).
+        rows, current = ([[engine_dir(cell) for cell in row] for row in table] for table in
+                         (rows, next_engine_rows((repo / "patches/BASE.md").read_text(encoding="utf-8-sig"))))
         if current != rows and not (current and current[0][1:2] == [version] and current[1:] == rows):
             raise ValueError(f"patches/BASE.md: new engine history differs from {previous}")
     elif rows:
@@ -674,6 +676,23 @@ def fragment_blobs(repo, ref):
     return blobs
 
 
+def incoming_topic(path, keep=()):
+    """The topic a path belongs to, engine/<topic> or window/<topic>, None when it is in none. A kept topic is found by its
+    name alone and returned as `keep` has it: a commit may have it in the other folder, or directly in incoming/ as before
+    those two folders. Names are not used twice (checks.check_incoming)."""
+    parts = path.split("/")
+    size = 3 if parts[1:2] and parts[1] in checks.INCOMING_KINDS else 2
+    if parts[0] != "incoming" or len(parts) <= size:
+        return None
+    topic = "/".join(parts[1:size])
+    return next((name for name in keep if topic_name(name) == topic_name(topic)), topic)
+
+
+def topic_name(topic):
+    """drag for engine/drag, window/drag and drag."""
+    return topic.split("/", 1)[-1]
+
+
 def kept_topics(paths, keep):
     """Topics a ModAVD PR depends on exclusively. The binary and source packages select individual
     files from package/. Ignore known non-shipping files, not e.g. every README: bridge/ and
@@ -686,10 +705,10 @@ def kept_topics(paths, keep):
         if (path.startswith("package/") and path.removeprefix("package/") not in PACKAGE_TOOLS
                 and path not in OWN_SOURCES_ROOT.values()):
             continue
-        parts = path.split("/", 2)
-        if len(parts) != 3 or parts[0] != "incoming" or parts[1] not in keep:
+        topic = incoming_topic(path, keep)
+        if not topic or topic not in keep:
             return []
-        topics.add(parts[1])
+        topics.add(topic)
     return sorted(topics)
 
 
@@ -2178,17 +2197,34 @@ ENGINE_CODEC_FILE = "lib/qemu/goldfish.dll"
 NEXT_ENGINE_SOURCE_REPO = "ModAVD/ModAVDGoldfish"
 NEXT_ENGINE_QEMU_REPO = "ModAVD/ModAVDQemu"
 NEXT_ENGINE_GFXSTREAM_REPO = "ModAVD/ModAVDGfxstream"
-# Only needed by a release whose engine has a next/libslirp group.
+# Only needed by a release whose engine has an engine/libslirp group.
 NEXT_ENGINE_LIBSLIRP_REPO = "ModAVD/ModAVDLibslirp"
 # Paths in the build tree are not AOSP project names. There is one public branch per patched checkout.
 NEXT_PATCH_REPOS = {"goldfish": "hardware/generic/goldfish", "qemu": "third_party/qemu",
                     "gfxstream": "hardware/google/gfxstream", "libslirp": "third_party/libslirp"}
+# The engine's patch groups are patches/engine/<project>/<baseline>. Up to the 0.59 releases that folder was called next/.
+# Their tags, their release branch and the manifests of the engines built then still say so, and these tools work on all of
+# them: compare names with engine_dir, and use a name as it is written to find the files.
+ENGINE_PREFIX = "engine/"
+OLD_ENGINE_PREFIX = "next/"
 # The upstream entries name public base commits. QEMU and gfxstream are always there, whether or not they also have
 # patches; build-next.ps1 lists libslirp only when it has a patch group.
 NEXT_UPSTREAM_PROJECTS = {"qemu": "platform/external/qemu",
                           "gfxstream": "platform/hardware/google/gfxstream",
                           "libslirp": "trusty/external/qemu-libslirp"}
 NEXT_UPSTREAM_REQUIRED = ("qemu", "gfxstream")
+
+
+def engine_dir(directory):
+    """The folder of an engine patch group under its present name, for comparing: next/qemu/1 is engine/qemu/1."""
+    directory = str(directory or "")
+    if directory.startswith(OLD_ENGINE_PREFIX):
+        return ENGINE_PREFIX + directory.removeprefix(OLD_ENGINE_PREFIX)
+    return directory
+
+
+def is_engine_group(record):
+    return engine_dir(record["dir"]).startswith(ENGINE_PREFIX)
 
 
 def next_engine_branch(version):
@@ -2208,7 +2244,7 @@ def next_engine_tag(version):
     return "next-v" + str(version)
 # Optional window program of the classic engine, at the SDK root.
 WINDOW_PROGRAM = "fishtank.exe"
-# This checkout's planned patch series; its next/ groups are the new engine's. A stock-only or partly
+# This checkout's planned patch series; its engine/ groups are the new engine's. A stock-only or partly
 # replayed build can still produce a ZIP and marker with the right hashes, so the build manifest is
 # checked against these too.
 PATCH_SERIES = REPO / "patches/series.json"
@@ -2262,7 +2298,7 @@ def read_inventory(path=SDK_INVENTORY, optional_path=SDK_INVENTORY_OPTIONAL):
 
 
 def next_series(path=None):
-    """The new engine's planned groups in this checkout's patches/series.json (dir next/...), as
+    """The new engine's planned groups in this checkout's patches/series.json (dir engine/...), as
     {dir, repo, base, patches, tree}. Its build manifest has to agree with these."""
     path = Path(PATCH_SERIES if path is None else path)
     return next_series_rows(load(path), path)
@@ -2277,16 +2313,16 @@ def next_series_rows(data, path):
         if not isinstance(s, dict):
             raise ValueError(f"{path}: every series entry must be an object")
         directory = str(s.get("dir") or "")
-        if not directory.lower().startswith("next/"):
+        if not directory.lower().startswith((ENGINE_PREFIX, OLD_ENGINE_PREFIX)):
             continue
-        group = re.fullmatch(r"next/([^/]+)/[A-Za-z0-9][A-Za-z0-9_.-]*", directory)
+        group = re.fullmatch(r"engine/([^/]+)/[A-Za-z0-9][A-Za-z0-9_.-]*", engine_dir(directory))
         repo = NEXT_PATCH_REPOS.get(group[1]) if group else None
         if not repo or ".." in directory:
-            raise ValueError(f"{path}: unknown next/ patch group {directory!r}")
+            raise ValueError(f"{path}: unknown engine/ patch group {directory!r}")
         if s.get("repo") != repo:
             raise ValueError(f"{path}: {directory} needs repo {repo}, got {s.get('repo')!r}")
         if repo in seen:
-            raise ValueError(f"{path}: multiple next/ patch groups for {repo}")
+            raise ValueError(f"{path}: multiple engine/ patch groups for {repo}")
         if (type(s.get("count")) is not int or s["count"] < 1
                 or any(not re.fullmatch(r"[0-9a-f]{40}", str(s.get(key))) for key in ("base", "tree"))):
             raise ValueError(f"{path}: invalid base, tree or count for {directory}")
@@ -2294,9 +2330,9 @@ def next_series_rows(data, path):
         rows.append({k: s.get(v) for k, v in
                      (("dir", "dir"), ("repo", "repo"), ("base", "base"), ("patches", "count"), ("tree", "tree"))})
     if not rows:
-        raise ValueError(f"{path}: no next/ series: the new engine has no planned patch groups")
+        raise ValueError(f"{path}: no engine/ series: the new engine has no planned patch groups")
     if NEXT_PATCH_REPOS["goldfish"] not in seen:
-        raise ValueError(f"{path}: missing next/goldfish/ patch group")
+        raise ValueError(f"{path}: missing engine/goldfish/ patch group")
     return rows
 
 
@@ -2337,13 +2373,14 @@ def next_upstream(info, name):
     raise ValueError(f"new engine manifest: no upstream {name}")
 
 
-def next_baseline(info):
-    """The AOSP build number the new engine's goldfish series is named after: next/goldfish/<number>."""
+def next_goldfish_dir(info):
+    """The folder of the new engine's goldfish series, engine/goldfish/<AOSP build number> (next/goldfish/... when it was
+    released under the old name)."""
     for group in info.get("series") or []:
-        parts = str(group.get("dir") or "").split("/")
-        if len(parts) == 3 and parts[0] == "next" and parts[1] == "goldfish" and parts[2]:
-            return parts[2]
-    raise ValueError("new engine manifest: no next/goldfish/<baseline> patch group")
+        directory = str(group.get("dir") or "")
+        if re.fullmatch(r"engine/goldfish/[^/]+", engine_dir(directory)):
+            return directory
+    raise ValueError("new engine manifest: no engine/goldfish/<baseline> patch group")
 
 
 class NextSeriesMismatch(ValueError):
@@ -2351,9 +2388,9 @@ class NextSeriesMismatch(ValueError):
 
 
 def check_next_series(groups, series_path=None, *, planned=None):
-    """The new engine manifest's groups must be this checkout's planned next/ series: every group replayed,
+    """The new engine manifest's groups must be this checkout's planned engine/ series: every group replayed,
     and directory, repository, base, patch count and tree after replay equal (as a set). Returns the groups as
-    recorded in the manifests. Used by the package itself and by the release chain before it reuses an old
+    recorded in the manifests, with the folder names of the planned series (where their patches are). Used by the package itself and by the release chain before it reuses an old
     package, so both go by the same comparison."""
     series = []
     for g in groups or []:
@@ -2364,12 +2401,16 @@ def check_next_series(groups, series_path=None, *, planned=None):
                              "(replayed is not true): its patches are not in the artifact")
         series.append({k: g[k] for k in ("repo", "dir", "base", "patches", "tree", "head") if k in g})
     planned = next_series(series_path) if planned is None else planned
+    folders = {engine_dir(g["dir"]): g["dir"] for g in planned}
+    for g in series:
+        if "dir" in g:
+            g["dir"] = folders.get(engine_dir(g["dir"]), g["dir"])
     # A build's replay commits need not have the same committer or timestamp as the exported series.
     built_rows = [{k: v for k, v in g.items() if k != "head"} for g in series]
     if (any(type(g.get("patches")) is not int for g in built_rows)
             or sorted(built_rows, key=lambda g: str(g.get("dir"))) != sorted(planned, key=lambda g: g["dir"])):
         raise NextSeriesMismatch("new engine manifest: its patch series does not match this repository's "
-                         "patches/series.json next/ groups: "
+                         "patches/series.json engine/ groups: "
                          f"built {built_rows}, planned {planned}: the artifact was not built from the current patch series")
     # Legacy goldfish-only manifests can omit head. Never invent a build commit from series.json.
     patched_optional = any(g["repo"] != NEXT_PATCH_REPOS["goldfish"] for g in series)
@@ -2398,8 +2439,13 @@ def next_qemu_base(engine):
 
 def next_engine_columns(engine):
     """The five stable columns after the release label in the original six-column table."""
-    return [engine["version"], engine["artifact"]["sha256"], f"next/goldfish/{next_baseline(engine)}",
+    return [engine["version"], engine["artifact"]["sha256"], next_goldfish_dir(engine),
             next_qemu_base(engine), next_component_base(engine, "gfxstream")]
+
+
+def same_engine_columns(recorded, columns):
+    """Whether a BASE.md row is this engine's, whichever name its patch folder had when either was written."""
+    return [engine_dir(c) for c in recorded] == [engine_dir(c) for c in columns]
 
 
 def engine_members(archive):
@@ -2453,7 +2499,7 @@ def load_next_build_manifest(path):
 def next_engine_info(archive, manifest_path, version, series_path=None, base_md=None, *,
                      repository=None, require_rebuilt=False):
     """Check the new engine's built ZIP against its build manifest, the marker inside it and this
-    checkout's planned next/ patch series, and return the metadata the package manifests record.
+    checkout's planned engine/ patch series, and return the metadata the package manifests record.
     The marker version may be older than the package's when this release reuses the engine built for an
     earlier one; then patches/BASE.md's new engine table must already record that build and the ZIP's
     SHA-256. Writes nothing."""
@@ -2576,7 +2622,7 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
     # libslirp has no column of its own in that table
     if any(g["repo"] == NEXT_PATCH_REPOS["libslirp"] for g in series):
         next_component_base(info, "libslirp")
-    if recorded and recorded[1:] != columns:
+    if recorded and not same_engine_columns(recorded[1:], columns):
         raise ValueError(f"patches/BASE.md: the new engine row for {marker_version} does not match the build sources")
     return info
 
@@ -2634,7 +2680,7 @@ def historical_patch_files(repo, commit, record):
 def published_engine_selection(engine, repo):
     """Read the exact groups from the commit already selected at preflight."""
     records = historic_json(repo, engine["reuse"]["commit"], "patches/series.json")
-    return [r for r in records if r["dir"].startswith("next/")]
+    return [r for r in records if is_engine_group(r)]
 
 
 def reused_engine_registration(out, repo):
@@ -2674,7 +2720,9 @@ def deferred_patch_context(repo, omitted, explicit=()):
     fragments = fragment_blobs(repo, "HEAD")
     result = []
     for path, patch in sorted(omitted.items()):
-        commit = git(repo, "log", "-1", "--diff-filter=A", "--format=%H", "HEAD", "--", path)
+        # The commit that wrote the patch, not the one that moved patches/next/ to patches/engine/.
+        old = path.replace(f"patches/{ENGINE_PREFIX}", f"patches/{OLD_ENGINE_PREFIX}", 1)
+        commit = git(repo, "log", "-1", "--find-renames=100%", "--diff-filter=A", "--format=%H", "HEAD", "--", path, old)
         subject = git(repo, "show", "-s", "--format=%s", commit)
         message = git(repo, "show", "-s", "--format=%B", commit)
         paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames",
@@ -2717,7 +2765,7 @@ def next_reuse_plan(args):
     if "reuse" in engine:
         records = published_engine_selection(engine, repo)
         omitted = omitted_by_reuse(repo, engine["reuse"]["commit"], records,
-                                   [r for r in current if r["dir"].startswith("next/")])
+                                   [r for r in current if is_engine_group(r)])
         plan = dict(version=engine["version"], **engine["reuse"],
                     omitted=deferred_patch_context(repo, omitted, args.hold))
     print(json.dumps(plan, ensure_ascii=False))
@@ -4607,7 +4655,7 @@ def merge_next_engine_version(lines, engine, version):
     want = next_engine_columns(engine)
     row = next_engine_row("\n".join(lines), built)
     if row:
-        if row[1:] != want:
+        if not same_engine_columns(row[1:], want):
             raise ValueError(f"patches/BASE.md: the new engine row for {built} names {row[1:]}, this build exports {want}")
         return
     if built != version:
@@ -4817,7 +4865,7 @@ def merge_patch_records(series_log, published, base_text, repo, out, version, nu
         # the newest published window group of the repository, else its classic one (new entries go first)
         previous = (next((p for p in published if p["repo"] == s["repo"] and p["dir"].startswith(WINDOW_PREFIX)), None)
                     or next((p for p in published if p["repo"] == s["repo"]
-                             and not p["dir"].startswith(("next/", WINDOW_PREFIX))), None))
+                             and not is_engine_group(p) and not p["dir"].startswith(WINDOW_PREFIX)), None))
         same = 0
         if previous:
             same = leading_same(sorted(export_dir(out, s).glob("*.patch")),
@@ -5008,21 +5056,37 @@ def incoming_group_hint(repo, topic, snapshot):
             and any(p.startswith(b"platform/BUILD.windows-") for p in paths)):
         engine = snapshot.get("engine_next") or {}
         group = next((g["dir"] for g in engine.get("series", ()) if g["repo"] == NEXT_PATCH_REPOS["qemu"]),
-                     "next/qemu/<this release's registered group>")
+                     "engine/qemu/<this release's registered group>")
         return f"Next QEMU group ({group})"
     return "unknown; inspect the patch paths"
+
+
+def incoming_topics(repo):
+    """{engine/<topic> or window/<topic>: its folder}, in that order. A release branch from before those two folders has its
+    topics directly in incoming/: they keep their plain name. That main has none is up to checks.check_incoming."""
+    root = repo / "incoming"
+    folders = [d for kind in checks.INCOMING_KINDS for d in sorted((root / kind).glob("*"))]
+    folders += [d for d in sorted(root.glob("*")) if d.name not in checks.INCOMING_KINDS]
+    return {d.relative_to(root).as_posix(): d for d in folders if d.is_dir()}
+
+
+def is_kept(topic, keep):
+    """Whether --keep-incoming names this topic, by the same rule as incoming_topic."""
+    return topic_name(topic) in map(topic_name, keep)
 
 
 def incoming_plan(repo, exported, classic, keep, snapshot=None):
     """Check all topics before removing anything; also used before the release chain writes its changelog."""
     log, missing, done, candidates = [], [], [], []
-    for topic in sorted(d for d in (repo / "incoming").glob("*") if d.is_dir()):
-        if topic.name in keep:
-            log.append({"topic": topic.name, "kept": True})
+    topics, failed = incoming_topics(repo), set()
+    for name, topic in topics.items():
+        if is_kept(name, keep):
+            log.append({"topic": name, "kept": True})
             continue
         patches = sorted(topic.glob("*.patch"))
         if not patches:
-            missing.append(topic.name + "/ (no patches)")
+            missing.append(name + "/ (no patches)")
+            failed.add(name)
         matched, unmatched = [], []
         for p in patches:
             ident, author, subject = incoming_patch(p)
@@ -5031,26 +5095,26 @@ def incoming_plan(repo, exported, classic, keep, snapshot=None):
             if len(hits) != 1:
                 unmatched.append((p.name, ident, subject, bool(hits)))
             else:
-                matched.append({"topic": topic.name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
+                matched.append({"topic": name, "patch": p.name, "in": hits[0][0], "matched_by": hits[0][1]})
         if classic and unmatched and not matched and not any(ambiguous for _, _, _, ambiguous in unmatched):
-            candidates.append((topic, unmatched))
+            candidates.append((name, unmatched))
         else:
-            missing.extend(f"{topic.name}/{name}" for name, _, _, _ in unmatched)
+            missing.extend(f"{name}/{file}" for file, _, _, _ in unmatched)
+            failed.update([name] if unmatched else [])
             log.extend(matched)
             done.append(topic)
     if candidates:
         classic_pairs = incoming_classic_pairs(classic, {subject for _, patches in candidates
                                                           for _, _, subject, _ in patches})
         for topic, patches in candidates:
-            absent = [name for name, ident, subject, _ in patches if (subject, ident) not in classic_pairs]
+            absent = [file for file, ident, subject, _ in patches if (subject, ident) not in classic_pairs]
             if absent:
-                missing.extend(f"{topic.name}/{name}" for name in absent)
+                missing.extend(f"{topic}/{file}" for file in absent)
+                failed.add(topic)
             else:
-                log.append({"topic": topic.name, "kept": True, "reason": "classic-series-not-shipped"})
+                log.append({"topic": topic, "kept": True, "reason": "classic-series-not-shipped"})
     if missing:
-        topics = sorted({entry.split("/", 1)[0] for entry in missing})
-        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo, repo / 'incoming' / topic, snapshot or {})}"
-                          for topic in topics)
+        hints = "; ".join(f"{topic} -> {incoming_group_hint(repo, topics[topic], snapshot or {})}" for topic in sorted(failed))
         raise ValueError(f"Merged incoming patches not found exactly once in the new series (import them, or pass "
                          f"--keep-incoming <topic>): {missing}. Import group hints: {hints}")
     return log, done
@@ -5061,8 +5125,11 @@ INCOMING_REFS = re.compile(r"(?i)\bRefs(?:[ \t]+|[ \t]*[:：][ \t]*)ModAVD/ModAV
 
 def classic_hold_context(repo, topic):
     """Find associated fragments and PRs at the commits that introduced this topic's patches."""
-    commits = git(repo, "log", "--no-renames", "--diff-filter=A", "--format=%H", "HEAD", "--",
-                  f":(glob)incoming/{topic}/*.patch").splitlines()
+    # The commits that wrote the patches: with every folder the topic may have been in, a move is a rename and not one of
+    # them.
+    commits = git(repo, "log", "--find-renames=100%", "--diff-filter=A", "--format=%H", "HEAD", "--",
+                  *(f":(glob)incoming/{folder}{topic_name(topic)}/*.patch"
+                    for folder in ("", *(kind + "/" for kind in checks.INCOMING_KINDS)))).splitlines()
     fragments, prs, refs = set(), set(), False
     missing_fragments = set()
     for commit in commits:
@@ -5518,7 +5585,7 @@ def engine_next_sources_text(info, version=None):
     text = ENGINE_NEXT_SOURCES_TEXT.format(version=info["version"], base_commit=info["base_commit"],
                                           name=info["artifact"].get("name") or "?",
                                           sha256=info["artifact"]["sha256"], upstream=upstream,
-                                          baseline=next_baseline(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
+                                          goldfish_dir=next_goldfish_dir(info), source_repo=NEXT_ENGINE_SOURCE_REPO,
                                           goldfish_branch=next_engine_goldfish_branch(version), qemu_repo=NEXT_ENGINE_QEMU_REPO,
                                           qemu_branch=next_engine_branch(version), qemu_tag=next_engine_tag(version),
                                           qemu_patches=qemu_patches, gfxstream_source=gfxstream_source,
@@ -5529,8 +5596,8 @@ def engine_next_sources_text(info, version=None):
     return (text.replace(f"{next_engine_goldfish_branch(version)} 分支", f"标签 {reuse['tag']}")
             .replace(f"{next_engine_branch(version)} 分支（标签 {next_engine_tag(version)}）",
                      f"标签 {next_engine_tag(version)}")
-            .replace("与本仓库 patches/series.json 的 next/ 组逐项核对",
-                     f"与上一发行标签 {reuse['tag']} 的 next/ 组逐项核对")
+            .replace("与本仓库 patches/series.json 的引擎补丁组逐项核对",
+                     f"与上一发行标签 {reuse['tag']} 的引擎补丁组逐项核对")
             + f"   沿用 {info['version']} 成品 / Reused {info['version']} build. "
               "The exact patch group record and mailboxes are in engine-sources.json and reused-next-patches.zip.\n")
 

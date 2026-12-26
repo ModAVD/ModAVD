@@ -35,7 +35,7 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextLibslirp', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
-    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
+    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'ConvertTo-EngineDir', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
@@ -460,7 +460,7 @@ Write-Host '== Package resume'
     $State = @{ stages = @{} }
     Add-Commit $Wt 'patches/BASE.md' 'old' 'base' | Out-Null
     Add-Commit $Wt 'patches/series.json' '[]' 'series' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     Invoke-Git $Wt tag $prevTag
     foreach ($dir in 'logs', 'patches/qemu/new', 'source') {
         New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null
@@ -474,7 +474,7 @@ Write-Host '== Package resume'
     }
     $PwshExe = { Write-Lf (Join-Path $Wt "release/$Version.issues.json") '[]' }
     $fp = @{ hash = 'fp' }
-    Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+    Invoke-Git $Wt rm -q -- incoming/engine/topic/a.patch
     New-Item -ItemType Directory (Join-Path $Wt 'manifests') | Out-Null
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'manifest'
     Done 'package' @{ fingerprint = $fp.hash; worktree = Get-PackageWorktreeKey $false }
@@ -539,36 +539,43 @@ Write-Host '== Package leftovers'
     Write-Lf $PrivateRules '{}'
     $State = @{ stages = @{} }
     Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
-    Add-Commit $Wt 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/window/kept/b.patch' 'kept' 'kept topic' | Out-Null
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
     Write-Lf (Join-Path $Output 'source/manifest-test.xml') 'generated'
-    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"engine/topic","patch":"a.patch"}]'
     $calls = @{ packages = 0 }
     $PwshExe = { $calls.packages++ }
     $files = @{}
     # 第 4、5 步做了以后失败：清单同步了、收掉的 topic 已 git rm，第 6–8 步没过；状态是旧版本的（没有摘要）
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Invoke-Package $files
     Check ($calls.packages -eq 1 -and -not (Invoke-Git $Wt status --porcelain) -and
         (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
-        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch'))) 'restore the packager leftovers and package again (old state, no summary)'
     # 收掉的 topic 不在输出的 incoming.json 里：判断不了是中途产物，不还原、也不接着打包
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/kept
+    Invoke-Git $Wt rm -q -r -- incoming/window/kept
     Check-Throws { Invoke-Package $files } '判断不了是不是 release.ps1 留下的'
     Check ($calls.packages -eq 1 -and (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'generated' -and
-        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch'))) 'unverified leftovers are left alone'
+        -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/window/kept/b.patch'))) 'unverified leftovers are left alone'
     Invoke-Git $Wt checkout -q HEAD -- manifests incoming
     # 有摘要、其余是记下的那份：还原后摘要按干净的工作树记下，并要求重打
     $State = @{ stages = @{} }
     Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD) -WithoutPackage) }
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Invoke-Package $files
     $pk = $State.stages.package
     Check ($calls.packages -eq 2 -and $pk.data.repack -and (Test-PackageWorktree $pk) -and -not (Invoke-Git $Wt status --porcelain)) 'a recorded summary is re-keyed after restoring'
+    # incoming/ 还没分 engine/、window/ 的发版分支
+    Add-Commit $Wt 'incoming/plain/c.patch' 'plain' 'plain topic' | Out-Null
+    Write-Lf (Join-Path $Output 'logs/incoming.json') '[{"topic":"plain","patch":"c.patch"}]'
+    $State = @{ stages = @{} }
+    Invoke-Git $Wt rm -q -r -- incoming/plain
+    Invoke-Package $files
+    Check ($calls.packages -eq 3 -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/plain/c.patch'))) 'leftovers of a release branch with the old incoming layout'
 }
 
 # ================= 续跑前上游发版分支前进：按新 HEAD 重算摘要，别的变化仍停
@@ -606,14 +613,14 @@ Write-Host '== Resume after the release branch moves'
     # 先在旧 HEAD 上认出并还原中途产物，再并上游、按新 HEAD 重记摘要；不会停在合并后的摘要核对上。
     Invoke-Git $Wt reset -q --hard
     Add-Commit $Wt 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     $out = Join-Path $OwnRoot 'merge-out2'
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $out $dir) | Out-Null }
     Write-Lf (Join-Path $out 'source/manifest-test.xml') 'generated'
-    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"topic","patch":"a.patch"}]'
+    Write-Lf (Join-Path $out 'logs/incoming.json') '[{"topic":"engine/topic","patch":"a.patch"}]'
     Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     $before = Invoke-Git $Wt rev-parse HEAD
     $up = Add-Commit $Repository 'd.txt' "four`n" 'upstream moves while packaging failed'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
@@ -622,7 +629,7 @@ Write-Host '== Resume after the release branch moves'
     Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'merged upstream after restoring the leftovers'
     Check (-not (Invoke-Git $Wt status --porcelain) -and
         (Get-Content -LiteralPath (Join-Path $Wt 'manifests/manifest-test.xml') -Raw) -ceq 'old' -and
-        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch'))) 'leftovers restored on the old HEAD'
+        (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch'))) 'leftovers restored on the old HEAD'
     Check ((Test-PackageWorktree $pk) -and $pk.data.repack) 'summary re-keyed on the merged HEAD, package invalidated'
     $merged = Invoke-Git $Wt rev-parse HEAD
     Open-ReleaseWorktree
@@ -631,7 +638,7 @@ Write-Host '== Resume after the release branch moves'
     # 包做完了、收了 incoming 主题（暂存的删除），之后在 replay 等后面的阶段停下，上游前进：摘要对得上，
     # 先撤回这两处产物再合并（暂存的删除会让 git merge 直接拒绝），按新 HEAD 重记摘要、要求重打。
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     Done 'package' @{ fingerprint = 'fp'; output = $out; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) }
     $pk = $State.stages.package
     Check ((Test-PackageWorktree $pk) -and -not $pk.data.repack) 'package finished with collected incoming topics'
@@ -641,14 +648,14 @@ Write-Host '== Resume after the release branch moves'
     Open-ReleaseWorktree
     $pk = $State.stages.package
     Check ((Invoke-Git $Wt rev-list --parents -n 1 HEAD) -cmatch "^[0-9a-f]{40} $before $up$") 'finished package: merged upstream after withdrawing its products'
-    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic/a.patch')) -and
+    Check (-not (Invoke-Git $Wt status --porcelain) -and (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic/a.patch')) -and
         (Test-PackageWorktree $pk) -and $pk.data.repack) 'finished package: products withdrawn, summary re-keyed, repack required'
 
     # 第一次组包就在 release.ps1 收 incoming 之后失败，还没有 stages.package，上游前进：按中途产物核对后还原再合并。
     $State = @{ stages = @{} }
     $Output = $out
     Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-    Invoke-Git $Wt rm -q -r -- incoming/topic
+    Invoke-Git $Wt rm -q -r -- incoming/engine/topic
     $before = Invoke-Git $Wt rev-parse HEAD
     $up = Add-Commit $Repository 'f.txt' "six`n" 'upstream moves after the first packaging failed'
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
@@ -717,8 +724,8 @@ Write-Host '== Keep list changed after a finished package'
     $Output = $OutputRoot = $WorkRoot = Join-Path $OwnRoot 'keep-out'
     foreach ($dir in 'source', 'logs') { New-Item -ItemType Directory -Force (Join-Path $Output $dir) | Out-Null }
     Add-Commit $Repository 'manifests/manifest-test.xml' 'old' 'manifest' | Out-Null
-    Add-Commit $Repository 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
-    Add-Commit $Repository 'incoming/kept/b.patch' 'kept' 'kept topic' | Out-Null
+    Add-Commit $Repository 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Repository 'incoming/window/kept/b.patch' 'kept' 'kept topic' | Out-Null
     Invoke-Git $Repository branch $ReleaseBranch | Out-Null
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch | Out-Null
     Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $ReleaseBranch | Out-Null
@@ -726,10 +733,10 @@ Write-Host '== Keep list changed after a finished package'
     # 假的 release.ps1：同步清单，收掉不在保留名单里的主题
     $PwshExe = {
         Write-Lf (Join-Path $Wt 'manifests/manifest-test.xml') 'generated'
-        foreach ($t in 'topic', 'kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
+        foreach ($t in 'engine/topic', 'window/kept') { if ($t -notin $KeepIncoming -and (Test-Path -LiteralPath (Join-Path $Wt "incoming/$t"))) { Invoke-Git $Wt rm -q -r -- "incoming/$t" | Out-Null } }
     }
     $finish = { Done 'package' @{ fingerprint = 'fp'; output = $Output; worktree = (Get-PackageWorktreeKey $false (Invoke-Git $Wt rev-parse HEAD)) } }
-    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/kept) }
+    $kept = { (Test-Path -LiteralPath (Join-Path $Wt 'incoming/window/kept/b.patch')) -and -not (Invoke-Git $Wt status --porcelain -- incoming/window/kept) }
 
     # 包做完（两个主题都收了），上游前进标了重打；续跑新加 -KeepIncoming kept
     $State = @{ stages = @{} }
@@ -740,9 +747,9 @@ Write-Host '== Keep list changed after a finished package'
     Add-Commit $Repository 'up.txt' "up`n" 'upstream moves' | Out-Null
     Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $ReleaseBranch
     Open-ReleaseWorktree
-    $KeepIncoming = @('kept')
+    $KeepIncoming = @('window/kept')
     Invoke-Package $files
-    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/topic'))) 'after an upstream merge the new keep list keeps its topic'
+    Check ((& $kept) -and -not (Test-Path -LiteralPath (Join-Path $Wt 'incoming/engine/topic'))) 'after an upstream merge the new keep list keeps its topic'
 
     # 只标了重打、旧产物还在（比如旧版本留下的状态）：组包前照样撤回，不靠 repack 判断
     Invoke-Git $Wt reset -q --hard
@@ -751,7 +758,7 @@ Write-Host '== Keep list changed after a finished package'
     Invoke-Package $files
     & $finish
     $State.stages.package.data.repack = $true
-    $KeepIncoming = @('kept')
+    $KeepIncoming = @('window/kept')
     Invoke-Package $files
     Check (& $kept) 'a package marked for repacking still has its products withdrawn first'
 }
@@ -834,7 +841,7 @@ Write-Host '== Repackage after automatic changelog commits'
     New-Item -ItemType Directory -Force $Sdk, (Join-Path $WorkRoot 'logs') | Out-Null
     Write-Lf $PrivateRules '{}'
     Write-Lf (Join-Path $Sdk 'build-info.json') '{}'
-    Add-Commit $Wt 'incoming/topic/a.patch' 'input' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'input' 'topic' | Out-Null
     Add-Commit $Wt 'manifests/m.xml' 'initial' 'manifest' | Out-Null
     Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'config' | Out-Null
     Add-Commit $Wt 'tools/pubrel/config/components.json' ([IO.File]::ReadAllText((Join-Path $PSScriptRoot 'config/components.json'))) 'pins' | Out-Null
@@ -875,7 +882,7 @@ Write-Host '== Repackage after automatic changelog commits'
                 if ($calls.preflightFails) { throw 'disk space preflight' }
                 $calls.packages++
                 $calls.packageArgs = @($args)
-                Invoke-Git $Wt rm -q -- incoming/topic/a.patch
+                Invoke-Git $Wt rm -q -- incoming/engine/topic/a.patch
                 Write-Lf $manifest 'generated'
                 New-Item -ItemType Directory -Force $Output | Out-Null
                 Write-Lf (Join-Path $Output '.modavd-release.json') '{}'
@@ -943,7 +950,7 @@ Write-Host '== Repackage after automatic changelog commits'
     Run-To changelog '三'
     $pending = Read-Package
     Check ($calls.packages -eq 2 -and $pending.data.worktree -cne $second.data.worktree -and (Test-PackageWorktree $pending) -and
-        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/topic/a.patch') 'changelog stop saves only the new worktree key'
+        $pending.data.fingerprint -ceq $second.data.fingerprint -and (Invoke-Git $Wt diff --cached --name-only) -ceq 'incoming/engine/topic/a.patch') 'changelog stop saves only the new worktree key'
     $head = Invoke-Git $Wt rev-parse HEAD
     Write-Lf $manifest 'manual'
     Check-Throws { Run-To package '四' } '汇总前' 'reject manual manifest before committing notes'
@@ -995,11 +1002,11 @@ Write-Host '== Package from GitHub'
     Add-Commit (Join-Path $WorkRoot 'tool-checkout') 'scripts/privacy.py' 'a' 'scanner' | Out-Null
     function Use-Local { $null }
     $NextSharedRuntime = $NextSharedSources = $NextEngine = $NextEngineManifest = $WindowArchive = $WindowManifest = $PrivateRules
-    $KeepIncoming = @('later')
+    $KeepIncoming = @('window/later')
     Add-Commit $Wt 'patches/BASE.md' "old`n" 'base' | Out-Null
     Add-Commit $Wt 'patches/series.json' "[]`n" 'series' | Out-Null
-    Add-Commit $Wt 'incoming/topic/a.patch' 'patch' 'topic' | Out-Null
-    Add-Commit $Wt 'incoming/later/a.patch' 'patch' 'later' | Out-Null
+    Add-Commit $Wt 'incoming/engine/topic/a.patch' 'patch' 'topic' | Out-Null
+    Add-Commit $Wt 'incoming/window/later/a.patch' 'patch' 'later' | Out-Null
     $Changelog = Join-Path $Wt 'tools/pubrel/config/changelog.json'
     $before = Add-Commit $Wt 'package/one' 'one' 'before'
     $content = Add-Commit $Wt 'tools/pubrel/config/changelog.json' '[]' 'notes'
@@ -1022,7 +1029,7 @@ Write-Host '== Package from GitHub'
         foreach ($n in 'SHA256SUMS.txt', 'release-notes.md') { Write-Lf (Join-Path $Output $n) $n }
         [IO.File]::WriteAllText((Join-Path $Output 'patches/BASE.md'), "old`r`nrow`r`n")
         Write-Lf (Join-Path $Output 'patches/series.json') "[]`n"
-        Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+        Invoke-Git $Wt rm -r -q -- incoming/engine/topic | Out-Null
     }
     function Step {}
     function Check-PackageOwn {}
@@ -1114,7 +1121,7 @@ Write-Host '== Package from GitHub'
     ${function:Import-CiPackage} = $realImport
     Invoke-Git $Wt checkout -q --detach $content
     $ComponentCache = Join-Path $WorkRoot 'cache'
-    $entries = @(@{ topic = 'later'; kept = $true }, @{ topic = 'topic'; patch = 'a.patch'; in = 'next/x/1'; matched_by = 'patch-id' })
+    $entries = @(@{ topic = 'window/later'; kept = $true }, @{ topic = 'engine/topic'; patch = 'a.patch'; in = 'engine/x/1'; matched_by = 'patch-id' })
     $fake = @{ changes = ''; incoming = $entries }
     $Python = {
         $global:LASTEXITCODE = 0
@@ -1136,7 +1143,7 @@ Write-Host '== Package from GitHub'
     Remove-Item -LiteralPath $Output -Recurse
     Run-Import
     Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import verify-zip sums notes incoming') 'taking a package in repeats every check'
-    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming later')) 'with this release''s content and holds'
+    Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[4].Contains('--keep-incoming window/later')) 'with this release''s content and holds'
     $State.platformScan = 'earlier'
     Run-Import
     Check (-not $State.platformScan) 'one taken in again is scanned again'
@@ -1148,7 +1155,7 @@ Write-Host '== Package from GitHub'
     $fake.changes = ''
     $fake.incoming = @($entries[0])
     Check-Throws { Run-Import } '收录或扣下的 incoming 补丁和拼包时不同' 'other incoming patches than in the run'
-    Invoke-Git $Wt rm -r -q -- incoming/topic | Out-Null
+    Invoke-Git $Wt rm -r -q -- incoming/engine/topic | Out-Null
     Run-Import
     Check ((Get-Content (Join-Path $Output 'logs/incoming.json') -Raw).Contains('a.patch')) 'topics already removed by the release commit are not compared, the run''s own list is kept'
 
@@ -1454,7 +1461,7 @@ $prevTag = 'v0.50.0'
 & $GitExe -C $Repository tag $prevTag
 Check (-not (Test-NextEngineShipped)) 'no version table: not shipped'
 Add-Commit $Repository 'patches/BASE.md' ("# ModAVD`n`n## 新一代引擎`n`n| 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |`n" +
-    "| --- | --- | --- | --- | --- | --- |`n| 0.50.0（``Pkg.BuildId=0.50.0``） | 0.50.0 | " + "3" * 64 + " | next/goldfish/1 | " + "1" * 40 + " | " + "2" * 40 + " |`n") 'with row' | Out-Null
+    "| --- | --- | --- | --- | --- | --- |`n| 0.50.0（``Pkg.BuildId=0.50.0``） | 0.50.0 | " + "3" * 64 + " | engine/goldfish/1 | " + "1" * 40 + " | " + "2" * 40 + " |`n") 'with row' | Out-Null
 & $GitExe -C $Repository tag -f $prevTag
 Check (Test-NextEngineShipped) 'a version table row: shipped'
 
@@ -1465,9 +1472,9 @@ function Try-Case([string]$what, [scriptblock]$block) {
     try { return @(& $block) } catch { Check $false "$what ($($_.Exception.Message.Split([Environment]::NewLine)[0]))"; return @() }
 }
 function Write-Series([string]$path, [int]$count, [string]$head, [string]$tree) {
-    # 组包写出的 series.json：这一版的经典组和 worktree 里的 next/ 组放在一起
+    # 组包写出的 series.json：这一版的经典组和 worktree 里的 engine/ 组放在一起
     [IO.File]::WriteAllText($path, ('[{"dir":"qemu/0.51.0","repo":"external/qemu","base":"' + 'a' * 40 + '","head":"' + 'c' * 40 + '","count":1,"tree":"' + 'd' * 40 + '"},' +
-            '{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":' + $count + ',"tree":"' + $tree + '"}]'))
+            '{"dir":"engine/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $head + '","count":' + $count + ',"tree":"' + $tree + '"}]'))
 }
 $case = Join-Path $OwnRoot 'goldfish-first'
 New-Item -ItemType Directory -Path $case | Out-Null
@@ -1499,8 +1506,8 @@ $replay = Join-Path $SrcRoot 'goldfish'
 # 这台机器的全局 core.autocrlf 可能是 true：回放仓库要按补丁的原始字节（LF）
 & $GitExe -C $replay config core.autocrlf false
 & $GitExe -C $replay reset -q --hard
-# 新引擎的补丁在这次发版 worktree 的 patches\next\ 下（已提交的）；组包输出里只有经典的导出，没有 next\
-$patchDir = Join-Path $Wt 'patches\next\goldfish\1'
+# 新引擎的补丁在这次发版 worktree 的 patches\engine\ 下（已提交的）；组包输出里只有经典的导出，没有 engine\
+$patchDir = Join-Path $Wt 'patches\engine\goldfish\1'
 New-Item -ItemType Directory -Path $patchDir -Force | Out-Null
 & $GitExe -C $srcTree format-patch -q "$base..$head" -o $patchDir | Out-Null
 $classicDir = Join-Path $Output 'patches\qemu\0.51.0'
@@ -1508,12 +1515,12 @@ New-Item -ItemType Directory -Path $classicDir -Force | Out-Null
 [IO.File]::WriteAllText((Join-Path $classicDir '0001-classic.patch'), 'classic patch of this release')
 $tree = Get-Tree $srcTree $head
 Write-Series (Join-Path $Output 'patches\series.json') 2 $head $tree
-# 同一份 series.json 里还有 next/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
+# 同一份 series.json 里还有 engine/qemu 组（由 Invoke-ReplayNextQemu 回放）：goldfish 的回放不该因它停下
 $seriesPath = Join-Path $Output 'patches\series.json'
 $rows = @(Get-Content -LiteralPath $seriesPath -Raw -Encoding utf8 | ConvertFrom-Json)
-$rows += [pscustomobject]@{ base = '1' * 40; dir = 'next/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
+$rows += [pscustomobject]@{ base = '1' * 40; dir = 'engine/qemu/1'; head = '2' * 40; repo = 'third_party/qemu'; upstream = 'platform/external/qemu'; count = 1; platforms = @(, @('windows')); tree = '3' * 40 }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows -Depth 5))
-Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\next'))) 'the layout: the package output has no next\ export'
+Check (-not (Test-Path -LiteralPath (Join-Path $Output 'patches\engine'))) 'the layout: the package output has no engine\ export'
 $classicSource = [ordered]@{ Name = 'qemu'; Repo = 'ModAVD/ModAVDQemu'; Dir = 'qemu/0.51.0'; Head = 'c' * 40; Prev = 'e' * 40; New = $true }
 
 $entries = @(Try-Case 'first release: replay' { Invoke-ReplayNextGoldfish })
@@ -1582,7 +1589,7 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
 & {
     $Python = (Get-Command python -CommandType Application | Select-Object -First 1).Source
     $Tool = Join-Path $PSScriptRoot 'release_tools.py'
-    $KeepIncoming = @('windows-keymap-sequence-drag', 'windows-socket-inheritance')
+    $KeepIncoming = @('window/windows-keymap-sequence-drag', 'window/windows-socket-inheritance')
     $IssueNumbers = @('483', '535', '536', '537', '538', '539')
     $IssuesFile = Join-Path $OwnRoot 'overrides.psd1'
     [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 539; Prs = @('ModAVD#549'); Kind = 'close'; Note = 'manual' }) }")
@@ -1613,10 +1620,11 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
             foreach ($ref in $timeline[$id]) { "ModAVD/$ref" }
         } elseif ($args[1] -match '/pulls/(\d+)/files$' -and $args -contains '--paginate') {
             switch ($Matches[1]) {
+                # 533 和 549 是 incoming/ 分成 engine/、window/ 以前合的
                 '533' { '["incoming/windows-keymap-tap-hints/0001.patch","changelog.d/483-tap-sequence-hints.fix.md"]' }
                 '549' { '["incoming/windows-keymap-sequence-drag/0001.patch","changelog.d/483-sequence-drag.fix.md","docs/input.md"]' }
-                '563' { '["incoming/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
-                '564' { '["incoming/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
+                '563' { '["incoming/window/windows-socket-inheritance/0003.patch","package/tests/test-bridge-sync.ps1"]' }
+                '564' { '["incoming/window/windows-socket-inheritance/0004.patch"]'; '["package/modavd-bridge.ps1"]' }
                 '566' { '["changelog.d/note.fix.md"]' }
                 default { throw "unexpected PR $args" }
             }
@@ -1625,18 +1633,18 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     Check (((Get-IncomingPr 'ModAVD/ModAVD' 549).refs -join ',') -ceq '483,538') 'Refs in a bullet, two targets and trailing text'
     Check (((Get-IncomingPr 'ModAVD/ModAVD' 563).refs -join ',') -ceq '535,5370,538') 'inline Refs and a standalone line, not incidental mentions'
     $got = Find-Issues @()
-    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
-    Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
+    Check ($got[0].Kind -eq 'hold' -and -not $got[0].Prs -and $got[0].Note -match 'incoming/window/windows-keymap-sequence-drag') '#483: held #549 outweighs shipped #533 and Manager #382, ignoring notes-only #566'
+    Check ($got[1].Kind -eq 'hold' -and -not $got[1].Prs -and $got[1].Note -match 'incoming/window/windows-socket-inheritance') '#535: held #563 outweighs Manager #386'
     Check ($got[2].Kind -eq 'close' -and $got[2].Prs -join ',' -eq 'ModAVD#564') 'a shipped script on the second page counts'
     Check ($got[3].Kind -eq 'close' -and $got[3].Prs -join ',' -eq 'ModAVD#564') 'mentions and Refs to other issues do not block #537'
-    Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/windows-keymap-sequence-drag、incoming/windows-socket-inheritance') 'name both held topics'
+    Check ($got[4].Kind -eq 'hold' -and $got[4].Note -match 'incoming/window/windows-keymap-sequence-drag、incoming/window/windows-socket-inheritance') 'name both held topics'
     Check ($got[5].Kind -eq 'close' -and $got[5].Note -eq 'manual') 'IssuesFile takes precedence'
     $IssueNumbers = @('535')
     [IO.File]::WriteAllText($IssuesFile, "@{ Issues = @(@{ Issue = 535; Prs = @('ModAVDManager#386'); Kind = 'close'; Note = 'manual' }) }")
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'close' -and $got[0].Note -eq 'manual') 'explicit override may release a mixed issue'
     $IssuesFile = ''
-    $KeepIncoming = @('windows-socket-inheritance')
+    $KeepIncoming = @('window/windows-socket-inheritance')
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'hold') 'a single KeepIncoming topic reaches the classifier as one argument'
     $KeepIncoming = @()
@@ -1653,6 +1661,7 @@ Write-Series (Join-Path $Output 'patches\series.json') 3 $head $tree3
 $prevHead = ("$(& $GitExe -C $replay rev-parse $ReleaseBranch)").Trim()
 $Version = '0.50.1'
 $PrevBranch = 'release/0.50'
+# 上一版的标签里，这个目录还叫 next/（0.59.1 及以前）：认得出是同一组，接着打
 Add-Commit $Repository 'patches/series.json' ('[{"dir":"next/goldfish/1","repo":"hardware/generic/goldfish","base":"' + $base + '","head":"' + $c2 + '","count":2,"tree":"' + $tree + '"}]') 'next group with two patches' | Out-Null
 $prevTag = 'v0.50.1'
 & $GitExe -C $Repository tag $prevTag
@@ -1694,10 +1703,35 @@ Check ("$(& $GitExe -C $replay tag --list 'v0.52.0')".Trim() -eq 'v0.52.0') 'acr
 $PrevBranch = 'release/0.99'
 Check-Throws { Invoke-ReplayNextGoldfish } '没有 release/0\.99' 'across minor versions: a missing previous branch is named'
 
+# 改名以前编的成品：构建清单里是 next/goldfish/1，头是构建时的提交；series.json 的头是导出时的，构建树里没有
+$PrevBranch = 'release/0.51'
+$NextEngineManifest = Join-Path $case 'old-names.json'
+[IO.File]::WriteAllText($NextEngineManifest, (ConvertTo-Json -Depth 4 @{ groups = @(@{ dir = 'next/goldfish/1'; head = $head }) }))
+Write-Series (Join-Path $Output 'patches\series.json') 3 ('9' * 40) $tree3
+$entries = @(Try-Case 'engine built before the rename: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Dir -eq 'engine/goldfish/1' -and (Get-Tree $replay $entries[0].Head) -eq $tree3) 'engine built before the rename: checked against its build head'
+# 发版分支里还是 patches\next\（release/0.59）：认得出是引擎组，补丁照原来的目录取，上一版接着打
+$oldWt = $Wt
+$Wt = Join-Path $case 'wt-old'
+New-Item -ItemType Directory -Force (Join-Path $Wt 'patches\next\goldfish') | Out-Null
+Copy-Item -LiteralPath $patchDir -Destination (Join-Path $Wt 'patches\next\goldfish\1') -Recurse
+$oldSeries = Join-Path $Output 'patches\series.json'
+[IO.File]::WriteAllText($oldSeries, [IO.File]::ReadAllText($oldSeries).Replace('engine/goldfish/1', 'next/goldfish/1'))
+& $GitExe -C $replay checkout -q --detach
+& $GitExe -C $replay branch -q -D release/0.52
+$entries = @(Try-Case 'release branch with patches\next: replay' { Invoke-ReplayNextGoldfish })
+Check ($entries.Count -eq 1 -and $entries[0].Dir -eq 'next/goldfish/1' -and $entries[0].Prev -eq $prevHead -and (Get-Tree $replay $entries[0].Head) -eq $tree3) 'release branch with patches\next: only the new patch, from its own folder'
+Check ((Get-NextSeriesKey $oldSeries).StartsWith('next/goldfish/1|')) 'release branch with patches\next: its engine groups are in the package fingerprint'
+$oldText = Get-IssuePatchText $entries @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
+Check ($oldText -match 'ModAVD/ModAVD#9' -and $oldText -notmatch 'ModAVD/ModAVD#7') 'release branch with patches\next: only the new patch is scanned for issues'
+$Wt = $oldWt
+$NextEngineManifest = ''
+Write-Series $oldSeries 3 $head $tree3
+
 # ================= Invoke-ReplayNextQemu
 Write-Host '== Invoke-ReplayNextQemu'
-# 沿用上面的 goldfish 组；旧版本没有 next/qemu/，分支和标签直接指向上游。
-# 发版 worktree 的 series.json：这几例没有 next/qemu 组，照旧直接给上游提交打标签
+# 沿用上面的 goldfish 组；旧版本没有 engine/qemu/，分支和标签直接指向上游。
+# 发版 worktree 的 series.json：这几例没有 engine/qemu 组，照旧直接给上游提交打标签
 [IO.File]::WriteAllText((Join-Path $Wt 'patches\series.json'), '[]')
 $replay = Join-Path $SrcRoot 'qemu11'
 New-Repo $replay | Out-Null
@@ -1743,12 +1777,12 @@ Invoke-Git $qSrc config user.email 'builder@example.com'
 Add-Commit $qSrc 'qemu.txt' "qemu`nfirst`n" 'QEMU patch one' | Out-Null
 $q2 = Add-Commit $qSrc 'two.txt' "second`n" "QEMU patch two`n`nRefs ModAVD/ModAVD#10"
 $qTree = Get-Tree $qSrc $q2
-$qDir = Join-Path $Wt 'patches\next\qemu\1'
+$qDir = Join-Path $Wt 'patches\engine\qemu\1'
 New-Item -ItemType Directory -Path $qDir -Force | Out-Null
 Invoke-Git $qSrc format-patch -q "$q..$q2" -o $qDir
 Invoke-Git $qSrc checkout -q --detach $q
 # 故意让 series.json 的 head 在构建树里找不到，以验证逐提交核树读的是构建清单。
-$qSeries = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
+$qSeries = [ordered]@{ dir = 'engine/qemu/1'; repo = 'third_party/qemu'; base = $q; head = 'f' * 40; count = 2; tree = $qTree }
 $rows = @($qSeries) + $oldRows
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches\series.json')
@@ -1801,14 +1835,14 @@ Check (@(Invoke-ReplayNextGfxstream $false).Count -eq 0 -and
     -not (Test-Path (Join-Path $SrcRoot 'gfxstream-next'))) 'gfxstream: no group needs no replay checkout'
 $gfxHead = Add-Commit $gfxSrc 'gfx.txt' "gfx test`n" 'synthetic gfxstream patch'
 $gfxTree = Get-Tree $gfxSrc $gfxHead
-$gfxDir = Join-Path $Wt 'patches/next/gfxstream/1'
+$gfxDir = Join-Path $Wt 'patches/engine/gfxstream/1'
 New-Item -ItemType Directory -Path $gfxDir -Force | Out-Null
 Invoke-Git $gfxSrc format-patch -q "$gfx..$gfxHead" -o $gfxDir
 $gfxReplay = Join-Path $SrcRoot 'gfxstream-next'
 & $GitExe clone -q -c core.autocrlf=false $gfxSrc $gfxReplay
 Invoke-Git $gfxReplay remote remove origin
 Invoke-Git $gfxSrc checkout -q --detach $gfx
-$gfxSeries = [ordered]@{ dir = 'next/gfxstream/1'; repo = 'hardware/google/gfxstream'; base = $gfx; head = $gfxHead; count = 1; tree = $gfxTree }
+$gfxSeries = [ordered]@{ dir = 'engine/gfxstream/1'; repo = 'hardware/google/gfxstream'; base = $gfx; head = $gfxHead; count = 1; tree = $gfxTree }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($gfxSeries) + $rows)))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
 Check-Throws { Invoke-ReplayNextGfxstream $false } '补丁组数对不上' 'gfxstream: rejects missing build provenance'
@@ -1835,14 +1869,14 @@ $slirpSrc = New-Repo (Join-Path $NextSrc 'third_party\libslirp')
 $slirp = Add-Commit $slirpSrc 'slirp.txt' "slirp`n" 'libslirp'
 $slirpHead = Add-Commit $slirpSrc 'slirp.txt' "slirp test`n" 'synthetic libslirp patch'
 $slirpTree = Get-Tree $slirpSrc $slirpHead
-$slirpDir = Join-Path $Wt 'patches/next/libslirp/1'
+$slirpDir = Join-Path $Wt 'patches/engine/libslirp/1'
 New-Item -ItemType Directory -Path $slirpDir -Force | Out-Null
 Invoke-Git $slirpSrc format-patch -q "$slirp..$slirpHead" -o $slirpDir
 $slirpReplay = Join-Path $SrcRoot 'libslirp'
 & $GitExe clone -q -c core.autocrlf=false $slirpSrc $slirpReplay
 Invoke-Git $slirpReplay remote remove origin
 Invoke-Git $slirpSrc checkout -q --detach $slirp
-$slirpSeries = [ordered]@{ dir = 'next/libslirp/1'; repo = 'third_party/libslirp'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+$slirpSeries = [ordered]@{ dir = 'engine/libslirp/1'; repo = 'third_party/libslirp'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject (@($slirpSeries, $gfxSeries) + $rows)))
 Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/series.json')
 $slirpBuild = & {
@@ -1862,7 +1896,7 @@ Check ($slirpEntry.Repo -eq 'ModAVD/ModAVDLibslirp' -and $slirpEntry.New -and $s
     $slirpEntry.Branch -eq $NextReleaseBranch -and $slirpEntry.Tag -eq $NextTag -and
     (Get-Tree $slirpReplay $slirpEntry.Head) -eq $slirpTree) 'libslirp: first optional series matches the build tree and uses separate Next refs'
 [IO.File]::WriteAllText($snapPath, ($snapshot | ConvertTo-Json -Depth 6))
-$unknownSeries = [ordered]@{ dir = 'next/other/1'; repo = 'third_party/other'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
+$unknownSeries = [ordered]@{ dir = 'engine/other/1'; repo = 'third_party/other'; base = $slirp; head = $slirpHead; count = 1; tree = $slirpTree }
 [IO.File]::WriteAllText((Join-Path $Output 'patches/series.json'), (ConvertTo-Json -InputObject (@($unknownSeries) + $rows)))
 Check-Throws { Invoke-ReplayNextGoldfish } '不知道怎么回放' 'an unknown Next group still stops the release chain'
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
@@ -1870,7 +1904,7 @@ Copy-Item -LiteralPath $seriesPath -Destination (Join-Path $Output 'patches/seri
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $gold = Invoke-ReplayNextGoldfish
 $patched = Invoke-ReplayNextQemu $false
-Check ($gold.Dir -eq 'next/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
+Check ($gold.Dir -eq 'engine/goldfish/1' -and (Get-Tree (Join-Path $SrcRoot 'goldfish') $gold.Head) -eq $tree3) 'goldfish still replays with a QEMU group present'
 Check ($patched.Dir -eq $qSeries.dir -and -not $patched.Contains('Upstream') -and $patched.Prev -eq $q -and $patched.PrevBranch -eq 'next/release/0.52') 'QEMU plan: real directory, not upstream, previous branch retained'
 Check ($patched.Head -ne $q -and $patched.Head -ne $qBuilt.Head -and (Get-Tree $replay $patched.Head) -eq $qTree) 'QEMU release and build: different commits, same tree'
 Check ((Invoke-Git $replay rev-parse $NextReleaseBranch) -eq $patched.Head -and (Invoke-Git $replay rev-parse $NextTag) -eq $patched.Head) 'QEMU branch and tag at the replayed head'
@@ -1879,7 +1913,7 @@ $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
 Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
 
-# 下一个次版本：上一版已发同一个 next/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
+# 下一个次版本：上一版已发同一个 engine/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
 # 提交时间打（0.53.0 的 3d7e5bcd 就是这样），从基线重打必然换提交号；要从上一版的头接着打，新头是它的后代。
 Write-Host '== Patched QEMU 11: next minor version'
 $qBuiltHead2 = $qBuilt.head
@@ -1906,13 +1940,30 @@ $qBuilt.head = $q3; $qBuilt.patches = 3; $qBuilt.tree = $q3Tree
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $Version = '0.53.0'; $NextReleaseBranch = 'next/release/0.53'; $NextTag = "next-v$Version"
 $next = Invoke-ReplayNextQemu $false
-Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'next/qemu/1') 'next minor: Prev is the previous release head'
+Check ($next.Prev -eq $drift -and $next.PrevBranch -eq 'next/release/0.52' -and $next.Dir -eq 'engine/qemu/1') 'next minor: Prev is the previous release head'
 Check ((Invoke-Git $replay rev-parse "$($next.Head)~1") -eq $drift -and (Get-Tree $replay $next.Head) -eq $q3Tree) 'next minor: only the new patch on top of the previous head'
 & $GitExe -C $replay merge-base --is-ancestor $drift $next.Head
 Check (-not $LASTEXITCODE) 'next minor: the previous head is an ancestor of the new head'
 Check ((Invoke-Git $replay rev-parse $NextTag) -eq $next.Head -and (Invoke-Git $replay rev-parse next-v0.52.1) -eq $drift) 'next minor: new tag, previous tag kept'
 $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $next.Head) 'next minor: rerun gives the same head'
+# 改名以前编的成品，构建清单里还是 next/qemu/1
+$qBuilt.dir = 'next/qemu/1'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head -and $again.Dir -eq 'engine/qemu/1') 'an engine built when the folder was next/ is the same group'
+# 发版分支里也还是 patches\next\
+Copy-Item -LiteralPath (Split-Path $qDir) -Destination (Join-Path (New-Item -ItemType Directory -Force (Join-Path $Wt 'patches\next')).FullName 'qemu') -Recurse
+Rename-Item -LiteralPath (Split-Path $qDir) 'qemu-away'
+$qSeries.dir = 'next/qemu/1'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$again = Invoke-ReplayNextQemu $false
+Check ($again.Head -eq $next.Head -and $again.Prev -eq $drift -and $again.Dir -eq 'next/qemu/1') 'a release branch with patches\next continues the previous QEMU head'
+Rename-Item -LiteralPath (Join-Path $Wt 'patches\engine\qemu-away') 'qemu'
+$qSeries.dir = 'engine/qemu/1'
+[IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
+$qBuilt.dir = 'engine/qemu/1'
+[IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 # 上一版的头和上一版 series.json 记的补丁数对不上：停下，不动分支
 Invoke-Git $replay branch -f next/release/0.52 $q
 Check-Throws { Invoke-ReplayNextQemu $false } '上一版的头' 'next minor: previous head without its patches stops'
@@ -1920,6 +1971,7 @@ Invoke-Git $replay branch -f next/release/0.52 $drift
 # A repack has the third patch in its checkout but shipped the old two-patch tag.
 $previousBuiltTag = $prevTag
 Add-Commit $Repository 'patches/series.json' (ConvertTo-Json -InputObject $rows) 'three registered, two shipped' | Out-Null
+# 沿用的成品登记的是旧目录名
 $actualQemu = [ordered]@{ dir = 'next/qemu/1'; repo = 'third_party/qemu'; base = $q; head = $qBuiltHead2; count = 2; tree = $qTree }
 $carried = @{ tag = $previousBuiltTag; commit = (Invoke-Git $Repository rev-parse $previousBuiltTag); series = @($actualQemu) + $oldRows }
 Add-Commit $Repository 'release/0.52.2.engine-sources.json' (ConvertTo-Json -InputObject $carried -Depth 5) 'repack source record' | Out-Null
@@ -1931,9 +1983,9 @@ $issueText = Get-IssuePatchText @($afterRepack) @(Get-PreviousPublishedSeries (G
 Check ($issueText -match 'QEMU patch three' -and $issueText -notmatch 'QEMU patch two') 'rebuild after a repack includes the third patch in issue planning'
 $prevTag = $previousBuiltTag
 # 换了目录：上一版没有这个目录，从基线整组打
-$qDir2 = Join-Path $Wt 'patches\next\qemu\2'
+$qDir2 = Join-Path $Wt 'patches\engine\qemu\2'
 Copy-Item -LiteralPath $qDir -Destination $qDir2 -Recurse
-$qSeries.dir = 'next/qemu/2'; $qBuilt.dir = 'next/qemu/2'
+$qSeries.dir = 'engine/qemu/2'; $qBuilt.dir = 'engine/qemu/2'
 [IO.File]::WriteAllText($seriesPath, (ConvertTo-Json -InputObject $rows))
 [IO.File]::WriteAllText($NextEngineManifest, ($built | ConvertTo-Json -Depth 6))
 $moved = Invoke-ReplayNextQemu $false
@@ -1941,7 +1993,7 @@ $moved = Invoke-ReplayNextQemu $false
 $isAnc = -not $LASTEXITCODE
 Check ((Invoke-Git $replay rev-parse "$($moved.Head)~3") -eq $q -and -not $isAnc -and (Get-Tree $replay $moved.Head) -eq $q3Tree -and $moved.Prev -eq $drift) 'new directory: the whole group from the base'
 # 后面的用例按两个补丁的那一版取值
-$qSeries.dir = 'next/qemu/1'; $qBuilt.dir = 'next/qemu/1'
+$qSeries.dir = 'engine/qemu/1'; $qBuilt.dir = 'engine/qemu/1'
 $qSeries.count = 2; $qSeries.tree = $qTree; $qBuilt.patches = 2; $qBuilt.tree = $qTree; $qBuilt.head = $qBuiltHead2
 
 # ================= Get-IssuePatchText
@@ -1952,17 +2004,17 @@ $Wt = Join-Path $case 'wt'
 # 经典的补丁在组包输出里；新引擎的在发版 worktree 里（组包不导出）
 foreach ($pair in @(@('patches\qemu\0.50.0\0001-old.patch', 'qemu-old'), @('patches\qemu\0.50.0\0002-old.patch', 'qemu-old-2'),
         @('patches\qemu\0.51.0\0001-fresh.patch', 'qemu-fresh'),
-        @('wt:patches\next\goldfish\1\0001-old.patch', 'next-old'), @('wt:patches\next\goldfish\1\0002-old.patch', 'next-old-2'),
-        @('wt:patches\next\goldfish\1\0003-new.patch', 'next-new'))) {
+        @('wt:patches\engine\goldfish\1\0001-old.patch', 'next-old'), @('wt:patches\engine\goldfish\1\0002-old.patch', 'next-old-2'),
+        @('wt:patches\engine\goldfish\1\0003-new.patch', 'next-new'))) {
     $f = if ($pair[0].StartsWith('wt:')) { Join-Path $Wt $pair[0].Substring(3) } else { Join-Path $Output $pair[0] }
     New-Item -ItemType Directory -Force (Split-Path $f -Parent) | Out-Null
     [IO.File]::WriteAllText($f, $pair[1])
 }
-$prevSeries = @([pscustomobject]@{ dir = 'qemu/0.50.0'; count = 2 }, [pscustomobject]@{ dir = 'next/goldfish/1'; count = 2 })
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.50.0' }, [ordered]@{ Dir = 'next/goldfish/1' }) $prevSeries
+$prevSeries = @([pscustomobject]@{ dir = 'qemu/0.50.0'; count = 2 }, [pscustomobject]@{ dir = 'engine/goldfish/1'; count = 2 })
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.50.0' }, [ordered]@{ Dir = 'engine/goldfish/1' }) $prevSeries
 Check ($text -notmatch 'qemu-old') 'a directory the previous release had: not scanned again'
 Check ($text -match 'next-new' -and $text -notmatch 'next-old') 'next: only the patches after the previous count'
-$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.51.0' }, [ordered]@{ Dir = 'next/goldfish/1' }, [ordered]@{ Dir = '' }) @()
+$text = Get-IssuePatchText @([ordered]@{ Dir = 'qemu/0.51.0' }, [ordered]@{ Dir = 'engine/goldfish/1' }, [ordered]@{ Dir = '' }) @()
 Check ($text -match 'next-old' -and $text -match 'next-new') 'next first time: every patch'
 Check ([regex]::Matches($text, 'next-old(?!-)').Count -eq 1 -and $text -match 'qemu-fresh') 'next first time: each patch once, with the classic directory beside it'
 
@@ -1974,7 +2026,7 @@ $engineLines = @(Get-EngineSummaryLine $engine)
 Check ($engineLines.Count -eq 1 -and $engineLines[0] -eq "新引擎 0.49.0（成品 SHA-256 ``$('3' * 64)``）：QEMU 11 ``$('1' * 40)``，gfxstream ``$('2' * 40)``。") 'engine summary line'
 Check (@(Get-EngineSummaryLine $null).Count -eq 0) 'no engine: no line'
 $engine.series = @($qBuilt)
-Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*next/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
+Check ((Get-EngineSummaryLine $engine) -match "QEMU 11 基线 .*engine/qemu/1.*$qTree") 'patched engine summary distinguishes the public base from the replay tree'
 
 # ================= Write-Plan
 Write-Host '== Write-Plan'
@@ -2015,7 +2067,7 @@ Check ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) 'plan
 } | ConvertTo-Json -Depth 6))
 $NextEngine = 'engine.zip'
 $sources = @(
-    [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = 'a' * 40; Prev = ''; New = $true }
+    [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'engine/goldfish/1'; Head = 'a' * 40; Prev = ''; New = $true }
     [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = 'b' * 40; Prev = ''; New = $true; Upstream = $true
         Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }
     [ordered]@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = 'c' * 40; Prev = 'd' * 40; Upstream = $true
@@ -2024,7 +2076,7 @@ $sources = @(
 Write-Plan $sources @()
 $text = [IO.File]::ReadAllText($PlanPath)
 foreach ($part in @(
-        "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'next/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
+        "@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = 'engine/goldfish/1'; Head = '$('a' * 40)'; Prev = ''; New = `$true }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('b' * 40)'; Prev = ''; New = `$true; Upstream = `$true; Branch = 'next/release/0.50'; Tag = 'next-v0.50.0' }",
         "@{ Name = 'qemu11'; Repo = 'ModAVD/ModAVDQemu'; Dir = ''; Head = '$('c' * 40)'; Prev = '$('d' * 40)'; Upstream = `$true; Branch = 'next/release/0.51'; Tag = 'next-v0.51.0'; PrevBranch = 'next/release/0.50' }",
         "    NextEngine = @{ Version = '0.49.0'; Sha256 = '$('3' * 64)' }",
@@ -2034,7 +2086,7 @@ foreach ($part in @(
 
 Write-Plan @($gold, $patched) @()
 $qPlan = (Import-PowerShellDataFile -LiteralPath $PlanPath).Sources | Where-Object Name -eq 'qemu11'
-Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'next/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
+Check ($qPlan.Head -eq $patched.Head -and $qPlan.Dir -eq 'engine/qemu/1' -and -not $qPlan.ContainsKey('Upstream') -and
     $qPlan.Branch -eq 'next/release/0.52' -and $qPlan.Tag -eq 'next-v0.52.1' -and $qPlan.PrevBranch -eq 'next/release/0.52') 'patched QEMU plan survives serialization'
 
 # ================= 经典三个仓库的回放（Invoke-Replay）：输出不再嵌套；回放仓库继承了 core.autocrlf=true 也能 git am
