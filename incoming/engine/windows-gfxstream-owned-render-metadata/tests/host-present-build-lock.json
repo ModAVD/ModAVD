@@ -1,8 +1,8 @@
 {
   "bazel": "9.3.3",
   "streamline_sdk": "2.14.16",
-  "next_maintained_series_sha256": "2a63ca2a79cc56209e365b1b1c48c636a9a2cad76baa1dd1c9f160c60e5326d6",
-  "window_source_lock_sha256": "b9235768fb97e9775dda8fcd5d21701faa5c09070f0d92b4656ca40fcae06f1f",
+  "next_maintained_series_sha256": "be8cbeb662ec13dddb99b66fabadaa4100b86a21d17592037eed613133ee89db",
+  "window_source_lock_sha256": "7598f7394b2a491164955bf82057d3c4440539252f02fe12b685ce20ebec78bc",
   "next_sources": [
     {
       "project": "hardware/google/gfxstream",
