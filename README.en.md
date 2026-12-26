@@ -12,6 +12,8 @@ ModAVD is an open-source Android emulator that runs Android 17 apps and games on
 
 [Download](https://github.com/ModAVD/ModAVD/releases/latest) | [Documentation](https://modavd.github.io/en/) | [Contributing](CONTRIBUTING.en.md) | [Community](#feedback-privacy-and-community) | [Official Bilibili channel](https://space.bilibili.com/3747596036213428)
 
+[![A 15-second intro: the host holds up a screen; Space pauses Arknights; the game keeps running in the background with no window](assets/readme/intro-en.webp)](https://modavd.github.io/en/)
+
 ## What it can do
 
 - Create Android 17 instances with the Google Play Store built in. Run several at once, clone them, and import games from MuMu and LDPlayer.

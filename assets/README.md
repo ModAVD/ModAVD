@@ -5,7 +5,7 @@
 | `banner.png`、`banner-en.png` | 中文和英文 README 的横幅 / Banners of the Chinese and English README |
 | `logo.png` | 头像 / Avatar |
 | `social-preview.png` | GitHub 的社交预览图 / GitHub social preview image |
-| `readme/` | README 里的管理器截图 / Manager screenshots in the README |
+| `readme/` | README 里的管理器截图，和 15 秒介绍动图 `intro.webp`、`intro-en.webp`（里面的游戏画面是《明日方舟》实录） / Manager screenshots in the README, and the 15-second intro `intro.webp` and `intro-en.webp` (its game footage is a recording of Arknights) |
 
 ## 授权范围
 
