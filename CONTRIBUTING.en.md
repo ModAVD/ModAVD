@@ -36,8 +36,8 @@ For example, where you submit a change to the new engine’s game window depends
 | Directory | What it holds | Where it comes from | How to change it |
 |---|---|---|---|
 | `*.md` at the root | Project overview, contributing and release guides, third-party components | Written by hand | Open a PR directly |
-| `docs/` | Planning, acceptance and release documents for macOS. The user and developer docs are in [the docs site's repository](https://github.com/ModAVD/modavd.github.io) | Written by hand | Open a PR directly |
-| `incoming/` | Patches whose PR is merged but which are not taken in yet: `engine/` is the engine, `window/` is the window program | Exported with `git format-patch` | Open a PR directly, see [incoming/README.md](incoming/README.md) |
+| `docs/` | `docs/macos/` holds the design, planning, acceptance and release documents for macOS; design documents shared by several platforms go in `docs/architecture/`. The user and developer docs are in [the docs site's repository](https://github.com/ModAVD/modavd.github.io) | Written by hand | Open a PR directly |
+| `incoming/` | Patches whose PR is merged but which are not taken in yet: `engine/` is the engine, `window/` is the window program | Exported with `git format-patch` | Open an issue first, then a PR; see [incoming/README.md](incoming/README.md) |
 | `patches/` | Patches already taken in: `engine/` is the engine, `window/` is the window program, the rest is the Classic engine; see [patches/README.md](patches/README.md) | Taken in by the maintainer, who updates `series.json` and `BASE.md` with them | Put new patches in `incoming/`. The Classic engine is fixed at 0.53.0 and no longer changes |
 | `package/` | Bundled scripts and licenses | Written by hand | Open a PR directly; how to write them is in [package/README.en.md](package/README.en.md) |
 | `changelog.d/` | Release note lines for users | Written by hand | In the same PR as the change, see [changelog.d/README.md](changelog.d/README.md) |
@@ -45,8 +45,8 @@ For example, where you submit a change to the new engine’s game window depends
 | `release/` | Release notes, checksums and component records of each version | Written by the release tools | Not edited by hand. The records of a version that is not here are attached to its Release |
 | `tools/` | Build and release tools | Written by hand | Open an issue first, see [tools/README.en.md](tools/README.en.md) |
 | `scripts/` | CI checks and the privacy scan, also used by the release tools | Written by hand | Open an issue first |
-| `ports/macos/` | macOS packaging tools and the native NextDisplay window prototype | Written by hand | Read [ports/macos/README.md](ports/macos/README.md) first (in Chinese) |
-| `tests/` | macOS tests and samples of the window protocol. Other tests sit next to the tool they test | Written by hand | In the same PR as the change they test |
+| `ports/` | Packaging tools for each platform. `ports/macos/` has the ones for macOS and the native NextDisplay window prototype; those for Linux go in `ports/linux/` | Written by hand | For macOS, read [ports/macos/README.md](ports/macos/README.md) first (in Chinese) |
+| `tests/` | `tests/macos/` has the macOS tests and `tests/contracts/` samples of the window protocol; Linux tests go in `tests/linux/`. Other tests sit next to the tool they test | Written by hand | In the same PR as the change they test |
 | `assets/` | Icons, banners and screenshots | Written by hand | Open an issue first, see [assets/README.md](assets/README.md) |
 | `bridge/` | A page that points to ModAVDBridge | Written by hand | The execution bridge is discontinued and takes no changes |
 
@@ -55,7 +55,7 @@ For example, where you submit a change to the new engine’s game window depends
   - A patch should already be in the shape we will take. Keep test scripts out of it: put them in the PR description or in `tests/` inside the topic.
   - A patch that only applies to one platform carries a platform prefix in its title (`whpx:`, `file-win32:` for Windows, `hvf:`, `macos:` for macOS), and its topic name names the platform too.
   - Once reviewed it is merged, with your authorship kept. Windows patches ship with the next release; Linux and macOS patches stay in `incoming/` until that platform gets a package.
-- **Run before you submit**: at least `python scripts/checks.py metadata` and `python scripts/privacy.py .`. If you changed `tools/pubrel/` or `scripts/`, also run `python -I tools/pubrel/test_release.py --work <fresh temp dir>`. Everything CI runs is in [check.yml](.github/workflows/check.yml).
+- **Run before you submit**: at least `python scripts/checks.py metadata` and `python scripts/privacy.py .`. If you changed `tools/pubrel/` or `scripts/`, also run `python -I tools/pubrel/test_release.py --work <fresh temp dir>`. `metadata` does not try to apply patches in `incoming/`, so apply them yourself on the matching source branch before you submit. The CI checks are in [.github/workflows/](.github/workflows/): `check.yml` runs on every PR, and the macOS packaging and Windows package workflows run when certain paths change.
 - **Local paths** do not go into the repository; use arguments or the local configuration, see [tools/README.en.md](tools/README.en.md).
 - **`scripts/privacy.py`** is one byte-identical copy in ModAVD, ModAVDManager, ModAVDHostIME, ModAVDExtras and modavd.github.io, and each repository's CI compares it with `main` here. Change it here first, then copy it unchanged to the others.
 - **Workflows**: pin third-party actions to a full 40-character commit SHA, do not use self-hosted runners, and do not use `pull_request_target`. The exception is `auto_labels.yml`: it has to label PRs from forks, and it does not check out or run code from the PR. `mirrorchyan_*.yml` is maintained by MirrorChyan and is kept as it is.
