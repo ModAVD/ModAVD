@@ -8,7 +8,7 @@
 
 ## 改哪里
 
-- 能直接提 PR 的：`README.md`、随包脚本 `package/`、`incoming/<主题>/` 下的补丁。
+- 能直接提 PR 的：`README.md`、随包脚本 `package/`、`incoming/` 下的补丁（引擎的放 `incoming/engine/<主题>/`，窗口程序的放 `incoming/window/<主题>/`）。
   - `package/` 要在 Windows 自带的 PowerShell 5.1 上也能跑：`.ps1` 存成 UTF-8 带 BOM，别改动文件原来的换行和 BOM（见 `package/README.md`）。下载组件、导出日志、复制配置信息在 ModAVDManager 里（管理器和 `tools\modavd.exe`），不在这里另写批处理或 PowerShell。
   - `incoming/` 只收新引擎和窗口程序的补丁，经典引擎固定在 0.53.0 不再改。补丁就是要收的样子，测试脚本不放进补丁本身（见 [incoming/README.md](incoming/README.md)）。
   - `README.md` 和 `README.en.md`、`CONTRIBUTING.md` 和 `CONTRIBUTING.en.md`、`AGENTS.md` 和 `AGENTS.en.md` 是同一份文档的中文和英文，逐节对应：改一份就在同一个 PR 里改另一份，英文照意思写，不逐字硬译。

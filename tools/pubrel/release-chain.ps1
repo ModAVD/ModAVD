@@ -7,8 +7,8 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   同时给 -NoFetch、-ComponentsDir 和本地回放仓库副本。Next-only 仍核官方过渡版。
   续跑时复用本轮组件解析结果，并校验工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
 
-  引擎、窗口和共享文件按 config\package-inputs.json 登记的 Release 下载，不用给路径。Linux 包也看这份登记表：
-  登记的版本和这一版相同就带，否则不带。
+  引擎、窗口和共享文件按 config\package-inputs.json 登记的 Release 下载，不用给路径。Linux、macOS 的包也看这份登记表：
+  每个平台一节，登记的版本和这一版相同就带，否则不带。
 
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。
@@ -32,7 +32,7 @@ param(
     [string]$SrcRoot,
     # the new engine's build source tree (local config NextSrc): goldfish under hardware\generic\goldfish, QEMU 11 under third_party\qemu;
     # with -NextEngine the goldfish\ and qemu11\ replay repositories are under SrcRoot (gfxstream-next\ and libslirp\ only for a declared
-    # next/gfxstream or next/libslirp series)
+    # engine/gfxstream or engine/libslirp series)
     [string]$NextSrc,
     # collect-changelog.ps1; -Hold and -Unhold take several <repository>:<file name> (an array or comma-separated) and are
     # handed over as one comma-joined argument (pwsh -File binds only the first of separate ones)
@@ -73,8 +73,8 @@ param(
     # number of a package-windows.yml run whose package is taken instead of assembling one here (kept for reruns);
     # with -DryRun also the path of an artifact that is already here, ZIP or folder
     [string]$PackageRun,
-    # with -DryRun: folder with a Linux package and its sources that is not registered yet
-    [string]$DesktopAssets,
+    # with -DryRun: folders with a Linux or macOS package and its sources that are not registered yet, one for each platform
+    [string[]]$DesktopAssets = @(),
     # a release without Windows packages: the release branch must be as the previous release left it
     [switch]$WithoutWindows
 )
@@ -88,6 +88,7 @@ $Utf8 = [Text.UTF8Encoding]::new($false)
 $IssueNumbers = @($IssueNumbers | ForEach-Object { $_ -split ',' } | Where-Object { $_.Trim() } | ForEach-Object { [int]$_ })
 $Hold = @($Hold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 $Unhold = @($Unhold | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+$DesktopAssets = @($DesktopAssets | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 
 function Stop-Chain([string]$m) { throw "停在「$script:CurrentStage」：$m`n处理完再跑同一条命令，做过的会跳过。" }
 # 第 0 步只读校验独立窗口归档、已检出的 Git 对象和源码基准。不推算版本、不创建工作目录、不修改远端；Next-only 会查询官方过渡版。
@@ -120,7 +121,7 @@ function Confirm-WindowRegistration([string]$ContentRoot) {
     }
 }
 if ($DesktopAssets -and -not $DryRun) {
-    Stop-Chain '-DesktopAssets 只用来试包（-DryRun）：正式发版的 Linux 包要先发到 ModAVD 仓库的 Release，再登记进 config\package-inputs.json'
+    Stop-Chain '-DesktopAssets 只用来试包（-DryRun）：正式发版的包要先发到 ModAVD 仓库的 Release，再登记进 config\package-inputs.json'
 }
 if ($WithoutWindows) {
     foreach ($name in 'NextOnly', 'MinUpdater', 'PackageRun', 'Sdk', 'NextEngine', 'NextEngineManifest', 'WindowArchive', 'WindowManifest',
@@ -358,25 +359,41 @@ function Assert-RegisteredInputs {
         }
     }
 }
-# 这一版带不带 Linux 包：返回来源的说明，不带时 Included 为假
-function Get-LinuxPlan {
-    if ($DesktopAssets) { return @{ Included = $true; Text = "带，取自目录 $DesktopAssets（没有登记，只能试包）" } }
-    $entry = (Read-InputTable)['linux-x64']
-    if ($entry -and $entry.version -ceq $Version -and $entry.package) {
-        return @{ Included = $true; Text = "带，取自 $($entry.package.repo) $($entry.package.tag)" }
+# Windows 以外的平台，这一版带哪些：登记表里每个平台一行，写明带不带、从哪里取。给了目录就只看目录
+function Get-PlatformPlan {
+    if ($DesktopAssets) {
+        foreach ($folder in $DesktopAssets) {
+            $folder = (Resolve-Path -LiteralPath $folder).Path
+            $found = @(Get-ChildItem -LiteralPath $folder -Name | Where-Object { $_ -cmatch "^ModAVD-$([regex]::Escape($Version))-(.+)-sources\.tar\.gz`$" } | ForEach-Object { $Matches[1] })
+            if ($found.Count -ne 1) { Stop-Chain "$folder 里要正好有一个平台 $Version 版的包和它的源码包" }
+            [pscustomobject]@{ Platform = $found[0]; Folder = $folder; Included = $true; Text = "带，取自目录 $folder（没有登记，只能试包）" }
+        }
+        return
     }
-    @{ Included = $false; Text = "不带（登记表里$(if (-not $entry) { '没有 Linux' } elseif ($entry.version -cne $Version) { "是 $($entry.version)" } else { '还没有登记打好的包' })）" }
+    $table = Read-InputTable
+    foreach ($platform in @($table.Keys | Where-Object { $_ -cne 'win-x64' -and $table[$_] -is [Collections.IDictionary] } | Sort-Object)) {
+        $entry = $table[$platform]
+        $included = $entry.version -ceq $Version -and [bool]$entry.package
+        $text = if ($included) { "带，取自 $($entry.package.repo) $($entry.package.tag)" }
+            elseif ($entry.version -cne $Version) { "不带（登记表里是 $($entry.version)）" } else { '不带（还没有登记打好的包）' }
+        [pscustomobject]@{ Platform = $platform; Folder = ''; Included = $included; Text = $text }
+    }
 }
-# 取来并先核一遍，免得打完 Windows 包才发现不能用
-function Get-LinuxAssets {
-    if ($DesktopAssets) { $folder = (Resolve-Path -LiteralPath $DesktopAssets).Path }
-    else {
-        Get-RegisteredFiles @('--platform', 'linux-x64', '--parts', 'package') (Join-Path $WorkRoot 'linux-x64')
-        $folder = Join-Path $WorkRoot 'linux-x64\package'
+# 取来并先核一遍，免得打完 Windows 包才发现不能用。返回：平台 -> 放着两个文件的目录
+function Get-PlatformAssets([object[]]$plan) {
+    $assets = [ordered]@{}
+    foreach ($p in $plan | Where-Object Included) {
+        if ($assets.Contains($p.Platform)) { Stop-Chain "$($p.Platform) 给了两个目录" }
+        $folder = $p.Folder
+        if (-not $folder) {
+            Get-RegisteredFiles @('--platform', $p.Platform, '--parts', 'package') (Join-Path $WorkRoot $p.Platform)
+            $folder = Join-Path $WorkRoot "$($p.Platform)\package"
+        }
+        & $Python -B -I -X utf8 (Join-Path $ToolRoot 'desktop_package.py') --version $Version --assets $folder | Out-Host
+        if ($LASTEXITCODE) { Stop-Chain "$($p.Platform) 的包没过核对（原因见上面）：请打包的人用 desktop_package.py 自查" }
+        $assets[$p.Platform] = $folder
     }
-    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'desktop_package.py') --version $Version --assets $folder | Out-Host
-    if ($LASTEXITCODE) { Stop-Chain 'Linux 包没过核对（原因见上面）：请打包的人用 desktop_package.py 自查' }
-    $folder
+    $assets
 }
 
 # Validate both user-supplied versions and versions from tags before deriving a branch.
@@ -652,12 +669,12 @@ function Get-TreeHash([string]$dir) {
     $keys = [string[]]@($byRel.Keys); [Array]::Sort($keys, [StringComparer]::Ordinal)
     @($keys | ForEach-Object { "$_=$(Sha $byRel[$_])" }) -join ';'
 }
-# patches/series.json 里 next/ 各组（目录、仓库、基线提交、补丁数、回放后的树）：新引擎照这些组编，计划变了就不能沿用旧包。
+# patches/series.json 里 engine/ 各组（目录、仓库、基线提交、补丁数、回放后的树）：新引擎照这些组编，计划变了就不能沿用旧包。
 # 读不出来时给一个正常值里不会出现的标记；真正的错误由打包时的 release_tools.py 报。
 function Get-NextSeriesKey([string]$path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return 'missing' }
     try { $rows = @(Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json) } catch { return 'invalid' }
-    $keys = [string[]]@($rows | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) } |
+    $keys = [string[]]@($rows | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' } |
         ForEach-Object { "$($_.dir)|$($_.repo)|$($_.base)|$($_.count)|$($_.tree)" })
     if (-not $keys.Count) { return 'none' }
     [Array]::Sort($keys, [StringComparer]::Ordinal)
@@ -733,7 +750,7 @@ function Get-PackageFingerprint {
         }
     }
     if ($KernelsuNextDir) { $in['kernelsu-next'] = Get-TreeHash $KernelsuNextDir }
-    # 新引擎的补丁计划（patches/series.json 的 next/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
+    # 新引擎的补丁计划（patches/series.json 的 engine/ 组）：成品照这些组编，只改了计划、旧 ZIP 和清单不动时也不能沿用旧包
     $in['patch-next'] = if ($NextEngine) { Get-NextSeriesKey (Join-Path $Wt 'patches\series.json') } else { '' }
     # 经典引擎成品里的窗口程序：有没有、实际是哪个文件都进指纹（同一份源码下 fishtank.exe 可能增、换）
     if (-not $NextOnly) {
@@ -844,7 +861,9 @@ function Restore-PackageDirs($pk) {
     foreach ($line in $left) {
         $status = $line.Substring(0, 2); $path = $line.Substring(3).Trim('"')
         if ($path -cmatch '^incoming/') {
-            $topic = ($path -split '/')[1]
+            # 分 engine\、window\ 以前的发版分支，主题直接在 incoming\ 下
+            $parts = $path -split '/'
+            $topic = if ($parts[1] -cin 'engine', 'window') { $parts[1..2] -join '/' } else { $parts[1] }
             if ($status -cne 'D ' -or -not $topics.ContainsKey($topic)) { $bad = $true; break }
             continue
         }
@@ -949,14 +968,14 @@ function Invoke-PrivacyScan {
     if (-not $cache) { $cache = Join-Path $OutputRoot 'privacy-cache.json' }
     Invoke-Tool privacy-release --private-rules $PrivateRules --repository $Wt --privacy-cache $cache --output $Output | Out-Host
 }
-# 把 Linux 包放进这一版的输出（这一版不带了就拿掉上次放的），重写校验表和公告。Windows 的包不重打。
+# 把别的平台的包放进这一版的输出（这一版不带的，上次放过就拿掉），重写校验表和公告。Windows 的包不重打。
 # 不是 release.ps1 打的（GitHub 上拼的、别的平台的）在这里用私有规则扫
 function Sync-PlatformPackages {
     $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
-    $changed = $LinuxAssets -or @($packages | Where-Object platform -CNE 'win-x64')
+    $changed = $PlatformAssets.Count -or @($packages | Where-Object platform -CNE 'win-x64')
     if (-not $changed -and -not $CiPackage) { return }
     if ($changed) {
-        $options = @(if ($LinuxAssets) { '--desktop-assets', $LinuxAssets })
+        $options = @($PlatformAssets.Values | ForEach-Object { '--desktop-assets', $_ })
         Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
     }
     # 扫过才记下：中途停了，重跑还会再扫。包、公告、私有规则、扫描器和白名单，哪个变了都重扫
@@ -966,7 +985,7 @@ function Sync-PlatformPackages {
         Invoke-PrivacyScan
         $State.platformScan = $key; Save-State
     }
-    if ($changed) { Ok "平台：$(if ($LinuxAssets) { 'Linux x64 的包和源码已放进这一版' } else { '上次放进来的 Linux 包已拿掉' })" }
+    if ($changed) { Ok "平台：$(if ($PlatformAssets.Count) { "$($PlatformAssets.Keys -join '、') 的包和源码已放进这一版" } else { '上次放进来的别的平台的包已拿掉' })" }
 }
 # 不带 Windows 的版本：输出里只有别的平台的包，记录沿用发版分支上的
 function Invoke-PlatformsOnly {
@@ -1067,7 +1086,7 @@ function Check-PackageOwn {
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
 }
 # 能不能沿用上一轮的整包：指纹相同、输出标记和 snapshot.json 里列的每个包都还在。带新引擎时再把成品清单和当前 patches/series.json 的
-# next/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
+# engine/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
@@ -1244,7 +1263,7 @@ function Invoke-ReplayWindow {
 
 # 新引擎 goldfish 的回放：<SrcRoot>\goldfish 是没有 remote 的完整克隆。上一版的补丁系列里已经有这个组，就从上一版
 # 的分支头（$PrevBranch，跨次版本时和这一版的 release/<X>.<Y> 不是同一条）接着打新增的补丁；第一次（或换了补丁目录）
-# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\next\（组包只导出经典三组）。
+# 从 series.json 的基线提交 git am 整个目录。补丁文件取这次发版 worktree 里的 patches\engine\（组包只导出经典三组）。
 # 分支 release/<X>.<Y>、标签 v<版本>，和经典三个仓库一样。逐提交核树（对 NextSrc 下构建时的源码树）、Co-authored-by、
 # 超过 100 MB 的文件；第一次没有上一版分支时，100 MB 那项从基线算起。
 
@@ -1260,10 +1279,17 @@ function Get-PreviousEngineRegistration {
     }
 }
 
+# 引擎补丁的目录到 0.59 为止叫 next\，后来叫 engine\。旧标签、旧成品和 release/0.59 分支里还是老名字：比对时换成现在的，
+# 找文件时照原样用
+function ConvertTo-EngineDir([string]$dir) { $dir -creplace '^next/', 'engine/' }
+
 function Get-PreviousPublishedSeries($Registration) {
     $series = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json)
+    foreach ($s in $series) { $s.dir = ConvertTo-EngineDir $s.dir }
     if (-not $Registration) { return $series }
-    @($series | Where-Object dir -cnotlike 'next/*') + @($Registration.series)
+    $registered = @($Registration.series | ForEach-Object { $_.PSObject.Copy() })
+    foreach ($s in $registered) { $s.dir = ConvertTo-EngineDir $s.dir }
+    @($series | Where-Object dir -cnotlike 'engine/*') + $registered
 }
 
 function Get-RegisteredSourceTagHead([string]$Repo, [string]$Tag, [string]$Base, [string]$Tree, [int]$Count) {
@@ -1300,11 +1326,11 @@ function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $previousEngine = Get-PreviousEngineRegistration
     $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
-    # QEMU / gfxstream / libslirp 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 next/ 组发版链不认识就停
-    $other = @($series | Where-Object { "$($_.dir)" -clike 'next/*' -and "$($_.dir)" -cnotmatch '^next/(qemu|gfxstream|libslirp)/' -and $_.repo -ne 'hardware/generic/goldfish' })
-    if ($other) { Stop-Chain "这些 next/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
-    $groups = @($series | Where-Object { "$($_.dir)".StartsWith('next/', [StringComparison]::Ordinal) -and $_.repo -eq 'hardware/generic/goldfish' })
-    if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 next/ 组" }
+    # QEMU / gfxstream / libslirp 由 Invoke-ReplayNextDependency 分别回放；这里只管 goldfish，别的 engine/ 组发版链不认识就停
+    $other = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and "$($_.dir)" -cnotmatch '^(engine|next)/(qemu|gfxstream|libslirp)/' -and $_.repo -ne 'hardware/generic/goldfish' })
+    if ($other) { Stop-Chain "这些 engine/ 组不是 goldfish，发版链不知道怎么回放：$((@($other | ForEach-Object dir)) -join '、')" }
+    $groups = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and $_.repo -eq 'hardware/generic/goldfish' })
+    if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 engine/ 组" }
     $r = Join-Path $SrcRoot 'goldfish'
     $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
     # 构建清单里每组的头就是构建时源码树里的提交（series.json 的头是同一次回放的记录，没给清单时用它）
@@ -1319,7 +1345,7 @@ function Invoke-ReplayNextGoldfish {
     $sources = @()
     foreach ($s in $groups) {
         $dir = $s.dir
-        $prev = $prevSeries | Where-Object dir -eq $dir | Select-Object -First 1
+        $prev = $prevSeries | Where-Object dir -eq (ConvertTo-EngineDir $dir) | Select-Object -First 1
         $prevHead = ''
         if ($prev -and $previousEngine) {
             $prevHead = Get-RegisteredSourceTagHead $r $previousEngine.tag $prev.base $prev.tree $prev.count
@@ -1354,7 +1380,7 @@ function Invoke-ReplayNextGoldfish {
         $headTree = "$(Invoke-Git $r rev-parse "$ReleaseBranch^{tree}")".Trim()
         if ($headTree -ne $s.tree) { Stop-Chain "goldfish：$ReleaseBranch 的树 $headTree 不是 series.json 记的 $($s.tree)" }
         # 逐提交核树：回放的每个提交对构建时源码树里对应的提交
-        $built = $builtGroups | Where-Object dir -eq $dir | Select-Object -First 1
+        $built = $builtGroups | Where-Object { (ConvertTo-EngineDir $_.dir) -ceq (ConvertTo-EngineDir $dir) } | Select-Object -First 1
         $origHead = if ($built -and $built.head) { "$($built.head)".Trim() } else { $s.head }
         $ours = @(Invoke-Git $r log --reverse --format=%T "$($s.base)..$ReleaseBranch")
         $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$($s.base)..$origHead")
@@ -1393,9 +1419,9 @@ function Invoke-ReplayNextLibslirp([bool]$FirstNext) {
 }
 
 function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string]$SourcePath, [string]$Name, [string]$PublishRepo, [string]$DisplayName, [switch]$Optional) {
-    $prefix = "next/$Project"
+    $prefix = "engine/$Project"
     $declared = Get-Content -LiteralPath (Join-Path $Wt 'patches/series.json') -Raw -Encoding utf8 | ConvertFrom-Json
-    $groups = @($declared | Where-Object { $_.dir -clike "$prefix/*" })
+    $groups = @($declared | Where-Object { (ConvertTo-EngineDir $_.dir) -clike "$prefix/*" })
     $bm = if ($NextEngineManifest) { Get-Content -LiteralPath $NextEngineManifest -Raw -Encoding utf8 | ConvertFrom-Json }
     $built = @($bm.groups | Where-Object { $_.repo -ceq $SourcePath })
     if ($groups.Count -gt 1) { Stop-Chain "发现多个 $prefix 补丁组" }
@@ -1415,7 +1441,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $group = $null
     if ($groups.Count) {
         $group = $groups[0]
-        if ($group.dir -cnotmatch "^${prefix}/[A-Za-z0-9][A-Za-z0-9_.-]*$" -or
+        if ((ConvertTo-EngineDir $group.dir) -cnotmatch "^${prefix}/[A-Za-z0-9][A-Za-z0-9_.-]*$" -or
             $group.dir.Contains('..') -or $group.repo -cne $SourcePath -or
             $q[0].path -cne $group.repo -or $group.base -cne $commit -or
             $group.tree -cnotmatch '^[0-9a-f]{40}$') {
@@ -1427,7 +1453,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $previousEngine = Get-PreviousEngineRegistration
     $prevHead = ''
-    # 可选的组（gfxstream、libslirp）：上一版发布的 next/ 组里没有它，就按第一次发
+    # 可选的组（gfxstream、libslirp）：上一版发布的引擎补丁组里没有它，就按第一次发
     if ($Optional -and -not $FirstNext) {
         $previousPublished = @(Get-PreviousPublishedSeries $previousEngine)
         $FirstNext = -not @($previousPublished | Where-Object { $_.dir -clike "$prefix/*" }).Count
@@ -1449,7 +1475,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     $head = $commit
     if ($group) {
         $g = $built[0]
-        if ($g.dir -cne $group.dir -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
+        if ((ConvertTo-EngineDir $g.dir) -cne (ConvertTo-EngineDir $group.dir) -or $g.base -cne $commit -or $g.tree -cne $group.tree -or
             $g.patches -ne $group.count -or $g.replayed -isnot [bool] -or -not $g.replayed -or
             $g.head -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "构建清单与 $($group.dir) 不匹配或没有有效的构建提交" }
         $patches = @(Get-ChildItem -LiteralPath (Get-PatchExport $group.dir) -Filter *.patch -File |
@@ -1466,7 +1492,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
         $start = $commit; $skip = 0
         if ($prevHead) {
             $prevSeries = @(Get-PreviousPublishedSeries $previousEngine)
-            $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq $group.dir }) | Select-Object -First 1
+            $prevGroup = @($prevSeries | Where-Object { $_.dir -ceq (ConvertTo-EngineDir $group.dir) }) | Select-Object -First 1
             if ($prevGroup -and $prevGroup.repo -ceq $group.repo -and $prevGroup.base -ceq $commit) {
                 $prevCount = [int]$prevGroup.count
                 if ($prevCount -lt 1 -or $prevCount -gt $patches.Count) { Stop-Chain "${DisplayName}：上一版 $($group.dir) 记 $($prevGroup.count) 个补丁，这一版只有 $($patches.Count) 个" }
@@ -1508,9 +1534,9 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
 }
 
 # 这次打包导出的一个补丁目录：新目录在 patches\ 下；发版分支里已经有的（比如提交以后重打包）release.ps1 导出到 work\patches-reused\。
-# 新引擎的组（next/ 开头）打包不导出：补丁本来就在这次发版 worktree 的 patches\ 下，series.json 和构建清单已经核对过它们
+# 新引擎的组（engine/ 开头）打包不导出：补丁本来就在这次发版 worktree 的 patches\ 下，series.json 和构建清单已经核对过它们
 function Get-PatchExport([string]$dir) {
-    if ($dir.StartsWith('next/', [StringComparison]::Ordinal)) {
+    if ($dir -cmatch '^(engine|next)/') {
         $p = Join-Path $Wt "patches\$dir"
         if (Test-Path -LiteralPath $p -PathType Container) { return $p }
         Stop-Chain "发版 worktree $Wt 里没有 $dir 的补丁（patches\ 下）"
@@ -1528,7 +1554,7 @@ function Get-PatchId([string]$file) {
 
 # 这一版新增补丁的提交说明：新目录的全部补丁；目录上一版就有的（比如 goldfish 接着打）只算新增的那几个
 function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
-    $text = (@($sources | Where-Object { -not $_.Reused -and $_.Dir -notlike 'next/*' -and $_.Dir -notlike 'window/*' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
+    $text = (@($sources | Where-Object { -not $_.Reused -and $_.Dir -notmatch '^(engine|next|window)/' -and -not ($prevSeries | Where-Object dir -eq $_.Dir) } | ForEach-Object {
                 Get-ChildItem -LiteralPath (Get-PatchExport $_.Dir) -Filter *.patch | ForEach-Object { [IO.File]::ReadAllText($_.FullName) } }) -join "`n")
     # 窗口补丁组里有经典引擎和以前的窗口组已经发过的同一批提交：只看那些都没有的补丁。按 git patch-id 比（只看改动、
     # 不看序号和顺序），两版之间窗口提交重排、rebase 过也不会漏看或多看（ModAVD#667 审查 P3-5）
@@ -1537,7 +1563,7 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
     foreach ($s in $windowNew) {
         $repoOf = ($logSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1).repo
         $known = @{}
-        $olderDirs = @(@($logSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -notlike 'window/*' -and $_.dir -notlike 'next/*' } | ForEach-Object dir) +
+        $olderDirs = @(@($logSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -notmatch '^(engine|next|window)/' } | ForEach-Object dir) +
             @($prevSeries | Where-Object { $_.repo -eq $repoOf -and $_.dir -like 'window/*' } | ForEach-Object dir))
         foreach ($d in $olderDirs) {
             $where = @((Join-Path $Output "patches\$d"), (Join-Path $Output "work\patches-reused\$d"), (Join-Path $Wt "patches\$d")) |
@@ -1548,8 +1574,8 @@ function Get-IssuePatchText([object[]]$sources, [object[]]$prevSeries) {
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
                 Where-Object { -not $known.ContainsKey("$(Get-PatchId $_.FullName)") } | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
     }
-    foreach ($s in @($sources | Where-Object { -not $_.Reused -and $_.Dir -like 'next/*' })) {
-        $prev = $prevSeries | Where-Object dir -eq $s.Dir | Select-Object -First 1
+    foreach ($s in @($sources | Where-Object { -not $_.Reused -and $_.Dir -match '^(engine|next)/' })) {
+        $prev = $prevSeries | Where-Object dir -eq (ConvertTo-EngineDir $s.Dir) | Select-Object -First 1
         $skip = if ($prev) { [int]$prev.count } else { 0 }
         $text += "`n" + (@(Get-ChildItem -LiteralPath (Get-PatchExport $s.Dir) -Filter *.patch | Sort-Object Name |
                 Select-Object -Skip $skip | ForEach-Object { [IO.File]::ReadAllText($_.FullName) }) -join "`n")
@@ -1599,8 +1625,8 @@ function Get-IncomingIssueRefs([string]$Body) {
     }
 }
 
-# 改过的文件（每行一个 JSON 数组）交给汇总更新说明用的同一套规则：留在 incoming/ 的主题；是不是只和 Linux 包有关，
-# 这样的修复随 Linux 包发，不带 Linux 的版本里还没发出去
+# 改过的文件（每行一个 JSON 数组）交给汇总更新说明用的同一套规则：留在 incoming/ 的主题；是不是只和别的平台有关，
+# 这样的修复随那些平台的包发，不带它们的版本里还没发出去
 function Get-PrRules([string]$ref, [string[]]$paths, [string]$merge) {
     $opts = @($KeepIncoming | ForEach-Object { "--keep-incoming=$_" })
     $result = $paths | & $Python -I -X utf8 $Tool incoming-pr --repository $Repository "--commit=$merge" @opts
@@ -1614,7 +1640,7 @@ function Get-IncomingPr([string]$repo, [int]$num, [string]$merge) {
     $refs = @(if ($pr.topics) {
         Get-IncomingIssueRefs (Get-GhJson pr view $num --repo $repo --json body).body
     })
-    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; linux = $pr.linux }
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; platforms = $pr.platforms }
 }
 
 # 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
@@ -1631,9 +1657,10 @@ function Get-IssuePr([string]$repo, [int]$num) {
     if ($incoming) { return Get-IncomingPr $repo $num $pr.mergeCommit.oid }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
     if (-not $code.Count) { return }
-    $linux = $repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/linux/|^tools/pubrel/config/package-inputs\.json$').Count -and
-        (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).linux
-    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; linux = $linux }
+    $platforms = @(if ($repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/|^tools/pubrel/config/package-inputs\.json$').Count) {
+        (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).platforms
+    })
+    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1654,7 +1681,7 @@ function Find-Issues([object[]]$sources) {
     }
     $prFiles = @{}
     $deferred = @($script:EngineReusePlan.omitted | Where-Object { $_ })
-    $out = @(); $missing = @(); $inLinux = @()
+    $out = @(); $missing = @(); $elsewhere = @()
     # gh 给的号是 Int64，$override 的键是 Int32：ContainsKey 按类型比，先都转成 [int]
     foreach ($n in @($nums | ForEach-Object { [int]$_ } | Sort-Object -Unique)) {
         if (@($deferred | Where-Object { $n -in $_.issues }).Count) {
@@ -1666,7 +1693,7 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $linuxFixes = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @()
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
@@ -1679,8 +1706,9 @@ function Find-Issues([object[]]$sources) {
                     $pr = $prFiles[$ref]
                     if ($pr -and $pr.topics) {
                         if ($n -in $pr.refs) { $kept += $pr.topics }
-                    } elseif ($pr -and $pr.linux) {
-                        $linuxFixes += "$short#$num"
+                    } elseif ($pr -and $pr.platforms) {
+                        $fix = "$($pr.platforms -join '、')：$short#$num"
+                        if (@($pr.platforms | Where-Object { $PlatformAssets.Contains($_) }).Count) { $present += $fix } else { $absent += $fix }
                     } elseif ($pr -and -not $pr.only_notes) {
                         if ($tags.ContainsKey($repo)) {
                             if ($pr.merge -notmatch '^[0-9a-f]{40}$') { Stop-Chain "$ref 缺少合并提交" }
@@ -1708,27 +1736,29 @@ function Find-Issues([object[]]$sources) {
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
         }
-        if ($linuxFixes) {
-            if ($LinuxAssets) { $inLinux += "#$n $($issue.title)（$($linuxFixes -join '、')）"; continue }
-            $reason = "修复在 Linux 包里（$($linuxFixes -join '、')），这一版不带 Linux。"
-            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
-            Note "#$n（hold）：$reason"; continue
-        }
         if ($unshipped) {
             $reason = $unshipped -join '；'
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的组件版本发出。" }
             Note "#$n（hold）：$reason"; continue
         }
-        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）"; continue }
+        # 有修复随这一版的 Windows 包发出就照常处理；只改别的平台的 PR 不拦，在日志里写明
+        $others = if ($absent -or $present) { "；另有只改别的平台的 PR：$(($absent + $present) -join '；')" }
+        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）$others"; continue }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
             Note "#$n：模拟器源码补丁（$kind）"; continue
         }
+        if ($absent) {
+            $reason = "修复在这一版不带的平台的包里（$($absent -join '；')）。"
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Note "#$n（hold）：$reason"; continue
+        }
+        if ($present) { $elsewhere += "#$n $($issue.title)（$($present -join '；')）"; continue }
         $missing += "#$n $($issue.title)"
     }
-    if ($inLinux) {
-        # Linux 包是另外打的，和发版提交没有关系，从这里看不出它含不含这些修复
-        Stop-Chain "这几个 issue 的修复在 Linux 包里：$($inLinux -join '；')。核对包里有没有，写进 -IssuesFile 再跑：有就用 Kind = 'close'，在 Note 里写明修复随 Linux 包发出、不写 Prs；没有就用 'hold'"
+    if ($elsewhere) {
+        # 这些包是另外打的，和发版提交没有关系，从这里看不出含不含这些修复
+        Stop-Chain "这几个 issue 的修复在别的平台的包里：$($elsewhere -join '；')。核对包里有没有，写进 -IssuesFile 再跑：有就用 Kind = 'close'，在 Note 里写明修复随哪个平台的包发出、不写 Prs；没有就用 'hold'"
     }
     if ($missing) {
         Stop-Chain "这几个 issue 找不到修它的 PR，也不在新补丁的提交说明里：$($missing -join '；')。写进 -IssuesFile（Kind = 'close' 写 Prs；这一版只修了一部分用 'keep'，评论、不关、去标签；修复还没进这一版用 'hold'，不评论、留标签下一版再核）再跑"
@@ -1982,7 +2012,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         $sums = Parse-Sums ([IO.File]::ReadAllText((Join-Path $Output 'SHA256SUMS.txt'), $Utf8))
         $base = if (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch") { "refs/remotes/upstream/$ReleaseBranch" } else { 'refs/remotes/upstream/main' }
         $commits = @(Invoke-Git $Wt log --reverse --format='- %s' "$base..HEAD")
-        $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object dir)
+        $prevDirs = @((Invoke-Git $Repository show "${prevTag}:patches/series.json") -join "`n" | ConvertFrom-Json | ForEach-Object { ConvertTo-EngineDir $_.dir })
         $engineLine = if ($NextEngine) { Get-EngineSummaryLine $engine } else { @() }
         if ($own.kernelsu_next) {
             $ko = $own.kernelsu_next.files.'kernelsu.ko'
@@ -1992,7 +2022,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
-            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or $_.Dir -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
+            '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or (ConvertTo-EngineDir $_.Dir) -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
@@ -2073,14 +2103,14 @@ try {
     } else {
         Note "发版 PR 路线：$RelBranch -> $ReleaseBranch $($Route.Head)，提交记录、开发版 PR、发布后并回"
     }
-    $linuxPlan = Get-LinuxPlan
-    Note "平台：Windows x64：$(if ($WithoutWindows) { '不带' } else { '带（标准包、full 包）' })；Linux x64：$($linuxPlan.Text)"
+    $platformPlan = @(Get-PlatformPlan)
+    Note "平台：win-x64：$(if ($WithoutWindows) { '不带' } else { '带（标准包、full 包）' })；$(if ($platformPlan) { @($platformPlan | ForEach-Object { "$($_.Platform)：$($_.Text)" }) -join '；' } else { '登记表里没有别的平台' })"
     if ($WithoutWindows) {
-        if (-not $linuxPlan.Included) { Stop-Chain '一个平台都不带，没有可发的' }
+        if (-not @($platformPlan | Where-Object Included).Count) { Stop-Chain '一个平台都不带，没有可发的' }
         Assert-WithoutWindows
     }
     if ($Until -eq 'plan') { return }
-    $LinuxAssets = if ($linuxPlan.Included) { Get-LinuxAssets }
+    $PlatformAssets = Get-PlatformAssets $platformPlan
     $CiPackage = $null
     if ($PackageRun) {
         $CiPackage = Get-CiPackage
@@ -2164,7 +2194,7 @@ try {
         $ccl += @('-KeepIncoming', ($KeepIncoming -join ','))
     }
     if ($NoNextBridge) { $ccl += '-NoNextBridge' }
-    if (-not $LinuxAssets) { $ccl += '-WithoutLinux' }
+    $ccl += @('-Platforms', (@(if (-not $WithoutWindows) { 'win-x64' }; $PlatformAssets.Keys) -join ','))
     $engineHolds = @($script:EngineReusePlan.omitted | ForEach-Object { $_.fragments } | Sort-Object -Unique)
     if ($WithoutWindows) {
         # 上一版自动扣下的说明（补丁还没进引擎之类）接着扣，下一个 Windows 版本再重新算

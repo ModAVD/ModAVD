@@ -1,4 +1,20 @@
 {
+  "v0.59.1": {
+    "ModAVD": [
+      "linux-next-keymap.feat.md",
+      "linux-next-window-fps.feat.md"
+    ],
+    "ModAVDDigitalis": [
+      "784-fp-flags-and-signals.fix.md"
+    ],
+    "ModAVDManager": [
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
   "v0.59.0": {
     "ModAVD": [
       "linux-next-keymap.feat.md",

@@ -1,16 +1,18 @@
-"""The check that a finished Linux package has to pass, on small archives made here. No network."""
+"""The check that a finished Linux or macOS package has to pass, on small archives made here. No network."""
 import contextlib
 import gzip
 import hashlib
 import io
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
@@ -20,6 +22,7 @@ import privacy
 VERSION = "1.2.3"
 ROOT = f"ModAVD-{VERSION}-linux-x64"
 PACKAGE, SOURCES = f"{ROOT}.tar.gz", f"{ROOT}-sources.tar.gz"
+MAC, MAC_SOURCES = f"ModAVD-{VERSION}-macos-arm64.zip", f"ModAVD-{VERSION}-macos-arm64-sources.tar.gz"
 
 
 def link(name, target, kind=tarfile.SYMTYPE):
@@ -52,7 +55,7 @@ def pack(path, entries):
             tar.addfile(info, data)
 
 
-class DesktopPackage(unittest.TestCase):
+class Assets(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -60,12 +63,6 @@ class DesktopPackage(unittest.TestCase):
         self.dir.mkdir()
         self.notes = Path(temp.name) / "RELEASE-NOTES.md"
         self.notes.write_text("解压后运行 ./modavd-gui。\n\nUnpack it and run ./modavd-gui.\n", encoding="utf-8")
-        pack(self.dir / PACKAGE, self.package())
-        pack(self.dir / SOURCES, [folder("."), file("./README.md"), file("./src/main.go")])
-
-    def package(self, *more, replace=None):
-        return [folder(ROOT), replace or manifest(), file(f"{ROOT}/modavd", b"\x7fELF"), folder(f"{ROOT}/lib"), file(f"{ROOT}/lib/a.so.1"),
-                link(f"{ROOT}/lib/a.so", "a.so.1"), *more]
 
     def check(self):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -74,6 +71,17 @@ class DesktopPackage(unittest.TestCase):
     def refuse(self, message):
         with self.assertRaisesRegex(ValueError, message):
             self.check()
+
+
+class DesktopPackage(Assets):
+    def setUp(self):
+        super().setUp()
+        pack(self.dir / PACKAGE, self.package())
+        pack(self.dir / SOURCES, [folder("."), file("./README.md"), file("./src/main.go")])
+
+    def package(self, *more, replace=None):
+        return [folder(ROOT), replace or manifest(), file(f"{ROOT}/modavd", b"\x7fELF"), folder(f"{ROOT}/lib"), file(f"{ROOT}/lib/a.so.1"),
+                link(f"{ROOT}/lib/a.so", "a.so.1"), *more]
 
     def test_accepts_the_two_files_and_names_their_hashes(self):
         self.assertEqual(self.check(), {n: hashlib.sha256((self.dir / n).read_bytes()).hexdigest() for n in (PACKAGE, SOURCES)})
@@ -202,6 +210,230 @@ class DesktopPackage(unittest.TestCase):
         done = run()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), [f"{hashlib.sha256((self.dir / n).read_bytes()).hexdigest()}  {n}" for n in (PACKAGE, SOURCES)])
+
+
+REGULAR, LINK = stat.S_IFREG | 0o644, stat.S_IFLNK | 0o755
+
+
+class MacPackage(Assets):
+    """What ports/macos/release.py makes: the files at the root of a ZIP, and a manifest that lists them for the updater."""
+    # path: (mode with the file type, content or link target)
+    FILES = {"modavd-manifest.json": (REGULAR, json.dumps({"schema": 1, "version": VERSION, "build": "1.2.0", "platform": "macos-arm64"}).encode()),
+             "ModAVD.app/Contents/MacOS/ModAVD": (stat.S_IFREG | 0o755, b"\xcf\xfa\xed\xfe"),
+             "ModAVD.app/Contents/Frameworks/Qt.framework/Versions/A/Qt": (stat.S_IFREG | 0o755, b"qt"),
+             "ModAVD.app/Contents/Frameworks/Qt.framework/Versions/Current": (LINK, b"A"),
+             "ModAVD.app/Contents/Frameworks/Qt.framework/Qt": (LINK, b"Versions/Current/Qt"),
+             "sdk/emulator/emulator": (stat.S_IFREG | 0o755, b"emulator"),
+             "tools/modavd": (stat.S_IFREG | 0o755, b"cli")}
+    UNITS = ["sdk/emulator", "ModAVD.app", "tools", "modavd-manifest.json"]
+
+    def setUp(self):
+        super().setUp()
+        self.write()
+        pack(self.dir / MAC_SOURCES, [file("README.md"), file("src/main.go")])
+
+    @staticmethod
+    def record(mode, data):
+        digest = {"sha256": hashlib.sha256(data).hexdigest()}
+        if stat.S_ISLNK(mode):
+            return {"type": "symlink", "target": data.decode(), **digest}
+        return {"type": "file", "mode": stat.S_IMODE(mode), "size": len(data), **digest}
+
+    def write(self, more={}, *, manifest={}, extra={}, without=(), system=3, path=None):
+        """`more` is in the package and in its list, `extra` only in the package, `without` in neither."""
+        files = {name: entry for name, entry in {**self.FILES, **more}.items() if not name.startswith(tuple(without))}
+        listed = {name: self.record(*entry) for name, entry in files.items()}
+        listed.get("tools/modavd", {})["xattrs"] = {"com.apple.cs.CodeDirectory": "AA=="}
+        data = {"schema": 1, "format": "modavd-macos-update-v1", "version": VERSION, "build": "1.2.0", "platform": "macos-arm64",
+                "units": self.UNITS, "files": listed, **manifest}
+        with zipfile.ZipFile(path or self.dir / MAC, "w", zipfile.ZIP_DEFLATED) as archive:
+            for name, (mode, content) in {"modavd-update-manifest.json": (0o600, json.dumps(data).encode()), **files, **extra}.items():
+                info = zipfile.ZipInfo(name)
+                info.create_system, info.external_attr = system, mode << 16
+                archive.writestr(info, content)
+
+    def test_accepts_the_update_archive_with_links_inside_the_app(self):
+        self.assertEqual(self.check(), {n: hashlib.sha256((self.dir / n).read_bytes()).hexdigest() for n in (MAC, MAC_SOURCES)})
+        self.write({"licenses/LICENSE": (REGULAR, b"x"), "README.md": (REGULAR, b"x")}, extra={"licenses/": (stat.S_IFDIR | 0o755, b"")},
+                   manifest={"units": [*self.UNITS, "licenses", "README.md"], "build": 30})
+        self.check()
+
+    def test_folder_holds_the_package_and_sources_of_one_platform(self):
+        (self.dir / MAC).rename(self.dir / MAC.replace(".zip", ".dmg"))
+        self.refuse("must hold exactly .*macos-arm64.zip and .*it holds .*dmg")
+        (self.dir / MAC.replace(".zip", ".dmg")).rename(self.dir / MAC.replace(VERSION, "1.2.4"))
+        self.refuse("must hold exactly")
+        (self.dir / MAC.replace(VERSION, "1.2.4")).rename(self.dir / MAC)
+        (self.dir / MAC_SOURCES).rename(self.dir / SOURCES)
+        self.refuse("must hold exactly")
+
+    def test_manifests_name_this_format_version_and_platform(self):
+        for change in ({"format": "modavd-macos-update-v2"}, {"format": None}, {"platform": "linux-x64"}, {"version": "1.2.4"}, {"version": "v1.2.3"}, {"schema": 2}, {"schema": None}):
+            self.write(manifest=change)
+            with self.subTest(change=change):
+                self.refuse("modavd-update-manifest.json must say")
+        for build in (None, "", 0, -1, True, "0.0.0", "mas-30", "1.2"):
+            self.write(manifest={"build": build})
+            with self.subTest(build=build):
+                self.refuse("has no build of the emulator")
+        for files in (None, [], {"tools/modavd": "x"}):
+            self.write(manifest={"files": files})
+            with self.subTest(files=files):
+                self.refuse("no list of files")
+        for change in ({"version": "1.2.4"}, {"platform": "win-x64"}):
+            self.write({"modavd-manifest.json": (REGULAR, json.dumps({"version": VERSION, "platform": "macos-arm64", **change}).encode())})
+            with self.subTest(installed=change):
+                self.refuse(": modavd-manifest.json must say")
+        for damaged in (b"[]", b"{", b"\xff"):
+            self.write(extra={"modavd-update-manifest.json": (REGULAR, damaged)})
+            with self.subTest(damaged=damaged):
+                self.refuse("modavd-update-manifest.json (must say|is not JSON)")
+        with zipfile.ZipFile(self.dir / MAC, "w") as archive:   # packed again, with a folder around it
+            info = zipfile.ZipInfo("ModAVD/modavd-update-manifest.json")
+            info.create_system, info.external_attr = 3, REGULAR << 16
+            archive.writestr(info, b"{}")
+        self.refuse("has no modavd-update-manifest.json")
+
+    def test_files_are_what_the_manifest_says(self):
+        """Otherwise the updater refuses the package on every Mac."""
+        mode, data = self.FILES["tools/modavd"]
+        for extra in ({"tools/new": (REGULAR, b"x")}, {"tools/modavd": (mode, b"other")}, {"tools/modavd": (REGULAR, data)}, {"tools/modavd": (LINK, b"new")}):
+            self.write(extra=extra)
+            with self.subTest(extra=extra):
+                self.refuse(f"modavd-update-manifest.json and the files differ: {next(iter(extra))}")
+        listed = {name: self.record(*entry) for name, entry in self.FILES.items()}
+        self.write(manifest={"files": {**listed, "tools/gone": listed["tools/modavd"]}})
+        self.refuse("differ: tools/gone")
+        listed["tools/l"] = {**self.record(LINK, b"modavd"), "xattrs": {"com.apple.cs.CodeDirectory": "AA=="}}
+        self.write({"tools/l": (LINK, b"modavd")}, manifest={"files": listed})
+        self.refuse("differ: tools/l")
+
+    def test_units(self):
+        """The updater replaces unit by unit: each has to be there, and nothing outside them."""
+        for units, message in ((None, "no list of units"), ([*self.UNITS, "tools"], "no list of units"), ([[]], "no list of units"),
+                               (self.UNITS[1:], "units must have .*: sdk/emulator$"), ([*self.UNITS, "avd"], "units must have .*: avd$"),
+                               ([*self.UNITS, "licenses"], "unit licenses is empty"), ([*self.UNITS, "NOTICE"], "unit NOTICE is empty")):
+            self.write(manifest={"units": units})
+            with self.subTest(units=units):
+                self.refuse(message)
+        for unit in ("sdk/emulator", "ModAVD.app"):
+            self.write(without=[unit])
+            with self.subTest(without=unit):
+                self.refuse(f"unit {unit} is empty")
+        self.write({"tools": (LINK, b"sdk")}, without=["tools/"])
+        self.refuse("unit tools is empty or of the wrong type")
+        self.write({"avd/mas_0.ini": (REGULAR, b"x")})
+        self.refuse("avd/mas_0.ini is in none of the units")
+
+    def test_size_limits(self):
+        for limit in ("MACOS_ENTRIES", "MACOS_UNPACKED"):
+            with mock.patch.object(desktop, limit, 5):
+                self.refuse("more than .* entries or 4 GiB unpacked")
+
+    def test_unix_permissions(self):
+        self.write(system=0)   # as Windows writes a ZIP
+        self.refuse("has no Unix permissions")
+        self.write({"tools/x": (stat.S_IFREG | 0o4755, b"x")})
+        self.refuse("tools/x has the permissions 4755")
+        self.write({"tools/x": (stat.S_IFIFO | 0o644, b"")})
+        self.refuse("tools/x is not a regular file")
+
+    def test_links_stay_in_their_unit(self):
+        app = "ModAVD.app/Contents/Frameworks/Qt.framework"
+        self.write({"tools/a/b": (LINK, b"../c/./d"), "tools/c": (LINK, b"e"), "tools/e/d/f": (REGULAR, b"x")})
+        self.check()
+        for name, more in (("tools/x", {"tools/x": (LINK, b"../../x")}), ("tools/x", {"tools/x": (LINK, b"/usr/bin/x")}), ("tools/x", {"tools/x": (LINK, b"")}),
+                           ("tools/x", {"tools/x": (LINK, b"..\\x")}), ("tools/x", {"tools/x": (LINK, b"modavd\n")}),
+                           # another unit; the updater replaces them one by one
+                           ("tools/x", {"tools/x": (LINK, b"../ModAVD.app")}), ("sdk/emulator/x", {"sdk/emulator/x": (LINK, b"../../tools/modavd")}),
+                           (f"{app}/Up", {f"{app}/Up": (LINK, b"../../../../ModAVD.app")}),
+                           # Read as text, tools/a/b/x is tools/a/y. But tools/a/b/l is tools/s, and two folders up from there is outside.
+                           ("tools/a/b/x", {"tools/s/f": (REGULAR, b""), "tools/a/b/l": (LINK, b"../../s"), "tools/a/b/x": (LINK, b"l/../../y")})):
+            self.write(more)
+            with self.subTest(more=more):
+                self.refuse(f"{name} links outside")
+        for target in (b"gone", b"MODAVD", b"modavd/x"):
+            self.write({"tools/x": (LINK, target)})
+            with self.subTest(target=target):
+                self.refuse("tools/x links to nothing in the package")
+        self.write({"tools/x": (LINK, b"y"), "tools/y": (LINK, b"x")})
+        self.refuse("links in a circle")
+        self.write({"tools/x": (LINK, b"a" * 5000)})
+        self.refuse("too long a target")
+        self.write({"tools/d": (LINK, b"modavd"), "tools/d/x": (REGULAR, b"x")})
+        self.refuse("tools/d/x is below tools/d, which is not a folder")
+
+    def test_paths(self):
+        for name in ("../x", "/etc/x", "tools/../x", "tools//x", "./tools/x", "a\\b", "c:d", "a\nb", "tools/\u00e9"):
+            self.write(extra={name: (REGULAR, b"x")})
+            if name == "a\\b":   # the writer turns it into a slash on Windows
+                raw = (self.dir / MAC).read_bytes()
+                (self.dir / MAC).write_bytes(raw.replace(b"a/b", b"a\\b"))
+            with self.subTest(name=name):
+                self.refuse("unsafe path")
+        self.write(extra={"Tools/MODAVD": (REGULAR, b"x")})
+        self.refuse("is in it twice")
+        for name in ("tools/modavd/", "tools/x/"):   # a folder like a file, or one that is there twice
+            self.write(extra={"tools/X/": (stat.S_IFDIR | 0o755, b""), name: (stat.S_IFDIR | 0o755, b"")})
+            with self.subTest(name=name):
+                self.refuse("is in it twice")
+        self.write({"tools/Lib/a": (REGULAR, b"x"), "tools/lib/b": (REGULAR, b"x")})
+        self.refuse("tools/lib and tools/Lib are the same on a Mac")
+        self.write({"tools/modavd/x": (REGULAR, b"x")})
+        self.refuse("tools/modavd/x is below tools/modavd, which is not a folder")
+        pack(self.dir / MAC_SOURCES, [file("../x")])
+        self.write()
+        self.refuse("unsafe path")
+
+    def test_archives_must_be_whole(self):
+        good = (self.dir / MAC).read_bytes()
+        at = good.index(b"ModAVD.app/Contents/MacOS/ModAVD") + 34   # in the packed bytes of that file
+        for damaged in (good[:-30], good[:at] + bytes([good[at] ^ 255]) + good[at + 1:], b"no zip"):
+            (self.dir / MAC).write_bytes(damaged)
+            with self.subTest(size=len(damaged)):
+                self.refuse(f"{MAC} is not a complete ZIP")
+        (self.dir / MAC).write_bytes(good)
+        raw = (self.dir / MAC_SOURCES).read_bytes()
+        (self.dir / MAC_SOURCES).write_bytes(raw[:-20])
+        self.refuse(f"{MAC_SOURCES} does not read to its end")
+
+    def test_private_names_and_home_folders(self):
+        rules = self.notes.with_name("rules.json")
+        rules.write_text(json.dumps({"rules": {"realname": {"pattern": "Plonkett", "prefixes": ["Plonkett"]}}}), encoding="utf-8")
+        self.addCleanup(privacy.use_rules, privacy.PRIVATE_RULES_FILE)
+        privacy.use_rules(rules)
+        built = lambda *names: b"".join(b"\0-I/Users/%s/src/x.h\0" % n for n in names)
+        fine = {"tools/a": (REGULAR, built(b"runner", b"you") + b"\0https://api.github.com/users/octocat/repos\0")}
+        pack(self.dir / MAC_SOURCES, [file("src/ChangeLog", built(b"upstream"))])
+        with mock.patch.object(desktop.os.path, "expanduser", return_value="/Users/packager"):
+            self.write(fine)
+            self.check()
+            pack(self.dir / MAC_SOURCES, [file("src/config.log", built(b"packager"))])
+            self.refuse("privacy scan found 1 files.*config.log .home-path")
+        for home in ("/Users/runner", "/var/root", "~", "C:" + chr(92) + "somewhere"):
+            with mock.patch.object(desktop.os.path, "expanduser", return_value=home):
+                self.check()
+        for more, found in (({"tools/b": (REGULAR, built(b"someone"))}, "tools/b .home-path"), ({"tools/b": (REGULAR, b"by Plonkett")}, "tools/b .realname"),
+                            ({"tools/b": (LINK, b"Plonkett"), "tools/Plonkett": (REGULAR, b"x")}, "tools/b .realname")):
+            self.write({**fine, **more})
+            with self.subTest(more=more):
+                self.refuse(f"privacy scan found [123] files.*{found}")   # a link target is in the manifest too
+        self.assertNotIn("home-path", privacy.RULE_SPECS)
+
+    def test_other_zips_are_not_opened_by_the_scanner(self):
+        """What is in the Windows packages is scanned as files; reading them here as well would change those releases."""
+        for name in ("ModAVD-1.2.3-win-x64.zip", "ModAVD-1.2.3-win-x64-full.zip", "ModAVD-1.2.3-sources.zip", "engine.zip", MAC + ".bak"):
+            self.assertFalse(privacy.is_source_archive(name), name)
+        self.assertTrue(privacy.is_source_archive(MAC))
+
+    def test_announcement_text_is_the_ports_own(self):
+        with mock.patch.object(desktop, "REPO", self.notes.parent):
+            for platform, folder in (("linux-x64", "linux"), ("macos-arm64", "macos")):
+                with self.assertRaisesRegex(ValueError, f"ports/{folder}/RELEASE-NOTES.md is missing"):
+                    desktop.release_notes(platform)
+                (self.notes.parent / "ports" / folder).mkdir(parents=True)
+                (self.notes.parent / "ports" / folder / "RELEASE-NOTES.md").write_text(f"{folder} 的说明\n", encoding="utf-8")
+                self.assertEqual(desktop.release_notes(platform), f"{folder} 的说明")
 
 
 if __name__ == "__main__":

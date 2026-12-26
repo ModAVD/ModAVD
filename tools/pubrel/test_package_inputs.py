@@ -70,6 +70,16 @@ class Pins(unittest.TestCase):
         for version in ("1.2.3", "1.2.4", "1.10.0", "2.0.0"):
             inputs.load_pins(json.dumps(pins()), version, "win-x64")
 
+    def test_macos_package_is_a_zip(self):
+        names = ["ModAVD-1.2.3-macos-arm64.zip", "ModAVD-1.2.3-macos-arm64-sources.tar.gz"]
+        entry = {"repo": "ModAVD/ModAVD", "tag": "package-macos-arm64-v1.2.3", "files": {n: "0" * 64 for n in names}}
+        both = {**self.linux(), "macos-arm64": {"version": "1.2.3", "package": entry}}
+        for platform, tag in (("macos-arm64", "package-macos-arm64-v1.2.3"), ("linux-x64", "package-linux-x64-v1.2.3")):
+            self.assertEqual(inputs.load_pins(json.dumps(both), "1.2.3", platform)[1]["package"]["tag"], tag)
+        entry["files"] = {n.replace(".zip", ".dmg"): "0" * 64 for n in names}
+        with self.assertRaisesRegex(ValueError, "needs exactly ModAVD-1.2.3-macos-arm64.zip and"):
+            inputs.load_pins(json.dumps(both), "1.2.3", "macos-arm64")
+
     def linux(self, version="1.2.3", **groups):
         names = [f"ModAVD-1.2.3-linux-x64{kind}.tar.gz" for kind in ("", "-sources")]
         package = {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-v1.2.3", "files": {n: "0" * 64 for n in names}}

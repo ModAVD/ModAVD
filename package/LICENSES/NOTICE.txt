@@ -53,25 +53,25 @@ New engine, in engine-next\ (AOSP branch emu-main-next):
 
   goldfish (platform/hardware/generic/goldfish)
       base e5796de409e8e612fa969f313ceabb4a9ea61d93, plus the ModAVD patches
-      in patches/next/goldfish/
+      in patches/engine/goldfish/
       -> emulator.exe, emulator-check.exe, mksdcard.exe, bin\crashreport.exe,
          bin\img2simg.exe and lib\qemu\goldfish.dll. Changes to files with an
          Apache-2.0 header are licensed under the Apache License 2.0, changes
          to files with a GPL-2.0 header under GPL-2.0.
   QEMU 11 (platform/external/qemu)
       base e5999e05bcf002fbb49efe65942849d55b71488a, plus the ModAVD patches
-      in patches/next/qemu/
+      in patches/engine/qemu/
       -> bin\qemu-system-x86_64.exe. Depending on the file changed, the
          patches are licensed under GPL-2.0-only, GPL-2.0-or-later,
          LGPL-2.1-or-later or MIT.
   libslirp (trusty/external/qemu-libslirp)
       base aca0267c92fed933999178c601435759e69c027e, plus the ModAVD patches
-      in patches/next/libslirp/
+      in patches/engine/libslirp/
       -> linked into bin\qemu-system-x86_64.exe. The patches are licensed
          under BSD-3-Clause or MIT; one build file is Apache-2.0.
   gfxstream (platform/hardware/google/gfxstream)
       base 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942, plus the ModAVD patches
-      in patches/next/gfxstream/
+      in patches/engine/gfxstream/
       -> lib\qemu\gfxstream_backend.dll. The patches are licensed under the
          Apache License 2.0.
 
