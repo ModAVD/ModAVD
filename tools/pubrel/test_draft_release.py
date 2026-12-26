@@ -25,6 +25,14 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def zipped(files):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return raw.getvalue()
+
+
 class GitHub:
     """The answers of gh for one release. `files` is what the record says, `artifact` what the run left."""
 
@@ -37,11 +45,8 @@ class GitHub:
         self.sums = "".join(f"{sha(data)}  {name}\n" for name, data in sorted(files.items()))
         self.branch = {"commit": {"sha": COMMIT}, "protected": True}
         self.releases, self.created, self.stored, self.after = [], [], {}, lambda releases: releases
-        raw = io.BytesIO()
-        with zipfile.ZipFile(raw, "w") as z:
-            for name, data in {".modavd-release.json": b"{}", "logs/built-from.json": b"{}", **artifact}.items():
-                z.writestr(name, data)
-        self.zip = raw.getvalue()
+        self.zips = {Path(name).stem: zipped({name: data}) for name, data in artifact.items()}
+        self.zips[f"ModAVD-{VERSION}-records"] = zipped({"snapshot.json": b"{}"})
         self.run = {"id": 77, "run_attempt": 1, "run_started_at": "2027-01-01T10:00:00Z", "repository": {"full_name": "ModAVD/ModAVD"},
                     "head_repository": {"full_name": "ModAVD/ModAVD"}, "path": ".github/workflows/package-windows.yml",
                     "event": "workflow_dispatch", "head_branch": "main", "status": "completed", "conclusion": "success", "head_sha": TOOLS}
@@ -52,8 +57,8 @@ class GitHub:
         if path == "repos/ModAVD/ModAVD/actions/runs/77":
             return self.run
         if path.startswith("repos/ModAVD/ModAVD/actions/runs/77/artifacts"):
-            return {"artifacts": [{"id": 5, "name": f"ModAVD-{VERSION}-win-x64", "created_at": "2027-01-01T10:20:00Z",
-                                   "expired": False, "digest": "sha256:" + sha(self.zip)}]}
+            return {"artifacts": [{"id": i, "name": name, "created_at": "2027-01-01T10:20:00Z", "expired": False,
+                                   "digest": "sha256:" + sha(data)} for i, (name, data) in enumerate(self.zips.items())]}
         if path.startswith("repos/ModAVD/ModAVD/releases"):
             return self.releases
         raise AssertionError(path)
@@ -75,7 +80,7 @@ class GitHub:
         return {"md": NOTES, "assets.json": json.dumps(self.assets), "SHA256SUMS.txt": self.sums}[record].encode()
 
     def download(self, artifact, target):
-        target.write_bytes(self.zip)
+        target.write_bytes(self.zips[artifact["name"]])
 
 
 class Draft(unittest.TestCase):
@@ -165,7 +170,10 @@ class Draft(unittest.TestCase):
         name = next(iter(WINDOWS))
         self.refused(GitHub(WINDOWS, {**WINDOWS, name: b"x" * len(WINDOWS[name])}), "not the file that the release PR recorded")
         self.refused(GitHub(WINDOWS, {**WINDOWS, name: WINDOWS[name] + b"x"}), "not the file that the release PR recorded")
-        self.refused(GitHub(WINDOWS, {n: d for n, d in WINDOWS.items() if n != name}), "has no " + name)
+        self.refused(GitHub(WINDOWS, {n: d for n, d in WINDOWS.items() if n != name}), f"has 0 artifacts named {Path(name).stem}")
+        github = GitHub(WINDOWS, WINDOWS)
+        github.zips[Path(name).stem] = zipped({name: WINDOWS[name], "more": b"x"})
+        self.refused(github, "must hold " + name + " alone")
         name = next(iter(LINUX))
         self.refused(GitHub({**WINDOWS, **LINUX}, WINDOWS), "not the file that the release PR recorded", registered={**LINUX, name: b"y"})
 

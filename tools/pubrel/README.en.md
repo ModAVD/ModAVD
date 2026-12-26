@@ -41,7 +41,7 @@ Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unl
 
 Build the engine and the window locally, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). What is not built again is not registered again; later versions go on using the old tag. After that, the Windows package is assembled without a local source tree, and the release chain takes the engine, the window and the shared files from the same table, without paths on its command line:
 
-- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The package, the source bundle and the records are an artifact of that run, kept for 7 days. The release chain [takes it in](#continuing-with-a-package-from-github) with `-PackageRun`.
+- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The standard package, the full package, the source bundle and the records are one artifact each, kept for 30 days. The release chain [takes in the records](#continuing-with-a-package-from-github) with `-PackageRun`.
 - **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same. Add `-Rebuild` to assemble a published version again for comparison; in the workflow, tick `compare`.
 
 Where each input comes from:
@@ -54,7 +54,7 @@ Where each input comes from:
 | Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json`; files marked `git-archive` there are made from their public commit |
 | Proof of the window source | Only the commits in `window-source-lock.json` are fetched, about 1 MB, with nothing checked out. If the window's manifest names an earlier version, the window is reused, and the package published for that version is fetched to compare it with |
 
-The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub: **scan the result with them locally before publishing**. `-PackageRun` does that when it takes the package in.
+The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub, and nothing has to be scanned with them locally either: the package is made from releases and commits that are already public, and the release notes were scanned when their pull requests were merged. Only `-Note` and `-NoteEn` are new text; the release chain scans them with the private rules before it commits them.
 
 The path parameters of `release-chain.ps1`, such as `-NextEngine` and `-WindowArchive`, are for offline tests and trial packages. In a real release, files given by path must have the registered hashes.
 
@@ -64,19 +64,30 @@ This works only for versions released through a release PR. A version whose rele
 
 ## Continuing with a package from GitHub
 
-Instead of assembling the package locally, the release chain can go on with the one that `package-windows.yml` made. The workflow runs once per release:
+Instead of assembling the package locally, the release chain can go on with the one that `package-windows.yml` made. It downloads the records only (less than 1 MB); the packages stay on GitHub. The workflow runs once per release:
 
-1. Run the release chain with `-Until changelog`. It scans the collected release notes and the selected component table with the private rules, commits them on the release branch and prints two commands.
+1. Run the release chain with `-Until changelog`. It commits the collected release notes and the selected component table on the release branch and prints two commands. With `-Note` and `-NoteEn` it scans those two texts with the private rules first.
 2. Run them: they push the commit to your fork and start the workflow. GitHub serves a fork's commit under the main repository's address too, so no pull request is needed yet.
 3. When the workflow is done, run the command of step 1 again without `-Until changelog` and with `-PackageRun <run number>`. Later runs do not need it again. To go back to assembling locally, use a new `-WorkRoot`.
 
-This is checked when the package is taken in, and anything that does not match stops the chain:
+This is checked in the workflow:
 
-- **Origin**: GitHub says that it was `package-windows.yml` of the main repository, started by hand on main and finished successfully; the artifact has the SHA-256 that GitHub gives; the tools are the same as on main now.
+- The unpacked content: the standard and the full package equal their folders file by file, the full one without the community UIs is the standard one, and the manifests are the same byte for byte (`verify-zip`, step 3 of `release.ps1`). Steps 6 and 7 write the checksums and the announcement, step 8 scans every file with the public rules.
+- Before the upload (`ci_package.py record`): size and SHA-256 of the three ZIP files are compared with the checksums once more, both `modavd-manifest.json` are taken out of the ZIP files into the records, and the records are compared with each other.
+
+This is checked when the records are taken in, and anything that does not match stops the chain:
+
+- **Origin**: GitHub says that it was `package-windows.yml` of the main repository, started by hand on main and finished successfully; the records have the SHA-256 that GitHub gives; the tools are the same as on main now.
 - **Inputs**: the version, the content commit, the new engine, the window, the component table and the held patches are the ones selected for this release. The components are verified again locally from their own releases.
-- **Result**: `verify-zip` runs again, the checksums and the announcement are written again and have to be the same byte for byte, and the private rules scan everything, the Linux package included. Later runs scan again when the private rules or the scanner have changed.
+- **Records**: the checksums, `release-assets.json`, the announcement, both manifests and `snapshot.json` describe the same package; the announcement is written again from the local release notes and has to be the same byte for byte. Later runs compare the records again.
 
-The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded artifact stays in `<WorkRoot>/ci/` and can be taken in again after it has expired on GitHub.
+The hashes in the records are compared with the real files on GitHub when [the draft is made](#making-the-draft-on-github). To use a package locally, download that one with the command that the release chain prints; it checks the hash against the records:
+
+```powershell
+python -B -I tools/pubrel/ci_package.py package --version <version> --run <run number> --output <package output> --folder <where it goes> [--which full]
+```
+
+The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded records stay in `<WorkRoot>/ci/` and can be taken in again after they have expired on GitHub; when the packages have expired, run the workflow again with the same commit.
 
 GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
 
@@ -87,11 +98,11 @@ After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml
 - The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the head of the release branch. If one file does not match, no draft is made. The commit has to be the head of the protected release branch.
 - If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
 - It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records and makes the tag on the release commit before making it public. Do not publish the draft on the web page: the tag would end up on main.
-- It cannot be used when the artifact has expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
+- Each of the three Windows files is in an artifact of its own and is downloaded and checked on its own. It cannot be used when they have expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
 
 ## Linux and macOS packages
 
-The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement, privacy scan and checks after publishing. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
+The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement and checks after publishing. The release chain does not download them; it records their sizes, their hashes and the release they come from. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
 
 What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). If it is too late for this version, nothing has to be made up for: put the next version in `version` and it goes out with that one.
 
@@ -115,7 +126,7 @@ A folder with exactly two files, one folder for each platform:
 python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <folder>
 ```
 
-It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and tells the platform by the file names. A release runs the same code, so a package that passes will be taken. It prints the SHA-256 of both files and checks:
+It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and tells the platform by the file names. GitHub runs the same code again when the package is registered, so a package that passes will be taken. It prints the SHA-256 of both files and checks:
 
 - the names; that both are regular files, not empty and below 2 GiB; that both can be read to their end;
 - that the paths in them are safe and not repeated, and that the package has only folders, regular files and relative links that stay in it;
@@ -130,7 +141,7 @@ It needs only Python 3.12 and this repository, on Linux, macOS or Windows, and t
 - the privacy scan with the public rules. A `.tar`, `.tar.gz`, `.tar.xz` or `.tar.bz2` in the sources is opened too, one level deep;
 - home folders. The Linux package must not have any `/home/<name>/`, except `runner` and the `user` and `usr` of the upstream FFmpeg build. The macOS package must not have any `/Users/<name>/`, except `runner` and the `you` of an example in the manager's messages. Upstream sources name many people, so in the sources only the home folder of the user who runs the command is looked for: **check what you built on your own machine on that same machine**.
 
-The release scans again with the private rules, but those do not know who built the package and will not recognise that home folder. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package (for Linux without the outermost folder), and `rule` and `string_sha256` are as the error says.
+The release does not scan again. Only the maintainer has the private rules, and those do not know who built the package and will not recognise that home folder. Before the registration the maintainer decides whether to scan with them as well; by default not. To do so, set `MODAVD_PRIVATE_RULES` and run the same command. If a hit comes from upstream and can stay, add an entry to [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json): `path` is the path in the package (for Linux without the outermost folder), and `rule` and `string_sha256` are as the error says.
 
 ### Fetch the inputs
 
@@ -170,11 +181,12 @@ Then:
    }
    ```
 
-3. Once that is on main, that version is released with the package. For another build, use another tag and register it again; the files of a registered release must not change. The file names have the ModAVD version in them, so a package that moves to the next version is built again for it.
+3. [`desktop-package.yml`](../../.github/workflows/desktop-package.yml) runs on the pull request and again on main: it downloads the two registered files, compares their hashes and runs the check. The release chain only takes a package that passed on main and stops otherwise; start the workflow by hand on main to check once more.
+4. That version is then released with the package. Sizes and digests come from the GitHub API and must be the registered ones. For another build, use another tag and register it again; the files of a registered release must not change. The file names have the ModAVD version in them, so a package that moves to the next version is built again for it.
 
 In a version without the package of a platform, the notes of changes that concern only that platform (`ports/linux/` and `tests/linux/`, or `ports/macos/` and `tests/macos/`, and its section of the table; documentation, `.github/` and `tests/contracts/` in the same change make no difference) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms: a note for both platforms is announced as soon as one of them is in.
 
-`-DesktopAssets <folder>` makes the release chain take the two files from a folder instead of the table. It only works with `-DryRun`, for trials. To try both platforms, give both folders, separated by a comma.
+`-DesktopAssets <folder>` makes the release chain check and take the two files from a local folder instead of the table. It only works with `-DryRun`, for trials. To try both platforms, give both folders, separated by a comma.
 
 ## Assemble and verify
 

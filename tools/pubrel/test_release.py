@@ -1226,32 +1226,16 @@ class ReleaseChecks(unittest.TestCase):
 
     PORT_NOTES = {"linux": "解压后运行 `./modavd-gui`。\n\nUnpack it and run `./modavd-gui`.\n", "macos": "把 ModAVD 拖进应用程序。\n\nMove ModAVD to Applications.\n"}
 
-    @staticmethod
-    def mac_package(path, version="0.33.0"):
-        """What ports/macos/release.py makes, with one file in each folder that has to be there."""
-        identity = {"version": version, "platform": "macos-arm64"}
-        files = {"modavd-manifest.json": json.dumps(identity).encode(), **dict.fromkeys(("tools/modavd", "ModAVD.app/a", "sdk/emulator/emulator"), b"x")}
-        listed = {n: {"type": "file", "mode": 0o755, "size": len(b), "sha256": hashlib.sha256(b).hexdigest()} for n, b in files.items()}
-        files["modavd-update-manifest.json"] = json.dumps({
-            "schema": 1, "format": "modavd-macos-update-v1", "build": "0.33.0", "units": ["sdk/emulator", "ModAVD.app", "tools", "modavd-manifest.json"],
-            **identity, "files": listed}).encode()
-        with zipfile.ZipFile(path, "w") as archive:
-            for name, data in files.items():
-                info = zipfile.ZipInfo(name)
-                info.create_system, info.external_attr = 3, 0o100755 << 16
-                archive.writestr(info, data)
-
     def platform_output(self, windows, platforms=("linux-x64",)):
-        """An output folder up to its announcement, a folder with the two files of each platform, and the arguments."""
+        """An output folder up to its announcement, the record of each platform's package, and the arguments."""
         path = self.folder() / ("windows" if windows else "linux")
-        out, assets = path / "out", [path / platform for platform in platforms]
-        for folder in assets:
-            folder.mkdir(parents=True)
+        out, assets = path / "out", [path / f"{platform}.json" for platform in platforms]
+        path.mkdir(parents=True)
         repo = path / "repo"
         self.commit_files(repo, {"patches/series.json": b"[]\n", "patches/BASE.md": self.next_engine_base(
             path, "| 0.32.0 | 0.32.0 | " + "0" * 64 + " | engine/goldfish/1 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |").read_bytes(),
                                  "release/0.32.0.engine-sources.json": b'{"tag": "v0.31.0"}\n'}, "v0.32.0")
-        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), desktop_assets=list(map(str, assets)), build="0.53.0", version="0.33.0",
+        args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), platform_record=list(map(str, assets)), build="0.53.0", version="0.33.0",
                                patch=0, repository=str(repo), resolved_components=str(HERE / "fixtures/components.resolved.fixture.json"))
         release.save(args.changelog, [{"version": "v0.33.0", "build": 33 if windows else "0.53.0",
                                        "min_automas": "5.7.0" if windows else "5.9.0-beta.1",
@@ -1266,19 +1250,10 @@ class ReleaseChecks(unittest.TestCase):
             self.write_full_zip(out)
             release.sums(args)
             release.notes(args)
-        for platform, folder in zip(platforms, assets):
-            root = f"ModAVD-0.33.0-{platform}"
-            archives = {f"{root}-sources.tar.gz": {"./README": b"x"}}
-            if platform == "macos-arm64":
-                self.mac_package(folder / f"{root}.zip")
-            else:
-                archives[f"{root}.tar.gz"] = {f"{root}/modavd-manifest.json": b'{"version": "0.33.0", "platform": "linux-x64"}', f"{root}/modavd": b"x"}
-            for name, files in archives.items():
-                with tarfile.open(folder / name, "w:gz") as tar:
-                    for member, data in files.items():
-                        info = tarfile.TarInfo(member)
-                        info.size = len(data)
-                        tar.addfile(info, io.BytesIO(data))
+        for platform, path in zip(platforms, assets):
+            names = release.release_records.release_files("0.33.0", [release.release_records.platform_package("0.33.0", platform)])
+            release.save(path, {"platform": platform, "repo": "ModAVD/ModAVDPrebuilts", "tag": f"package-{platform}-v0.33.0",
+                                "files": {n: {"bytes": 1000 + i, "sha256": hashlib.sha256(n.encode()).hexdigest()} for i, n in enumerate(names)}})
         return out, assets, args
 
     @contextlib.contextmanager
@@ -1289,11 +1264,11 @@ class ReleaseChecks(unittest.TestCase):
             path = root / "ports" / port / "RELEASE-NOTES.md"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text, encoding="utf-8")
-        with mock.patch.object(desktop_package, "REPO", root), mock.patch.object(privacy, "scan_files", return_value={"failures": []}):
+        with mock.patch.object(desktop_package, "REPO", root):
             yield
 
     def test_linux_package_joins_the_windows_ones_and_leaves_again(self):
-        out, (assets,), args = self.platform_output(True)
+        out, (record,), args = self.platform_output(True)
         published = ("SHA256SUMS.txt", "release-assets.json", "release-notes.md")
 
         def state():
@@ -1316,26 +1291,28 @@ class ReleaseChecks(unittest.TestCase):
             self.assertNotIn("Linux", text.split(checks.SEPARATOR)[0])
             for name in windows.keys() - {*published, "snapshot.json"}:
                 self.assertEqual(both[name], windows[name])
+            self.assertEqual(release.load(out / "logs/platforms.json"),
+                             {"linux-x64": {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-v0.33.0"}})
             # Another build of the Linux package replaces the first one.
-            package = assets / files[3]
-            with gzip.open(package) as f:
-                data = f.read()
-            with gzip.open(package, "wb", 1) as f:
-                f.write(data)
+            data = release.load(record)
+            data["files"][files[3]] = {"bytes": 7, "sha256": "7" * 64}
+            release.save(record, data)
             release.platforms(args)
-            self.assertEqual((out / files[3]).read_bytes(), package.read_bytes())
-            args.desktop_assets = None
+            self.assertEqual(release.read_sums(out / "SHA256SUMS.txt")[files[3]], "7" * 64)
+            self.assertIn(f"| `{files[3]}` | 7 字节 | `{'7' * 64}` |", (out / "release-notes.md").read_text(encoding="utf-8"))
+            args.platform_record = None
             release.platforms(args)
             self.assertEqual(state(), windows)   # byte for byte what a release for Windows alone publishes
-            args.desktop_assets = [str(assets)]
-            package.write_bytes(b"damaged")
-            with self.assertRaisesRegex(ValueError, "does not read to its end"):
-                release.platforms(args)
+            args.platform_record = [str(record)]
+            for name in ("ModAVD-0.33.1-linux-x64.tar.gz", "ModAVD-0.33.0-win-x64.zip"):
+                release.save(record, {**data, "files": {**data["files"], name: {"bytes": 1, "sha256": "1" * 64}}})
+                with self.assertRaisesRegex(ValueError, "is not the record of ModAVD-0.33.0-linux-x64.tar.gz"):
+                    release.platforms(args)
             self.assertEqual(state(), windows)
 
     def test_every_combination_of_platforms(self):
         """Windows with neither, either or both of the others: the table, the checksums, the records and the announcement
-        follow, and what is not in this release is gone from its output."""
+        follow, and what is not in this release is gone from its records."""
         out, (linux, mac), args = self.platform_output(True, ("linux-x64", "macos-arm64"))
         windows = [*(p["file"] for p in release.release_records.release_packages("0.33.0")), "ModAVD-0.33.0-sources.zip"]
         files = {str(linux): ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"],
@@ -1343,7 +1320,7 @@ class ReleaseChecks(unittest.TestCase):
         headings = {str(linux): "### Linux x64\n\n" + self.PORT_NOTES["linux"], str(mac): "### macOS arm64\n\n" + self.PORT_NOTES["macos"]}
         with self.port_notes():
             for folders in ([str(mac)], [str(mac), str(linux)], [str(linux)], [], [str(linux), str(mac)], None):
-                args.desktop_assets = folders
+                args.platform_record = folders
                 release.platforms(args)
                 chosen = [f for f in files if f in (folders or [])]   # Linux first, whatever the order of the folders
                 names = windows + [n for f in chosen for n in files[f]]
@@ -1351,14 +1328,14 @@ class ReleaseChecks(unittest.TestCase):
                 with self.subTest(folders=folders):
                     self.assertEqual(re.findall(r"(?m)^\| `([^`]+)` \|", text), names)
                     self.assertEqual(set(release.read_sums(out / "SHA256SUMS.txt")), set(names))
-                    self.assertEqual({p.name for p in out.glob("ModAVD-*")}, set(names))
+                    self.assertEqual({p.name for p in out.glob("ModAVD-*")}, set(windows))   # the others stay on GitHub
                     self.assertEqual([p["file"] for p in release.release_records.recorded_packages("0.33.0", release.load(out / "release-assets.json"))],
                                      windows[:2] + [files[f][0] for f in chosen])
                     self.assertEqual([h in text for h in headings.values()], [f in chosen for f in headings])
                     self.assertEqual(text.count("本页其余的包内容和源码说明针对 Windows 的包"), bool(chosen))
                     self.assertNotRegex(text.split(checks.SEPARATOR)[0], "Linux|macOS")
-            args.desktop_assets = [str(mac), str(mac)]
-            with self.assertRaisesRegex(ValueError, "two folders for macos-arm64"):
+            args.platform_record = [str(mac), str(mac)]
+            with self.assertRaisesRegex(ValueError, "two records for macos-arm64"):
                 release.platforms(args)
 
     def test_release_without_windows(self):
@@ -1370,10 +1347,10 @@ class ReleaseChecks(unittest.TestCase):
                              ([], "0.32.0", release.sha(args.resolved_components)))
             self.assertEqual((out / "patches/series.json").read_bytes(), b"[]\n")
             self.assertEqual(release.load(out / "source/engine-sources.json"), {"tag": "v0.31.0"})
-            args.desktop_assets = None
-            with self.assertRaisesRegex(ValueError, "needs --desktop-assets"):
+            args.platform_record = None
+            with self.assertRaisesRegex(ValueError, "needs --platform-record"):
                 release.platforms(args)
-            args.desktop_assets = [str(assets)]
+            args.platform_record = [str(assets)]
             release.platforms(args)
         text = (out / "release-notes.md").read_text(encoding="utf-8")
         files = ["ModAVD-0.33.0-linux-x64.tar.gz", "ModAVD-0.33.0-linux-x64-sources.tar.gz"]
@@ -1405,49 +1382,24 @@ class ReleaseChecks(unittest.TestCase):
     def test_release_for_linux_and_macos(self):
         self.check_macos_without_windows(["linux-x64", "macos-arm64"])
 
-    def test_other_platforms_are_scanned_with_the_release(self):
-        out, _, args = self.platform_output(True, ("linux-x64", "macos-arm64"))
-        (out / "patches").mkdir()
-        with self.port_notes():
-            release.platforms(args)
-        with self.private_rules() as rules:
-            args.private_rules = str(rules)
-            release.privacy_release(args)
-            mac = out / "ModAVD-0.33.0-macos-arm64.zip"
-            good = mac.read_bytes()
-            with zipfile.ZipFile(mac, "a", zipfile.ZIP_DEFLATED) as archive:
-                archive.writestr("ModAVD.app/about.txt", b"Plon" + b"kett")
-            for cache in (None, str(out.parent / "mac-cache.json")):
-                args.privacy_cache = cache
-                with self.assertRaisesRegex(ValueError, "Privacy failures"):
-                    release.privacy_release(args)
-                self.assertEqual([e["file"] for e in release.load(out / "logs/privacy.json")["failures"]], [f"{mac.name}!ModAVD.app/about.txt"])
-            args.privacy_cache = None
-            mac.write_bytes(good)
-            with tarfile.open(out / "ModAVD-0.33.0-linux-x64-sources.tar.gz", "w:gz") as tar:
-                info = tarfile.TarInfo("AUTHORS")
-                info.size = 8
-                tar.addfile(info, io.BytesIO(b"Plon" + b"kett"))
-            with self.assertRaisesRegex(ValueError, "Privacy failures"):
-                release.privacy_release(args)
-            self.assertEqual(release.load(out / "logs/privacy.json")["failures"][0]["file"], "ModAVD-0.33.0-linux-x64-sources.tar.gz!AUTHORS")
-            # An archive in the sources is read too, and what may stay in it is recognised as in an archive of its own.
-            data = io.BytesIO()
-            with tarfile.open(fileobj=data, mode="w:xz") as tar:
-                info = tarfile.TarInfo("up/AUTHORS")
-                info.size = 8
-                tar.addfile(info, io.BytesIO(b"Plon" + b"kett"))
-            with tarfile.open(out / "ModAVD-0.33.0-linux-x64-sources.tar.gz", "w:gz") as tar:
-                info = tarfile.TarInfo("src/up.tar.xz")
-                info.size = len(data.getvalue())
-                tar.addfile(info, io.BytesIO(data.getvalue()))
-            with self.assertRaisesRegex(ValueError, "Privacy failures"):
-                release.privacy_release(args)
-            entry = release.load(out / "logs/privacy.json")["failures"][0]
-            self.assertEqual((entry["file"], entry["path"]), ("ModAVD-0.33.0-linux-x64-sources.tar.gz!src/up.tar.xz!up/AUTHORS", "up/AUTHORS"))
-            allow, cache = out.parent / "nested-allow.json", out.parent / "nested-cache.json"
+    def test_archives_inside_archives_are_scanned(self):
+        """What may stay in one is recognised as in an archive of its own."""
+        path = self.folder()
+
+        def archive(name, member, content, mode):
+            with tarfile.open(name, mode) as tar:
+                info = tarfile.TarInfo(member)
+                info.size = len(content)
+                tar.addfile(info, io.BytesIO(content))
+        archive(path / "up.tar.xz", "up/AUTHORS", b"Plon" + b"kett", "w:xz")
+        outer = path / "ModAVD-0.33.0-linux-x64-sources.tar.gz"
+        archive(outer, "src/up.tar.xz", (path / "up.tar.xz").read_bytes(), "w:gz")
+        allow, cache, files = path / "allow.json", path / "cache.json", [(outer, outer.name)]
+        release.save(allow, {"exceptions": []})
+        with self.private_rules():
+            entry = release.cached_privacy_scan(privacy, files, allow, cache)["failures"][0]
+            self.assertEqual((entry["file"], entry["path"]), (f"{outer.name}!src/up.tar.xz!up/AUTHORS", "up/AUTHORS"))
             release.save(allow, {"exceptions": [{k: entry[k] for k in ("path", "rule", "string_sha256")}]})
-            files = [(p, p.name) for p in out.glob("ModAVD-*-linux-x64-sources.tar.gz")]
             for hits in (0, 1):
                 report = release.cached_privacy_scan(privacy, files, allow, cache)
                 self.assertEqual((report["failures"], len(report["allowed"]), report["files_scanned"], report["cache"]["hits"]), ([], 1, 2, hits))

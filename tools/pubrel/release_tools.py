@@ -5656,21 +5656,27 @@ def release_assets(out):
     return [Path(out) / name for name in release_records.release_files(data["version"], data["packages"])]
 
 
+def save_checksums(out, assets):
+    """SHA256SUMS.txt and release-assets.json from {file name: its size and hash}, packages and source bundles first."""
+    data = load(Path(out) / "snapshot.json")
+    names = release_records.release_files(data["version"], data["packages"])
+    (Path(out) / "SHA256SUMS.txt").write_text("".join(f"{assets[n]['sha256']}  {n}\n" for n in sorted(names)), encoding="utf-8")
+    # release_records.recorded_packages reads the package list back from here
+    packages = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in data["packages"]}
+    save(Path(out) / "release-assets.json", {n: {"bytes": r["bytes"], "sha256": r["sha256"], **packages.get(n, {})}
+                                             for n, r in assets.items()})
+
+
 def sums(args):
     out = Path(args.output)
     assets = release_assets(out)
     if sorted(p for p in out.glob("ModAVD-*") if p.is_file()) != sorted(assets):
         raise ValueError("Expected exactly these packages and sources: " + ", ".join(p.name for p in assets))
-    text = "".join(f"{sha(p)}  {p.name}\n" for p in sorted(assets))
-    (out / "SHA256SUMS.txt").write_text(text, encoding="utf-8")
     files = [p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt"]
-    expected = {p.name: sha(p) for p in files}
-    if read_sums(out / "source/SHA256SUMS.txt") != expected:
+    records = {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)} for p in [*assets, *files]}
+    if read_sums(out / "source/SHA256SUMS.txt") != {p.name: records[p.name]["sha256"] for p in files}:
         raise ValueError("Internal source checksums differ")
-    # release_records.recorded_packages reads the package list back from here
-    packages = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in load(out / "snapshot.json")["packages"]}
-    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p), **packages.get(p.name, {})}
-                                       for p in [*assets, *files]})
+    save_checksums(out, records)
     print(f"Checksums: {len(assets)} outer assets, {len(files)} inner source files")
 
 
@@ -5924,6 +5930,7 @@ def platform_notes(version, packages):
 
 
 def notes(args):
+    """The announcement. Sizes and hashes come from release-assets.json: the files need not be here."""
     out = Path(args.output)
     data = load(out / "snapshot.json")
     version, number = data["version"], build_number(data["build"])
@@ -5934,51 +5941,47 @@ def notes(args):
             raise ValueError("Release notes update policy differs from the Next-only package")
     else:
         require_dual_engine_policy(log[0], data)
-    files, windows = release_assets(out), release_records.has_windows(data["packages"])
-    assets = sorted(p for p in (out / "source").iterdir() if p.name != "SHA256SUMS.txt")
-    def row(p):
-        return f"| `{p.name}` | {p.stat().st_size:,} 字节 | `{sha(p)}` |"
+    windows, records = release_records.has_windows(data["packages"]), load(out / "release-assets.json")
+    files = release_records.release_files(version, data["packages"])
+    source_sizes = [r["bytes"] for name, r in records.items() if name not in files]
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
-              "PACKAGE_ROWS": "\n".join(map(row, files)), "PLATFORM_NOTES": platform_notes(version, data["packages"]),
-              "SOURCE_COUNT": str(len(assets)), "SOURCE_BYTES": f"{sum(p.stat().st_size for p in assets):,}"}
+              "PACKAGE_ROWS": "\n".join(f"| `{n}` | {records[n]['bytes']:,} 字节 | `{records[n]['sha256']}` |" for n in files),
+              "PLATFORM_NOTES": platform_notes(version, data["packages"]),
+              "SOURCE_COUNT": str(len(source_sizes)), "SOURCE_BYTES": f"{sum(source_sizes):,}"}
     text = render_notes(fields, windows=windows)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
-    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {p.name: p.stat().st_size for p in files})
+    checks.check_notes(out / "release-notes.md", out / "SHA256SUMS.txt", {n: records[n]["bytes"] for n in files})
     checks.check_announcement(text, "v" + version, number)
     print("Release notes generated; announcement, checksums and asset sizes checked")
 
 
 def platforms(args):
-    """Put the finished packages of other platforms into this release's output, one --desktop-assets folder for each, and take
-    out those an earlier run put there; then write the checksums and the announcement anew. The Windows packages are not
-    touched."""
-    import desktop_package as desktop
+    """Put the records of other platforms' finished packages (platform_packages.py, one --platform-record for each) into this
+    release's, and take out those of an earlier run; then write the checksums and the announcement anew. The packages
+    themselves stay where they were published, and the Windows ones are not touched."""
     out = Path(args.output)
-    data = load(out / "snapshot.json")
+    data, assets = load(out / "snapshot.json"), load(out / "release-assets.json")
     version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
-    packages, hashes, folders = list(windows), {}, {}
-    for folder in args.desktop_assets or []:
-        package = release_records.platform_package(version, desktop.platform_of(version, folder))
+    packages, others, origins = list(windows), {}, {}
+    for path in args.platform_record or []:
+        record = load(path)
+        package = release_records.platform_package(version, record["platform"])
         if package in packages:
-            raise ValueError(f"--desktop-assets has two folders for {package['platform']}")
+            raise ValueError(f"--platform-record has two records for {package['platform']}")
+        if set(record["files"]) != set(release_records.release_files(version, [package])):
+            raise ValueError(f"{path} is not the record of {package['file']} and its sources")
         packages.append(package)
-        for name, digest in desktop.check(version, folder).items():
-            hashes[name], folders[name] = digest, Path(folder)
+        others.update(record["files"])
+        origins[package["platform"]] = {k: record[k] for k in ("repo", "tag")}
     packages.sort(key=lambda p: list(release_records.EXTENSIONS).index(p["platform"]))
     if not packages:
-        raise ValueError("A release without a Windows package needs --desktop-assets")
-    # What an earlier run put here: whatever is neither a Windows file nor in a new package's place already.
-    wanted = {*release_records.release_files(version, windows), *hashes} if windows else set(hashes)
-    for path in out.glob("ModAVD-*"):
-        if path.is_file() and path.name not in wanted:
-            path.unlink()
-    for name, digest in hashes.items():
-        if not (out / name).is_file() or sha(out / name) != digest:
-            copy(folders[name] / name, out / name)
-            if sha(out / name) != digest:
-                raise ValueError(f"{name} changed while it was copied")
+        raise ValueError("A release without a Windows package needs --platform-record")
+    earlier = release_records.release_files(version, data["packages"])
+    inner = {name: record for name, record in assets.items() if name not in earlier}
     save(out / "snapshot.json", {**data, "packages": packages})
-    sums(args)
+    known = {**assets, **others}
+    save_checksums(out, {**{name: known[name] for name in release_records.release_files(version, packages)}, **inner})
+    save(out / "logs/platforms.json", origins)   # where the publish script finds what it has to upload itself
     notes(args)
 
 
@@ -6004,6 +6007,8 @@ def platforms_only(args):
     elif git(repo, "ls-tree", previous, "--", f"release/{record}"):
         (source / "engine-sources.json").write_bytes(run("git", "-C", repo, "show", f"{previous}:release/{record}"))
     (source / "SHA256SUMS.txt").write_text("".join(f"{sha(p)}  {p.name}\n" for p in sorted(source.iterdir())), encoding="utf-8")
+    save(out / "release-assets.json", {p.name: {"bytes": p.stat().st_size, "sha256": sha(p)}
+                                       for p in sorted(source.iterdir()) if p.name != "SHA256SUMS.txt"})
     save(out / "snapshot.json", {"build": args.build, "version": version, "upstream": rows[0][1], "packages": [],
                                  "component_resolution_sha256": sha(args.resolved_components)})
 
@@ -6028,7 +6033,8 @@ def privacy_release(args):
                 files.append((p, p.relative_to(out / scope).as_posix()))
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
-    # The packages of other platforms have no folder in release/: their archives are read as they are.
+    # Packages of other platforms are not downloaded. One that is here all the same (an output from before, or somebody put
+    # it here) is read as it is.
     files += [(p, p.name) for p in sorted(out.glob("ModAVD-*")) if privacy.is_source_archive(p.name)]
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
@@ -6269,8 +6275,8 @@ def main():
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
     parser.add_argument("--platforms", type=lambda text: text.split(","),
                         help="changelog-collect: the platforms this release has packages for; hold the notes that are only for others")
-    parser.add_argument("--desktop-assets", action="append",
-                        help="platforms: folder with the finished package of another platform and its sources; repeatable")
+    parser.add_argument("--platform-record", action="append",
+                        help="platforms: record of another platform's package, from platform_packages.py; repeatable")
     parser.add_argument("--commit", help="incoming-pr: the PR's merge commit, to read what it registers")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])

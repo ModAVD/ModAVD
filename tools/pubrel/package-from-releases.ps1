@@ -8,7 +8,7 @@ GitHub Actions 的 package-windows.yml 跑它，本机也能跑。不发布、�
   -Rebuild  重拼一个已经发布的版本，用来和发布的包比对。只在工作目录的克隆里去掉这一版和以后的 tag，
             让组包工具看到发版前的样子；不给它，已经发过的版本照旧拒绝
 
-隐私扫描只用公开规则，发布前要另外用私有规则扫一遍。release-chain.ps1 -PackageRun 接收在 GitHub 上拼的包时会扫，
+隐私扫描只用公开规则：包是用已经公开的 Release 和提交拼的。release-chain.ps1 -PackageRun 接收在 GitHub 上拼的包，
 它靠 logs\built-from.json 知道这份包是哪个提交、哪份工具拼的。
 #>
 [CmdletBinding()]

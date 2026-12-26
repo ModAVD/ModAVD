@@ -1,4 +1,5 @@
-"""Check a finished Linux or macOS package before a release takes it in. The release tools run this same check.
+"""Check a finished Linux or macOS package before a release takes it in. desktop-package.yml runs this same check on GitHub
+when the package is registered; a release does not download it again (platform_packages.py).
 
   python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <folder>
 

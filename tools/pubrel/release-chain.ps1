@@ -11,7 +11,7 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   每个平台一节，登记的版本和这一版相同就带，否则不带。
 
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
-  跑完用同一条命令加 -PackageRun <运行号> 接着往下。
+  跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
 #>
 [CmdletBinding()]
 param(
@@ -70,8 +70,8 @@ param(
     # With -NextOnly these, the engine and the window come from config\package-inputs.json. Paths are for offline tests
     # and trial packages; a real release takes only files with the registered hashes.
     [string]$NextSharedRuntime, [string]$NextSharedSources,
-    # number of a package-windows.yml run whose package is taken instead of assembling one here (kept for reruns);
-    # with -DryRun also the path of an artifact that is already here, ZIP or folder
+    # number of a package-windows.yml run whose package is taken instead of assembling one here (kept for reruns); only
+    # its records are downloaded. With -DryRun also the path of records that are already here, ZIP or folder
     [string]$PackageRun,
     # with -DryRun: folders with a Linux or macOS package and its sources that are not registered yet, one for each platform
     [string[]]$DesktopAssets = @(),
@@ -188,8 +188,6 @@ $SrcRoot = Use-Local SrcRoot $SrcRoot '-SrcRoot'
 # 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
 $Baseline = Use-Local Baseline $null '-Baseline' -Optional
 $EmuSrc = if (-not $NextOnly -and -not $WithoutWindows) { Use-Local EmuSrc $null '-EmuSrc' }
-$PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
-$PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 $Python = Resolve-ReleasePython $Python
 # 外部程序：变量名、函数名都不和 git、gh 撞（PowerShell 不分大小写）
 $GitExe = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
@@ -379,19 +377,16 @@ function Get-PlatformPlan {
         [pscustomobject]@{ Platform = $platform; Folder = ''; Included = $included; Text = $text }
     }
 }
-# 取来并先核一遍，免得打完 Windows 包才发现不能用。返回：平台 -> 放着两个文件的目录
+# 别的平台的包不下载：大小和哈希由 GitHub 说，内容在登记时由 desktop-package.yml 核过。返回：平台 -> 它的记录
 function Get-PlatformAssets([object[]]$plan) {
     $assets = [ordered]@{}
     foreach ($p in $plan | Where-Object Included) {
         if ($assets.Contains($p.Platform)) { Stop-Chain "$($p.Platform) 给了两个目录" }
-        $folder = $p.Folder
-        if (-not $folder) {
-            Get-RegisteredFiles @('--platform', $p.Platform, '--parts', 'package') (Join-Path $WorkRoot $p.Platform)
-            $folder = Join-Path $WorkRoot "$($p.Platform)\package"
-        }
-        & $Python -B -I -X utf8 (Join-Path $ToolRoot 'desktop_package.py') --version $Version --assets $folder | Out-Host
-        if ($LASTEXITCODE) { Stop-Chain "$($p.Platform) 的包没过核对（原因见上面）：请打包的人用 desktop_package.py 自查" }
-        $assets[$p.Platform] = $folder
+        $record = Join-Path $WorkRoot "platforms\$($p.Platform).json"
+        $from = if ($p.Folder) { '--assets', $p.Folder } else { '--platform', $p.Platform }
+        & $Python -B -I -X utf8 (Join-Path $ToolRoot 'platform_packages.py') record --version $Version @from --output $record | Out-Host
+        if ($LASTEXITCODE) { Stop-Chain "$($p.Platform) 的包没过核对（原因见上面）" }
+        $assets[$p.Platform] = $record
     }
     $assets
 }
@@ -480,11 +475,19 @@ if (-not $PackageRun) { $PackageRun = [string]$State.packageRun }
 if ($PackageRun) {
     if (-not $NextOnly) { Stop-Chain '-PackageRun 只和 -NextOnly 一起用' }
     if ($PackageRun -notmatch '^[1-9][0-9]*$' -and -not ($DryRun -and (Test-Path -LiteralPath $PackageRun))) {
-        Stop-Chain '-PackageRun 要给 package-windows.yml 的运行号；本机的 artifact 说不清来历，只能在 -DryRun 下用'
+        Stop-Chain '-PackageRun 要给 package-windows.yml 的运行号；本机的记录说不清来历，只能在 -DryRun 下用'
     }
     foreach ($name in 'MinorReason', 'MajorReason', 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
         if (Get-Variable -Name $name -ValueOnly) { Stop-Chain "-PackageRun 不和 -$name 一起用：GitHub 上拼包时没有这一项，改在本机打包" }
     }
+}
+# 在 GitHub 上拼的包本机不用私有规则扫：用的是已经公开的 Release，更新说明合 PR 时扫过。拼之前先跑到 changelog 的也算。
+# 只有手写的 -Note、-NoteEn 是新的，给了才要规则
+$OnGitHub = [bool]$PackageRun -or $Until -cin 'plan', 'changelog'
+$PrivateRules = ''
+if (-not $OnGitHub -or $Note.Count -or $NoteEn.Count) {
+    $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
+    $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 }
 if ($ComponentsDir -and $ComponentCache) { Stop-Chain 'Give -ComponentsDir or -ComponentCache, not both' }
 if (-not ($ComponentsDir -or $ComponentCache)) { $ComponentCache = Join-Path $OutputRoot 'components' }
@@ -727,7 +730,7 @@ function Get-PackageFingerprint {
         $tree = Get-TreeHash (Join-Path $Sdk 'emulator')
         $in['emulator'] = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Utf8.GetBytes($tree)))
     }
-    $in['private-rules'] = Sha $PrivateRules
+    if (-not $CiPackage) { $in['private-rules'] = Sha $PrivateRules }
     $in['component-resolution'] = Sha $ComponentSelection
     # Offline fixture inputs are not immutable Release objects. Reuse must also bind their bytes.
     if ($ComponentsDir) { $in['offline-components'] = Get-TreeHash $ComponentsDir }
@@ -895,7 +898,7 @@ function Stop-PackageHeadMismatch {
 function Get-CiPackage {
     if ($Route.Attachments) { Stop-Chain '进包内容没变的版本没有带汇总更新内容的提交，GitHub 上拼不了：加 -RequireReleasePr 走发版 PR，或者在本机打包' }
     $found = & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') fetch --version $Version --run $PackageRun --folder (Join-Path $WorkRoot 'ci')
-    if ($LASTEXITCODE) { Stop-Chain "取不到或核不过运行 $PackageRun 的包（原因见上面）" }
+    if ($LASTEXITCODE) { Stop-Chain "取不到或核不过运行 $PackageRun 的记录（原因见上面）" }
     $found | Select-Object -Last 1 | ConvertFrom-Json -AsHashtable
 }
 # 只在第一次接收时核：之后 main 上的工具再变，包还是那一份，用当前的工具重新核对就够了
@@ -939,15 +942,12 @@ function Import-CiPackage {
         '--next-engine', $NextEngine, '--window-archive', $WindowArchive) + $protect
     & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') @import | Out-Host
     if ($LASTEXITCODE) { Stop-Chain "运行 $PackageRun 的包和这一版选定的输入对不上（原因见上面）" }
-    Invoke-Tool verify-zip --output $Output --repository $Wt | Out-Host
-    # 校验表和公告用本机的工具和更新内容重做一遍，要和拼包时的逐字节相同
-    $written = 'SHA256SUMS.txt', 'release-assets.json', 'release-notes.md'
-    $before = @($written | ForEach-Object { Sha (Join-Path $Output $_) })
-    Invoke-Tool sums --output $Output | Out-Host
+    # 整包的解包核对、校验表和 ZIP 的哈希都在那次运行里做过（release.ps1 第 3、6 步，ci_package.py record）。
+    # 公告只靠记录和更新内容就能重做，在本机重做一遍，要和拼包时的逐字节相同
+    $notes = Join-Path $Output 'release-notes.md'
+    $before = Sha $notes
     Invoke-Tool notes --output $Output --version $Version --changelog $Changelog | Out-Host
-    for ($i = 0; $i -lt $written.Count; $i++) {
-        if ((Sha (Join-Path $Output $written[$i])) -cne $before[$i]) { Stop-Chain "$($written[$i]) 重做出来和运行 $PackageRun 里的不一样" }
-    }
+    if ((Sha $notes) -cne $before) { Stop-Chain "release-notes.md 重做出来和运行 $PackageRun 里的不一样" }
     # 收录 incoming：结果要和拼包时相同。已经提交过删除的（重新导入时）本机不再有，不比
     $log = Join-Path $Output 'logs\incoming.json'
     $text = [IO.File]::ReadAllText($log)
@@ -959,25 +959,23 @@ function Import-CiPackage {
         Stop-Chain "收录或扣下的 incoming 补丁和拼包时不同：核对 -KeepIncoming 和 config\package-inputs.json 里的 keep_incoming"
     }
     [IO.File]::WriteAllText($log, $text)
-    # 私有规则在放进别的平台的包以后一起扫（Sync-PlatformPackages）；重新接收的一定重扫
-    $State.Remove('platformScan')
 }
-# 私有规则全扫打包输出，按缓存跳过没变过的文件（release.ps1 第 8 步同样的缓存）
+# 私有规则全扫本机的打包输出，按缓存跳过没变过的文件（release.ps1 第 8 步同样的缓存）
 function Invoke-PrivacyScan {
     $cache = Use-Local PrivacyCache $null '' -Optional
     if (-not $cache) { $cache = Join-Path $OutputRoot 'privacy-cache.json' }
     Invoke-Tool privacy-release --private-rules $PrivateRules --repository $Wt --privacy-cache $cache --output $Output | Out-Host
 }
-# 把别的平台的包放进这一版的输出（这一版不带的，上次放过就拿掉），重写校验表和公告。Windows 的包不重打。
-# 不是 release.ps1 打的（GitHub 上拼的、别的平台的）在这里用私有规则扫
+# 把别的平台的包记进这一版（这一版不带的，上次记过就拿掉），重写校验表和公告。包本身不下载，Windows 的包不重打。
+# 本机的输出在这里用私有规则重扫；GitHub 上拼的不扫
 function Sync-PlatformPackages {
     $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages)
     $changed = $PlatformAssets.Count -or @($packages | Where-Object platform -CNE 'win-x64')
-    if (-not $changed -and -not $CiPackage) { return }
-    if ($changed) {
-        $options = @($PlatformAssets.Values | ForEach-Object { '--desktop-assets', $_ })
-        Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
-    }
+    if (-not $changed) { return }
+    $options = @($PlatformAssets.Values | ForEach-Object { '--platform-record', $_ })
+    Invoke-Tool platforms --output $Output --version $Version --changelog $Changelog @options | Out-Host
+    Ok "平台：$(if ($PlatformAssets.Count) { "$($PlatformAssets.Keys -join '、') 的包和源码已记进这一版" } else { '上次记进来的别的平台的包已拿掉' })"
+    if ($CiPackage) { return }
     # 扫过才记下：中途停了，重跑还会再扫。包、公告、私有规则、扫描器和白名单，哪个变了都重扫
     $key = @((Sha (Join-Path $Output 'SHA256SUMS.txt')), (Sha (Join-Path $Output 'release-notes.md')), (Sha $PrivateRules),
         "$(Invoke-Git $ToolRoot rev-parse 'HEAD:scripts')".Trim()) -join ' '
@@ -985,7 +983,6 @@ function Sync-PlatformPackages {
         Invoke-PrivacyScan
         $State.platformScan = $key; Save-State
     }
-    if ($changed) { Ok "平台：$(if ($PlatformAssets.Count) { "$($PlatformAssets.Keys -join '、') 的包和源码已放进这一版" } else { '上次放进来的别的平台的包已拿掉' })" }
 }
 # 不带 Windows 的版本：输出里只有别的平台的包，记录沿用发版分支上的
 function Invoke-PlatformsOnly {
@@ -1085,14 +1082,15 @@ function Check-PackageOwn {
     if ($LASTEXITCODE) { Stop-Chain "$Output 不是 release.ps1 建的输出" }
     foreach ($line in Get-Content -LiteralPath (Join-Path $Output 'SHA256SUMS.txt') -Encoding utf8) { if ($line.Trim()) { Ok $line } }
 }
-# 能不能沿用上一轮的整包：指纹相同、输出标记和 snapshot.json 里列的每个包都还在。带新引擎时再把成品清单和当前 patches/series.json 的
+# 能不能沿用上一轮的整包：指纹相同、输出标记和 snapshot.json 里列的 Windows 包（GitHub 上拼的是它们的清单）都还在。带新引擎时再把成品清单和当前 patches/series.json 的
 # engine/ 组对一遍（和打包时 release_tools.py 里同一个校验）：指纹以后漏算了别的输入，这一道也拦得住。
 function Test-PackageReuse($pk, $fp) {
     if (-not ($pk -and $pk.data -and -not $pk.data.repack -and $pk.data.fingerprint -eq $fp.hash -and
               (Test-Path -LiteralPath (Join-Path $Output '.modavd-release.json')) -and
               (Test-Path -LiteralPath (Join-Path $Output 'snapshot.json')))) { return $false }
-    $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages | Where-Object { $_ })
-    if (-not $packages -or @($packages | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Output $_.file)) })) { return $false }
+    $packages = @((Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw -Encoding utf8 | ConvertFrom-Json).packages | Where-Object platform -CEQ 'win-x64')
+    $kept = @($packages | ForEach-Object { if ($CiPackage) { "release\$([IO.Path]::GetFileNameWithoutExtension($_.file))\modavd-manifest.json" } else { $_.file } })
+    if (-not $kept -or @($kept | Where-Object { -not (Test-Path -LiteralPath (Join-Path $Output $_)) })) { return $false }
     if (-not (Test-PackageWorktree $pk)) { return $false }
     if (-not $NextEngine) { return $true }
     $required = @(if ($RequireRebuiltEngine) { "--require-rebuilt-engine" })
@@ -2034,7 +2032,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     & $PwshExe @rp
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：先把它提交进发版分支（或还原）再重跑；不处理的话第 1 步会先停下" }
-    Test-Privacy @($body)
+    if (-not $CiPackage) { Test-Privacy @($body) }
     if ($pr) {
         Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null
         Ok "发版 PR $($pr.url)：$(if ($reviewed) { "Reviewed-Head $($head.Substring(0, 12))" } else { '还没标回归（没有 Reviewed-Head）' })"
@@ -2212,8 +2210,15 @@ try {
         $table = "release/$Version.components.json"
         New-Item -ItemType Directory -Force (Join-Path $Wt 'release') | Out-Null
         Copy-Item -LiteralPath $ComponentSelection -Destination (Join-Path $Wt $table) -Force
-        # 里面有手写的说明，这个提交又可能先于整包推出去。提交之前就扫：提交过的，改掉以后还留在历史里
-        Test-Privacy @($Changelog, (Join-Path $config 'changelog-held.json'), (Join-Path $Wt $table) | Where-Object { Test-Path -LiteralPath $_ })
+        # 这个提交可能先于整包推出去，提交之前就扫：提交过的，改掉以后还留在历史里。
+        # 在 GitHub 上拼包的只扫手写的说明，其余的合 PR 时扫过
+        if (-not $OnGitHub) {
+            Test-Privacy @($Changelog, (Join-Path $config 'changelog-held.json'), (Join-Path $Wt $table) | Where-Object { Test-Path -LiteralPath $_ })
+        } elseif ($Note.Count -or $NoteEn.Count) {
+            $written = Join-Path $WorkRoot 'notes-by-hand.txt'
+            Write-Lf $written ((@($Note) + @($NoteEn)) -join "`n")
+            Test-Privacy @($written)
+        }
         $notePaths = 'tools/pubrel/config', $table
         Invoke-Git $Wt add -A '--' @notePaths | Out-Null
         # 比较文件名、模式和完整对象号。暂存的 incoming/ 删除不能混进这次提交。
@@ -2255,7 +2260,7 @@ try {
     # ================= 2. package
     $script:CurrentStage = 'package'
     if ($WithoutWindows) {
-        Step '2. 不带 Windows 的版本：别的平台的包、记录和发布清单'
+        Step '2. 不带 Windows 的版本：别的平台的记录和发布清单'
         Invoke-PlatformsOnly
         if ($Until -eq 'package') { return }
         $issues = Get-PlatformIssues
@@ -2286,7 +2291,14 @@ try {
     if ($CiPackage) { Assert-CiPatchRecords $CiPackage }
     Sync-PlatformPackages
     Check-PackageOwn
-    if ($have) {
+    if ($CiPackage.run) {
+        Note '整包留在 GitHub 上。回归用的标准包单独下，下完会对记录核哈希（full 包加 --which full）：'
+        Note "  & `"$Python`" -B -I -X utf8 `"$(Join-Path $ToolRoot 'ci_package.py')`" package --version $Version --run $($CiPackage.run) --output `"$Output`" --folder `"$(Join-Path $WorkRoot 'ci')`""
+    }
+    if ($have -and $CiPackage) {
+        & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') check --version $Version --output $Output
+        if ($LASTEXITCODE) { Stop-Chain '沿用的记录互相对不上' }
+    } elseif ($have) {
         # 沿用时没有跑 release.ps1 的第 3 步，仍须复核标准包和 full 包的内容、KernelSU 和许可证。
         & $Python -I -X utf8 $Tool verify-zip --output $Output --repository $Wt
         if ($LASTEXITCODE) { Stop-Chain '沿用的整包未通过 verify-zip' }
@@ -2351,7 +2363,7 @@ try {
     } elseif ($State.reviewed -and $State.reviewed -eq $State.pr.head) {
         Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))。接下来：合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
     } else {
-        Write-Host "做完了。接下来：发版回归（测 $Output 里的包，PR 头 $($State.pr.head)）→ 回归过了加 -ReviewedHead $($State.pr.head) 再跑一次 → 合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
+        Write-Host "做完了。接下来：发版回归（测$(if ($CiPackage) { '第 2 步那条命令下载的包' } else { " $Output 里的包" })，PR 头 $($State.pr.head)）→ 回归过了加 -ReviewedHead $($State.pr.head) 再跑一次 → 合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
     }
 } finally {
     Stop-Transcript | Out-Null

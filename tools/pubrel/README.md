@@ -43,7 +43,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 
 引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。没重编的不用重新登记，后面的版本接着用旧 tag。之后拼 Windows 整包不需要本机源码树，发版链也按这份登记表取引擎、窗口和共享文件，不用给路径：
 
-- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；整包、源码包和记录放在这次运行的 artifact 里，留 7 天。发版链用 `-PackageRun` [接收](#接着用-github-上拼好的包)。
+- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；标准包、full 包、源码包和记录各是一个 artifact，留 30 天。发版链用 `-PackageRun` [接收记录](#接着用-github-上拼好的包)。
 - **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。重拼已发布的版本来比对时加 `-Rebuild`，工作流里是勾选 `compare`。
 
 各样输入从哪来：
@@ -56,7 +56,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 | 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希；标着 `git-archive` 的从登记的公开提交生成 |
 | 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码。窗口清单里的版本比这一版早，就是沿用，再取那一版发布的整包来比 |
 
-隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，**发布前要在本机用私有规则把成品扫一遍**，`-PackageRun` 接收时会扫。
+隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，也不用在本机补扫：包是用已经公开的 Release 和提交拼的，更新说明合 PR 时扫过。只有手写的 `-Note`、`-NoteEn` 是新的，发版链在提交之前用私有规则扫。
 
 `release-chain.ps1` 的 `-NextEngine`、`-WindowArchive` 这些路径参数留给离线测试和试包。正式发版时给了路径，文件的哈希必须和登记的一致。
 
@@ -66,19 +66,30 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 
 ## 接着用 GitHub 上拼好的包
 
-发版链可以不在本机打包，接着 `package-windows.yml` 拼好的往下走。一版跑一次工作流：
+发版链可以不在本机打包，接着 `package-windows.yml` 拼好的往下走。只下载记录（不到 1 MB），整包留在 GitHub 上。一版跑一次工作流：
 
-1. 跑发版链，加 `-Until changelog`。它用私有规则扫过汇总好的更新内容和选定的组件表，提交到发版分支上，再打印两条命令。
+1. 跑发版链，加 `-Until changelog`。它把汇总好的更新内容和选定的组件表提交到发版分支上，再打印两条命令。给了 `-Note`、`-NoteEn` 时，先用私有规则扫这两段。
 2. 跑这两条命令：把提交推到自己的 fork，再触发工作流。GitHub 从主仓的地址取得到 fork 上的提交，不用先开 PR。
 3. 工作流跑完，用第 1 步的命令去掉 `-Until changelog`，加 `-PackageRun <运行号>` 接着往下。续跑不用再给；要改回本机打包，就换一个 `-WorkRoot`。
 
+拼包时在工作流里核对：
+
+- 解包以后的内容：标准包、full 包和各自的目录逐个文件相同，full 包去掉社区界面就是标准包，清单逐字节相同（`verify-zip`，`release.ps1` 第 3 步）。校验表和公告在第 6、7 步生成，第 8 步用公开规则扫全部文件。
+- 上传之前（`ci_package.py record`）：三个 ZIP 的大小和 SHA-256 再对一遍校验表，两份 `modavd-manifest.json` 从 ZIP 里取出来放进记录，记录之间互相核对。
+
 接收时核对这些，任何一项不对就停：
 
-- **来源**：GitHub 记录的是主仓的 `package-windows.yml`、在 main 上手动触发、成功跑完；artifact 的 SHA-256 和 GitHub 给的相同；用的工具和现在 main 上的相同。
+- **来源**：GitHub 记录的是主仓的 `package-windows.yml`、在 main 上手动触发、成功跑完；记录的 SHA-256 和 GitHub 给的相同；用的工具和现在 main 上的相同。
 - **做包的输入**：版本、内容提交、新引擎、窗口、组件表和扣下的补丁都是这一版选定的。组件在本机从各自的 Release 重新核一遍。
-- **成品**：`verify-zip`、校验表和公告在本机重做，要和工作流里的逐字节相同；最后用私有规则全扫，连同 Linux、macOS 的包。以后续跑时，私有规则或扫描器变了会再扫一次。
+- **记录**：校验表、`release-assets.json`、公告、两份清单和 `snapshot.json` 说的是同一份包；公告用本机的更新内容重做一遍，要逐字节相同。续跑时再核一次。
 
-接收以后不再重打。发版分支上再提交补丁登记和发版文件，包也不变，所以回归测的和最后发布的是同一份 ZIP。发版分支上进了别的改动，就要用新的提交再跑一次工作流。下载的 artifact 留在 `<WorkRoot>/ci/`，GitHub 上过期以后也能重新接收。
+记录里的哈希和 GitHub 上的真实文件，在[建草稿](#在-github-上建草稿)时核。要在本机用哪个包，照发版链打印的命令单独下，它会对着记录核哈希：
+
+```powershell
+python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行号> --output <打包输出> --folder <放哪里> [--which full]
+```
+
+接收以后不再重打。发版分支上再提交补丁登记和发版文件，包也不变，所以回归测的和最后发布的是同一份 ZIP。发版分支上进了别的改动，就要用新的提交再跑一次工作流。下载的记录留在 `<WorkRoot>/ci/`，GitHub 上过期以后也能重新接收；包过期了就用同一个提交再跑一次工作流。
 
 进包内容没变、发版记录挂附件的版本，和给了 `-MinorReason`、`-MajorReason`、`-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。
 
@@ -89,11 +100,11 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 - 放哪些文件、每个多大、哈希和发布说明，都以发版分支头上的 `release/<版本>.*` 为准；取来的文件有一个对不上就不建。这个提交必须是受保护的发版分支的头。
 - 版本已经有草稿或 Release 就停，不改已有的。建到一半失败的，把草稿删掉再跑。
 - 它不发布、不建 tag、不运行包里的任何东西。建完由发布脚本照同一份记录再核一遍，在发版提交上建好 tag，然后才公开。不要在网页上直接点发布，那样 tag 会落在 main 上。
-- artifact 过期、本机打的包、发版记录挂附件的版本用不了它，从本机上传。
+- 三个 Windows 文件各在一个 artifact 里，逐个下载核对。artifact 过期、本机打的包、发版记录挂附件的版本用不了它，从本机上传。
 
 ## Linux 和 macOS 整包
 
-Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告、隐私扫描和发布后的核对。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
+Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告和发布后的核对。发版链不下载它们，只记大小、哈希和从哪个 Release 取。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
 
 做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。没赶上这一版不用补，把 `version` 写成下一版，跟着下一版发。
 
@@ -117,7 +128,7 @@ Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` �
 python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
 ```
 
-只要 Python 3.12 和这个仓库，Linux、macOS、Windows 都能跑，按文件名认是哪个平台。它和发版时用同一段代码，通过就能收，并打印两个文件的 SHA-256。核对这些：
+只要 Python 3.12 和这个仓库，Linux、macOS、Windows 都能跑，按文件名认是哪个平台。登记的时候 GitHub 用同一段代码再核一遍，通过就能收。它打印两个文件的 SHA-256。核对这些：
 
 - 文件名、普通文件、不为空、小于 2 GiB，两个文件都能完整读到底；
 - 成员路径安全，没有重复；整包里只有目录、普通文件和指向包内的相对链接；
@@ -132,7 +143,7 @@ python3 -I tools/pubrel/desktop_package.py --version X.Y.Z --assets <目录>
 - 公开规则的隐私扫描。源码包里的 `.tar`、`.tar.gz`、`.tar.xz`、`.tar.bz2` 会再展开一层扫；
 - 主目录路径。Linux 整包里不能有 `/home/<名字>/`，`runner` 和上游 FFmpeg 带的 `user`、`usr` 除外；macOS 整包里不能有 `/Users/<名字>/`，`runner` 和管理器提示里举例的 `you` 除外。源码包里上游文件本来就有很多人名，只查运行这条命令的用户自己的主目录，所以**在自己机器上编的，就在那台机器上自查**。
 
-发版时会用私有规则再扫一遍，但私有规则不认识打包的人，认不出他的主目录，要靠这里查。上游自带、确认能留的，在 [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json) 加一条：`path` 是包里的路径（Linux 的不带最外层目录），`rule` 和 `string_sha256` 照报错里写的填。
+发版时不再扫。私有规则只有维护者有，也不认识打包的人，认不出他的主目录，要靠这里查。登记之前由维护者决定要不要另外用私有规则扫，默认不扫；要扫就设好 `MODAVD_PRIVATE_RULES` 再跑同一条自查命令。上游自带、确认能留的，在 [`privacy-allowlist.json`](../../scripts/privacy-allowlist.json) 加一条：`path` 是包里的路径（Linux 的不带最外层目录），`rule` 和 `string_sha256` 照报错里写的填。
 
 ### 取输入
 
@@ -172,11 +183,12 @@ python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 
    }
    ```
 
-3. PR 合进 main 以后，发这一版时就会带上。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。文件名里有整包版本，改跟下一版发时要按新版本重打。
+3. PR 上和合进 main 以后，[`desktop-package.yml`](../../.github/workflows/desktop-package.yml) 各跑一次：下载登记的两个文件，核哈希，跑自查。发版链只收在 main 上通过的，没通过就停；要再核一遍，在 main 上手动触发它。
+4. 发这一版时就会带上。大小和摘要取自 GitHub 的 Release 接口，要和登记的一样。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。文件名里有整包版本，改跟下一版发时要按新版本重打。
 
 某一版不带某个平台时，只和它有关的改动（`ports/linux/`、`tests/linux/` 或 `ports/macos/`、`tests/macos/`，以及登记表里它那一节；同一个改动里的文档、`.github/` 和 `tests/contracts/` 不影响判断）的更新说明会自动扣下，留给下一个带它的版本。这是按加入说明的那个提交改了哪些文件判断的，所以说明要和它讲的改动放在同一个 PR，也别和其他平台的改动混在一起：两个平台都改了的，只要带其中一个就会公布。
 
-发版链的 `-DesktopAssets <目录>` 不看登记表，直接用目录里的两个文件，只能和 `-DryRun` 一起用来试。两个平台一起试就给两个目录，用逗号隔开。
+发版链的 `-DesktopAssets <目录>` 不看登记表，在本机自查并使用目录里的两个文件，只能和 `-DryRun` 一起用来试。两个平台一起试就给两个目录，用逗号隔开。
 
 ## 组装和核验
 

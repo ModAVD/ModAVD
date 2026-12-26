@@ -22,7 +22,7 @@ import release_records as records
 import release_tools as release
 
 REPO = ci.REPO
-SUMS = "SHA256SUMS.txt"
+SUMS = ci.SUMS
 NUMBER = r"(?:0|[1-9][0-9]*)"
 
 
@@ -47,22 +47,6 @@ def read_record(version, commit, suffix):
               f"repos/{REPO}/contents/release/{version}.{suffix}?ref={commit}").decode("utf-8")
 
 
-def expected_files(version, assets, sums_text):
-    """{name: (bytes, sha256)} of every package and source bundle, and the packages. The two records must agree."""
-    packages = records.recorded_packages(version, assets)
-    names = records.release_files(version, packages)
-    sums = release.parse_sums(sums_text, f"release/{version}.{SUMS}")
-    if set(sums) != set(names):
-        raise ValueError(f"release/{version}.{SUMS} lists {', '.join(sorted(sums))}, expected {', '.join(sorted(names))}")
-    files = {}
-    for name in sums:
-        size, digest = assets[name].get("bytes"), assets[name].get("sha256")
-        if digest != sums[name] or type(size) is not int or size <= 0:
-            raise ValueError(f"release/{version}.assets.json and release/{version}.{SUMS} differ for {name}")
-        files[name] = (size, digest)
-    return files, packages
-
-
 def no_release(version):
     listed = gh("api", "--hostname", "github.com", "--paginate", f"repos/{REPO}/releases?per_page=100",
                 "--jq", ".[] | {id, tag_name, draft} | tojson").decode().splitlines()
@@ -72,20 +56,12 @@ def no_release(version):
 
 
 def take_windows(version, run_id, names, folder):
-    """The named files out of the artifact of the packaging run."""
+    """The named files out of the artifacts of the packaging run, one artifact each."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("The Windows packages need the number of the package-windows.yml run")
-    run = ci.api(f"repos/{REPO}/actions/runs/{run_id}")
-    listed = ci.api(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
-    archive = folder / "artifact.zip"
-    ci.download(ci.check_run(run, listed, release.package_name(version)), archive)
-    with ci.artifact_files(archive) as files:
-        for name in names:
-            if name not in files:
-                raise ValueError(f"The artifact of run {run_id} has no {name}")
-            with files[name]() as stream:
-                ci.write_new(folder / name, stream)
-    archive.unlink()
+    run, listed = ci.list_run(run_id)
+    for name in names:
+        ci.take_file(run, listed, name, folder / name)
 
 
 def take_platform(version, platform, raw_pins, folder):
@@ -144,8 +120,8 @@ def main():
         check_commit(version, commit)
         no_release(version)
         notes = read_record(version, commit, "md")
-        files, packages = expected_files(version, json.loads(read_record(version, commit, "assets.json")),
-                                         read_record(version, commit, SUMS))
+        files, packages = ci.recorded_files(version, json.loads(read_record(version, commit, "assets.json")),
+                                            read_record(version, commit, SUMS), f"release/{version}.")
         folder.mkdir(parents=True)
         windows = [p for p in packages if p["platform"] == records.WINDOWS]
         if windows:

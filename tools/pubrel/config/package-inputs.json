@@ -2,6 +2,7 @@
   "schema": 1,
   "version": "0.60.0",
   "build": "0.53",
+  "content": "4f3a1fcd37ad348d938aed9e77ae092a81f66e56",
   "keep_incoming": ["window/linux-next-fishtank"],
   "win-x64": {
     "engine": {
