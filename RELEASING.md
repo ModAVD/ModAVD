@@ -4,7 +4,43 @@
 
 整包只组装，不编译、签名或发布组件。管理器独立编号：整包 B 可以重复使用同一管理器 M。无需为了发整包而先发布管理器，选已经发布的正式组件，用冻结记录核对仓库、tag、提交与附件。截图库、输入法、KernelSU 模块、桌面和 Digitalis 转译层也独立编号。组件有新增或移除进第二位，只有修复或变更进第三位，第一位只在维护者要求时调整。各组件核过自己的 CI 后，在组件仓库已合入 main 的提交上推 `vX.Y.Z` tag 发版，与整包发版分开。
 
+## 在 GitHub 上发（没重编引擎和窗口的版本）
+
+只换了管理器、别的组件或随包脚本的版本都这样发，不用谁的电脑，也不上机回归：引擎和窗口就是上一版回归过的那份。要 `maintainers` 组里的人批准。
+
+1. 要带的组件先发好 Release，要带的随包改动先进 `release/<X>.<Y>`。
+2. 打开 [Release 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml)，点 Run workflow，分支留 `main`。版本号留空就是上一版第三位加一。没把握就先勾「试跑」：在 GitHub 上从头拼一遍，列出要换什么、要关哪些 issue，什么都不推、不发。
+3. 打开刚出来的那次运行，点 Review deployments，勾 `release`，点 Approve and deploy。只要批准这一次。
+4. 等它跑完，一般一个多小时。运行页下面的摘要写着这一版换了哪些组件、发了哪些文件、关了哪些 issue。
+
+它依次做：选各组件最新的正式 Release，汇总更新内容，推 `release-prep/<版本>`，拼包，开发版 PR，等 CI 全绿后合，建草稿，对着发版分支上的记录核一遍，建 tag、公开，等关 issue 和 Mirror 酱跑完，并回 `main`。
+
+**停在半路**：摘要里写着停在哪一步、怎么办。处理完，**用同一个版本号**再点一次 Run workflow（会再要一次批准）。做过的会核对后跳过。
+
+- 拼包的那次运行（Package for Windows）不要点 Re-run：重拼出来的 ZIP 哈希不一样，和已经提交的记录对不上。CI 或 Mirror 酱偶发失败的，可以在它们自己的运行里点 Re-run failed jobs。
+- 说 `release-prep/<版本>` 上有别的提交：看一眼是谁推的。没用就关掉它的 PR、删掉那条分支，再点一次。
+- 说草稿不对：删掉草稿，再点一次。**已经公开的 Release 不改、不删**，发错了就发下一版。
+- 找不到修复 PR 的 issue 不会关，标签留着，摘要里列出来，由人核对。
+
+下面这些情况它会停下，改走后面的本机流程：引擎、窗口、补丁和上一版不一样；要动第一、二位版本号；要手写说明（`-Note`）、扣下某条说明（`-Hold`）；新发版线的第一版；不带 Windows 的版本。和上一版比没有任何变化也会停。
+
+`core-contributors` 点得了 Run workflow，但批准不了，没批准就什么都不做。
+
+### 发布用的身份
+
+工作流用 GitHub App `modavd-release` 的一小时令牌写仓库，令牌只限本仓库，每一步各取各的、只带那一步要的权限。编号和私钥在环境 `release` 里（变量 `RELEASE_APP_ID`、密钥 `RELEASE_APP_PRIVATE_KEY`），这个环境只许 `main`，要 `maintainers` 组批准。取令牌只在 [`release-token`](.github/actions/release-token/action.yml) 一处，换身份只改它。
+
+| 应用的权限 | 用在 |
+| --- | --- |
+| Contents 读写 | 推 `release-prep/<版本>`，合两个 PR，看草稿，建 tag，公开 Release |
+| Pull requests 读写 | 开发版 PR、并回 main 的 PR |
+| Workflows 读写 | 推分支、建 tag、公开：发版分支上的工作流文件和 `main` 不同时，GitHub 要这个权限 |
+
+规则集里要给它放行：「版本 tag」的建，「main 保护」只在 PR 上放行（并回 main 要用合并提交，不进合并队列）。
+
 ## 准备组件和构建输入
+
+从这里往下是在维护者的电脑上发：重编了引擎或窗口的版本，和上面列的那些情况。
 
 1. 确认组件已有可用的正式 Release。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。发版开始时取最新正式 Release，要暂缓就在[组件配置](tools/pubrel/config/components.json)里写 `tag`。不以分支头或本机重编件代替附件。Windows 新引擎必带 ModAVDDigitalis，组件发布前就要测好。在线打包时，ZIP 和 `SHA256SUMS.txt` 都要匹配 GitHub 公布的 SHA-256，缓存也一样。预检还会核对[管理器要求的大小上限和必备文件](tools/pubrel/README.md)。若选中的管理器提交仍声明 `DigitalisDigest`，内层 `SHA256SUMS` 的摘要必须与它一致。
 2. 核对[新引擎](tools/build/next/README.md)和[独立窗口](tools/build/README.md)的成品、源码锁与本版选中的补丁组。重编的要先传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再开 PR 登记进 [`package-inputs.json`](tools/pubrel/config/package-inputs.json)，`keep_incoming` 写上这一版留在 `incoming/` 的主题（连上层目录写，如 `window/linux-next-fishtank`）；没重编的不用动。发版链只按这份登记表取引擎、窗口，以及 0.53.0 的整包和源码包（`qemu-img.exe` 等共享文件和它们的源码从里面取）。补丁的上游基准提交变了，或者改了新的上游项目，同时更新 [NOTICE.txt](package/LICENSES/NOTICE.txt) 的「MODIFIED SOFTWARE」。独立窗口没有任何改动时，登记表留着版本 W 的窗口，就是原样沿用：不换锁、不重编、不建窗口源码分支或 tag，发版链自己取版本 W 发布的整包来核对；条件和核对项见[编译说明](tools/build/README.md#沿用已发布的窗口不换锁)。

@@ -1,0 +1,269 @@
+# Releases a version that keeps the engine and the window of the previous one: from choosing the components to the public
+# release, without anybody's computer (ModAVD/ModAVD#958). How to use it: RELEASING.md.
+#
+# One job, because every job that names the environment asks for its own approval, and a token cannot be handed from one job
+# to the next. The package is assembled by package-windows.yml and the draft made by release-draft.yml, in runs of their own
+# that never see the app's token. Every step looks at GitHub first, so a new run with the same version goes on where the last
+# one stopped (tools/pubrel/release_on_github.py).
+name: Release
+run-name: Release ${{ inputs.version || 'the next version' }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号，比如 0.60.1。留空就是上一版第三位加一；接着做停在半路的版本时要填 / Leave empty for the next one
+        required: false
+        type: string
+      dry_run:
+        description: 试跑：在 GitHub 上从头拼一遍，什么都不推、不发 / Dry run, nothing is pushed or released
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Release
+    if: ${{ github.repository == 'ModAVD/ModAVD' && github.ref == 'refs/heads/main' }}
+    runs-on: windows-2025
+    timeout-minutes: 355
+    environment: release # the maintainers team approves the run here
+    permissions:
+      actions: write      # start package-windows.yml and release-draft.yml, read their results
+      contents: read
+      issues: read
+      pull-requests: read
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PYTHONUTF8: '1'
+      TOOL: tools/pubrel/release_on_github.py
+    steps:
+      - name: Checkout with history and tags, without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      # The remote has the name the release tools know; git asks gh, which has the token of the step.
+      - name: Set up git and the work folder
+        run: |
+          "WORK=$(Join-Path $env:RUNNER_TEMP 'rel')" >> $env:GITHUB_ENV
+          git remote add upstream "https://github.com/$env:GITHUB_REPOSITORY.git"
+          git config credential.https://github.com.helper ''
+          git config --add credential.https://github.com.helper '!gh auth git-credential'
+
+      - name: Who releases
+        id: identity
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Choose the version, see how far it got
+        id: start
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          LOGIN: ${{ steps.identity.outputs.login }}
+        run: python -B -I -X utf8 $env:TOOL start "--version=$env:VERSION" --repository . --history (Join-Path $env:RUNNER_TEMP 'history') --login $env:LOGIN --output $env:GITHUB_OUTPUT
+
+      # Until the release PR is merged
+      - name: Choose the components, collect the notes
+        id: prepare
+        if: ${{ steps.start.outputs.commit == '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          BUILD: ${{ steps.start.outputs.build }}
+          MIN_UPDATER: ${{ steps.start.outputs.min-updater }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $dry = @(if ($env:DRY_RUN -eq 'true') { '-DryRun' })
+          pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build $env:BUILD -Version $env:VERSION -NextOnly -MinUpdater $env:MIN_UPDATER `
+            -Unattended -WorkRoot $env:WORK -Until changelog @dry
+
+      - name: 'Dry run: assemble here and show the rest'
+        id: rehearse
+        if: ${{ steps.start.outputs.commit == '' && inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          BUILD: ${{ steps.start.outputs.build }}
+          MIN_UPDATER: ${{ steps.start.outputs.min-updater }}
+        run: |
+          $content = git -C (Join-Path $env:WORK 'ModAVD') rev-parse HEAD
+          $pkg = Join-Path $env:RUNNER_TEMP 'pkg'
+          pwsh -NoProfile -File tools/pubrel/package-from-releases.ps1 -Version $env:VERSION -Content $content -WorkRoot $pkg
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $built = (Get-ChildItem (Join-Path $pkg 'package') -Directory | Where-Object Name -like "*-v$env:VERSION").FullName
+          python -B -I -X utf8 tools/pubrel/ci_package.py record --version $env:VERSION --package $built --records (Join-Path $pkg 'records')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build $env:BUILD -Version $env:VERSION -NextOnly -MinUpdater $env:MIN_UPDATER `
+            -Unattended -WorkRoot $env:WORK -PackageRun (Join-Path $pkg 'records') -DryRun
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          '', '### 会开的发版 PR', '' >> $env:GITHUB_STEP_SUMMARY
+          Get-Content (Join-Path $env:WORK 'pr-release.md') >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Token to push release-prep
+        id: push-token
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          workflows: write # the release branch may have other workflows than main
+      - name: Push the notes and the component table
+        id: push
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.push-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+        run: python -B -I -X utf8 $env:TOOL push --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD') --output $env:GITHUB_OUTPUT
+
+      - name: Have the package assembled
+        id: package
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          CONTENT: ${{ steps.push.outputs.content }}
+        run: python -B -I -X utf8 $env:TOOL package --version $env:VERSION --repository . --content $env:CONTENT --output $env:GITHUB_OUTPUT
+
+      - name: Token to open the release PR
+        id: pull-token
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          pull-requests: write
+          workflows: write
+      # The chain has the app's token under another name and only uses it to push and to open the pull request.
+      - name: Take in the records, commit them, open the release PR
+        id: pull-request
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.pull-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          BUILD: ${{ steps.start.outputs.build }}
+          MIN_UPDATER: ${{ steps.start.outputs.min-updater }}
+          RUN: ${{ steps.package.outputs.run }}
+        run: |
+          pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build $env:BUILD -Version $env:VERSION -NextOnly -MinUpdater $env:MIN_UPDATER `
+            -Unattended -WorkRoot $env:WORK -PackageRun $env:RUN
+
+      - name: Wait for its checks
+        id: checks
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+        run: python -B -I -X utf8 $env:TOOL checks --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD')
+
+      # From here on also for a version whose PR an earlier run merged
+      - name: Token to merge, and to see drafts
+        id: merge-token
+        if: ${{ !inputs.dry_run }}
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          pull-requests: write
+      - name: Merge the release PR
+        id: merge
+        if: ${{ steps.start.outputs.commit == '' && !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+        run: python -B -I -X utf8 $env:TOOL merge --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD') --output $env:GITHUB_OUTPUT
+
+      - name: Have the draft made
+        id: draft
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.merge-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
+          LOGIN: ${{ steps.identity.outputs.login }}
+        run: python -B -I -X utf8 $env:TOOL draft --version $env:VERSION --commit $env:COMMIT --login $env:LOGIN
+
+      - name: Token to tag and publish
+        id: publish-token
+        if: ${{ !inputs.dry_run }}
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          workflows: write # GitHub asks for it when the tagged commit has other workflows than main
+      - name: Check the draft, tag, publish
+        id: publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.publish-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
+        run: python -B -I -X utf8 $env:TOOL publish --version $env:VERSION --commit $env:COMMIT
+
+      - name: Wait for the issues to be closed and for Mirror 酱
+        id: follow
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+        run: python -B -I -X utf8 $env:TOOL follow --version $env:VERSION
+
+      - name: Token to merge back
+        id: back-token
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        uses: ./.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          pull-requests: write
+      - name: Merge back to main
+        id: merge-back
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.back-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
+        run: python -B -I -X utf8 $env:TOOL merge-back --version $env:VERSION --commit $env:COMMIT
+
+      - name: What was released, or how to go on
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          PREVIOUS: ${{ steps.start.outputs.previous }}
+          COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          JOB: ${{ job.status }}
+          STEPS: >-
+            identity=${{ steps.identity.outcome }} start=${{ steps.start.outcome }} prepare=${{ steps.prepare.outcome }} rehearse=${{ steps.rehearse.outcome }}
+            push=${{ steps.push.outcome }} package=${{ steps.package.outcome }}
+            pull-request=${{ steps.pull-request.outcome }} checks=${{ steps.checks.outcome }} merge=${{ steps.merge.outcome }}
+            draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }} follow=${{ steps.follow.outcome }}
+            merge-back=${{ steps.merge-back.outcome }}
+        run: |
+          $flags = @(if ($env:DRY_RUN -eq 'true') { '--dry-run' })
+          python -B -I -X utf8 $env:TOOL report "--version=$env:VERSION" "--previous=$env:PREVIOUS" "--commit=$env:COMMIT" "--job=$env:JOB" @flags @(-split $env:STEPS)

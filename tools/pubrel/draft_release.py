@@ -6,6 +6,7 @@ config/package-inputs.json. Nothing out of a package is run. Publishing the draf
 which compares it with the same records once more.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -78,8 +79,16 @@ def check_files(files, folder):
     for name, (size, digest) in files.items():
         path = folder / name
         if path.stat().st_size != size or release.sha(path) != digest:
-            raise ValueError(f"{name} is not the file that the release PR recorded")
+            raise ValueError(f"{name} is not the file that the release PR recorded. If somebody pressed Re-run on the packaging run, it "
+                             "assembled other files: package again with a new run and commit the records of that one")
         print(f"ok {digest}  {name}", flush=True)
+
+
+def upload_list(files):
+    """SHA256SUMS.txt as it is uploaded, with the line ends that the release tools write on Windows, and {name: (bytes, sha256)}
+    of everything a release has. `files` is the same without it."""
+    sums = "".join(f"{digest}  {name}\r\n" for name, (_, digest) in files.items()).encode()
+    return sums, {**files, SUMS: (len(sums), hashlib.sha256(sums).hexdigest())}
 
 
 def normal(text):
@@ -98,12 +107,13 @@ def made_draft(version, attempts=4):
                      "delete the draft and run the workflow again")
 
 
-def check_draft(draft, version, notes, wanted):
+def check_draft(draft, version, notes, wanted, *, public=False):
     """What GitHub stored, by its own digests. `wanted` is {name: (bytes, sha256)}."""
     got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in draft["assets"]}
-    if (draft["draft"] is not True or draft["name"] != f"ModAVD {version}" or normal(draft["body"]) != normal(notes)
+    if (draft["draft"] is public or type(draft["draft"]) is not bool or draft["name"] != f"ModAVD {version}" or normal(draft["body"]) != normal(notes)
             or got != wanted or len(draft["assets"]) != len(wanted)):
-        raise ValueError(f"The draft {draft['html_url']} is not what was uploaded; delete it and run the workflow again")
+        raise ValueError(f"The published release {draft['html_url']} is not what the records say; it stays as it is, look at it" if public else
+                         f"The draft {draft['html_url']} is not what was uploaded; delete it and run the workflow again")
 
 
 def main():
@@ -130,11 +140,9 @@ def main():
             if package["platform"] != records.WINDOWS:
                 take_platform(version, package["platform"], inputs.PINS.read_text(encoding="utf-8"), folder)
         check_files(files, folder)
-        # The record with the line ends that the release tools give the uploaded file, which is written on Windows.
-        sums = "".join(f"{digest}  {name}\r\n" for name, (_, digest) in files.items()).encode()
+        sums, wanted = upload_list(files)
         (folder / SUMS).write_bytes(sums)
         (folder / "notes.md").write_text(notes, encoding="utf-8", newline="\n")
-        wanted = {**files, SUMS: (len(sums), release.sha(folder / SUMS))}
         # No --target: GitHub may refuse this token a commit whose workflows are not those of main. The maintainer's script
         # makes the tag on `commit` before it publishes, and then the target of the draft does not count.
         gh("release", "create", f"v{version}", "--repo", REPO, "--draft", "--title", f"ModAVD {version}",

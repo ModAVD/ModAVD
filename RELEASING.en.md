@@ -4,7 +4,43 @@
 
 The package assembles binaries; it does not build, sign or publish components. The manager is versioned independently. Several bundle versions (B) can ship the same manager (M). Do not publish a manager just to build a bundle: use a published component and verify its frozen repository, tag, commit and assets. The capture library, host IME, KernelSU modules, launcher and Digitalis translator are independently versioned too. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. After its CI passes, release each component independently of the bundle by pushing a `vX.Y.Z` tag on a commit already merged into main of its own repository.
 
+## Releasing on GitHub (engine and window not rebuilt)
+
+This is how to release a version that only changes the manager, other components or the packaged scripts. It needs nobody's computer and no test on a device: the engine and the window are the ones that were tested for the previous version. Somebody in the `maintainers` team has to approve it.
+
+1. Publish the component Releases that go in, and merge packaged changes into `release/<X>.<Y>` first.
+2. Open the [Release workflow](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml) and press Run workflow on `main`. Leave the version empty for the next patch version. If you are not sure, tick the dry run first: it assembles everything on GitHub, lists what changes and which issues would be closed, and pushes and releases nothing.
+3. Open the new run, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough.
+4. Wait for it, usually a bit over an hour. The summary of the run lists the components that changed, the files that were released and the issues that were closed.
+
+It selects the latest stable Release of each component, collects the notes, pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, waits for the issues and Mirror 酱, and merges back to `main`.
+
+**When it stops halfway**, the summary says where and what to do. Then press Run workflow again **with the same version** (it asks for approval again). What is already done is checked and skipped.
+
+- Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes than the records that are committed. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
+- Other commits on `release-prep/<version>`: see who pushed them. If they are not needed, close the PR, delete the branch and start again.
+- A wrong draft: delete it and start again. **Never change or delete a published Release**; release the next version instead.
+- Issues without a fixing PR are not closed. They keep their label and are listed in the summary for somebody to check.
+
+It stops, and the local procedure below applies, when the engine, the window or the patches differ from the previous version, when the major or minor version changes, when notes have to be written by hand (`-Note`) or held back (`-Hold`), for the first version of a release line, and for a version without Windows. It also stops when nothing changed since the previous version.
+
+`core-contributors` can press Run workflow but cannot approve, and nothing happens without approval.
+
+### The identity it releases with
+
+The workflow writes with one-hour tokens of the GitHub App `modavd-release`, for this repository only; each step takes its own with just the permissions it needs. The ID and the private key are in the environment `release` (variable `RELEASE_APP_ID`, secret `RELEASE_APP_PRIVATE_KEY`), which allows only `main` and requires approval from `maintainers`. The token is taken in one place, [`release-token`](.github/actions/release-token/action.yml); that is the file to change for another identity.
+
+| Permission of the app | Used for |
+| --- | --- |
+| Contents: write | push `release-prep/<version>`, merge the two PRs, see the draft, create the tag, publish |
+| Pull requests: write | open the release PR and the PR that merges back to main |
+| Workflows: write | push the branch, create the tag, publish: GitHub asks for it when the workflow files on the release branch differ from `main` |
+
+The rulesets have to let it through: creating version tags, and `main` for pull requests only (the merge back needs a merge commit and does not go through the merge queue).
+
 ## Prepare components and build inputs
+
+From here on: releasing on the maintainer's computer, for versions with a rebuilt engine or window and the other cases listed above.
 
 1. Confirm that the components have published Releases with the required attachments and sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. The chain selects the latest stable releases at the start. To hold one back, set a `tag` in the [component policy](tools/pubrel/config/components.json). Do not substitute branch heads or local builds. Windows Next packages require ModAVDDigitalis. Test it before publishing the component. Online builds check both the ZIP and `SHA256SUMS.txt` against the SHA-256 digests from GitHub, including cached copies. Preflight also checks the [size limits and files required by the manager](tools/pubrel/README.en.md). If the selected manager commit still declares `DigitalisDigest`, the digest of the inner `SHA256SUMS` must match it.
 2. Check the [new engine](tools/build/next/README.en.md) and [independent window](tools/build/README.en.md) binaries, source locks and selected patch groups. Whatever was rebuilt goes into a Release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) first and is then registered in [`package-inputs.json`](tools/pubrel/config/package-inputs.json) with a pull request, where `keep_incoming` lists the topics that stay in `incoming/` this time (with their parent directory, such as `window/linux-next-fishtank`); leave the rest alone. The chain takes the engine, the window and the package and sources ZIP of 0.53.0 (`qemu-img.exe`, the other shared files and their sources come from them) only from that table. If the upstream base commit of a patch group changes, or another upstream project is patched, update "MODIFIED SOFTWARE" in [NOTICE.txt](package/LICENSES/NOTICE.txt) too. When nothing about the independent window changed, leave the window of release W in the table: it ships unchanged, with no lock rotation, rebuild, window source branch or tag, and the chain fetches the published package of W itself to check it; see the [build notes](tools/build/README.en.md#reusing-a-released-window-no-lock-rotation) for the conditions and checks.

@@ -87,18 +87,26 @@ The hashes in the records are compared with the real files on GitHub when [the d
 python -B -I tools/pubrel/ci_package.py package --version <version> --run <run number> --output <package output> --folder <where it goes> [--which full]
 ```
 
-The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded records stay in `<WorkRoot>/ci/` and can be taken in again after they have expired on GitHub; when the packages have expired, run the workflow again with the same commit.
+The package is not made again after that. Committing the patch records and the release files on the release branch does not change it, so the ZIP that was regressed is the one that is published. Any other change on the release branch needs another workflow run with the new commit. The downloaded records stay in `<WorkRoot>/ci/` and can be taken in again after they have expired on GitHub; 
+
+**Do not press Re-run on a packaging run**: every assembly makes ZIP files with other hashes, which do not match the records that were taken in, and the first files cannot be got back. If somebody did, or the artifacts have expired (30 days), start the workflow anew with the same content commit, take in the new run number with `-PackageRun` and commit the release records again.
 
 GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
 
+### From start to end on GitHub
+
+Versions that keep the engine and the window are released by [`release.yml`](../../.github/workflows/release.yml); [RELEASING.en.md](../../RELEASING.en.md#releasing-on-github-engine-and-window-not-rebuilt) says what to press. It runs this same `release-chain.ps1` with `-Unattended`: no local configuration, the source baseline taken out of published source bundles, always a release PR, whose head is written down as `Reviewed-Head`. It stops when the engine, the window or the patches differ from the previous version, or when nothing changed. The other steps (pushing, starting the assembly, waiting for checks, merging, checking the draft, publishing, merging back) are in `release_on_github.py`, one subcommand for each step of the workflow.
+
+It stores nothing: each step looks at what this version already has on GitHub. The release commits have a fixed author and date, so the same input is the same commit. A new run therefore pushes to the same branch, and a branch with other commits on it refuses the push.
+
 ### Making the draft on GitHub
 
-After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the head of the release branch after the merge and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases, and makes a draft, so nobody has to download the files and upload them again. The maintainer's publish script starts it and waits for it.
+After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the head of the release branch after the merge and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases, and makes a draft, so nobody has to download the files and upload them again. [release.yml](../../RELEASING.en.md#releasing-on-github-engine-and-window-not-rebuilt) and the maintainer's publish script start it and wait for it.
 
 - The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the head of the release branch. If one file does not match, no draft is made. The commit has to be the head of the protected release branch.
 - If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
 - It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records and makes the tag on the release commit before making it public. Do not publish the draft on the web page: the tag would end up on main.
-- Each of the three Windows files is in an artifact of its own and is downloaded and checked on its own. It cannot be used when they have expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
+- Each of the three Windows files is in an artifact of its own and is downloaded and checked on its own. It cannot be used for packages assembled locally or for versions whose release records are attachments; those are uploaded from the local machine. Expired artifacts cannot be replaced from there with the same files either: [assemble and take in again](#continuing-with-a-package-from-github).
 
 ## Linux and macOS packages
 
@@ -203,6 +211,6 @@ In a version without the package of a platform, the notes of changes that concer
 
 ### Reuse an already released Next engine build
 
-Same-version builds must match the current patch registration. For a repack, pass the previous engine ZIP and build manifest. Packaging still checks the full ZIP size and SHA-256, internal marker, and individual files. If registration has advanced, the chain starts at the build version and selects the earliest release tag matching the exact artifact digest, patch bases, counts and trees. The source bundle includes the historical registration and patch bytes; the chain verifies the existing organization source tags without replaying or publishing them again. If it cannot prove the match, it stops. When the patch groups still match, the normal path applies. The next rebuild resumes from the actual published source head.
+Same-version builds must match the current patch registration. For a repack, pass the previous engine ZIP and build manifest. Packaging still checks the full ZIP size and SHA-256, internal marker, and individual files. For an engine built for an earlier version, the chain starts at that version and selects the earliest release tag matching the exact artifact digest, patch bases, counts and trees, whether or not the registration has moved since. The source bundle includes the historical registration and patch bytes; the chain asks GitHub about the existing organization source tags without replaying or publishing them again, and needs no local clones for it. If it cannot prove the match, it stops. The next rebuild resumes from the actual published source head.
 
 Unshipped patches, their release-note fragments, and associated issues are deferred. If a fragment cannot be mapped, review it and use `-Hold ModAVD:<file>`. Logs, the release pull request, and the announcement identify the reused build. Pass `-RequireRebuiltEngine` to `release-chain.ps1` or `release.ps1` when a fresh engine is required.

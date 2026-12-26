@@ -35,6 +35,8 @@ jobs:
           python3 -I tools/pubrel/test_platform_packages.py
       - name: Test making the draft release on GitHub
         run: python3 -I tools/pubrel/test_draft_release.py
+      - name: Test the release on GitHub from start to end
+        run: python3 -I tools/pubrel/test_release_on_github.py
       - name: Test the release workflows' checks
         run: python3 -I tools/pubrel/test_release_ci.py
       - name: Test the SDK build helper

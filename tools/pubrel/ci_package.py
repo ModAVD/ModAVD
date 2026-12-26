@@ -261,6 +261,15 @@ def record_command(args):
     print(f"Records of {version}: {size:,} bytes; {len(files)} files to upload have the recorded hashes")
 
 
+def rerun_hint(run, taken):
+    """Why files of the run that the records came from can be other files: every assembly makes ZIPs with other hashes."""
+    if str(run["run_attempt"]) == str(taken):
+        return "The records are of this very attempt: something changed the file"
+    return (f"The records are of attempt {taken}, but somebody pressed Re-run and attempt {run['run_attempt']} assembled the package "
+            "again, with other hashes. The first files are gone: start package-windows.yml anew, take in the new run and commit "
+            "its release records")
+
+
 def package_command(args):
     """One package of the run, for the regression. The records say which file it has to be."""
     names = release.release_records.release_files(args.version, release.release_records.release_packages(args.version))
@@ -270,10 +279,12 @@ def package_command(args):
     if not target.is_file() or release.sha(target) != expected:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
-        take_file(*list_run(int(args.run)), name, target)
+        run, listed = list_run(int(args.run))
+        take_file(run, listed, name, target)
         if (actual := release.sha(target)) != expected:
             target.unlink()
-            raise ValueError(f"{name} of run {args.run} has SHA-256 {actual}, the records say {expected}")
+            raise ValueError(f"{name} of run {args.run} has SHA-256 {actual}, the records say {expected}. "
+                             + rerun_hint(run, release.load(args.output / BUILT_FROM).get("run_attempt")))
     print(f"{expected}  {target}")
 
 

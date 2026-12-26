@@ -1,0 +1,41 @@
+name: Release token
+description: >-
+  The identity that release.yml writes with: a one-hour token of the release app, for this repository alone and with only
+  the permissions asked for. To release under another identity, change this file.
+
+inputs:
+  app-id:
+    description: ID of the app (variable RELEASE_APP_ID of the environment release)
+    required: true
+  private-key:
+    description: Private key of the app (secret RELEASE_APP_PRIVATE_KEY of the environment release)
+    required: true
+  contents:
+    description: read or write
+    default: read
+  pull-requests:
+    description: write, or nothing
+    default: ''
+  workflows:
+    description: write, or nothing
+    default: ''
+
+outputs:
+  token:
+    description: The token; revoked when the job ends
+    value: ${{ steps.app.outputs.token }}
+  login:
+    description: Who GitHub says did what this token does
+    value: ${{ steps.app.outputs.app-slug }}[bot]
+
+runs:
+  using: composite
+  steps:
+    - id: app
+      uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+      with:
+        client-id: ${{ inputs.app-id }}
+        private-key: ${{ inputs.private-key }}
+        permission-contents: ${{ inputs.contents }}
+        permission-pull-requests: ${{ inputs.pull-requests }}
+        permission-workflows: ${{ inputs.workflows }}

@@ -10,6 +10,9 @@ on:
     paths:
       - '.github/workflows/desktop-package.yml'
       - 'tools/pubrel/config/package-inputs.json'
+      - 'tools/pubrel/desktop_package.py'
+      - 'tools/pubrel/platform_packages.py'
+      - 'tools/pubrel/package_inputs.py'
   push:
     branches: [main]
     paths:

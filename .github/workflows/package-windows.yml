@@ -4,7 +4,8 @@
 # for the release chain. A pull request that changes these tools builds the registered
 # published version again and compares it with the release, file by file.
 name: Package for Windows
-run-name: Package for Windows ${{ inputs.version }}
+# release_on_github.py finds the run of a commit by this title
+run-name: Package for Windows ${{ inputs.version }} ${{ inputs.content }}
 
 on:
   workflow_dispatch:
