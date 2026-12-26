@@ -33,15 +33,11 @@
         "显示器熄屏后，新引擎的窗口照常出画面，远程看时不再停住或变灰 (#949)",
         "损坏的 ASTC 纹理不再解出随机颜色，统一显示成规范规定的洋红色 (#915)",
         "修复 Windows 随包磁盘工具无法打开路径含中文的磁盘文件的问题 (#926)",
-        "macOS 从 Mirror 酱更新时只请求整包，避免收到无法安装的增量包 (ModAVD/ModAVDManager#683)",
-        "macOS 在慢速磁盘上更新时，不再因文件核对耗时过长而误判签名超时 (ModAVD/ModAVDManager#699)",
-        "macOS 更新时，管理器会直接解压已核对的更新包，避免误读同一路径下的其他文件 (ModAVD/ModAVDManager#692)",
         "切换更新源时，即使暂时无法解密，也会保留已保存的 CDK 和 GitHub token (ModAVD/ModAVDManager#684)",
         "Windows 增量更新后，磁盘工具随包提供的中文路径支持可立即生效 (ModAVD/ModAVDManager#685)",
         "修复问题包混入其他进程日志时可能误判《明日方舟》热更新页资源初始化失败的问题 (ModAVD/ModAVDManager#682)",
         "配合新版引擎，实例无法访问管理器的本机端口，管理器重开后仍生效 (ModAVD/ModAVDManager#678)",
         "Windows 新引擎的实例默认关闭 UWB，安卓不再每秒查找缺失的硬件 (ModAVD/ModAVDManager#677)",
-        "macOS 更新时会拒绝含有组内或其他用户可写文件的更新包 (ModAVD/ModAVDManager#687)",
         "Windows 导入大容量新引擎实例时，减少重建数据盘产生的额外磁盘占用 (ModAVD/ModAVDManager#676)",
         "管理器和命令行的提示改用现在的按钮和选项名称，不再叫内测包 (ModAVD/ModAVDManager#675)"
       ]
@@ -76,15 +72,11 @@
         "The new engine's window keeps its picture after the monitors go off, so it no longer freezes when viewed remotely (#949)",
         "Broken ASTC textures now show the magenta error color of the specification instead of random colors (#915)",
         "The bundled Windows disk tool can now open disk images with Chinese characters in their paths (#926)",
-        "On macOS, MirrorChyan updates now request full packages to avoid incompatible delta packages (ModAVD/ModAVDManager#683)",
-        "On macOS, slow file checks no longer cause updates to time out during signature verification (ModAVD/ModAVDManager#699)",
-        "On macOS, the updater now extracts the verified archive directly to avoid reading another file at the same path (ModAVD/ModAVDManager#692)",
         "Switching update sources keeps the saved CDK and GitHub token even when they cannot be decrypted (ModAVD/ModAVDManager#684)",
         "Windows delta updates now apply the bundled disk tool’s support for Chinese paths immediately (ModAVD/ModAVDManager#685)",
         "Problem reports now ignore other processes' logs when classifying Arknights hot-update initialization failures (ModAVD/ModAVDManager#682)",
         "With the updated engine, instances cannot reach the manager’s local port, even after the manager restarts (ModAVD/ModAVDManager#678)",
         "New-engine instances on Windows turn UWB off, so Android no longer looks for the missing UWB hardware every second (ModAVD/ModAVDManager#677)",
-        "macOS updates now reject packages containing group-writable or world-writable files (ModAVD/ModAVDManager#687)",
         "Importing a large instance on the new engine takes up less extra disk space on Windows while rebuilding the data disk (ModAVD/ModAVDManager#676)",
         "Hints in the manager and the command line now use the current button and option names (ModAVD/ModAVDManager#675)"
       ]
@@ -101,11 +93,7 @@
             8,
             9,
             10,
-            11,
-            12,
-            13,
-            14,
-            15
+            11
           ],
           "变更": [
             10,
