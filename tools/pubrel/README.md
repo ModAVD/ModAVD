@@ -82,6 +82,15 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 
 进包内容没变、发版记录挂附件的版本，和给了 `-MinorReason`、`-MajorReason`、`-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。
 
+### 在 GitHub 上建草稿
+
+发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、合并后的发版分支头和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。维护者的发布脚本会替你触发、等它跑完。
+
+- 放哪些文件、每个多大、哈希和发布说明，都以发版分支头上的 `release/<版本>.*` 为准；取来的文件有一个对不上就不建。这个提交必须是受保护的发版分支的头。
+- 版本已经有草稿或 Release 就停，不改已有的。建到一半失败的，把草稿删掉再跑。
+- 它不发布、不建 tag、不运行包里的任何东西。建完由发布脚本照同一份记录再核一遍，在发版提交上建好 tag，然后才公开。不要在网页上直接点发布，那样 tag 会落在 main 上。
+- artifact 过期、本机打的包、发版记录挂附件的版本用不了它，从本机上传。
+
 ## Linux 和 macOS 整包
 
 Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告、隐私扫描和发布后的核对。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。

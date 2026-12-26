@@ -80,6 +80,15 @@ The package is not made again after that. Committing the patch records and the r
 
 GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
 
+### Making the draft on GitHub
+
+After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the head of the release branch after the merge and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases, and makes a draft, so nobody has to download the files and upload them again. The maintainer's publish script starts it and waits for it.
+
+- The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the head of the release branch. If one file does not match, no draft is made. The commit has to be the head of the protected release branch.
+- If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
+- It publishes nothing, makes no tag and runs nothing out of a package. The publish script checks the draft against the same records and makes the tag on the release commit before making it public. Do not publish the draft on the web page: the tag would end up on main.
+- It cannot be used when the artifact has expired, for packages assembled locally, or for versions whose release records are attachments. Those are uploaded from the local machine.
+
 ## Linux and macOS packages
 
 The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement, privacy scan and checks after publishing. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
