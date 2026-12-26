@@ -1,6 +1,6 @@
 # 待收录的补丁 / Patches waiting to be taken in
 
-PR 已经合并、还没收进 [`patches/`](../patches/README.md) 的补丁放在这里。收录后从这里删掉，署名保留。怎么改源码、导出补丁见文档站[模拟器本体](https://modavd.github.io/develop/emulator)。
+PR 已经合并、还没收进 [`patches/`](../patches/README.md) 的补丁放在这里。交新补丁先开 issue，再开 PR。收录后从这里删掉，署名保留。怎么改源码、导出补丁见文档站[模拟器本体](https://modavd.github.io/develop/emulator)。
 
 | 目录 | 放什么 | 收录到 |
 |---|---|---|
@@ -22,7 +22,7 @@ PR 已经合并、还没收进 [`patches/`](../patches/README.md) 的补丁放�
 
 ---
 
-Patches whose PR is merged but which are not yet in [`patches/`](../patches/README.md) are kept here. They are removed from here once taken in, with their authorship kept. How to change the source and export a patch is in [The emulator itself](https://modavd.github.io/en/develop/emulator) on the docs site.
+Patches whose PR is merged but which are not yet in [`patches/`](../patches/README.md) are kept here. For a new patch, open an issue first, then a PR. Patches are removed from here once taken in, with their authorship kept. How to change the source and export a patch is in [The emulator itself](https://modavd.github.io/en/develop/emulator) on the docs site.
 
 | Directory | What goes in it | Taken into |
 |---|---|---|

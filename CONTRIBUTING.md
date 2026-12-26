@@ -36,8 +36,8 @@ issue、PR、评论和提交说明用中文或英文都可以。
 | 目录 | 内容 | 来源 | 怎么改 |
 |---|---|---|---|
 | 根目录的 `*.md` | 项目总览、参与和发版说明、第三方组件 | 手写 | 直接提 PR |
-| `docs/` | macOS 的规划、验收和发行文档。使用和开发文档在[文档站的仓库](https://github.com/ModAVD/modavd.github.io) | 手写 | 直接提 PR |
-| `incoming/` | PR 合并了、还没收录的补丁：`engine/` 是引擎，`window/` 是窗口程序 | `git format-patch` 导出 | 直接提 PR，见 [incoming/README.md](incoming/README.md) |
+| `docs/` | `docs/macos/` 是 macOS 的设计、规划、验收和发行文档；几个平台共用的设计文档放 `docs/architecture/`。使用和开发文档在[文档站的仓库](https://github.com/ModAVD/modavd.github.io) | 手写 | 直接提 PR |
+| `incoming/` | PR 合并了、还没收录的补丁：`engine/` 是引擎，`window/` 是窗口程序 | `git format-patch` 导出 | 先开 issue，再提 PR，见 [incoming/README.md](incoming/README.md) |
 | `patches/` | 已收录的补丁：`engine/` 是引擎，`window/` 是窗口程序，其余是经典引擎，见 [patches/README.md](patches/README.md) | 维护者收录，同时更新 `series.json` 和 `BASE.md` | 新补丁放 `incoming/`；经典引擎固定在 0.53.0，不再改 |
 | `package/` | 随包脚本和许可证 | 手写 | 直接提 PR，写法见 [package/README.md](package/README.md) |
 | `changelog.d/` | 给用户看的更新说明 | 手写 | 和改动放在同一个 PR，见 [changelog.d/README.md](changelog.d/README.md) |
@@ -45,8 +45,8 @@ issue、PR、评论和提交说明用中文或英文都可以。
 | `release/` | 各版本的公告、校验和和组件记录 | 发版工具写 | 不手改。这里没有的版本，记录在对应 Release 的附件里 |
 | `tools/` | 编译和发版工具 | 手写 | 先开 issue，见 [tools/README.md](tools/README.md) |
 | `scripts/` | CI 检查和隐私扫描，发版工具也用 | 手写 | 先开 issue |
-| `ports/macos/` | macOS 打包工具和 NextDisplay 原生窗口原型 | 手写 | 先读 [ports/macos/README.md](ports/macos/README.md) |
-| `tests/` | macOS 测试和窗口协议的样例。其他测试在被测工具旁边 | 手写 | 和被测的改动放在同一个 PR |
+| `ports/` | 各平台的打包工具。`ports/macos/` 是 macOS 的，还有 NextDisplay 原生窗口原型；Linux 的放 `ports/linux/` | 手写 | macOS 的先读 [ports/macos/README.md](ports/macos/README.md) |
+| `tests/` | `tests/macos/` 是 macOS 测试，`tests/contracts/` 是窗口协议的样例；Linux 的测试放 `tests/linux/`。其他测试在被测工具旁边 | 手写 | 和被测的改动放在同一个 PR |
 | `assets/` | 图标、横幅和截图 | 手写 | 先开 issue，见 [assets/README.md](assets/README.md) |
 | `bridge/` | 指向 ModAVDBridge 的跳转页 | 手写 | 执行桥已停止开发，不收改动 |
 
@@ -55,7 +55,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
   - 补丁直接就是要收的样子。测试脚本不放进补丁，写在 PR 说明里或放主题目录的 `tests/` 里。
   - 只对某个平台有效的补丁，标题用平台前缀（Windows 的 `whpx:`、`file-win32:`，macOS 的 `hvf:`、`macos:`），主题名也带上平台。
   - 审过就合并，署名保留。Windows 的补丁随下一版发出；Linux、macOS 的留在 `incoming/`，等对应平台出包时收录。
-- **提交前自己跑**：至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`。改了 `tools/pubrel/` 或 `scripts/`，再跑 `python -I tools/pubrel/test_release.py --work <全新临时目录>`。CI 的全部检查见 [check.yml](.github/workflows/check.yml)。
+- **提交前自己跑**：至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`。改了 `tools/pubrel/` 或 `scripts/`，再跑 `python -I tools/pubrel/test_release.py --work <全新临时目录>`。`metadata` 不试着套用 `incoming/` 的补丁，提交前自己在对应的源码分支上套一遍。CI 的检查在 [.github/workflows/](.github/workflows/)：`check.yml` 每个 PR 都跑，macOS 打包和 Windows 组包按改动的路径触发。
 - **本机路径**不写进仓库，用参数或本机配置，见 [tools/README.md](tools/README.md)。
 - **`scripts/privacy.py`** 在 ModAVD、ModAVDManager、ModAVDHostIME、ModAVDExtras、modavd.github.io 里是逐字节相同的一份，各仓库的 CI 会和这里的 `main` 比。先改这里，再原样复制过去。
 - **workflow**：第三方 action 钉到 40 位提交 SHA，不用自托管 runner，不用 `pull_request_target`。例外是 `auto_labels.yml`：它要给 fork 来的 PR 加标签，不检出、不运行 PR 里的代码。`mirrorchyan_*.yml` 由 Mirror 酱官方维护，照原样保留。
