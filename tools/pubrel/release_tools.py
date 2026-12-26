@@ -693,27 +693,31 @@ def kept_topics(paths, keep):
     return sorted(topics)
 
 
-def linux_only(repo, commit, paths):
-    """Whether a ModAVD change (its squash merge `commit` and the paths it changed) concerns the Linux package alone, so
-    that it is out only with a release that has that package. In the table of registered files only the Linux section
-    counts as Linux. A commit that is not in `repo` leaves the table undecided: not Linux alone."""
+def other_platforms_only(repo, commit, paths):
+    """The platforms other than Windows that a ModAVD change (its squash merge `commit` and the paths it changed) is for, when
+    it concerns nothing else: it is out only with a release that has the package of one of them. Empty otherwise. In the
+    table of registered files each platform has its own section. A commit that is not in `repo` leaves the table undecided:
+    empty."""
     def table(ref):
         try:
             return json.loads(git(repo, "show", f"{ref}:{PACKAGE_INPUTS}"))
         except RuntimeError:
             return {}
-    linux = False
+    others = set(release_records.EXTENSIONS) - {release_records.WINDOWS}
+    found = set()
     for path in paths:
-        if path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/")) or ("/" not in path and path.endswith(".md")):
+        # tests/contracts/ has test data shared by the ports; the changes to the macOS window come with some
+        if path.startswith((checks.FRAGMENT_DIR + "/", "docs/", ".github/", "tests/contracts/")) or ("/" not in path and path.endswith(".md")):
             continue
         if path == PACKAGE_INPUTS:
             before, after = table(f"{commit}^"), table(commit)
-            if before.pop("linux-x64", None) == after.pop("linux-x64", None) or before != after:
-                return False
-        elif not path.startswith(("ports/linux/", "tests/linux/")):
-            return False
-        linux = True
-    return linux
+            concerned = {key for key in before.keys() | after.keys() if before.get(key) != after.get(key)}
+        else:
+            concerned = {p for p in others if path.startswith(tuple(f"{top}/{release_records.port(p)}/" for top in ("ports", "tests")))}
+        if not concerned or not concerned <= others:
+            return set()
+        found |= concerned
+    return found
 
 
 def incoming_pr_command(args):
@@ -723,7 +727,7 @@ def incoming_pr_command(args):
         raise ValueError("No changed paths returned for the PR")
     print(json.dumps({"only_notes": all(p.startswith(checks.FRAGMENT_DIR + "/") for p in paths),
                       "topics": kept_topics(paths, args.keep_incoming),
-                      "linux": bool(args.commit) and linux_only(args.repository, args.commit, paths)}))
+                      "platforms": sorted(other_platforms_only(args.repository, args.commit, paths)) if args.commit else []}))
 
 
 def fragment_add_history(commit, name):
@@ -732,7 +736,7 @@ def fragment_add_history(commit, name):
 
 
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
-                  hold_next_bridge=False, auto_held=None, previous_pin=..., without_linux=False):
+                  hold_next_bridge=False, auto_held=None, previous_pin=..., platforms=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
@@ -741,8 +745,8 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
-    With keep_incoming, hold_next_bridge or without_linux (this release has no Linux package), omit the corresponding
-    new files and record them in auto_held.
+    With keep_incoming, hold_next_bridge or platforms (the ones this release has packages for: what is only for others waits),
+    omit the corresponding new files and record them in auto_held.
     held ({"v0.45.0": [file name, ...]}, this repository's part of changelog-held.json, ModAVD#354): files a release
     held back (the feature is not in it). They stay in changelog.d on the release branch, so merging it back to main
     takes nothing away; this version leaves out the ones held for it, and a file the previous release held counts as
@@ -775,13 +779,14 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
         # Follow single-file renames back to the original squash for both the hold and its PR credit.
         # The text may have been edited later, and a reference in it may name the issue, not the PR.
         history = fragment_add_history(commit, name)
-        if keep_incoming or without_linux:
+        if keep_incoming or platforms is not None:
             added = git(repo, "log", "-1", "--format=%H", *history)
             paths = git(repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", added).rstrip("\0").split("\0")
             topics = kept_topics(paths, keep_incoming)
-            if topics or without_linux and linux_only(repo, added, paths):
+            others = other_platforms_only(repo, added, paths) if platforms is not None else set()
+            if topics or others and not others & set(platforms):
                 print(f"ModAVD: automatically held back {name} for {hold_for}: "
-                      + (", ".join(f"incoming/{t}" for t in topics) or "this release has no Linux package"))
+                      + (", ".join(f"incoming/{t}" for t in topics) or f"this release has no package for {', '.join(sorted(others))}"))
                 if auto_held is not None:
                     auto_held.add(name)
                 continue
@@ -1035,7 +1040,7 @@ def collect_command(args):
                 holding["ModAVD"] = manual
     # A file the previous release held by hand and still has not announced stays held (ModAVD 0.54.1: the manager's
     # 576-next-keymap-live.fix.md, held in v0.54.0, came back unless held again). Files held only automatically
-    # (-KeepIncoming, -NoNextBridge, -WithoutLinux) are worked out again from this run's options instead. --unhold lets one go; that is
+    # (-KeepIncoming, -NoNextBridge, -Platforms) are worked out again from this run's options instead. --unhold lets one go; that is
     # recorded under this version (UNHELD) so a rerun does not carry it over again. "none" holds nothing at all.
     unheld = set() if clear else (unhold | {tuple(i.split(":", 1)) for i in previous.get(UNHELD, [])}) - explicit
     carried = {}
@@ -1108,7 +1113,7 @@ def collect_command(args):
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
                                      auto_held=automatic, previous_pin=previous_pin,
-                                     without_linux=name == "ModAVD" and "none" not in given and getattr(args, "without_linux", False))
+                                     platforms=getattr(args, "platforms", None) if name == "ModAVD" and "none" not in given else None)
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
@@ -5825,16 +5830,21 @@ def notes_budget_command(args):
 
 
 def platform_notes(version, packages):
-    """The Linux part of the announcement, which ports/linux writes itself; nothing in a release without that package."""
-    if all(p["platform"] == release_records.WINDOWS for p in packages):
-        return ""
+    """The part of the announcement for each platform other than Windows, which its port writes itself."""
     import desktop_package as desktop
-    sources, = release_records.source_files(version, [release_records.platform_package(version, desktop.PLATFORM)])
-    text = f"\n### Linux x64\n\n{desktop.release_notes()}\n\n"
-    if release_records.has_windows(packages):
-        return text + (f"Linux 包的源码在 `{sources}`；本页其余的包内容和源码说明针对 Windows 的包。\n"
-                       f"The sources of the Linux package are in `{sources}`; the other descriptions here are about the Windows packages.\n")
-    return text + f"源码 / Sources: `{sources}`\n"
+    text, others = "", [p for p in packages if p["platform"] != release_records.WINDOWS]
+    for package in others:
+        title = desktop.PLATFORMS[package["platform"]]["title"]
+        name, (sources,) = title.split()[0], release_records.source_files(version, [package])
+        text += f"\n### {title}\n\n{desktop.release_notes(package['platform'])}\n\n"
+        if release_records.has_windows(packages):
+            last = package is others[-1]
+            text += (f"{name} 包的源码在 `{sources}`{'；本页其余的包内容和源码说明针对 Windows 的包' if last else ''}。\n"
+                     f"The sources of the {name} package are in `{sources}`"
+                     f"{'; the other descriptions here are about the Windows packages' if last else ''}.\n")
+        else:
+            text += f"源码 / Sources: `{sources}`\n"
+    return text
 
 
 def notes(args):
@@ -5863,26 +5873,32 @@ def notes(args):
 
 
 def platforms(args):
-    """Put the finished Linux package into this release's output, or take an earlier one out again when --desktop-assets is
-    not given, then write the checksums and the announcement anew. The Windows packages are not touched."""
+    """Put the finished packages of other platforms into this release's output, one --desktop-assets folder for each, and take
+    out those an earlier run put there; then write the checksums and the announcement anew. The Windows packages are not
+    touched."""
     import desktop_package as desktop
     out = Path(args.output)
     data = load(out / "snapshot.json")
     version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
-    packages, hashes = list(windows), {}
-    if args.desktop_assets:
-        hashes = desktop.check(version, args.desktop_assets)
-        packages.append(release_records.platform_package(version, desktop.PLATFORM))
+    packages, hashes, folders = list(windows), {}, {}
+    for folder in args.desktop_assets or []:
+        package = release_records.platform_package(version, desktop.platform_of(version, folder))
+        if package in packages:
+            raise ValueError(f"--desktop-assets has two folders for {package['platform']}")
+        packages.append(package)
+        for name, digest in desktop.check(version, folder).items():
+            hashes[name], folders[name] = digest, Path(folder)
+    packages.sort(key=lambda p: list(release_records.EXTENSIONS).index(p["platform"]))
     if not packages:
         raise ValueError("A release without a Windows package needs --desktop-assets")
-    # What an earlier run put here: whatever is neither a Windows file nor in the new package's place already.
+    # What an earlier run put here: whatever is neither a Windows file nor in a new package's place already.
     wanted = {*release_records.release_files(version, windows), *hashes} if windows else set(hashes)
     for path in out.glob("ModAVD-*"):
         if path.is_file() and path.name not in wanted:
             path.unlink()
     for name, digest in hashes.items():
         if not (out / name).is_file() or sha(out / name) != digest:
-            copy(Path(args.desktop_assets) / name, out / name)
+            copy(folders[name] / name, out / name)
             if sha(out / name) != digest:
                 raise ValueError(f"{name} changed while it was copied")
     save(out / "snapshot.json", {**data, "packages": packages})
@@ -5937,7 +5953,7 @@ def privacy_release(args):
     for name in ["SHA256SUMS.txt", "release-assets.json", "release-notes.md"]:
         files.append((out / name, name))
     # The packages of other platforms have no folder in release/: their archives are read as they are.
-    files += [(p, p.name) for p in sorted(out.glob("ModAVD-*.tar.gz"))]
+    files += [(p, p.name) for p in sorted(out.glob("ModAVD-*")) if privacy.is_source_archive(p.name)]
     allowlist = REPO / "scripts/privacy-allowlist.json"
     cache = getattr(args, "privacy_cache", None)
     if cache:
@@ -6164,7 +6180,7 @@ def main():
     for name in ("history", "components-dir", "component-cache", "resolved-components", "build", "sdk", "snapshot", "baseline", "package", "output",
                  "emu-src", "sevenzip", "repository", "private-rules", "privacy-cache", "next-engine",
                  "next-engine-manifest", "kernelsu-next-dir", "window-archive", "window-manifest", "window-source",
-                 "window-reuse-package", "desktop-assets",
+                 "window-reuse-package",
                  "next-shared-runtime", "next-shared-sources", "min-automas", "min-updater", "base-snapshot",
                  "fishtank", "compare"):
         parser.add_argument("--" + name)
@@ -6175,7 +6191,10 @@ def main():
     parser.add_argument("--attachment-release", action="store_true")
     parser.add_argument("--next-only", action="store_true")
     parser.add_argument("--no-next-bridge", action="store_true", help="Explicitly omit the optional Next bridge and hold its release fragment")
-    parser.add_argument("--without-linux", action="store_true", help="changelog-collect: hold the notes that only concern the Linux package")
+    parser.add_argument("--platforms", type=lambda text: text.split(","),
+                        help="changelog-collect: the platforms this release has packages for; hold the notes that are only for others")
+    parser.add_argument("--desktop-assets", action="append",
+                        help="platforms: folder with the finished package of another platform and its sources; repeatable")
     parser.add_argument("--commit", help="incoming-pr: the PR's merge commit, to read what it registers")
     # changelog-collect: a hand-written 说明 item (what the user has to do for this version); repeatable
     parser.add_argument("--note", action="append", default=[])

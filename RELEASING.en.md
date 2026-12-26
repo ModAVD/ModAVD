@@ -30,7 +30,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 A version with a release PR can be packaged on GitHub instead of locally: run the command with `-Until changelog` first, push the commit and start `package-windows.yml` with the two commands it prints, and when that is done, go on without `-Until changelog` and with `-PackageRun <run number>`. See [Continuing with a package from GitHub](tools/pubrel/README.en.md#continuing-with-a-package-from-github) for what is checked and for the versions that cannot do this.
 
-Whether the release has a Linux package depends on the `linux-x64` section of the table; the preflight says so. Without it, notes that concern only Linux are held back for the next version that has it. With it, the chain cannot tell whether a fix is in the Linux package, so it stops at `issues` when a fixing pull request only changes Linux: check, then list the issue in `-IssuesFile` with a `Note` and without `Prs`. See [Linux package](tools/pubrel/README.en.md#linux-package) for who builds it and how it is registered.
+Whether the release has a Linux or macOS package depends on the `linux-x64` and `macos-arm64` sections of the table; the preflight says so for each. Notes that concern only a platform without a package are held back for the next version that has it. With a package, the chain cannot tell whether a fix is in it, so it stops at `issues` when all fixing pull requests of an issue only change Linux or macOS: check, then list the issue in `-IssuesFile` with a `Note` and without `Prs`. See [Linux and macOS packages](tools/pubrel/README.en.md#linux-and-macos-packages) for who builds them and how they are registered.
 
 `-Build` is the build number of the classic engine that the shared files belong to; it stays 0.53. `-MinUpdater` is the oldest version that can update straight to this one. It has to be a published package that carries both engines, currently 0.54.0. The caller supplies the tools and component policy. Package inputs come from `release/<X>.<Y>`. Tool updates need no merge into the release line.
 
@@ -41,7 +41,7 @@ The tools come from main, but the release notes come only from the release branc
 | Stage | What it does |
 | --- | --- |
 | `changelog` | Writes or reuses `components.resolved.json` in the work directory, then groups component updates against the last package's selection. Check `-Hold`, `-Unhold` and `-KeepIncoming`. With a release PR, commits the notes and the component table together. |
-| `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. With `-PackageRun` it takes in the package made on GitHub and repeats these checks. The Linux package is added last. |
+| `package` | Fetches attachments from this run's resolution, verifies the assembled manifest, provenance, licenses, ZIP and privacy checks. With `-PackageRun` it takes in the package made on GitHub and repeats these checks. The Linux and macOS packages are added last. |
 | `replay` | Replays rebuilt sources and verifies their trees against the build. Carried sources only check their old tags. |
 | `issues` | A component fix ships only when its PR's merge is an ancestor of the pinned tag. Unshipped fixes remain pending. |
 | `release-commit` | Generates the same records for both paths. For a PR, resolve BASE.md placeholders and commit. Otherwise the chain saves records under `release/` in the work directory and finishes with the publish plan. |
@@ -51,7 +51,7 @@ The tools come from main, but the release notes come only from the release branc
 
 ## A version without Windows
 
-All platforms share the version number. When only Linux has something to release, a version can leave Windows out:
+All platforms share the version number. When only Linux or macOS has something to release, a version can leave Windows out and have either of them or both:
 
 ```powershell
 pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z> -WithoutWindows `
@@ -61,8 +61,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 - Only the third number goes up, and the release branch must have no package changes since the previous release. That way this version does not use up Windows fixes that are not released yet, or their notes.
 - The release records are attachments, the tag is on the release branch's existing commit, and the component table is the previous one.
 - It is not marked as latest: older managers look only at the latest release and would find no update there. The two MirrorChyan workflows skip it. The workflows that run are those of the tagged commit, so release lines up to 0.59 cannot do this, and the chain stops there.
-- Only the issues in `-IssuesFile` are closed, each with a `Note` and without `Prs`. Issues with a fixing PR wait for the next version with Windows. The other way round, issues fixed only in the Linux package stay open in a version without Linux.
-- The release notes come from `-Note`, so the matching files on `main` are not used up. In the next version with both Windows and Linux, hold back what was already announced with `-Hold ModAVD:<file>`.
+- Only the issues in `-IssuesFile` are closed, each with a `Note` and without `Prs`. Issues with a fixing PR wait for the next version with Windows. The other way round, issues fixed only in the Linux or macOS package stay open in a version without that platform; those that also have a fix in the Windows package are closed as usual.
+- The release notes come from `-Note`, so the matching files on `main` are not used up. In the next version with Windows and these platforms, hold back what was already announced with `-Hold ModAVD:<file>`.
 
 ## Regress, merge and publish
 
