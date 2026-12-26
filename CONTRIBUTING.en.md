@@ -27,6 +27,12 @@ Issues, PRs, comments and commit messages can be in English or Chinese.
 
 ## What to change in this repository
 
+For example, where you submit a change to the new engine’s game window depends on which program you’re changing.
+
+- Fishtank, the window program for Windows and Linux, is built from the emulator source. Submit a patch as described in [incoming/README.md](incoming/README.md).
+- For the [native NextDisplay window prototype](ports/macos/next-display/README.md) on macOS, edit the source under `ports/macos/next-display/` in this repository. If the change affects communication with the manager, also check the [window protocol and replay fixtures](tests/contracts/window/v1/README.md). Both guides are in Chinese.
+- To change how the manager starts and connects to the window, see the [window code in ModAVDManager](https://github.com/ModAVD/ModAVDManager/tree/main/internal/emu/window) and open a PR in that repository.
+
 | Directory | What it holds | Where it comes from | How to change it |
 |---|---|---|---|
 | `*.md` at the root | Project overview, contributing and release guides, third-party components | Written by hand | Open a PR directly |
@@ -39,7 +45,7 @@ Issues, PRs, comments and commit messages can be in English or Chinese.
 | `release/` | Release notes, checksums and component records of each version | Written by the release tools | Not edited by hand. The records of a version that is not here are attached to its Release |
 | `tools/` | Build and release tools | Written by hand | Open an issue first, see [tools/README.en.md](tools/README.en.md) |
 | `scripts/` | CI checks and the privacy scan, also used by the release tools | Written by hand | Open an issue first |
-| `ports/` | macOS packaging tools | Written by hand | Read [ports/macos/README.md](ports/macos/README.md) first (in Chinese) |
+| `ports/macos/` | macOS packaging tools and the native NextDisplay window prototype | Written by hand | Read [ports/macos/README.md](ports/macos/README.md) first (in Chinese) |
 | `tests/` | macOS tests and samples of the window protocol. Other tests sit next to the tool they test | Written by hand | In the same PR as the change they test |
 | `assets/` | Icons, banners and screenshots | Written by hand | Open an issue first, see [assets/README.md](assets/README.md) |
 | `bridge/` | A page that points to ModAVDBridge | Written by hand | The execution bridge is discontinued and takes no changes |
