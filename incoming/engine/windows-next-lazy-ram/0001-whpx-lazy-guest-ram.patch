@@ -1,6 +1,6 @@
-From 7448997d49cdf53d47ceb0f8f7d3f87c8303d052 Mon Sep 17 00:00:00 2001
+From c35f80a49b6fcb4a580d04baec3a9a14c54a5d74 Mon Sep 17 00:00:00 2001
 From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
-Date: Sun, 27 Dec 2026 02:52:13 +0800
+Date: Sun, 27 Dec 2026 04:24:59 +0800
 Subject: [PATCH] =?UTF-8?q?=E8=AE=A9=20Windows=20=E6=96=B0=E5=BC=95?=
  =?UTF-8?q?=E6=93=8E=E5=9C=A8=E9=A6=96=E6=AC=A1=E6=98=A0=E5=B0=84=E6=97=B6?=
  =?UTF-8?q?=E6=8F=90=E4=BA=A4=E5=AE=A2=E4=BD=93=E5=86=85=E5=AD=98?=
@@ -8,9 +8,9 @@ MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-启用实验后，WHPX 在映射前才提交这段地址需要的内存。客体交回空闲页时仍按原有方式回收物理页，不再撤销已经拿到的提交额度。
+启用实验后，WHPX 在映射前提交这段地址需要的内存。客体交回空闲页时仍按原有方式回收物理页，已拿到的提交额度保留到退出。
 
-为设备读写准备好跨块的缓冲区。快照或内存转储用到整块内存时，先完成全部提交。
+为设备读写准备好跨块的缓冲区。快照和转储前先提交整段主存。调试命令写文件前先检查提交额度，导出单段物理主存只准备要读的范围。
 
 默认关闭。只有启用按块映射且程序旁有 modavd-lazy-ram.enabled 时才会使用。
 
@@ -21,10 +21,11 @@ Refs ModAVD/ModAVD#940
  hw/virtio/virtio-balloon.c  |  17 ++-
  include/qemu/osdep.h        |   8 +-
  migration/ram.c             |  14 +++
+ system/cpus.c               |  53 +++++++++
  system/physmem.c            |  21 +++-
  target/i386/whpx/whpx-all.c |  50 +++++++-
  util/oslib-win32.c          | 231 +++++++++++++++++++++++++++++++++++-
- 7 files changed, 337 insertions(+), 12 deletions(-)
+ 8 files changed, 390 insertions(+), 12 deletions(-)
 
 diff --git a/dump/dump.c b/dump/dump.c
 index 05cf8e9..79a53d4 100644
@@ -124,6 +125,91 @@ index 35a4126..e045aa0 100644
      xbzrle_load_setup();
      ramblock_recv_map_init();
  
+diff --git a/system/cpus.c b/system/cpus.c
+index 076fd35..f56bbd9 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -44,6 +44,10 @@
+ #include "system/runstate.h"
+ #include "system/cpu-timers.h"
+ #include "system/whpx.h"
++#ifdef _WIN32
++#include "system/address-spaces.h"
++#include "system/ramblock.h"
++#endif
+ #include "hw/core/boards.h"
+ #include "hw/core/hw-error.h"
+ #include "trace.h"
+@@ -865,6 +869,13 @@ void qmp_memsave(uint64_t addr, uint64_t size, const char *filename,
+         return;
+     }
+ 
++#ifdef _WIN32
++    if (size && !qemu_win32_lazy_pin()) {
++        error_setg(errp, "Cannot commit WHPX RAM for memory save");
++        return;
++    }
++#endif
++
+     f = fopen(filename, "wb");
+     if (!f) {
+         error_setg_file_open(errp, errno, filename);
+@@ -893,6 +904,41 @@ exit:
+     fclose(f);
+ }
+ 
++#ifdef _WIN32
++/* Physical reads of ordinary pc.ram need only the selected bytes. Aliases
++ * that cross sections and virtual debug reads can touch other RAM too. */
++static bool win32_prepare_pmemsave(uint64_t addr, uint64_t size)
++{
++    MemoryRegionSection section;
++    RAMBlock *block;
++    bool ok;
++
++    if (!qemu_win32_lazy_enabled || !size) {
++        return true;
++    }
++    if (size - 1 > UINT64_MAX - addr) {
++        return qemu_win32_lazy_pin();
++    }
++    section = memory_region_find(get_system_memory(), addr, size);
++    if (!section.mr) {
++        return qemu_win32_lazy_pin();
++    }
++    block = section.mr->ram_block;
++    if (section.mr == current_machine->ram &&
++        section.offset_within_address_space == addr &&
++        int128_eq(section.size, int128_make64(size)) &&
++        offset_in_ramblock(block, section.offset_within_region) &&
++        size <= block->used_length - section.offset_within_region) {
++        ok = qemu_win32_lazy_prepare(
++            ramblock_ptr(block, section.offset_within_region), size);
++    } else {
++        ok = qemu_win32_lazy_pin();
++    }
++    memory_region_unref(section.mr);
++    return ok;
++}
++#endif
++
+ void qmp_pmemsave(uint64_t addr, uint64_t size, const char *filename,
+                   Error **errp)
+ {
+@@ -900,6 +946,13 @@ void qmp_pmemsave(uint64_t addr, uint64_t size, const char *filename,
+     uint64_t l;
+     uint8_t buf[1024];
+ 
++#ifdef _WIN32
++    if (!win32_prepare_pmemsave(addr, size)) {
++        error_setg(errp, "Cannot commit WHPX RAM for memory save");
++        return;
++    }
++#endif
++
+     f = fopen(filename, "wb");
+     if (!f) {
+         error_setg_file_open(errp, errno, filename);
 diff --git a/system/physmem.c b/system/physmem.c
 index 70f4d61..034a337 100644
 --- a/system/physmem.c
