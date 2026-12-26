@@ -153,7 +153,7 @@ def record(path, unit):
     mode = stat.S_IMODE(info.st_mode)
     if mode & ~0o777:
         raise RuntimeError("更新负载不能含特殊权限：" + path.name)
-    if path.is_symlink():
+    if stat.S_ISLNK(info.st_mode):
         target = os.readlink(path)
         if os.path.isabs(target) or "\\" in target or "\x00" in target:
             raise RuntimeError("更新负载含不安全链接：" + path.name)
@@ -167,6 +167,8 @@ def record(path, unit):
                 "sha256": hashlib.sha256(target.encode("utf-8")).hexdigest()}
     if not stat.S_ISREG(info.st_mode):
         raise RuntimeError("更新负载仅接受普通文件和内部链接：" + path.name)
+    if mode & 0o022:
+        raise RuntimeError(f"更新文件 {path.name}（{mode:04o}）允许同组或其他用户写入，请修正源文件权限后重新装配")
     result = {"type": "file", "mode": mode, "size": info.st_size,
               "sha256": assembler.digest(path)}
     attributes = assembler.signature_xattrs(path)
