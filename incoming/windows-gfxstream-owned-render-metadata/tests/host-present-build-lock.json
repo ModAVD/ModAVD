@@ -98,6 +98,10 @@
       {
         "file": "incoming/windows-next-upscale-framegen-dlss-input/0006-windows-fishtank-native-capture-v4.patch",
         "sha256": "bedf2901127756fe3150cc0314227c40a1348162fd9eb62edfcad2144a45aad0"
+      },
+      {
+        "file": "incoming/windows-next-upscale-framegen-dlss-input/0007-windows-fishtank-live-optical-flow-and-fallback-fixes.patch",
+        "sha256": "4eeb708eabafe444b10ef6d1f01b31e6b945cb4d745f19512edee2abeba0fdec"
       }
     ],
     "base_tree": "106f3349d351ae98f081ea155ea6f056774d84ac"
