@@ -1,0 +1,163 @@
+From 76463fd978ab4bf77e1db5a55486e807cb00f2a0 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 15:17:11 +0100
+Subject: [PATCH] char-win-stdio: write whole lines when the output is not a
+ console
+
+A serial port hands its output over one byte at a time, on the vCPU thread, and
+WriteFile() takes about 3 us however little it writes. The kernel log of an
+Android 17 boot is 260 KB, so its bytes alone cost 0.75 s there.
+
+Collect the output of a file or a pipe up to the end of the line. Text that
+waits without a line end is written after 20 ms. Output on a console is written
+at once, as before.
+---
+ chardev/char-win-stdio.c | 88 ++++++++++++++++++++++++++++++++++------
+ 1 file changed, 76 insertions(+), 12 deletions(-)
+
+diff --git a/chardev/char-win-stdio.c b/chardev/char-win-stdio.c
+index ff3c32b..f305091 100644
+--- a/chardev/char-win-stdio.c
++++ b/chardev/char-win-stdio.c
+@@ -26,10 +26,14 @@
+ #include "qapi/error.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
++#include "qemu/timer.h"
+ #include "chardev/char-win.h"
+ #include "chardev/char-win-stdio.h"
+ #include "qom/object.h"
+ 
++/* How long the start of a line may wait for its end */
++#define WIN_STDIO_FLUSH_MS 20
++
+ struct WinStdioChardev {
+     Chardev parent;
+     HANDLE  hStdIn;
+@@ -38,6 +42,11 @@ struct WinStdioChardev {
+     HANDLE  hInputDoneEvent;
+     HANDLE  hInputThread;
+     uint8_t win_stdio_buf;
++    /* Output that is not on a console, under the chr_write_lock */
++    bool       out_buffered;
++    QEMUTimer *out_timer;
++    int        out_len;
++    uint8_t    out_buf[1024];
+ };
+ typedef struct WinStdioChardev WinStdioChardev;
+ 
+@@ -165,6 +174,41 @@ static void win_stiod_chr_set_echo(Chardev *chr, bool echo)
+     }
+ }
+ 
++static int win_stdio_write_all(const uint8_t *buf, int len)
++{
++    HANDLE  hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
++    DWORD   dwSize;
++    int     len1;
++
++    len1 = len;
++
++    while (len1 > 0) {
++        if (!WriteFile(hStdOut, buf, len1, &dwSize, NULL)) {
++            break;
++        }
++        buf  += dwSize;
++        len1 -= dwSize;
++    }
++
++    return len - len1;
++}
++
++/* Called with chr_write_lock held.  */
++static void win_stdio_flush(WinStdioChardev *stdio)
++{
++    win_stdio_write_all(stdio->out_buf, stdio->out_len);
++    stdio->out_len = 0;
++}
++
++static void win_stdio_flush_timer(void *opaque)
++{
++    Chardev *chr = CHARDEV(opaque);
++
++    qemu_mutex_lock(&chr->chr_write_lock);
++    win_stdio_flush(WIN_STDIO_CHARDEV(chr));
++    qemu_mutex_unlock(&chr->chr_write_lock);
++}
++
+ static bool win_stdio_chr_open(Chardev *chr,
+                                ChardevBackend *backend,
+                                Error **errp)
+@@ -184,6 +228,11 @@ static bool win_stdio_chr_open(Chardev *chr,
+     is_console = GetConsoleMode(stdio->hStdIn, &dwMode) != 0;
+     stdio->dwOldMode = dwMode;
+ 
++    stdio->out_buffered = !GetConsoleMode(GetStdHandle(STD_OUTPUT_HANDLE),
++                                          &(DWORD) { 0 });
++    stdio->out_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
++                                    win_stdio_flush_timer, chr);
++
+     if (is_console) {
+         if (qemu_add_wait_object(stdio->hStdIn,
+                                  win_stdio_wait_func, chr)) {
+@@ -251,6 +300,8 @@ static void char_win_stdio_finalize(Object *obj)
+ {
+     WinStdioChardev *stdio = WIN_STDIO_CHARDEV(obj);
+ 
++    timer_free(stdio->out_timer);
++    win_stdio_flush(stdio);
+     if (stdio->hStdIn != INVALID_HANDLE_VALUE) {
+         /* Does nothing unless it is a console */
+         qemu_del_wait_object(stdio->hStdIn, NULL, NULL);
+@@ -268,23 +319,36 @@ static void char_win_stdio_finalize(Object *obj)
+     }
+ }
+ 
++/*
++ * A serial port hands over one byte at a time, on the vCPU thread, and
++ * WriteFile() costs about 3 us however little it writes: 0.75 s for the kernel
++ * log of an Android boot.  So collect lines.  The timer is for text that waits
++ * without a line end, for example a prompt.
++ *
++ * Called with chr_write_lock held.
++ */
+ static int win_stdio_chr_write(Chardev *chr, const uint8_t *buf, int len)
+ {
+-    HANDLE  hStdOut = GetStdHandle(STD_OUTPUT_HANDLE);
+-    DWORD   dwSize;
+-    int     len1;
+-
+-    len1 = len;
++    WinStdioChardev *stdio = WIN_STDIO_CHARDEV(chr);
+ 
+-    while (len1 > 0) {
+-        if (!WriteFile(hStdOut, buf, len1, &dwSize, NULL)) {
+-            break;
++    if (!stdio->out_buffered) {
++        return win_stdio_write_all(buf, len);
++    }
++    if (len > sizeof(stdio->out_buf) - stdio->out_len) {
++        win_stdio_flush(stdio);
++        if (len > sizeof(stdio->out_buf)) {
++            return win_stdio_write_all(buf, len);
+         }
+-        buf  += dwSize;
+-        len1 -= dwSize;
+     }
+-
+-    return len - len1;
++    memcpy(stdio->out_buf + stdio->out_len, buf, len);
++    stdio->out_len += len;
++    if (memchr(buf, '\n', len)) {
++        win_stdio_flush(stdio);
++    } else if (!timer_pending(stdio->out_timer)) {
++        timer_mod(stdio->out_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
++                                    WIN_STDIO_FLUSH_MS);
++    }
++    return len;
+ }
+ 
+ static void char_win_stdio_class_init(ObjectClass *oc, const void *data)
+-- 
+2.56.1.windows.2
+
