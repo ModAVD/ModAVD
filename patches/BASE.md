@@ -87,6 +87,7 @@ git am --keep-cr ../patches/qemu/0.53.0/*.patch
 
 | 新引擎版本 | 编成品的版本 | 成品 SHA-256 | goldfish 补丁目录 | QEMU 提交 | gfxstream 提交 |
 | --- | --- | --- | --- | --- | --- |
+| 0.60.0 | 0.60.0 | 0fb9d94aedc57b0f941610282f9d127b545a8263259184770ee0646412d87b1d | engine/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |
 | 0.59.0 | 0.59.0 | c2e98af47f59e5e17c5f00e7e0e34887f0b04b43980a96d97dc4d762a3cd53bf | engine/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |
 | 0.58.0 | 0.58.0 | c373352edc50b152cb33435e8ee0f837d810fc2b511440536a464cf116b77821 | engine/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |
 | 0.57.0 | 0.57.0 | ff799f166f60e115823fc46d6d0587cb8b5c0db43204838c03a4217238b1afe6 | engine/goldfish/17124834 | e5999e05bcf002fbb49efe65942849d55b71488a | 5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942 |

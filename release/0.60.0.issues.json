@@ -1,0 +1,111 @@
+{
+  "version": "0.60.0",
+  "manager": "1.6.1",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.55.0-flutterui.4",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.3",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.6.1"
+  },
+  "issues": [
+    {
+      "issue": 778,
+      "prs": [
+        "ModAVD#926",
+        "ModAVDManager#557",
+        "ModAVDManager#685"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 835,
+      "prs": [
+        "ModAVD#920",
+        "ModAVD#947",
+        "ModAVDManager#638",
+        "ModAVDManager#678"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 890,
+      "prs": [
+        "ModAVDManager#677"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 906,
+      "prs": [
+        "ModAVD#909",
+        "ModAVD#910",
+        "ModAVD#911",
+        "ModAVD#947"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 932,
+      "prs": [
+        "ModAVD#934",
+        "ModAVD#947"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 933,
+      "prs": [
+        "ModAVD#935",
+        "ModAVD#947"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 936,
+      "prs": [
+        "ModAVD#938",
+        "ModAVD#947"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 939,
+      "prs": [
+        "ModAVD#942",
+        "ModAVD#947",
+        "ModAVDManager#695",
+        "ModAVDManager#696",
+        "ModAVDManager#701"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 948,
+      "prs": [
+        "ModAVD#949"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 952,
+      "prs": [],
+      "kind": "hold",
+      "note": "ModAVD/ModAVDManager#708 不在本版组件提交 9514832b73eaba020e030b65f40fbcfd1489b91f；保留到含修复的组件版本发出。"
+    }
+  ]
+}
