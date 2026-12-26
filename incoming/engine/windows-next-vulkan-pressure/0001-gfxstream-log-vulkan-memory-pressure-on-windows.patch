@@ -1,0 +1,215 @@
+From 67277cb63ceb7eb1d06c4cadaf31c47e3ecf85ad Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 10:30:09 +0800
+Subject: [PATCH] =?UTF-8?q?gfxstream:=20=E8=AE=B0=E5=BD=95=20Windows=20?=
+ =?UTF-8?q?=E4=B8=8A=20Vulkan=20=E5=88=86=E9=85=8D=E5=A4=B1=E8=B4=A5?=
+ =?UTF-8?q?=E6=97=B6=E7=9A=84=E5=86=85=E5=AD=98=E7=94=A8=E9=87=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+遇到内存不足时，记录系统提交量、进程私有内存和宿主显存预算。客体申请失败时按格式汇总还没销毁的压缩纹理在模拟解码时需要的内存。连续重试时每秒至多报告一次。
+
+设备丢失时只采集 Windows 内存数据，不再查询驱动。
+
+Refs ModAVD/ModAVD#921
+---
+ host/vulkan/vk_common_operations.cpp    | 72 +++++++++++++++++++++++++
+ host/vulkan/vk_common_operations.h      |  7 +++
+ host/vulkan/vk_decoder_global_state.cpp | 52 +++++++++++++++++-
+ 3 files changed, 130 insertions(+), 1 deletion(-)
+
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index 6978c0c00..022a920a0 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -49,6 +49,7 @@
+ 
+ #ifdef _WIN32
+ #include <windows.h>
++#include <psapi.h>
+ #else
+ #include <fcntl.h>
+ #include <unistd.h>
+@@ -2097,6 +2098,73 @@ DebugUtilsHelper& VkEmulation::getDebugUtilsHelper() { return mDebugUtilsHelper;
+ 
+ DeviceLostHelper& VkEmulation::getDeviceLostHelper() { return mDeviceLostHelper; }
+ 
++#ifdef _WIN32
++void VkEmulation::logWindowsMemory() {
++    PERFORMANCE_INFORMATION perf{};
++    if (GetPerformanceInfo(&perf, sizeof(perf))) {
++        GFXSTREAM_ERROR("Windows memory: commitTotal=%" PRIu64 " commitLimit=%" PRIu64
++                        " physicalAvailable=%" PRIu64,
++                        static_cast<uint64_t>(perf.CommitTotal) * perf.PageSize,
++                        static_cast<uint64_t>(perf.CommitLimit) * perf.PageSize,
++                        static_cast<uint64_t>(perf.PhysicalAvailable) * perf.PageSize);
++    }
++    PROCESS_MEMORY_COUNTERS_EX process{};
++    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&process),
++                             sizeof(process))) {
++        GFXSTREAM_ERROR("Windows process: privateBytes=%" PRIu64,
++                        static_cast<uint64_t>(process.PrivateUsage));
++    }
++}
++
++bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDeviceSize size,
++                                    uint32_t memoryTypeIndex) const {
++    if (result != VK_ERROR_OUT_OF_DEVICE_MEMORY && result != VK_ERROR_OUT_OF_HOST_MEMORY) {
++        return false;
++    }
++
++    // ANGLE retries an allocation several times in a few milliseconds. Don't query
++    // the driver or walk the decoder's live images on every retry.
++    static std::atomic<uint64_t> nextReport{0};
++    const uint64_t now = GetTickCount64();
++    auto next = nextReport.load(std::memory_order_relaxed);
++    if (now < next || !nextReport.compare_exchange_strong(next, now + 1000,
++                                                          std::memory_order_relaxed)) {
++        return false;
++    }
++
++    GFXSTREAM_ERROR("Vulkan OOM: source=%s result=%d requestBytes=%" PRIu64 " memoryType=%u",
++                    source, static_cast<int>(result), static_cast<uint64_t>(size), memoryTypeIndex);
++    logWindowsMemory();
++
++    // The guest device can be gone by now. The renderer owns a separate instance
++    // and reports the physical heap budgets before guest size limits apply.
++    if (!vk_util::extensionSupported(mDeviceInfo.extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME)) {
++        return true;
++    }
++    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
++    VkPhysicalDeviceMemoryProperties2 props{
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &budget};
++    if (mVulkanApiVersionInUse >= VK_API_VERSION_1_1 &&
++        mDeviceInfo.physdevProps.apiVersion >= VK_API_VERSION_1_1 &&
++        mIvk->vkGetPhysicalDeviceMemoryProperties2) {
++        mIvk->vkGetPhysicalDeviceMemoryProperties2(mPhysicalDevice, &props);
++    } else if (mInstanceSupportsGetPhysicalDeviceProperties2 &&
++               mIvk->vkGetPhysicalDeviceMemoryProperties2KHR) {
++        mIvk->vkGetPhysicalDeviceMemoryProperties2KHR(mPhysicalDevice, &props);
++    } else {
++        return true;
++    }
++    for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i) {
++        GFXSTREAM_ERROR("Renderer heap=%u flags=0x%x heapBudget=%" PRIu64 " heapUsage=%" PRIu64,
++                        i, props.memoryProperties.memoryHeaps[i].flags,
++                        static_cast<uint64_t>(budget.heapBudget[i]),
++                        static_cast<uint64_t>(budget.heapUsage[i]));
++    }
++    return true;
++}
++#endif
++
+ const gfxstream::host::FeatureSet& VkEmulation::getFeatures() const { return mFeatures; }
+ 
+ void VkEmulation::setFeatures(const gfxstream::host::FeatureSet& features) {
+@@ -2747,6 +2815,10 @@ bool VkEmulation::allocExternalMemory(VulkanDispatch* vk, VkEmulation::ExternalM
+                 "allocationSize=%" PRIu64 ", memoryTypeIndex=%u",
+                 string_VkResult(allocRes), static_cast<int>(allocRes),
+                 static_cast<uint64_t>(allocInfo.allocationSize), allocInfo.memoryTypeIndex);
++#ifdef _WIN32
++            logMemoryPressure("external", allocRes, allocInfo.allocationSize,
++                              allocInfo.memoryTypeIndex);
++#endif
+             break;
+         }
+ 
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index 689f07a5d..194e3843a 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -219,6 +219,13 @@ class VkEmulation {
+ 
+     DeviceLostHelper& getDeviceLostHelper();
+ 
++#ifdef _WIN32
++    static void logWindowsMemory();
++    // Returns true once per burst so callers can add their own diagnostics.
++    bool logMemoryPressure(const char* source, VkResult result, VkDeviceSize size,
++                           uint32_t memoryTypeIndex) const;
++#endif
++
+     const gfxstream::host::FeatureSet& getFeatures() const;
+ 
+     gfxstream::host::GlobalState* getGlobalState() const;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 5c9382762..47b4890b0 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9018,13 +9018,58 @@ class VkDecoderGlobalState::Impl {
+         VulkanDispatch* const mVk;
+     };
+ 
++#ifdef _WIN32
++    void logEmulatedTextureRequirements(VkDevice device) {
++        // Reuse the requirements cached at creation. Some images may still be
++        // unbound, so these are requirements, not allocated or resident bytes.
++        struct Group {
++            uint64_t bytes = 0;
++            uint32_t images = 0;
++        };
++        constexpr auto first = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
++        constexpr auto last = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
++        Group groups[last - first + 1]{};
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            for (const auto& [image, info] : mImageInfo) {
++                if (info.device != device || !info.compressInfo) continue;
++                const auto format = info.compressInfo->compressedFormat();
++                if (format < first || format > last) continue;
++                auto& group = groups[format - first];
++                group.bytes += info.compressInfo->getMemoryRequirements().size;
++                ++group.images;
++            }
++        }
++        for (int i = first; i <= last; ++i) {
++            const auto& group = groups[i - first];
++            if (!group.images) continue;
++            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64,
++                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes);
++        }
++    }
++#endif
++
+     VkResult on_vkAllocateMemory(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                  Boxed<VkDevice> boxed_device, const VkMemoryAllocateInfo* pAllocateInfo,
+                                  const VkAllocationCallbacks*, VkDeviceMemory* pMemory) {
+         if (!pAllocateInfo) return VK_ERROR_INITIALIZATION_FAILED;
+         auto device = unbox_VkDevice(boxed_device);
+-        auto vk = dispatch_VkDevice(boxed_device);
++        const VkResult result = allocateMemory(device, dispatch_VkDevice(boxed_device),
++                                               pAllocateInfo, pMemory);
++#ifdef _WIN32
++        // Allocation can fail while preparing the backing, in the driver or while
++        // mapping. Sample after all three paths have released their locks.
++        if (result != VK_SUCCESS &&
++            m_vkEmulation->logMemoryPressure("guest", result, pAllocateInfo->allocationSize,
++                                            pAllocateInfo->memoryTypeIndex)) {
++            logEmulatedTextureRequirements(device);
++        }
++#endif
++        return result;
++    }
+ 
++    VkResult allocateMemory(VkDevice device, VulkanDispatch* vk,
++                            const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory) {
+         // Stage 1: Gather per-call device and imported resource inputs.
+         VkMemoryAllocationInputs allocInputs = {
+             .pAllocateInfo = pAllocateInfo,
+@@ -12443,6 +12488,11 @@ class VkDecoderGlobalState::Impl {
+     }
+ 
+     void on_DeviceLost() {
++#ifdef _WIN32
++        // Some drivers report device loss without an earlier allocation failure.
++        // Only sample Windows here. Do not query the lost device or take mMutex.
++        VkEmulation::logWindowsMemory();
++#endif
+         m_vkEmulation->getDeviceLostHelper().onDeviceLost();
+         GFXSTREAM_FATAL("Encountered device lost.");
+     }
+-- 
+2.56.1.windows.2
+
