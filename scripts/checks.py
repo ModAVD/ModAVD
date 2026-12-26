@@ -528,6 +528,13 @@ NEXT_SHARED_DISK_TOOLS = (
 )
 NEXT_SHARED_PREFETCH = "resources/modavd/modavd-prefetch"
 NEXT_SHARED_FILES = (*NEXT_SHARED_DISK_TOOLS, NEXT_SHARED_PREFETCH)
+QEMU_IMG_MANIFEST = "qemu-img.exe.manifest"
+QEMU_IMG_MANIFEST_SHA256 = "2572d043c1fe388d215e7fbbe66b105f36397f27b7663eb61c4e73306cc641c4"
+
+
+def needs_qemu_img_manifest(version):
+    # Rebuilding a published package for the byte-for-byte PR comparison must keep the old file set.
+    return version_key(version) > (0, 59, 1)
 
 
 def check_next_only_update_policy(data, version):
@@ -546,9 +553,12 @@ def check_next_only(data, files):
     if data["platform"] != "win-x64" or data.get("window", {}).get("file") != WINDOW_PATH or not data.get("engine_next"):
         raise ValueError("Next-only needs the Windows Next engine and a verified independent window")
     check_next_only_update_policy(data, data["version"])
-    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in NEXT_SHARED_FILES):
+    required = NEXT_SHARED_FILES
+    if needs_qemu_img_manifest(data["version"]):
+        required += (QEMU_IMG_MANIFEST,)
+    if not all(files.get(SDK_EMULATOR + n, {}).get("size", 0) > 0 for n in required):
         raise ValueError("Next-only package lacks shared disk tools/runtime or prefetch")
-    shared = {SDK_EMULATOR + n for n in (*NEXT_SHARED_FILES, "NOTICE.txt", "NOTICE.csv")}
+    shared = {SDK_EMULATOR + n for n in (*required, "NOTICE.txt", "NOTICE.csv")}
     for rel in files:
         lower = rel.casefold()
         parts = lower.split("/")
@@ -640,6 +650,10 @@ def check_manifest(tree):
         check_component_manifest(data["components"], actual)
     elif any(rel.startswith("sdk/emulator/engine-next/digitalis/") for rel in actual):
         raise ValueError("Manifest omits the Digitalis component")
+    if (data["platform"] == "win-x64" and SDK_EMULATOR + "qemu-img.exe" in actual
+            and needs_qemu_img_manifest(data["version"])):
+        if actual.get(SDK_EMULATOR + QEMU_IMG_MANIFEST, {}).get("sha256") != QEMU_IMG_MANIFEST_SHA256:
+            raise ValueError("Missing or changed qemu-img.exe.manifest for UTF-8 disk paths")
     check_standalone_window(tree, data, actual)
     if set(UPDATER_FIELDS) & data.keys():
         check_next_only(data, actual)

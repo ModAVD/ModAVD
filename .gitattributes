@@ -12,6 +12,7 @@ package/** -text
 package/LICENSES/** whitespace=cr-at-eol,-blank-at-eol
 
 tools/**/*.py text eol=lf
+tools/pubrel/config/qemu-img.exe.manifest text eol=lf
 
 # macossdk verify 按原始字节核对内置许可文件的 SHA-256
 ports/macos/runtime/licenses/*.txt text eol=lf

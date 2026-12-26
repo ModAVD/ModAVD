@@ -105,6 +105,7 @@ def synthetic_window_source_baseline(root):
     """Exercise real ZIP, CLI and Git validation, using only synthetic source objects and payload bytes."""
     fixture, baseline, source = root / "tool", root / "baseline", root / "window-source"
     for name in ("tools/local.ps1", "tools/pubrel/release-chain.ps1", "tools/pubrel/release.ps1", "tools/pubrel/release_tools.py",
+                 "tools/pubrel/config/qemu-img.exe.manifest",
                  "tools/pubrel/config/source-projects.txt", "tools/pubrel/config/components.json", "tools/pubrel/config/package-inputs.json", "tools/pubrel/component_pins.py", "tools/pubrel/release_records.py",
                  "tools/pubrel/digitalis_component.py", "tools/pubrel/next_engine_notices.py",
                  "scripts/window_source.py",
@@ -2311,6 +2312,42 @@ class ReleaseChecks(unittest.TestCase):
             self.assertFalse((different / "source").exists())
 
 
+    def assert_qemu_img_manifest(self, tree, data):
+        path = tree / "sdk/emulator/qemu-img.exe.manifest"
+        original = path.read_bytes()
+        self.assertEqual(original, (HERE / "config/qemu-img.exe.manifest").read_bytes())
+        code_page = ET.fromstring(original).find(".//{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage")
+        self.assertEqual(code_page.text, "UTF-8")
+        # Recalculate the package checksums as well. A self-consistent package is not sufficient.
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "qemu-img.exe.manifest"):
+            release.write_manifest(tree, data)
+        path.write_bytes(original.replace(b">UTF-8<", b">Legacy<"))
+        with self.assertRaisesRegex(ValueError, "qemu-img.exe.manifest"):
+            release.write_manifest(tree, data)
+        path.write_bytes(original)
+        release.write_manifest(tree, data)
+
+    def test_dual_sdk_disk_tool_manifest_and_historical_rebuild(self):
+        root = self.folder()
+        sdk, inventory, optional, _ = self.sdk_fixture(root)
+        (sdk / "qemu-img.exe").write_bytes(b"shared")
+        with inventory.open("a", encoding="utf-8") as f:
+            f.write('"qemu-img.exe","可以发"\n')
+        for version in ("0.59.1", "0.59.2"):
+            tree = root / version
+            engine = self.engine_artifact(root, version=version)
+            _, meta = release.copy_sdk(sdk, tree, version, *engine, inventory=inventory,
+                                       optional_inventory=optional)
+            data = {"version": version, "build": "0.53.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
+            self.assertFalse((sdk / "qemu-img.exe.manifest").exists())
+            self.assertEqual((tree / "sdk/emulator/qemu-img.exe").read_bytes(), b"shared")
+            if version == "0.59.1":
+                self.assertFalse((tree / "sdk/emulator/qemu-img.exe.manifest").exists())
+                release.write_manifest(tree, data)
+            else:
+                self.assert_qemu_img_manifest(tree, data)
+
     def test_independent_window_dual_sdk_and_next_only_manifest(self):
         root = self.folder()
         sdk, inventory, optional, payload = self.sdk_fixture(root, window=True)
@@ -2342,6 +2379,7 @@ class ReleaseChecks(unittest.TestCase):
         data = {"version": "0.50.0", "build": "0.50.0", "upstream": "37.2.10", "min_automas": "5.9.0-beta.1", **meta}
         release.write_manifest(tree, data)
         self.assertEqual(checks.check_manifest(tree)["window"], meta["window"])
+        self.assertFalse((tree / "sdk/emulator/qemu-img.exe.manifest").exists())
         # The same window reused from the published 0.50.0 bundle: the unchanged entry plus an explicit marker.
         marker = {"version": "0.50.0", "tag": "v0.50.0", "commit": "c" * 40,
                   "package": "ModAVD-0.50.0-win-x64.zip", "package_sha256": "d" * 64}
@@ -2546,7 +2584,8 @@ class ReleaseChecks(unittest.TestCase):
             self.assertEqual(snapshot["series"], [])
             sdk = tree / "sdk/emulator"
             self.assertEqual({p.name for p in sdk.iterdir() if p.is_file()},
-                             {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv"})
+                             {*[n for n in checks.NEXT_SHARED_FILES if "/" not in n], "NOTICE.txt", "NOTICE.csv",
+                              "qemu-img.exe.manifest"})
             self.assertTrue((sdk / checks.NEXT_SHARED_PREFETCH).is_file())
             self.assertNotIn("./emulator.exe", (tree / "LICENSES/NOTICE.txt").read_text(encoding="utf-8"))
             self.assertEqual(snapshot["packages"], release.release_records.release_packages("1.0.0"))
@@ -2629,7 +2668,7 @@ class ReleaseChecks(unittest.TestCase):
                 meta = release.place_next_only_sdk(args, dest, args.version, registration, data)
             data.update(version=args.version, upstream=args.version, min_automas=current["min_automas"], **meta)
             sdk = dest / "sdk/emulator"
-            release.write_manifest(dest, data)
+            self.assert_qemu_img_manifest(dest, data)
             for name in ("emulator.exe", "source.properties", "qemu/windows-x86_64/qemu-system-x86_64.exe",
                          "engine-next/qemu/classic.exe", "sdk/system-images/android-34/google_apis/x86_64/system.img",
                          "unmanaged.dll", "outside/emulator.exe", "outside/qemu-system-x86_64.exe"):
