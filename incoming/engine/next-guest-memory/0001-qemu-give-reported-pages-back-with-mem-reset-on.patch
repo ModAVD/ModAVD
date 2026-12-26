@@ -1,0 +1,84 @@
+From 73a02091dd2da2d375a362d385bf3e57365232e3 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 12:19:44 +0100
+Subject: [PATCH] virtio-balloon: give reported pages back with MEM_RESET on
+ Windows
+
+DiscardVirtualMemory() needs several milliseconds for each 2 MiB that the guest
+reports free, whether or not the hypervisor has it mapped. A guest that boots
+reports more than 2 GiB, which kept the worker thread busy for 8 to 9 seconds,
+and 17 seconds after a program freed another 1.5 GiB.
+
+MEM_RESET and VirtualUnlock(), so far the fallback, need 14 milliseconds for all
+of that. The working set shrinks by the same amount and as much memory becomes
+available. The pages go to the standby list instead of the free list; Windows
+does not write them to the page file.
+
+One difference: pages that Windows has not reused yet keep their old contents,
+so a snapshot stores them instead of zero pages.
+---
+ util/oslib-win32.c | 42 ++++++++++--------------------------------
+ 1 file changed, 10 insertions(+), 32 deletions(-)
+
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index 88e9c0f..ad57481 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -78,44 +78,22 @@ void qemu_anon_ram_free(void *ptr, size_t size)
+ /*
+  * Unlike ram_block_discard_range(), a free page report without PAGE_POISON
+  * permits undefined contents. Keep the mapping committed for the hypervisor.
+- * DiscardVirtualMemory was introduced after our minimum Windows SDK target.
++ *
++ * MEM_RESET says that nobody needs the contents, so Windows does not write them
++ * to the page file, and VirtualUnlock takes the pages out of the working set.
++ * DiscardVirtualMemory does both, but needs several milliseconds for 2 MiB.
+  */
+ bool qemu_win32_trim_reported_pages(void *addr, size_t size, bool preserve)
+ {
+-    typedef DWORD WINAPI DiscardFn(PVOID, SIZE_T);
+-    static DiscardFn *discard;
+-    static gsize once;
+-
+-    if (!preserve) {
+-        DWORD rc = ERROR_PROC_NOT_FOUND;
+-
+-        if (g_once_init_enter(&once)) {
+-            HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+-
+-            if (kernel) {
+-                discard = (DiscardFn *)GetProcAddress(kernel,
+-                                                      "DiscardVirtualMemory");
+-            }
+-            g_once_init_leave(&once, 1);
+-        }
+-        if (discard) {
+-            rc = discard(addr, size);
+-            if (rc == ERROR_SUCCESS) {
+-                return true;
+-            }
+-        }
+-        warn_report_once("balloon: DiscardVirtualMemory unavailable or failed "
+-                         "(%lu), trying MEM_RESET", (unsigned long)rc);
+-        if (!VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE)) {
+-            warn_report_once("balloon: MEM_RESET failed (%lu)",
+-                             (unsigned long)GetLastError());
+-            return false;
+-        }
++    if (!preserve && !VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE)) {
++        warn_report_once("balloon: MEM_RESET failed (%lu)",
++                         (unsigned long)GetLastError());
++        return false;
+     }
+ 
+     /*
+-     * Also used alone when even zero must be preserved. VirtualUnlock
+-     * removes unlocked pages from the working set, returning NOT_LOCKED.
++     * Used alone when even zero must be preserved. VirtualUnlock removes
++     * unlocked pages from the working set, returning NOT_LOCKED.
+      */
+     if (VirtualUnlock(addr, size) || GetLastError() == ERROR_NOT_LOCKED) {
+         return true;
+-- 
+2.56.1.windows.2
+

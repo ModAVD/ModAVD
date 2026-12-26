@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 11:42:08 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E7=94=BB=E9=9D=A2=E6=B5=81?=
+ =?UTF-8?q?=E5=81=9C=E4=B8=8B=E6=97=B6=E5=AE=89=E5=8D=93=E5=B8=A7=E7=8E=87?=
+ =?UTF-8?q?=E4=B9=9F=E5=81=9C=E6=AD=A2=E5=88=B7=E6=96=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+帧率随画面流送来。流停下以后没有新的数值，标记的定时器仍然每秒查看 10 次。
+现在它和画面流用同一个判断，一起停、一起恢复。
+---
+ .../src/android/skin/qt/emulator-qt-window.cpp         |  3 +++
+ .../aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h | 10 +++++++++-
+ 2 files changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 5834c1ba..1522f456 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3889,6 +3889,9 @@ void EmulatorQtWindow::updateStreamPaused() {
+ #endif
+         mStreamer->setPaused(unseen);
+     }
++    if (mGameFps) {
++        mGameFps->setPaused(unseen);
++    }
+ }
+ 
+ void EmulatorQtWindow::slot_horizontalScrollChanged(int value) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+index 5bbf4044..629c8a21 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+@@ -38,6 +38,12 @@ public:
+ 
+     bool enabled() const { return mEnabled; }
+ 
++    // No rate comes in while the picture stream is paused.
++    void setPaused(bool paused) {
++        mPaused = paused;
++        reconcile();
++    }
++
+     void toggle() {
+         mEnabled = !mEnabled;
+         if (mEnabled) {
+@@ -97,7 +103,8 @@ protected:
+ 
+ private:
+     void reconcile() {
+-        setRunning(mEnabled && mScreen->isVisible() && !mScreen->window()->isMinimized());
++        setRunning(mEnabled && !mPaused && mScreen->isVisible() &&
++                   !mScreen->window()->isMinimized());
+     }
+ 
+     void setRunning(bool value) {
+@@ -150,6 +157,7 @@ private:
+     QRect mBadgeRect;
+     int mRate = guest_present_fps_wire::kUnknownRate;
+     bool mEnabled = false;
++    bool mPaused = false;
+     bool mRunning = false;
+     const bool mChinese = QLocale().language() == QLocale::Chinese;
+ };

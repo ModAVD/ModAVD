@@ -27,6 +27,12 @@ issue、PR、评论和提交说明用中文或英文都可以。
 
 ## 这个仓库里改什么
 
+以新引擎的游戏窗口为例，先看要改的是哪个程序。
+
+- Windows 和 Linux 的窗口程序 Fishtank 从模拟器源码编译，改动按 [incoming/README.md](incoming/README.md) 提交补丁。
+- 改 macOS 的 [NextDisplay 原生窗口原型](ports/macos/next-display/README.md)，直接在本仓库的 `ports/macos/next-display/` 下改源码。改动涉及窗口和管理器之间的通信时，同时核对[窗口协议和回放样例](tests/contracts/window/v1/README.md)。
+- 改管理器如何启动和连接窗口，见 [ModAVDManager 的窗口代码](https://github.com/ModAVD/ModAVDManager/tree/main/internal/emu/window)，到该仓库提 PR。
+
 | 目录 | 内容 | 来源 | 怎么改 |
 |---|---|---|---|
 | 根目录的 `*.md` | 项目总览、参与和发版说明、第三方组件 | 手写 | 直接提 PR |
@@ -39,7 +45,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
 | `release/` | 各版本的公告、校验和和组件记录 | 发版工具写 | 不手改。这里没有的版本，记录在对应 Release 的附件里 |
 | `tools/` | 编译和发版工具 | 手写 | 先开 issue，见 [tools/README.md](tools/README.md) |
 | `scripts/` | CI 检查和隐私扫描，发版工具也用 | 手写 | 先开 issue |
-| `ports/` | macOS 打包工具 | 手写 | 先读 [ports/macos/README.md](ports/macos/README.md) |
+| `ports/macos/` | macOS 打包工具和 NextDisplay 原生窗口原型 | 手写 | 先读 [ports/macos/README.md](ports/macos/README.md) |
 | `tests/` | macOS 测试和窗口协议的样例。其他测试在被测工具旁边 | 手写 | 和被测的改动放在同一个 PR |
 | `assets/` | 图标、横幅和截图 | 手写 | 先开 issue，见 [assets/README.md](assets/README.md) |
 | `bridge/` | 指向 ModAVDBridge 的跳转页 | 手写 | 执行桥已停止开发，不收改动 |

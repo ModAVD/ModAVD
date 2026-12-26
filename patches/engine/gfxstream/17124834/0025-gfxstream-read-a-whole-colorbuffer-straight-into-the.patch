@@ -1,0 +1,302 @@
+From 3e04bd9f981f701a69b67ff4c9b5eb504a2c64d7 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:25 +0100
+Subject: [PATCH] gfxstream: read a whole ColorBuffer straight into the
+ caller's buffer
+
+VirtioGpuResource::TransferRead() reads a ColorBuffer into mLinear and
+copies it from there to the iov. The VMM reads the whole scanout that way
+for every frame it shows, into one tightly packed buffer, so the second
+copy of each frame is only overhead on QEMU's main loop.
+
+Read such a transfer directly: the whole resource, one iov of exactly
+that size, and one of the 32-bit RGBA and BGRA formats that a scanout can
+have. All other transfers go through mLinear as before. The prototype
+took the main loop from 14.2 to 12.7 % of a core.
+
+mLinear then lacks what was read, and one user depended on it:
+TransferWrite() always writes the whole ColorBuffer from mLinear, also
+for a smaller box. A guest that changed a part of a buffer which the host
+had drawn would have put old content around it. mLinear is therefore
+brought up to date before a partial write if a read has bypassed it.
+Snapshots do not save mLinear.
+
+A resource without a backing can now be read this way too; it had no
+mLinear and failed.
+
+Test: gfxstream_framebuffer_tests and gfxstream_virtio_gpu_resource_tests
+pass with Bazel on Windows. The new tests run with GL and with
+GuestVulkanOnly, on the software drivers. Without the update before a
+partial write the test for it fails on both.
+---
+ host/frame_buffer_unittest.cpp | 137 +++++++++++++++++++++++++++++++++
+ host/virtio_gpu_resource.cpp   |  49 +++++++++++-
+ host/virtio_gpu_resource.h     |   8 ++
+ 3 files changed, 193 insertions(+), 1 deletion(-)
+
+diff --git a/host/frame_buffer_unittest.cpp b/host/frame_buffer_unittest.cpp
+index 7ce875f..fef95e2 100644
+--- a/host/frame_buffer_unittest.cpp
++++ b/host/frame_buffer_unittest.cpp
+@@ -55,6 +55,8 @@
+ #include "render_thread_info.h"
+ #include "renderer_impl.h"
+ #include "virtio_gpu_context.h"
++#include "virtio_gpu_format_utils.h"
++#include "virtio_gpu_resource.h"
+ #include "gfxstream/host/address_space_device.h"
+ #include "render-utils/address_space_operations.h"
+ 
+@@ -4495,6 +4497,141 @@ TEST_F(FrameBufferGuestVulkanOnlyTest, ComposeWithNeedPostAndDisplayConfigResize
+     mFb->closeColorBuffer(target);
+ }
+ 
++// A guest color buffer of an odd size, as the VMM and the guest transfer it.
++struct ColorBufferResource {
++    static constexpr uint32_t kWidth = 7;
++    static constexpr uint32_t kHeight = 5;
++    static constexpr size_t kSize = kWidth * kHeight * 4;
++
++    // Without a backing the resource has no linear buffer, so only transfers that bypass it work.
++    ColorBufferResource(uint32_t virglFormat, bool withBacking)
++        : format(*ToGfxstreamFormat(virglFormat)) {
++        stream_renderer_resource_create_args args = {
++            .handle = handle,
++            .target = 2,
++            .format = virglFormat,
++            .bind = VIRGL_BIND_RENDER_TARGET,
++            .width = kWidth,
++            .height = kHeight,
++            .depth = 1,
++            .array_size = 1,
++        };
++        struct iovec iov = {.iov_base = backing.data(), .iov_len = backing.size()};
++        resource = VirtioGpuResource::Create(&args, withBacking ? &iov : nullptr, withBacking);
++    }
++    ~ColorBufferResource() {
++        if (resource) resource->Destroy();
++    }
++
++    // Changes the content on the host only, as rendering does.
++    bool draw(FrameBuffer* fb, std::vector<uint8_t> pixels) {
++        return fb->updateColorBuffer(handle, 0, 0, kWidth, kHeight, format, pixels.data());
++    }
++
++    // Reads the whole buffer into `pieces` iovs that together have `size` bytes.
++    int read(std::vector<uint8_t>* out, size_t pieces = 1, size_t size = kSize) {
++        out->assign(size, 0x5a);
++        std::vector<struct iovec> iovs;
++        for (size_t i = 0; i < pieces; ++i) {
++            const size_t begin = size * i / pieces;
++            const size_t end = size * (i + 1) / pieces;
++            iovs.push_back({.iov_base = out->data() + begin, .iov_len = end - begin});
++        }
++        stream_renderer_box box = {.w = kWidth, .h = kHeight, .d = 1};
++        return resource->TransferRead(0, &box, iovs);
++    }
++
++    // Never reused: a closed color buffer keeps its handle for a while.
++    static inline uint32_t lastHandle = 7000;
++    const uint32_t handle = ++lastHandle;
++    const GfxstreamFormat format;
++    std::vector<uint8_t> backing = std::vector<uint8_t>(kSize, 0);
++    std::optional<VirtioGpuResource> resource;
++};
++
++std::vector<uint8_t> scanoutPattern() {
++    std::vector<uint8_t> pattern(ColorBufferResource::kSize);
++    for (size_t i = 0; i < pattern.size(); ++i) {
++        pattern[i] = static_cast<uint8_t>(i * 7 + 1);
++    }
++    return pattern;
++}
++
++void testTransferReadBypassesTheLinearBuffer(FrameBuffer* fb) {
++    using Resource = ColorBufferResource;
++    for (uint32_t format : {VIRGL_FORMAT_R8G8B8A8_UNORM, VIRGL_FORMAT_R8G8B8X8_UNORM,
++                            VIRGL_FORMAT_B8G8R8A8_UNORM, VIRGL_FORMAT_B8G8R8X8_UNORM}) {
++        SCOPED_TRACE(format);
++        const std::vector<uint8_t> pattern = scanoutPattern();
++        std::vector<uint8_t> direct;
++        std::vector<uint8_t> linear;
++        {
++            Resource scanout(format, /*withBacking=*/true);
++            ASSERT_TRUE(scanout.resource.has_value());
++            ASSERT_TRUE(scanout.draw(fb, pattern));
++            ASSERT_EQ(scanout.read(&direct), 0);
++            ASSERT_EQ(scanout.read(&linear, /*pieces=*/3), 0);
++            EXPECT_EQ(direct, linear);
++            for (size_t i = 0; i < pattern.size(); ++i) {
++                if (i % 4 != 3) ASSERT_EQ(direct[i], pattern[i]) << i;
++            }
++
++            // A larger destination gets the same pixels and keeps the bytes behind them.
++            ASSERT_EQ(scanout.read(&linear, /*pieces=*/1, Resource::kSize + 4), 0);
++            EXPECT_EQ(std::vector<uint8_t>(linear.begin(), linear.end() - 4), direct);
++            EXPECT_EQ(linear.back(), 0x5a);
++        }
++        {
++            Resource scanout(format, /*withBacking=*/false);
++            ASSERT_TRUE(scanout.resource.has_value());
++            ASSERT_TRUE(scanout.draw(fb, pattern));
++            ASSERT_EQ(scanout.read(&linear), 0);
++            EXPECT_EQ(linear, direct);
++            EXPECT_EQ(scanout.read(&linear, /*pieces=*/2), -EINVAL);
++        }
++    }
++}
++
++// A transfer from the guest writes the whole color buffer from the linear buffer. What the host
++// drew and the VMM read must survive a write to a part of it.
++void testPartialWriteKeepsWhatWasRead(FrameBuffer* fb) {
++    using Resource = ColorBufferResource;
++    Resource scanout(VIRGL_FORMAT_R8G8B8A8_UNORM, /*withBacking=*/true);
++    ASSERT_TRUE(scanout.resource.has_value());
++    std::vector<uint8_t> expected = scanoutPattern();
++    ASSERT_TRUE(scanout.draw(fb, expected));
++    std::vector<uint8_t> pixels;
++    ASSERT_EQ(scanout.read(&pixels), 0);
++    ASSERT_EQ(pixels, expected);
++
++    constexpr size_t kRowBytes = Resource::kWidth * 4;
++    std::fill_n(scanout.backing.begin() + 2 * kRowBytes, kRowBytes, 0xc3);
++    std::fill_n(expected.begin() + 2 * kRowBytes, kRowBytes, 0xc3);
++    stream_renderer_box row = {.y = 2, .w = Resource::kWidth, .h = 1, .d = 1};
++    ASSERT_EQ(scanout.resource->TransferWrite(0, &row), 0);
++
++    ASSERT_EQ(scanout.read(&pixels), 0);
++    EXPECT_EQ(pixels, expected);
++}
++
++TEST_F(FrameBufferTest, TransferReadBypassesTheLinearBuffer) {
++    testTransferReadBypassesTheLinearBuffer(mFb);
++}
++
++TEST_F(FrameBufferTest, PartialTransferWriteKeepsWhatWasRead) {
++    testPartialWriteKeepsWhatWasRead(mFb);
++}
++
++TEST_F(FrameBufferGuestVulkanOnlyTest, TransferReadBypassesTheLinearBuffer) {
++    ASSERT_TRUE(initFrameBuffer(16, 16));
++    testTransferReadBypassesTheLinearBuffer(mFb);
++}
++
++TEST_F(FrameBufferGuestVulkanOnlyTest, PartialTransferWriteKeepsWhatWasRead) {
++    ASSERT_TRUE(initFrameBuffer(16, 16));
++    testPartialWriteKeepsWhatWasRead(mFb);
++}
++
+ class CapturingPoisonedIOStream : public IOStream {
+   public:
+     CapturingPoisonedIOStream() : IOStream(4096) {}
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index bcbec13..73632b1 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -555,6 +555,10 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
+         return -EINVAL;
+     }
+ 
++    if (iovs && ReadWholeColorBufferToIov(offset, *box, *iovs)) {
++        return 0;
++    }
++
+     // First, copy from the underlying backend resource to this resource's linear buffer:
+     int ret = 0;
+     if (mResourceType == VirtioGpuResourceType::BLOB) {
+@@ -587,6 +591,38 @@ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
+     return ret;
+ }
+ 
++bool VirtioGpuResource::ReadWholeColorBufferToIov(uint64_t offset, const stream_renderer_box& box,
++                                                  const std::vector<struct iovec>& iovs) {
++    if (mResourceType != VirtioGpuResourceType::COLOR_BUFFER || offset != 0 ||
++        !CoversWholeResource(box) || iovs.size() != 1) {
++        return false;
++    }
++
++    // The formats of a scanout. The backends read these as tightly packed rows of 4 bytes per
++    // pixel, without staging bytes that only mLinear might have room for.
++    const auto format = ToGfxstreamFormat(mCreateArgs->format);
++    if (format != GfxstreamFormat::R8G8B8A8_UNORM && format != GfxstreamFormat::R8G8B8X8_UNORM &&
++        format != GfxstreamFormat::B8G8R8A8_UNORM) {
++        return false;
++    }
++
++    const size_t size = GetTransferSize(mCreateArgs->format, mCreateArgs->width,
++                                        mCreateArgs->height, 0, 0, box.w, box.h);
++    if (size == 0 || iovs[0].iov_len != size) {
++        return false;
++    }
++
++    FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, box.w, box.h, *format,
++                                          iovs[0].iov_base, size);
++    mLinearMissedRead = true;
++    return true;
++}
++
++bool VirtioGpuResource::CoversWholeResource(const stream_renderer_box& box) const {
++    return mCreateArgs && box.x == 0 && box.y == 0 && box.w == mCreateArgs->width &&
++           box.h == mCreateArgs->height;
++}
++
+ // Corresponds to Virtio GPU "TransferToHost" commands.
+ int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
+                                      std::optional<std::vector<struct iovec>> iovs) {
+@@ -595,8 +631,18 @@ int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
+         return -EINVAL;
+     }
+ 
+-    // First, copy from the desired iov to this resource's linear buffer:
+     int ret = 0;
++    // The whole color buffer is written below, also for a smaller box. The rest of it must be
++    // what the host has, not what mLinear held before a read that went past it.
++    if (mLinearMissedRead && !CoversWholeResource(*box)) {
++        ret = ReadFromColorBufferToLinear(offset, box);
++        if (ret != 0) {
++            GFXSTREAM_ERROR("Failed to transfer: failed to sync with backend resource.");
++            return ret;
++        }
++    }
++
++    // First, copy from the desired iov to this resource's linear buffer:
+     if (iovs) {
+         ret = TransferFromIov(offset, box, *iovs);
+     } else {
+@@ -606,6 +652,7 @@ int VirtioGpuResource::TransferWrite(uint64_t offset, stream_renderer_box* box,
+         GFXSTREAM_ERROR("Failed to transfer: failed to copy from iov.");
+         return ret;
+     }
++    mLinearMissedRead = false;
+ 
+     // Second, copy from this resource's linear buffer to the underlying backend resource:
+     if (mResourceType == VirtioGpuResourceType::BLOB) {
+diff --git a/host/virtio_gpu_resource.h b/host/virtio_gpu_resource.h
+index 794fa90..8a521d7 100644
+--- a/host/virtio_gpu_resource.h
++++ b/host/virtio_gpu_resource.h
+@@ -112,6 +112,12 @@ class VirtioGpuResource {
+ #endif
+ 
+    private:
++    // Reads the whole color buffer into the only iov, without the copy through mLinear. Returns
++    // false, with nothing done, if this is not such a transfer.
++    bool ReadWholeColorBufferToIov(uint64_t offset, const stream_renderer_box& box,
++                                   const std::vector<struct iovec>& iovs);
++    bool CoversWholeResource(const stream_renderer_box& box) const;
++
+     int ReadFromPipeToLinear(uint64_t offset, stream_renderer_box* box);
+     int WriteToPipeFromLinear(uint64_t offset, stream_renderer_box* box);
+ 
+@@ -142,6 +148,8 @@ class VirtioGpuResource {
+ 
+     std::optional<VirtioGpuContextId> mCreateContextId;
+     std::shared_ptr<AlignedMemory> mOrphanedBlobMemory;
++    // ReadWholeColorBufferToIov() has read content that mLinear does not have.
++    bool mLinearMissedRead = false;
+ 
+     // LINT.IfChange(virtio_gpu_resource)
+     VirtioGpuResourceId mId = -1;
+-- 
+2.56.1.windows.2
+

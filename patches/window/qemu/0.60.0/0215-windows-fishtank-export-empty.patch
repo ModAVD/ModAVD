@@ -1,0 +1,33 @@
+From b0dc3b36adcc0d98272cbc2c1cd59af208a7a4f0 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 22:54:29 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E4=BB=8E=E7=AA=97=E5=8F=A3=E5=AF=BC?=
+ =?UTF-8?q?=E5=87=BA=E7=A9=BA=E5=AE=8F=E5=BA=93=E7=9A=84=E8=8D=89=E7=A8=BF?=
+ =?UTF-8?q?=E6=96=B9=E6=A1=88=E6=97=B6=E4=BD=BF=E7=94=A8=20v1=20=E6=A0=BC?=
+ =?UTF-8?q?=E5=BC=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Refs ModAVD/ModAVD#765
+---
+ .../aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp    | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 3df811683f50bb0b830763343f6e49b0c75fb30b..19508437b70d7445877ed2e32ebaea481d572f13 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -510,9 +510,10 @@ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& docum
+             copy.insert("profiles", profiles);
+         } else {
+             // Import assigns new profile and binding IDs at the destination.
+-            QJsonObject exchange{{"format", "modavd-keymap"}, {"schemaVersion", copy.value("schemaVersion")},
++            const auto macros = copy.value("macros").toArray();
++            QJsonObject exchange{{"format", "modavd-keymap"}, {"schemaVersion", macros.isEmpty() ? 1 : 2},
+                                  {"profiles", copy.value("profiles")}};
+-            if (copy.value("schemaVersion") == 2) exchange.insert("macros", copy.value("macros"));
++            if (!macros.isEmpty()) exchange.insert("macros", macros);
+             copy = exchange;
+         }
+         const auto output = QJsonDocument(copy).toJson(QJsonDocument::Compact);

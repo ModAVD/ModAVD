@@ -6,7 +6,7 @@
 - **类型**：`feat` 新增，`fix` 修复，`change` 变更，`remove` 移除。
 - **内容**：正好两行，中间不空行，都不能有 `--`。写用户会看到的结果，不写原因和实现。
   - 第一行中文，不超过 60 字，比如「调高分辨率后开机不再卡死退出」。
-  - 第二行英文，说同一件事，不超过 120 个字符，不能有中文字符，比如 `Starting no longer hangs after raising the resolution`。用词照[术语对照表](https://github.com/ModAVD/ModAVDManager/blob/main/internal/i18n/README.md#terms)。
+  - 第二行英文，说同一件事，不超过 120 个字符，不能有中文字符，比如 `Starting no longer hangs after raising the resolution`。用词照[术语对照表](https://github.com/ModAVD/ModAVDManager/blob/main/docs/i18n.md#terms)。
   - 不会写中文的，第一行可以用机器翻译，在 PR 里说一声，由维护者在合并前改好。
 - 想让公告指向 issue 而不是 PR，就自己在第一行行尾写上，比如 `……不再卡死退出 (#210)`；这样工具不再补 PR 编号。英文那一行没写编号的，跟着用第一行的。
 - 只和开发、测试、CI、文档有关的 PR 不用加。
@@ -29,7 +29,7 @@ A change that users can see adds one file here, in the same pull request, with t
 - **Type**: `feat` (新增), `fix` (修复), `change` (变更), `remove` (移除).
 - **Content**: exactly two lines, no blank line between them, neither with `--`. Say what users will notice, not the cause or the implementation.
   - Line 1 in Chinese, at most 60 characters, for example 「调高分辨率后开机不再卡死退出」.
-  - Line 2 in English, saying the same thing, at most 120 characters and without Chinese characters, for example `Starting no longer hangs after raising the resolution`. Use the words of the [table of terms](https://github.com/ModAVD/ModAVDManager/blob/main/internal/i18n/README.md#terms).
+  - Line 2 in English, saying the same thing, at most 120 characters and without Chinese characters, for example `Starting no longer hangs after raising the resolution`. Use the words of the [table of terms](https://github.com/ModAVD/ModAVDManager/blob/main/docs/i18n.md#terms).
   - If you do not write Chinese, a machine translation is fine for line 1; say so in the pull request, and the maintainer will correct it before merging.
 - To point at an issue instead of the pull request, end line 1 with it yourself, for example `…… (#210)`. An English line without a number takes the one of line 1.
 - Pull requests that only touch development, tests, CI or documentation need no file.

@@ -1,0 +1,928 @@
+From 64ee02241e7d6e90354d012d52eb2bd6850961d3 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 22:04:34 +0100
+Subject: [PATCH 2/4] =?UTF-8?q?windows-next:=20=E7=94=BB=E9=9D=A2=E6=94=BE?=
+ =?UTF-8?q?=E5=A4=A7=E6=97=B6=E5=B0=91=E5=8D=A0=E7=95=8C=E9=9D=A2=E7=BA=BF?=
+ =?UTF-8?q?=E7=A8=8B?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+每一帧都在界面线程里先铺黑、再画一层看不见的皮肤底图、用一个线程缩放，最后由 Qt
+逐个像素贴上去。1280×720 的画面放大到 1920×1080 时要好几毫秒，输入排在后面等。
+
+- 底色和皮肤底图只画在画面以外。范围按设备像素计算，125 %、150 %、175 % 缩放时边上
+  不会漏掉一行或一列。
+- 画面按设备像素贴，不带缩放，Qt 直接逐行复制。
+- 画面分成横条缩放，界面线程和最多三个辅助线程一起做。还没有线程开始的横条由界面
+  线程自己做，电脑忙时只需要等已经开始的。画面小或处理器少时不用辅助线程，两帧之间
+  它们在睡眠，窗口关闭时一起结束。
+- 每个横条的结果与 libyuv 缩放整张画面逐字节相同，单元测试用各种尺寸对照。
+- libyuv 只拆三个颜色通道时，宽度除以 16 余 13 到 15 会写出栈上缓冲区的末尾，改为连
+  透明通道一起拆。
+---
+ .../android/skin/qt/emulator-qt-window.cpp    |  87 ++--
+ .../src/android/skin/qt/frame-scaler.cpp      | 472 +++++++++++++++---
+ .../src/android/skin/qt/frame-scaler.h        |  19 +-
+ .../aemu-ui-qt/test/FrameScalerTest.cpp       | 181 +++++++
+ 4 files changed, 646 insertions(+), 113 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 6e7d64fe..1b3b370d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2243,41 +2243,23 @@ void EmulatorQtWindow::maskWindowFrame() {
+ 
+ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     QPainter painter(this);
+-    QRect bg(QPoint(0, 0), this->size());
+-    painter.fillRect(bg, Qt::black);
+-
+-    if (mBackingSurface) {
+-        double dpr = 1.0;
+-        slot_getDevicePixelRatio(&dpr);
+-        QRect r(0, 0, mBackingSurface->w, mBackingSurface->h);
+-        if (mBackingBitmapChanged) {
+-            mScaledBackingImage =
+-                    QPixmap::fromImage(mBackingSurface->bitmap->get().scaled(
+-                            r.size() * dpr, Qt::KeepAspectRatio,
+-                            Qt::SmoothTransformation));
+-            mBackingBitmapChanged = false;
+-        }
+-        if (!mScaledBackingImage.isNull()) {
+-            if (mScaledBackingImage.devicePixelRatio() != dpr) {
+-                mScaledBackingImage.setDevicePixelRatio(dpr);
+-            }
+-            painter.drawPixmap(r, mScaledBackingImage);
+-        }
+-    }
++    const auto r = (mBackingSurface && mDeviceGeometry.isValid()) ? mDeviceGeometry : contentsRect();
++    // The guest screen is placed in pixels of the device that is painted. With 125 % scaling the
++    // painter's own units are 1.25 pixels, and Qt then draws an image pixel by pixel, which takes
++    // much longer than copying its rows, even if nothing is left to scale.
++    const QTransform toPixels = painter.deviceTransform();
++    const QTransform inPixels = toPixels.inverted();
++    const QImage* guestScreen = nullptr;
++    QRect guestPixels;
+     if (!mGuestScreen.isNull()) {
+         // Draw the guest screen to fill the frame's contents rect or device geometry if available.
+         // The frame is scaled to the window's size in device pixels here, with a filter that
+         // keeps thin lines and small text readable when the window is smaller than the guest
+         // screen, then drawn one to one. Letting QPainter scale it would use nearest neighbour.
+-        auto r = (mBackingSurface && mDeviceGeometry.isValid()) ? mDeviceGeometry : contentsRect();
+-        double dpr = 1.0;
+-        slot_getDevicePixelRatio(&dpr);
+-        if (dpr <= 0.0) {
+-            dpr = 1.0;
+-        }
+-        const QSize pixelSize(qRound(r.width() * dpr), qRound(r.height() * dpr));
++        const QRectF target = toPixels.mapRect(QRectF(r));
++        const QSize pixelSize(qRound(target.width()), qRound(target.height()));
+         QSize drawSize = pixelSize;
+-        QPointF topLeft = r.topLeft();
++        QPointF topLeft = target.topLeft();
+ #ifdef _WIN32
+         if (mStreamer && !pixelSize.isEmpty()) {
+             // The guest's rotation notification can resize the window before
+@@ -2287,13 +2269,50 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             if ((frame.width() > frame.height() && pixelSize.width() < pixelSize.height()) ||
+                 (frame.width() < frame.height() && pixelSize.width() > pixelSize.height())) {
+                 drawSize = frame.scaled(pixelSize, Qt::KeepAspectRatio);
+-                topLeft += QPointF((pixelSize.width() - drawSize.width()) / (2 * dpr),
+-                                   (pixelSize.height() - drawSize.height()) / (2 * dpr));
++                topLeft += QPointF((pixelSize.width() - drawSize.width()) / 2.0,
++                                   (pixelSize.height() - drawSize.height()) / 2.0);
+             }
+         }
+ #endif
+-        const QImage& guestScreen = mGuestScreen.scaledTo(drawSize, dpr);
+-        painter.drawImage(topLeft, guestScreen);
++        guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
++        guestPixels = QRect(QPoint(qRound(topLeft.x()), qRound(topLeft.y())), guestScreen->size());
++    }
++
++    // Nothing shows through the guest screen, so the rest is only painted around it. That is
++    // worked out in pixels too, or a row or column at an edge could be left out.
++    const QRect allPixels = toPixels.mapRect(QRectF(rect())).toAlignedRect();
++    const QRegion around = QRegion(allPixels) - guestPixels;
++    if (!around.isEmpty()) {
++        painter.save();
++        painter.setWorldTransform(inPixels);
++        painter.setClipRegion(around);
++        painter.fillRect(allPixels, Qt::black);
++        painter.resetTransform();
++        if (mBackingSurface) {
++            double dpr = 1.0;
++            slot_getDevicePixelRatio(&dpr);
++            const QRect backing(0, 0, mBackingSurface->w, mBackingSurface->h);
++            if (mBackingBitmapChanged) {
++                mScaledBackingImage =
++                        QPixmap::fromImage(mBackingSurface->bitmap->get().scaled(
++                                backing.size() * dpr, Qt::KeepAspectRatio,
++                                Qt::SmoothTransformation));
++                mBackingBitmapChanged = false;
++            }
++            if (!mScaledBackingImage.isNull()) {
++                if (mScaledBackingImage.devicePixelRatio() != dpr) {
++                    mScaledBackingImage.setDevicePixelRatio(dpr);
++                }
++                painter.drawPixmap(backing, mScaledBackingImage);
++            }
++        }
++        painter.restore();
++    }
++    if (guestScreen) {
++        painter.save();
++        painter.setWorldTransform(inPixels);
++        painter.drawImage(guestPixels.topLeft(), *guestScreen);
++        painter.restore();
+         if (mScreenMaskChanged) {
+             updateScreenMask();
+         }
+@@ -2304,8 +2323,6 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     if (mGameFps) {
+         double dpr = 1.0;
+         slot_getDevicePixelRatio(&dpr);
+-        const auto r = (mBackingSurface && mDeviceGeometry.isValid())
+-                ? mDeviceGeometry : contentsRect();
+         mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
+     }
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
+index d77d582e..b2868c10 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.cpp
+@@ -15,7 +15,14 @@
+ 
+ #include <libyuv.h>
+ 
++#include <algorithm>
++#include <condition_variable>
+ #include <cstring>
++#include <functional>
++#include <mutex>
++#include <system_error>
++#include <thread>
++#include <vector>
+ 
+ #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+ #include <emmintrin.h>
+@@ -27,6 +34,14 @@ namespace skin {
+ namespace {
+ constexpr int kBytesPerPixel = 4;
+ 
++// The target is scaled in bands of this many rows, small enough for the planes
++// of a band to stay in the cache.
++constexpr int kBandRows = 48;
++
++// PlaneStep::cost() of a picture that keeps one thread busy for roughly a
++// millisecond. Below that, waking other threads is not worth it.
++constexpr int64_t kCostWorthHelp = 1000000;
++
+ #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+ // For an exact 3:2 reduction the two output samples for each three input
+ // samples are at 1/4 and 3/4. Match ScalePlane's rounded vertical pass,
+@@ -70,61 +85,361 @@ void scaleTwoThirds(const uint8_t* src, int srcStride, uint8_t* dst,
+     }
+ }
+ #endif
+-}  // namespace
+ 
+-// Scales one 8-bit plane. Shrinking: halve each axis that is still at least
+-// twice the target (a box filter, so each output pixel is the exact average of
+-// 2 or 4 source pixels), then one bilinear step of less than 2x per axis.
+-// Enlarging: bilinear.
+-bool FrameScaler::scalePlane(const uint8_t* src,
+-                             int srcStride,
+-                             int srcWidth,
+-                             int srcHeight,
+-                             uint8_t* dst,
+-                             int dstStride,
+-                             int dstWidth,
+-                             int dstHeight) {
+-    if (dstWidth > srcWidth || dstHeight > srcHeight) {
+-        libyuv::ScalePlane(src, srcStride, srcWidth, srcHeight, dst, dstStride,
+-                           dstWidth, dstHeight, libyuv::kFilterBilinear);
+-        return true;
++// Rows [begin, end) of a picture.
++struct Rows {
++    int begin;
++    int end;
++    int count() const { return end - begin; }
++};
++
++// Only grows, so that bands of different sizes do not clear it every time.
++class Buffer {
++public:
++    uint8_t* atLeast(int width, int height) {
++        const size_t size = static_cast<size_t>(width) * height;
++        if (mData.size() < size) {
++            mData.resize(size);
++        }
++        return mData.data();
+     }
+-    const uint8_t* cur = src;
+-    int curStride = srcStride;
+-    int curWidth = srcWidth;
+-    int curHeight = srcHeight;
+-    int which = 0;
+-    while (curWidth / 2 >= dstWidth || curHeight / 2 >= dstHeight) {
+-        // An odd size loses its last row or column here: libyuv only does the
+-        // exact 2:1 average when the ratio is exactly 2.
+-        const bool halveWidth = curWidth / 2 >= dstWidth;
+-        const bool halveHeight = curHeight / 2 >= dstHeight;
+-        const int usedWidth = halveWidth ? curWidth & ~1 : curWidth;
+-        const int usedHeight = halveHeight ? curHeight & ~1 : curHeight;
+-        const int nextWidth = halveWidth ? usedWidth / 2 : curWidth;
+-        const int nextHeight = halveHeight ? usedHeight / 2 : curHeight;
+-        std::vector<uint8_t>& buf = mScratch[which];
+-        buf.resize(static_cast<size_t>(nextWidth) * nextHeight);
+-        libyuv::ScalePlane(cur, curStride, usedWidth, usedHeight, buf.data(),
+-                           nextWidth, nextWidth, nextHeight,
+-                           libyuv::kFilterBox);
+-        cur = buf.data();
+-        curStride = nextWidth;
+-        curWidth = nextWidth;
+-        curHeight = nextHeight;
+-        which ^= 1;
+-    }
+-    if (curWidth == dstWidth && curHeight == dstHeight) {
+-        for (int y = 0; y < dstHeight; ++y) {
+-            std::memcpy(dst + static_cast<size_t>(y) * dstStride,
+-                        cur + static_cast<size_t>(y) * curStride, dstWidth);
++
++private:
++    std::vector<uint8_t> mData;
++};
++
++// Scales any rows of an 8-bit plane on their own, with the same result, byte
++// for byte, as libyuv::ScalePlane(..., kFilterBilinear) for the whole plane.
++//
++// ScalePlane() cannot be asked for some of the rows: it finds the source rows
++// of an output row, and how to blend them, by adding a 16.16 step row after
++// row. So that position is computed here, with libyuv's numbers (ScaleSlope()),
++// and libyuv only does the filtering.
++class PlaneStep {
++public:
++    PlaneStep(int srcWidth, int srcHeight, int dstWidth, int dstHeight)
++        : mSrcWidth(srcWidth),
++          mSrcHeight(srcHeight),
++          mDstWidth(dstWidth),
++          mDstHeight(dstHeight),
++          mDoublesWidth((dstWidth + 1) / 2 == srcWidth) {
++        if (srcWidth == 1 || srcHeight == 1 ||
++            (mDoublesWidth && dstHeight * 3 == srcHeight)) {
++            // libyuv changes to other filters here. Too rare to follow it.
++            mSrcBlock = srcHeight;
++            mDstBlock = dstHeight;
++        } else if (dstHeight == srcHeight) {
++            mSrcBlock = 1;
++            mDstBlock = 1;
++        } else if (dstWidth * 2 == srcWidth && dstHeight * 2 == srcHeight) {
++            mSrcBlock = 2;
++            mDstBlock = 1;
++        } else if (dstWidth * 4 == srcWidth * 3 &&
++                   dstHeight * 4 == srcHeight * 3) {
++            mSrcBlock = 4;
++            mDstBlock = 3;
++        } else if (mDoublesWidth && (dstHeight + 1) / 2 == srcHeight) {
++            mDoubles = true;
++        } else if (dstHeight > srcHeight) {
++            mStep = ((int64_t{srcHeight} << 16) - 0x10001) / (dstHeight - 1);
++        } else {
++            mStep = (int64_t{srcHeight} << 16) / dstHeight;
++            mStart = (mStep >> 1) - 0x8000;
+         }
+-        return true;
+     }
+-    libyuv::ScalePlane(cur, curStride, curWidth, curHeight, dst, dstStride,
+-                       dstWidth, dstHeight, libyuv::kFilterBilinear);
+-    return true;
++
++    int srcWidth() const { return mSrcWidth; }
++    int dstWidth() const { return mDstWidth; }
++    bool onlyWhole() const { return mSrcBlock == mSrcHeight; }
++
++    // In pixels at the speed of the bilinear filter across the width, about
++    // 1 ns each. The other filters handle many pixels at a time.
++    int64_t cost() const {
++        const int64_t pixels = int64_t{mSrcWidth} * mSrcHeight +
++                               int64_t{mDstWidth} * mDstHeight;
++        const bool quick = mSrcBlock > 1 || mDoubles || mSrcWidth == mDstWidth;
++        return quick ? pixels / 4 : pixels;
++    }
++
++    // The source rows that go into these output rows.
++    Rows sourceRows(Rows rows) const {
++        if (mSrcBlock) {
++            return {rows.begin / mDstBlock * mSrcBlock,
++                    (rows.end + mDstBlock - 1) / mDstBlock * mSrcBlock};
++        }
++        if (mDoubles) {
++            // Output rows 2n + 1 and 2n + 2 lie between source rows n and
++            // n + 1. Never one row alone: that would get another filter.
++            const int begin = std::max(0, rows.begin - 1) / 2;
++            const int end = std::min(mSrcHeight, rows.end / 2 + 1);
++            return {std::max(0, std::min(begin, end - 2)), std::max(end, 2)};
++        }
++        const int64_t last = position(rows.end - 1);
++        return {static_cast<int>(position(rows.begin) >> 16),
++                static_cast<int>(last >> 16) + (weight(last) ? 2 : 1)};
++    }
++
++    // `src` starts at the first of sourceRows(rows). Returns the output rows,
++    // which are in `out`, without gaps between them.
++    const uint8_t* scale(const uint8_t* src,
++                         int srcStride,
++                         Rows rows,
++                         Buffer& out,
++                         Buffer& between) const {
++        const Rows from = sourceRows(rows);
++        if (mSrcBlock || mDoubles) {
++            const int first = mDoubles ? from.begin * 2
++                                       : from.begin / mSrcBlock * mDstBlock;
++            const int count =
++                    mDoubles ? std::min(from.count() * 2, mDstHeight - first)
++                             : from.count() / mSrcBlock * mDstBlock;
++            uint8_t* dst = out.atLeast(mDstWidth, count);
++            libyuv::ScalePlane(src, srcStride, mSrcWidth, from.count(), dst,
++                               mDstWidth, mDstWidth, count,
++                               libyuv::kFilterBilinear);
++            return dst + static_cast<size_t>(rows.begin - first) * mDstWidth;
++        }
++        uint8_t* dst = out.atLeast(mDstWidth, rows.count());
++        if (mSrcWidth == mDstWidth) {
++            blendRows(src, srcStride, from.begin, mSrcWidth, rows, dst);
++        } else if (mDstHeight > mSrcHeight) {
++            uint8_t* wide = between.atLeast(mDstWidth, from.count());
++            scaleWidth(src, srcStride, from.count(), wide);
++            blendRows(wide, mDstWidth, from.begin, mDstWidth, rows, dst);
++        } else {
++            uint8_t* blended = between.atLeast(mSrcWidth, rows.count());
++            blendRows(src, srcStride, from.begin, mSrcWidth, rows, blended);
++            scaleWidth(blended, mSrcWidth, rows.count(), dst);
++        }
++        return dst;
++    }
++
++private:
++    int64_t position(int row) const {
++        return std::min(mStart + row * mStep, int64_t{mSrcHeight - 1} << 16);
++    }
++    static int weight(int64_t position) {
++        return static_cast<int>(position >> 8) & 255;
++    }
++
++    void blendRows(const uint8_t* src,
++                   int srcStride,
++                   int srcBegin,
++                   int width,
++                   Rows rows,
++                   uint8_t* dst) const {
++        for (int row = rows.begin; row < rows.end; ++row, dst += width) {
++            const int64_t at = position(row);
++            const uint8_t* upper =
++                    src + static_cast<size_t>((at >> 16) - srcBegin) * srcStride;
++            const uint8_t* lower = weight(at) ? upper + srcStride : upper;
++            libyuv::InterpolatePlane(upper, srcStride, lower, srcStride, dst,
++                                     width, width, 1, weight(at));
++        }
++    }
++
++    void scaleWidth(const uint8_t* src,
++                    int srcStride,
++                    int height,
++                    uint8_t* dst) const {
++        if (!mDoublesWidth) {
++            libyuv::ScalePlane(src, srcStride, mSrcWidth, height, dst,
++                               mDstWidth, mDstWidth, height,
++                               libyuv::kFilterBilinear);
++            return;
++        }
++        // To double only the width libyuv has another filter. It does not use
++        // it for five times the same row, scaled to the one in the middle.
++        for (int y = 0; y < height; ++y, src += srcStride, dst += mDstWidth) {
++            libyuv::ScalePlane(src, 0, mSrcWidth, 5, dst, mDstWidth, mDstWidth,
++                               1, libyuv::kFilterBilinear);
++        }
++    }
++
++    int mSrcWidth;
++    int mSrcHeight;
++    int mDstWidth;
++    int mDstHeight;
++    bool mDoublesWidth;
++    // If not 0, each mSrcBlock source rows make mDstBlock output rows.
++    int mSrcBlock = 0;
++    int mDstBlock = 0;
++    bool mDoubles = false;
++    // Otherwise the position of output row n is mStart + n * mStep.
++    int64_t mStart = 0;
++    int64_t mStep = 0;
++};
++
++// What a thread needs to scale a band.
++struct Scratch {
++    std::vector<Rows> rows;
++    Buffer source[4];
++    Buffer scaled[3];
++    Buffer steps[2];
++    Buffer between;
++};
++
++// Scales the 32-bit picture `src` to these rows of the target; `dst` is where
++// the first of them goes.
++void scaleBand(const std::vector<PlaneStep>& steps,
++               const uint8_t* src,
++               int srcStride,
++               uint8_t* dst,
++               int dstStride,
++               Rows rows,
++               Scratch& scratch) {
++    // rows[i] goes into step i, rows[i + 1] comes out of it.
++    scratch.rows.assign(steps.size() + 1, rows);
++    for (size_t i = steps.size(); i-- > 0;) {
++        scratch.rows[i] = steps[i].sourceRows(scratch.rows[i + 1]);
++    }
++
++    // libyuv's 32-bit scalers blend with 7-bit weights that add up to 127, so
++    // they darken every pixel by 1/128 (250 becomes 248). The 8-bit plane
++    // scalers do not, so scale the three colour planes one by one.
++    const Rows from = scratch.rows.front();
++    const int srcWidth = steps.front().srcWidth();
++    uint8_t* source[4];
++    for (int c = 0; c < 4; ++c) {
++        source[c] = scratch.source[c].atLeast(srcWidth, from.count());
++    }
++    // Alpha is not used, but without it libyuv (SplitXRGBRow_Any_AVX2) writes
++    // past the end of a buffer on its stack for widths like 1294.
++    libyuv::SplitARGBPlane(src + static_cast<size_t>(from.begin) * srcStride,
++                           srcStride, source[0], srcWidth, source[1], srcWidth,
++                           source[2], srcWidth, source[3], srcWidth, srcWidth,
++                           from.count());
++    const uint8_t* scaled[3];
++    for (int c = 0; c < 3; ++c) {
++        scaled[c] = source[c];
++        int stride = srcWidth;
++        for (size_t i = 0; i < steps.size(); ++i) {
++            const bool last = i + 1 == steps.size();
++            scaled[c] = steps[i].scale(
++                    scaled[c], stride, scratch.rows[i + 1],
++                    last ? scratch.scaled[c] : scratch.steps[i % 2],
++                    scratch.between);
++            stride = steps[i].dstWidth();
++        }
++    }
++    const int dstWidth = steps.back().dstWidth();
++    libyuv::MergeARGBPlane(scaled[0], dstWidth, scaled[1], dstWidth, scaled[2],
++                           dstWidth, nullptr, 0, dst, dstStride, dstWidth,
++                           rows.count());
++}
++
++// The guest and its graphics need the processors too, so at most half of them,
++// the calling thread included.
++int helpersForThisComputer() {
++    const int processors =
++            static_cast<int>(std::thread::hardware_concurrency());
++    return std::clamp(processors / 2 - 1, 0, 3);
+ }
++}  // namespace
++
++// The calling thread and a few more, which are started when they are first
++// needed and sleep between the pictures.
++class FrameScaler::Workers {
++public:
++    using Work = std::function<void(int, Scratch&)>;
++
++    explicit Workers(int helpers) : mHelpers(helpers) {}
++
++    ~Workers() {
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            mStop = true;
++        }
++        mWake.notify_all();
++        for (std::thread& thread : mThreads) {
++            thread.join();
++        }
++    }
++
++    // Calls work(n) once for every n below `pieces`.
++    //
++    // The calling thread takes pieces like the others do, until there are none
++    // left. On a busy computer a helper may get its turn late or not at all;
++    // this way only pieces that a helper has really begun are waited for.
++    void run(int pieces, bool withHelp, const Work& work) {
++        if (!withHelp || mHelpers == 0 || pieces < 2) {
++            for (int n = 0; n < pieces; ++n) {
++                work(n, mScratch);
++            }
++            return;
++        }
++        std::unique_lock<std::mutex> lock(mMutex);
++#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
++        try {
++            startHelpers();
++        } catch (const std::system_error&) {
++            mHelpers = static_cast<int>(mThreads.size());
++        }
++#else
++        // Built with -fno-exceptions (not Windows): failing to start a thread
++        // aborts, as any other std::thread here does.
++        startHelpers();
++#endif
++        mWork = &work;
++        mNext = 0;
++        mPieces = pieces;
++        mWake.notify_all();
++        takePieces(lock, mScratch);
++        mDone.wait(lock, [this] { return mBusy == 0; });
++    }
++
++private:
++    void startHelpers() {
++        while (static_cast<int>(mThreads.size()) < mHelpers) {
++            mThreads.emplace_back([this] { help(); });
++        }
++    }
++
++    void help() {
++        Scratch scratch;
++        std::unique_lock<std::mutex> lock(mMutex);
++        while (true) {
++            mWake.wait(lock, [this] { return mStop || mNext < mPieces; });
++            if (mStop) {
++                return;
++            }
++            takePieces(lock, scratch);
++            if (mBusy == 0) {
++                mDone.notify_one();
++            }
++        }
++    }
++
++    void takePieces(std::unique_lock<std::mutex>& lock, Scratch& scratch) {
++        while (mNext < mPieces) {
++            const int piece = mNext++;
++            ++mBusy;
++            lock.unlock();
++            (*mWork)(piece, scratch);
++            lock.lock();
++            --mBusy;
++        }
++    }
++
++    int mHelpers;
++    std::vector<std::thread> mThreads;
++    Scratch mScratch;  // The calling thread's.
++
++    std::mutex mMutex;  // Guards everything below.
++    std::condition_variable mWake;
++    std::condition_variable mDone;
++    const Work* mWork = nullptr;
++    int mPieces = 0;
++    int mNext = 0;
++    int mBusy = 0;  // Pieces that are being worked on.
++    bool mStop = false;
++};
++
++FrameScaler::FrameScaler(int helpers)
++    : mWorkers(std::make_unique<Workers>(helpers < 0 ? helpersForThisComputer()
++                                                     : helpers)) {}
++
++FrameScaler::~FrameScaler() = default;
+ 
+ bool FrameScaler::scale(const uint8_t* src,
+                         int srcStride,
+@@ -159,31 +474,46 @@ bool FrameScaler::scale(const uint8_t* src,
+     }
+ #endif
+ 
+-    // libyuv's 32-bit scalers blend with 7-bit weights that add up to 127, so
+-    // they darken every pixel by 1/128 (250 becomes 248). The 8-bit plane
+-    // scalers do not, so scale the three colour planes one by one.
+-    const size_t srcPlane = static_cast<size_t>(srcWidth) * srcHeight;
+-    const size_t dstPlane = static_cast<size_t>(dstWidth) * dstHeight;
+-    for (int c = 0; c < 3; ++c) {
+-        mSrcPlanes[c].resize(srcPlane);
+-        mDstPlanes[c].resize(dstPlane);
+-    }
+-    libyuv::SplitARGBPlane(src, srcStride, mSrcPlanes[0].data(), srcWidth,
+-                           mSrcPlanes[1].data(), srcWidth,
+-                           mSrcPlanes[2].data(), srcWidth, nullptr, 0,
+-                           srcWidth, srcHeight);
+-    for (int c = 0; c < 3; ++c) {
+-        if (!scalePlane(mSrcPlanes[c].data(), srcWidth, srcWidth, srcHeight,
+-                        mDstPlanes[c].data(), dstWidth, dstWidth, dstHeight)) {
+-            return false;
++    // Shrinking: halve each axis that is still at least twice the target (a box
++    // filter, so each output pixel is the exact average of 2 or 4 source
++    // pixels), then one bilinear step of less than 2x per axis.
++    // Enlarging: bilinear.
++    std::vector<PlaneStep> steps;
++    int width = srcWidth;
++    int height = srcHeight;
++    if (dstWidth <= srcWidth && dstHeight <= srcHeight) {
++        while (width / 2 >= dstWidth || height / 2 >= dstHeight) {
++            // An odd size loses its last row or column here: libyuv only does
++            // the exact 2:1 average when the ratio is exactly 2.
++            const bool halveWidth = width / 2 >= dstWidth;
++            const bool halveHeight = height / 2 >= dstHeight;
++            const int usedWidth = halveWidth ? width & ~1 : width;
++            const int usedHeight = halveHeight ? height & ~1 : height;
++            width = halveWidth ? usedWidth / 2 : width;
++            height = halveHeight ? usedHeight / 2 : height;
++            steps.emplace_back(usedWidth, usedHeight, width, height);
+         }
+     }
+-    libyuv::MergeARGBPlane(mDstPlanes[0].data(), dstWidth,
+-                           mDstPlanes[1].data(), dstWidth,
+-                           mDstPlanes[2].data(), dstWidth, nullptr, 0, dst,
+-                           dstStride, dstWidth, dstHeight);
++    if (width != dstWidth || height != dstHeight) {
++        steps.emplace_back(width, height, dstWidth, dstHeight);
++    }
++
++    int band = kBandRows;
++    int64_t cost = 0;
++    for (const PlaneStep& step : steps) {
++        band = step.onlyWhole() ? dstHeight : band;
++        cost += step.cost();
++    }
++    const int bands = (dstHeight + band - 1) / band;
++    mWorkers->run(bands, cost >= kCostWorthHelp, [&](int n, Scratch& scratch) {
++        const Rows rows = {n * band, std::min((n + 1) * band, dstHeight)};
++        scaleBand(steps, src, srcStride,
++                  dst + static_cast<size_t>(rows.begin) * dstStride, dstStride,
++                  rows, scratch);
++    });
+     return true;
+ }
++
+ bool FrameScaler::rgb888ToArgb(const uint8_t* src,
+                                int srcStride,
+                                uint8_t* dst,
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
+index 15d8c7a8..e8ba7596 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/frame-scaler.h
+@@ -15,7 +15,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
+-#include <vector>
++#include <memory>
+ 
+ namespace android {
+ namespace skin {
+@@ -44,8 +44,17 @@ namespace skin {
+ //
+ // The object keeps its scratch buffers between calls so that a window that
+ // repaints every frame does not allocate every frame. Not thread safe.
++//
++// Large pictures are scaled in bands, on the calling thread and a few threads
++// that belong to the object. The bands do not show: the result is the same byte
++// for byte, whatever the number of threads.
+ class FrameScaler {
+ public:
++    // `helpers` is the number of threads that may help the calling one, by
++    // default as many as suit this computer. They end with the object.
++    explicit FrameScaler(int helpers = -1);
++    ~FrameScaler();
++
+     // Returns false when a size is not positive or a stride is too small.
+     bool scale(const uint8_t* src,
+                int srcStride,
+@@ -66,12 +75,8 @@ public:
+                              int height);
+ 
+ private:
+-    bool scalePlane(const uint8_t* src, int srcStride, int srcWidth, int srcHeight,
+-                    uint8_t* dst, int dstStride, int dstWidth, int dstHeight);
+-
+-    std::vector<uint8_t> mScratch[2];
+-    std::vector<uint8_t> mSrcPlanes[3];
+-    std::vector<uint8_t> mDstPlanes[3];
++    class Workers;
++    std::unique_ptr<Workers> mWorkers;
+ };
+ 
+ }  // namespace skin
+diff --git a/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp b/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
+index 4be0a0cd..3100c9e6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/test/FrameScalerTest.cpp
+@@ -14,15 +14,20 @@
+ #include "android/skin/qt/frame-scaler.h"
+ 
+ #include <gtest/gtest.h>
++#include <libyuv.h>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <fstream>
++#include <random>
+ #include <string>
++#include <thread>
++#include <utility>
+ #include <vector>
+ 
+ using android::skin::FrameScaler;
+@@ -175,6 +180,56 @@ Image scaled(FrameScaler& scaler, const Image& src, int dw, int dh, int extraStr
+     return out;
+ }
+ 
++// The same filters for whole planes, one after the other on one thread. The
++// scaler, which works in bands on several threads, must give these bytes.
++void scaleWholePlane(std::vector<uint8_t> cur,
++                     int w,
++                     int h,
++                     std::vector<uint8_t>& out,
++                     int dw,
++                     int dh) {
++    const auto step = [&cur](int stride, int sw, int sh, int nw, int nh,
++                             libyuv::FilterMode filter) {
++        std::vector<uint8_t> next(static_cast<size_t>(nw) * nh);
++        libyuv::ScalePlane(cur.data(), stride, sw, sh, next.data(), nw, nw, nh, filter);
++        cur = std::move(next);
++    };
++    while (dw <= w && dh <= h && (w / 2 >= dw || h / 2 >= dh)) {
++        const bool halveW = w / 2 >= dw, halveH = h / 2 >= dh;
++        const int nw = halveW ? w / 2 : w, nh = halveH ? h / 2 : h;
++        step(w, halveW ? nw * 2 : w, halveH ? nh * 2 : h, nw, nh, libyuv::kFilterBox);
++        w = nw;
++        h = nh;
++    }
++    if (w != dw || h != dh)
++        step(w, w, h, dw, dh, libyuv::kFilterBilinear);
++    out = std::move(cur);
++}
++
++Image scaledWhole(const Image& src, int dw, int dh, int extraStride) {
++    Image out(dw, dh, extraStride);
++    std::vector<uint8_t> plane(static_cast<size_t>(src.width) * src.height), small;
++    for (int c = 0; c < 3; ++c) {
++        for (int y = 0; y < src.height; ++y)
++            for (int x = 0; x < src.width; ++x)
++                plane[static_cast<size_t>(y) * src.width + x] = src.px(x, y)[c];
++        scaleWholePlane(plane, src.width, src.height, small, dw, dh);
++        for (int y = 0; y < dh; ++y)
++            for (int x = 0; x < dw; ++x) {
++                out.px(x, y)[c] = small[static_cast<size_t>(y) * dw + x];
++                out.px(x, y)[3] = 255;
++            }
++    }
++    return out;
++}
++
++Image makeNoise(int w, int h, int extraStride, std::mt19937& random) {
++    Image img(w, h, extraStride);
++    for (uint8_t& byte : img.data)
++        byte = static_cast<uint8_t>(random() >> 13);
++    return img;
++}
++
+ double meanAbsError(const Image& a, const Image& b) {
+     EXPECT_EQ(a.width, b.width);
+     EXPECT_EQ(a.height, b.height);
+@@ -299,6 +354,132 @@ struct SizeCase {
+     int srcW, srcH, dstW, dstH;
+ };
+ 
++// Every byte counts, those between the rows included: nothing may be written there.
++testing::AssertionResult sameAsWhole(FrameScaler& scaler, const SizeCase& c, std::mt19937& random) {
++    const int srcExtra = random() % 3 ? 0 : random() % 40,
++              dstExtra = random() % 3 ? 0 : random() % 40;
++    const Image src = makeNoise(c.srcW, c.srcH, srcExtra, random);
++    const Image out = scaled(scaler, src, c.dstW, c.dstH, dstExtra);
++    const Image ref = scaledWhole(src, c.dstW, c.dstH, dstExtra);
++    if (out.data == ref.data)
++        return testing::AssertionSuccess();
++    const size_t at = std::mismatch(out.data.begin(), out.data.end(), ref.data.begin()).first -
++                      out.data.begin();
++    return testing::AssertionFailure()
++           << c.srcW << "x" << c.srcH << " -> " << c.dstW << "x" << c.dstH << " differs in row "
++           << at / out.stride << ", byte " << at % out.stride;
++}
++
++class Helpers : public ::testing::TestWithParam<int> {};
++
++TEST_P(Helpers, GiveTheSameBytesAsOneThreadForWindowSizes) {
++    FrameScaler scaler(GetParam());
++    std::mt19937 random(1);
++    for (const SizeCase& c : std::vector<SizeCase>{
++                 {1280, 720, 1600, 900},   {1280, 720, 1920, 1080}, {1280, 720, 2583, 1454},
++                 {1280, 720, 1281, 721},   {1280, 720, 2560, 1440}, {1280, 720, 2559, 1439},
++                 {1280, 720, 2560, 1441},  {1280, 720, 2561, 1440}, {1280, 720, 3840, 2160},
++                 {1280, 720, 1280, 1000},  {1280, 720, 1900, 720},  {1280, 720, 2560, 720},
++                 {1280, 720, 1280, 1440},  {1280, 720, 1900, 500},  {1280, 720, 900, 1300},
++                 {1280, 720, 427, 1300},   {1280, 720, 426, 1300},  {1280, 720, 2560, 240},
++                 {1920, 1080, 2560, 1440}, {1920, 1080, 1600, 900}, {1920, 1080, 1440, 810},
++                 {1920, 1080, 1280, 720},  {1920, 1080, 960, 540},  {1920, 1080, 850, 478},
++                 {1920, 1080, 480, 270},   {1920, 1080, 101, 57},   {1920, 1080, 1920, 540},
++                 {1920, 1080, 960, 1080},  {1920, 1080, 1280, 480}, {720, 1280, 607, 1079},
++                 {1295, 1013, 1700, 1331}, {1294, 1013, 647, 506},  {1293, 1013, 1001, 700}}) {
++        EXPECT_TRUE(sameAsWhole(scaler, c, random));
++    }
++}
++
++TEST_P(Helpers, GiveTheSameBytesAsOneThreadForAnySize) {
++    FrameScaler scaler(GetParam());
++    std::mt19937 random(2);
++    const auto upTo = [&random](int most) { return 1 + static_cast<int>(random() % most); };
++    for (int i = 0; i < 1500; ++i) {
++        const int most = i % 10 ? 80 : 1300;
++        SizeCase c{upTo(most), upTo(most), upTo(most), upTo(most)};
++        const int off = static_cast<int>(random() % 3) - 1;
++        switch (i % 7) {
++            case 0:
++                c.dstW = 2 * c.srcW + off;
++                c.dstH = 2 * c.srcH + static_cast<int>(random() % 3) - 1;
++                break;
++            case 1:
++                c.srcW = 4 * upTo(most / 4);
++                c.srcH = 4 * upTo(most / 4);
++                c.dstW = c.srcW / 4 * 3;
++                c.dstH = c.srcH / 4 * 3;
++                break;
++            case 2:
++                c.srcW = 6 * upTo(most / 6);
++                c.srcH = 3 * upTo(most / 3);
++                c.dstW = c.srcW / 3 * 2;
++                c.dstH = c.srcH / 3 * 2;
++                break;
++            case 3:
++                c.dstW = c.srcW / (1 << random() % 5) + off;
++                c.dstH = c.srcH / (1 << random() % 5);
++                break;
++            case 4:
++                (random() % 2 ? c.dstW = c.srcW : c.dstH = c.srcH);
++                break;
++            case 5:
++                c.dstW = 2 * c.srcW;
++                c.dstH = random() % 2 ? c.srcH / 3 : c.srcH * 3;
++                break;
++            default:
++                break;
++        }
++        c.dstW = std::max(1, c.dstW);
++        c.dstH = std::max(1, c.dstH);
++        if (c.dstW == c.srcW && c.dstH == c.srcH)
++            ++c.dstH;
++        ASSERT_TRUE(sameAsWhole(scaler, c, random));
++    }
++}
++
++TEST_P(Helpers, EndWithTheScaler) {
++    std::mt19937 random(3);
++    const Image src = makeNoise(1280, 720, 0, random);
++    const Image ref = scaledWhole(src, 1600, 900, 0);
++    for (int i = 0; i < 60; ++i) {
++        FrameScaler unused(GetParam());
++        FrameScaler once(GetParam());
++        ASSERT_EQ(ref.data, scaled(once, src, 1600, 900).data);
++    }
++}
++
++// Helpers get their turn late here, or in the middle of a band lose it.
++TEST_P(Helpers, AreRightOnABusyComputer) {
++    std::atomic<bool> stop{false};
++    std::vector<std::thread> load;
++    for (unsigned i = 0; i < std::min(8u, std::thread::hardware_concurrency() / 2); ++i) {
++        load.emplace_back([&stop] {
++            while (!stop) {
++            }
++        });
++    }
++    FrameScaler scaler(GetParam());
++    std::mt19937 random(4);
++    const Image src = makeNoise(1280, 720, 0, random);
++    const Image large = scaledWhole(src, 1601, 901, 0), small = scaledWhole(src, 1000, 562, 0);
++    Image out(1601, 901), outSmall(1000, 562);
++    for (int i = 0; i < 200; ++i) {
++        std::fill(out.data.begin(), out.data.end(), 0);
++        scaler.scale(src.data.data(), src.stride, 1280, 720, out.data.data(), out.stride, 1601,
++                     901);
++        EXPECT_TRUE(large.data == out.data) << i;
++        scaler.scale(src.data.data(), src.stride, 1280, 720, outSmall.data.data(), outSmall.stride,
++                     1000, 562);
++        EXPECT_TRUE(small.data == outSmall.data) << i;
++    }
++    stop = true;
++    for (std::thread& thread : load)
++        thread.join();
++}
++
++INSTANTIATE_TEST_SUITE_P(Counts, Helpers, ::testing::Values(-1, 0, 1, 3, 7));
++
+ class ShrinkQuality : public ::testing::TestWithParam<SizeCase> {};
+ 
+ // The point of the change: shrinking must land close to the exact area
+-- 
+2.56.1.windows.2
+

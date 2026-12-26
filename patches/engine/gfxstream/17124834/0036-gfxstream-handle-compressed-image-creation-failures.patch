@@ -1,0 +1,163 @@
+From fda28a8f3f11203fe7c0ee6058f91de291a10a9d Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 11:06:12 +0800
+Subject: [PATCH] =?UTF-8?q?gfxstream:=20=E5=8E=8B=E7=BC=A9=E7=BA=B9?=
+ =?UTF-8?q?=E7=90=86=E5=88=9B=E5=BB=BA=E5=A4=B1=E8=B4=A5=E6=97=B6=E9=87=8A?=
+ =?UTF-8?q?=E6=94=BE=E5=B7=B2=E5=BB=BA=E5=9B=BE=E5=83=8F=E5=B9=B6=E8=BF=94?=
+ =?UTF-8?q?=E5=9B=9E=E9=94=99=E8=AF=AF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+纹理的任一级创建失败后停止查询内存，清理已创建的图像。临时查询也清理图像并清空不能使用的内存需求。Windows 诊断同时区分图像需求、绑定数量和可单独核对的分配量。
+
+Refs ModAVD/ModAVD#921
+---
+ .../compressed_image_info.cpp                 | 18 +++++++--
+ .../emulated_textures/compressed_image_info.h |  2 +-
+ host/vulkan/vk_decoder_global_state.cpp       | 38 ++++++++++++++++---
+ 3 files changed, 48 insertions(+), 10 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index b09af271d..345ac01c2 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -376,10 +376,10 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
+     return result;
+ }
+ 
+-void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+-                                                       const VkImageCreateInfo& createInfo) {
++VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
++                                                           const VkImageCreateInfo& createInfo) {
+     if (!mCompressedMipmaps.empty()) {
+-        return;
++        return VK_SUCCESS;
+     }
+ 
+     VkImageCreateInfo createInfoCopy = createInfo;
+@@ -395,7 +395,16 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+     mCompressedMipmaps.resize(mMipLevels);
+     for (uint32_t i = 0; i < mMipLevels; ++i) {
+         createInfoCopy.extent = compressedMipmapExtent(i);
+-        vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
++        const VkResult result =
++            vk->vkCreateImage(mDevice, &createInfoCopy, nullptr, &mCompressedMipmaps[i]);
++        if (result != VK_SUCCESS) {
++            // The failed output is undefined. Keep only successfully created
++            // images so destroy() can release them together with mOutputImage.
++            mCompressedMipmaps.resize(i);
++            GFXSTREAM_ERROR("Failed to create compressed mip %u (format=%d): %d",
++                            i, static_cast<int>(mCompressedFormat), static_cast<int>(result));
++            return result;
++        }
+     }
+ 
+     // Compute the memory requirements for all the images (output image + compressed mipmaps)
+@@ -429,6 +438,7 @@ void CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+             nextAlignedOffset(mMemoryRequirements.size, mipmapsMemReqs[i].alignment);
+         mMemoryRequirements.size = mMipmapOffsets[i] + mipmapsMemReqs[i].size;
+     }
++    return VK_SUCCESS;
+ }
+ 
+ void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index 60e006887..6eea63f88 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -82,7 +82,7 @@ class CompressedImageInfo {
+     VkImageCreateInfo getOutputCreateInfo(const VkImageCreateInfo& createInfo) const;
+ 
+     // Creates the compressed mipmap images, that is the VkImages holding the compressed data
+-    void createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
++    VkResult createCompressedMipmapImages(VulkanDispatch* vk, const VkImageCreateInfo& createInfo);
+ 
+     // MAS local (ModAVD/ModAVD#254): counts this image in the ASTC / BC3 statistics until it is
+     // destroyed, and logs the first image of each (format, type, reason). Call once, for an image
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 47b4890b0..c26c148c6 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3856,6 +3856,9 @@ class VkDecoderGlobalState::Impl {
+             if (canAddSnapshotTransferUsageLocked(*deviceInfo, &decompInfo)) {
+                 decompInfo = withSnapshotTransferUsage(pool, decompInfo);
+             }
++            // Do not expose the native query's smaller requirements if creating
++            // any of the temporary images fails.
++            pMemoryRequirements->memoryRequirements = {};
+             VkImage tempImage;
+             VkResult createRes = vk->vkCreateImage(device, &decompInfo, nullptr, &tempImage);
+             if (createRes != VK_SUCCESS) {
+@@ -3868,7 +3871,10 @@ class VkDecoderGlobalState::Impl {
+             }
+ 
+             cmpInfo.setOutputImage(tempImage);
+-            cmpInfo.createCompressedMipmapImages(vk, decompInfo);
++            if (cmpInfo.createCompressedMipmapImages(vk, decompInfo) != VK_SUCCESS) {
++                cmpInfo.destroy(vk);
++                return;
++            }
+         }
+ 
+         pMemoryRequirements->memoryRequirements = cmpInfo.getMemoryRequirements();
+@@ -4253,7 +4259,12 @@ class VkDecoderGlobalState::Impl {
+ 
+         if (needDecompression) {
+             cmpInfo->setOutputImage(*pImage);
+-            cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
++            createRes = cmpInfo->createCompressedMipmapImages(vk, *pCreateInfo);
++            if (createRes != VK_SUCCESS) {
++                cmpInfo->destroy(vk);
++                *pImage = VK_NULL_HANDLE;
++                return createRes;
++            }
+             cmpInfo->countInAstcBc3Stats(vk);
+ 
+             if (deviceInfo->useAstcCpuDecompression && cmpInfo->isAstc()) {
+@@ -9025,6 +9036,8 @@ class VkDecoderGlobalState::Impl {
+         struct Group {
+             uint64_t bytes = 0;
+             uint32_t images = 0;
++            uint32_t bound = 0;
++            uint64_t exactBytes = 0;
+         };
+         constexpr auto first = VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK;
+         constexpr auto last = VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
+@@ -9036,15 +9049,30 @@ class VkDecoderGlobalState::Impl {
+                 const auto format = info.compressInfo->compressedFormat();
+                 if (format < first || format > last) continue;
+                 auto& group = groups[format - first];
+-                group.bytes += info.compressInfo->getMemoryRequirements().size;
++                const auto required = info.compressInfo->getMemoryRequirements().size;
++                group.bytes += required;
+                 ++group.images;
++
++                const auto* memory = gfxstream::base::find(mMemoryInfo, info.getBoundMemory());
++                if (!memory || memory->device != device) continue;
++                ++group.bound;
++                // Only attribute an exact-size allocation with one tracked image
++                // and no tracked buffers. Never charge a shared block per image.
++                if (!info.memoryOffset && memory->size == required &&
++                    memory->bufferMemoryRanges.empty() &&
++                    memory->optimalImageMemoryRanges.size() == 1 &&
++                    memory->optimalImageMemoryRanges.count(image)) {
++                    group.exactBytes += memory->size;
++                }
+             }
+         }
+         for (int i = first; i <= last; ++i) {
+             const auto& group = groups[i - first];
+             if (!group.images) continue;
+-            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64,
+-                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes);
++            GFXSTREAM_ERROR("Emulated textures: format=%s images=%u requiredBytes=%" PRIu64
++                            " bound=%u exactAllocationBytes=%" PRIu64,
++                            string_VkFormat(static_cast<VkFormat>(i)), group.images, group.bytes,
++                            group.bound, group.exactBytes);
+         }
+     }
+ #endif
+-- 
+2.56.1.windows.2
+

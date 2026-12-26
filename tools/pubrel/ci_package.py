@@ -191,8 +191,10 @@ def fetch_command(args):
                  "digest": "sha256:" + release.sha(path) if path.is_file() else ""}
     else:
         # What was downloaded once is used again: the artifact is gone after some days.
-        known = sorted(folder.glob(f"{args.run}-*.json"))
-        about = release.load(known[-1]) if known else None
+        known = [(int(m[1]), path) for path in folder.glob(f"{args.run}-*.json")
+                 if (m := re.fullmatch(rf"{args.run}-([1-9][0-9]*)\.json", path.name))]
+        known.sort(key=lambda candidate: candidate[0])
+        about = release.load(known[-1][1]) if known else None
         if not about or not Path(about["path"]).is_file() or "sha256:" + release.sha(about["path"]) != about["digest"]:
             run = api(f"repos/{REPO}/actions/runs/{args.run}")
             listed = api(f"repos/{REPO}/actions/runs/{args.run}/artifacts?per_page=100")["artifacts"]

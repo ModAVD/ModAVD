@@ -1,0 +1,177 @@
+From 7278396c15cb5dea008993ed8c64e98894a7e8bf Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 09:46:59 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E8=B6=85=E6=97=B6=E6=88=96?=
+ =?UTF-8?q?=E5=85=B3=E7=AA=97=E6=97=B6=E7=BB=93=E6=9D=9F=E7=AD=89=E5=BE=85?=
+ =?UTF-8?q?=E8=AE=BE=E5=A4=87=E7=9A=84=20adb=20=E5=AE=A2=E6=88=B7=E7=AB=AF?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+关闭命令解释器后，仍在等待设备的 adb 可能在下次启动时向同一序列号发送关机命令。直接启动这类客户端，在创建时将其加入独立的作业对象。只让它继承标准输入输出，允许它启动的共享 adb 服务继续运行。
+---
+ .../android/base/system/System.cpp            | 85 ++++++++++++++++++-
+ .../emulation/control/adb/AdbInterface.cpp    |  8 ++
+ .../base/include/android/base/system/System.h |  6 ++
+ 3 files changed, 96 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-emu-base/android/base/system/System.cpp b/android/android-emu-base/android/base/system/System.cpp
+index 5b82b8ac044..b0cbf9b3ad4 100755
+--- a/android/android-emu-base/android/base/system/System.cpp
++++ b/android/android-emu-base/android/base/system/System.cpp
+@@ -253,6 +253,63 @@ static bool extractFullPath(std::string* cmd) {
+     return true;
+ }
+ 
++// A hidden command normally runs under cmd.exe. Killing that wrapper on
++// timeout leaves the actual client running. Start the client directly in a
++// private job, with only its stdio handles. Children (e.g. an adb server
++// shared by several instances) must survive the client.
++static bool startBoundClient(const Win32UnicodeString& program,
++                             Win32UnicodeString& args,
++                             const std::string& outputFile,
++                             HANDLE job,
++                             PROCESS_INFORMATION* process) {
++    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits = {};
++    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE |
++                                              JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK;
++    if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation,
++                                 &limits, sizeof(limits))) {
++        return false;
++    }
++
++    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
++    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
++    ScopedFileHandle input(CreateFileW(L"NUL", GENERIC_READ, share, &inherit,
++                                       OPEN_EXISTING, 0, nullptr));
++    Win32UnicodeString path(outputFile);
++    ScopedFileHandle output(CreateFileW(outputFile.empty() ? L"NUL" : path.c_str(),
++                                        GENERIC_WRITE, share, &inherit,
++                                        outputFile.empty() ? OPEN_EXISTING : CREATE_ALWAYS,
++                                        0, nullptr));
++    if (!input.valid() || !output.valid()) {
++        return false;
++    }
++
++    SIZE_T size = 0;
++    InitializeProcThreadAttributeList(nullptr, 2, 0, &size);
++    std::vector<char> storage(size);
++    auto list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
++    if (!size || !InitializeProcThreadAttributeList(list, 2, 0, &size)) {
++        return false;
++    }
++    auto cleanup = makeCustomScopedPtr(list, DeleteProcThreadAttributeList);
++    HANDLE handles[] = {input.get(), output.get()};
++    if (!UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
++                                   handles, sizeof(handles), nullptr, nullptr) ||
++        !UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST,
++                                   &job, sizeof(job), nullptr, nullptr)) {
++        return false;
++    }
++
++    STARTUPINFOEXW startup = {};
++    startup.lpAttributeList = list;
++    startup.StartupInfo.cb = sizeof(startup);
++    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
++    startup.StartupInfo.hStdInput = input.get();
++    startup.StartupInfo.hStdOutput = startup.StartupInfo.hStdError = output.get();
++    return CreateProcessW(program.c_str(), args.data(), nullptr, nullptr, TRUE,
++                          CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
++                          nullptr, nullptr, &startup.StartupInfo, process);
++}
++
+ #endif
+ 
+ namespace {
+@@ -1995,7 +2052,18 @@ public:
+ 
+         bool useComspec = false;
+ 
+-        if ((options & RunOptions::ShowOutput) == 0 ||
++        Win32Utils::ScopedHandle clientJob;
++        if ((options & RunOptions::BindClientLifetime) != 0) {
++            if ((options & RunOptions::WaitForCompletion) == 0 ||
++                (options & RunOptions::TerminateOnTimeout) == 0 ||
++                (options & RunOptions::ShowOutput) != 0) {
++                return false;
++            }
++            clientJob.reset(CreateJobObjectW(nullptr, nullptr));
++            if (!clientJob) {
++                return false;
++            }
++        } else if ((options & RunOptions::ShowOutput) == 0 ||
+                 ((options & RunOptions::DumpOutputToFile) != 0 &&
+                  !outputFile.empty())) {
+             startup.dwFlags = STARTF_USESHOWWINDOW;
+@@ -2056,7 +2124,8 @@ public:
+             argsToQuote += android::base::Win32Utils::quoteCommandLine(commandLineCopy[i]);
+             argsUnicode = Win32UnicodeString(argsBeforeQuote + " \"" + argsToQuote + "\"");
+         } else {
+-            std::string args = commandLineCopy[0];
++            std::string args = clientJob ? Win32Utils::quoteCommandLine(commandLineCopy[0])
++                                         : commandLineCopy[0];
+             for (size_t i = 1; i < commandLineCopy.size(); ++i) {
+                 args += ' ';
+                 args += android::base::Win32Utils::quoteCommandLine(commandLineCopy[i]);
+@@ -2064,7 +2133,14 @@ public:
+             argsUnicode = Win32UnicodeString(args);
+         }
+ 
+-        if (!::CreateProcessW(commandUnicode.c_str(), // program path
++        if (clientJob) {
++            const bool dump = (options & RunOptions::DumpOutputToFile) != 0;
++            if (!startBoundClient(commandUnicode, argsUnicode,
++                                  dump ? outputFile : std::string(),
++                                  clientJob.get(), &pinfo)) {
++                return false;
++            }
++        } else if (!::CreateProcessW(commandUnicode.c_str(), // program path
+                     argsUnicode.data(), // command line args, has to be writable
+                     nullptr,            // process handle is not inheritable
+                     nullptr,            // thread handle is not inheritable
+@@ -2095,6 +2171,9 @@ public:
+         if (ret == WAIT_FAILED || ret == WAIT_TIMEOUT) {
+             if ((options & RunOptions::TerminateOnTimeout) != 0) {
+                 ::TerminateProcess(pinfo.hProcess, 1);
++                if (clientJob) {
++                    ::WaitForSingleObject(pinfo.hProcess, 1000);
++                }
+             }
+             return false;
+         }
+diff --git a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+index 0a524a5f378..9c7b9743534 100644
+--- a/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
++++ b/android/emu/adb/interface/src/android/emulation/control/adb/AdbInterface.cpp
+@@ -672,6 +672,14 @@ void AdbThroughExe::taskFunction(OptionalAdbCommandResult* result) {
+                                          : RunOptions::HideAllOutput;
+     RunOptions run_flags = RunOptions::WaitForCompletion |
+                            RunOptions::TerminateOnTimeout | output_flag;
++#ifdef _WIN32
++    // A later boot reuses the same serial. Never leave a waiting shutdown
++    // or rotation command behind for that device.
++    if (std::find(mCommand.begin(), mCommand.end(), "wait-for-device") !=
++        mCommand.end()) {
++        run_flags = run_flags | RunOptions::BindClientLifetime;
++    }
++#endif
+     System::Pid pid;
+     System::ProcessExitCode exit_code;
+ 
+diff --git a/android/emu/base/include/android/base/system/System.h b/android/emu/base/include/android/base/system/System.h
+index e1e216d97e3..2008264542a 100644
+--- a/android/emu/base/include/android/base/system/System.h
++++ b/android/emu/base/include/android/base/system/System.h
+@@ -77,6 +77,12 @@ enum class RunOptions {
+     ShowOutput = 4,
+     DumpOutputToFile = 8,
+ 
++#ifdef _WIN32
++    // Run a hidden client directly. Stop it if the caller exits, without
++    // killing any shared service it starts. Requires both wait flags.
++    BindClientLifetime = 16,
++#endif
++
+     Default = 0,  // don't wait, hide all output
+ };
+ 

@@ -1,0 +1,373 @@
+From 9afa910842d01491e4018722d722004a91da9309 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 22:24:18 +0100
+Subject: [PATCH] gfxstream: spin briefly on ASG streams that sleep anyway
+
+The awake consumer spins for up to 200 us on empty rings before it sleeps, so that the guest does not have to ping for every small write. A stream whose next command usually comes later than that spins the whole time and then sleeps anyway.
+
+AsgSpinBudget looks at the last 16 gaps of a stream that lasted longer than 50 us. If the full spin covers fewer than half of them, the stream only spins for 50 us, which still covers the pauses inside a burst of commands. Otherwise it gets the full spin, also at the start, so in the long run a short spin adds at most one sleep for each gap that the full spin does not cover either. A gap that ends in a sleep looks longer than it was, therefore one after a short spin counts as covered up to 100 us beyond the full spin. After the full spin the sleep itself says that it was too short. A gap without a sleep has to end within the full spin as well: on a busy host the thread can lose the CPU while it spins and find the data milliseconds later.
+
+ANDROID_EMU_ASG_AWAKE_SPIN_US still sets the full spin: 0 is the original wait, and values up to 50 are used as they are. The line of ANDROID_EMU_ASG_STATS counts the sleeps after a short spin as short_spins.
+
+World of Airports at 60 fps, 8 pairs of runs in one process: the render threads go from 15.5 % to 11.0 % of a core, as much as with a fixed spin of 50 us. The main loop of QEMU goes up by 0.35 % of a core and the IPIs in the guest by about 4 %. The CPU time of the guest and the total of QEMU (-1.2 +- 4.6 %) do not change beyond the noise. The prototype that was measured allowed the 100 us after the full spin too. The final version together with the commit before this one, 3 pairs of restarts: from 22.2 % to 13.8 % of a core with the window open and from 19.7 % to 11.8 % with it hidden, no change in frame times.
+
+Test: gfxstream_ring_stream_tests
+---
+ host/address_space/address_space_graphics.cpp |  16 ++-
+ .../include/gfxstream/host/asg_awake.h        |  43 +++++-
+ host/ring_stream.cpp                          |  22 ++-
+ host/ring_stream.h                            |   2 +
+ host/ring_stream_unittest.cpp                 | 126 ++++++++++++++++++
+ 5 files changed, 199 insertions(+), 10 deletions(-)
+
+diff --git a/host/address_space/address_space_graphics.cpp b/host/address_space/address_space_graphics.cpp
+index f709c9d..c1c8219 100644
+--- a/host/address_space/address_space_graphics.cpp
++++ b/host/address_space/address_space_graphics.cpp
+@@ -38,6 +38,7 @@ namespace {
+ 
+ std::atomic<uint64_t> sAsgNotifyAvailableCount{0};
+ std::atomic<uint64_t> sAsgAwakeSleepCount{0};
++std::atomic<uint64_t> sAsgAwakeShortSpinCount{0};
+ std::atomic<uint64_t> sAsgAwakeRecheckHitCount{0};
+ 
+ constexpr uint64_t kAsgStatsIntervalUs = 5000000ULL;
+@@ -87,8 +88,10 @@ uint32_t asgAwakeSpinUs() {
+ #endif
+ }
+ 
+-void asgAwakeNoteSleep() {
+-    if (asgStatsEnabled()) sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
++void asgAwakeNoteSleep(bool spinCutShort) {
++    if (!asgStatsEnabled()) return;
++    sAsgAwakeSleepCount.fetch_add(1, std::memory_order_relaxed);
++    if (spinCutShort) sAsgAwakeShortSpinCount.fetch_add(1, std::memory_order_relaxed);
+ }
+ 
+ void asgAwakeNoteRecheckHit() {
+@@ -107,6 +110,7 @@ void asgStatsMaybeLog() {
+     static std::atomic<uint64_t> sLastLogUs{0};
+     static std::atomic<uint64_t> sLastPings{0};
+     static std::atomic<uint64_t> sLastSleeps{0};
++    static std::atomic<uint64_t> sLastShortSpins{0};
+     static std::atomic<uint64_t> sLastRecheckHits{0};
+ 
+     const uint64_t nowUs = gfxstream::base::getHighResTimeUs();
+@@ -126,9 +130,12 @@ void asgStatsMaybeLog() {
+ 
+     const uint64_t pings = sAsgNotifyAvailableCount.load(std::memory_order_relaxed);
+     const uint64_t sleeps = sAsgAwakeSleepCount.load(std::memory_order_relaxed);
++    const uint64_t shortSpins = sAsgAwakeShortSpinCount.load(std::memory_order_relaxed);
+     const uint64_t recheckHits = sAsgAwakeRecheckHitCount.load(std::memory_order_relaxed);
+     const uint64_t dPings = pings - sLastPings.exchange(pings, std::memory_order_relaxed);
+     const uint64_t dSleeps = sleeps - sLastSleeps.exchange(sleeps, std::memory_order_relaxed);
++    const uint64_t dShortSpins =
++        shortSpins - sLastShortSpins.exchange(shortSpins, std::memory_order_relaxed);
+     const uint64_t dRecheckHits =
+         recheckHits - sLastRecheckHits.exchange(recheckHits, std::memory_order_relaxed);
+     if (dPings == 0 && dSleeps == 0 && dRecheckHits == 0) {
+@@ -136,11 +143,12 @@ void asgStatsMaybeLog() {
+     }
+ 
+     GFXSTREAM_WARNING("asg-awake: window_ms=%llu pings=%llu sleeps=%llu no_sleep_recheck=%llu "
+-                   "spin_us=%u",
++                   "short_spins=%llu spin_us=%u",
+                    static_cast<unsigned long long>((nowUs - lastUs) / 1000),
+                    static_cast<unsigned long long>(dPings),
+                    static_cast<unsigned long long>(dSleeps),
+-                   static_cast<unsigned long long>(dRecheckHits), asgAwakeSpinUs());
++                   static_cast<unsigned long long>(dRecheckHits),
++                   static_cast<unsigned long long>(dShortSpins), asgAwakeSpinUs());
+ }
+ 
+ struct AllocationCreateInfo {
+diff --git a/host/address_space/include/gfxstream/host/asg_awake.h b/host/address_space/include/gfxstream/host/asg_awake.h
+index 20d4c3b..3cf323b 100644
+--- a/host/address_space/include/gfxstream/host/asg_awake.h
++++ b/host/address_space/include/gfxstream/host/asg_awake.h
+@@ -22,7 +22,8 @@
+ //
+ // ANDROID_EMU_ASG_AWAKE_SPIN_US=N: spin up to N microseconds on an empty ring
+ //   before going to sleep. Not set: kAsgAwakeSpinUsDefault (on). 0 keeps the
+-//   stock behavior (off).
++//   stock behavior (off). A stream that mostly sleeps anyway spins less, see
++//   AsgSpinBudget.
+ // ANDROID_EMU_ASG_STATS=1: log the spin setting and ping / sleep counters at WARNING
+ //   (prefix "asg-awake:"), including when spin is 0. Reports use 5-second windows.
+ // Both are read once per process.
+@@ -74,8 +75,44 @@ bool asgMayBlockAfterPublishing(uint32_t* state, uint32_t needNotify,
+     return !hasPendingData();
+ }
+ 
+-// The consumer is entering onUnavailableRead().
+-void asgAwakeNoteSleep();
++// How long one stream spins on an empty ring. A spin that ends in a sleep anyway is
++// pure loss, so a stream whose gaps mostly outlast the full spin only spins for a
++// moment. Used by the reading thread alone.
++class AsgSpinBudget {
++  public:
++    // Long enough for the pauses inside a burst of commands.
++    static constexpr uint32_t kShortUs = 50;
++    // How much longer than it was a gap may look because the thread had to wake up.
++    static constexpr uint32_t kWakeUs = 100;
++
++    explicit AsgSpinBudget(uint32_t fullUs) : mFullUs(fullUs) {}
++
++    uint32_t limitUs() const {
++        return mFullUs <= kShortUs || __builtin_popcount(mCovered) >= kGaps / 2 ? mFullUs
++                                                                               : kShortUs;
++    }
++
++    // A gap ended after |us|; |slept| if the thread went to sleep in it.
++    void noteGap(uint64_t us, bool slept) {
++        if (!slept && us <= kShortUs) return;  // Both spins cover it.
++        // The full spin was too short if the thread slept after it. After the short one only
++        // the length of the gap can tell. The same goes for a gap without a sleep: on a busy
++        // host the thread can lose the CPU while it spins and find the data much later.
++        const bool covered = slept ? limitUs() < mFullUs && us <= uint64_t{mFullUs} + kWakeUs
++                                   : us <= mFullUs;
++        mCovered = static_cast<uint16_t>(mCovered << 1 | (covered ? 1 : 0));
++    }
++
++  private:
++    static constexpr int kGaps = 16;
++
++    const uint32_t mFullUs;
++    // Whether the full spin covers each of the last kGaps gaps. Starts with the full spin.
++    uint16_t mCovered = 0xffff;
++};
++
++// The consumer is entering onUnavailableRead(), perhaps after less than the full spin.
++void asgAwakeNoteSleep(bool spinCutShort);
+ // The consumer found data in the pre-sleep recheck and did not block.
+ void asgAwakeNoteRecheckHit();
+ // One ASG_NOTIFY_AVAILABLE ping was received (when diagnostics are enabled).
+diff --git a/host/ring_stream.cpp b/host/ring_stream.cpp
+index 29de09a..e9e20d5 100644
+--- a/host/ring_stream.cpp
++++ b/host/ring_stream.cpp
+@@ -298,6 +298,16 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+ 
+     uint64_t awakeStartUs = 0;
+     uint32_t awakeSpins = 0;
++    // When the awake reader found the rings empty, 0 while they are not, and whether it
++    // has slept since then.
++    uint64_t gapStartUs = 0;
++    bool sleptInGap = false;
++    auto endGap = [&]() {
++        if (!gapStartUs) return;
++        mSpinBudget.noteGap(gfxstream::base::getHighResTimeUs() - gapStartUs, sleptInGap);
++        gapStartUs = 0;
++        sleptInGap = false;
++    };
+     auto publishState = [&](asg_host_state state) {
+         if (mAwakeSpinUs) {
+             __atomic_store_n(&mContext.to_host->state, static_cast<uint32_t>(state), __ATOMIC_RELEASE);
+@@ -372,6 +382,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+ 
+         if (ringAvailable) {
+             awakeSpins = 0;
++            endGap();
+             inLargeXfer = false;
+             uint32_t transferMode =
+                 mContext.ring_config->transfer_mode;
+@@ -394,6 +405,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+         } else if (ringLargeXferAvailable) {
+             awakeSpins = 0;
++            endGap();
+             type3Read(ringLargeXferAvailable,
+                       &count, &current, ptrEnd);
+             inLargeXfer = true;
+@@ -414,7 +426,10 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+             }
+ 
+             if (mAwakeSpinUs) {
+-                if (!awakeSpins) awakeStartUs = gfxstream::base::getHighResTimeUs();
++                if (!awakeSpins) {
++                    awakeStartUs = gfxstream::base::getHighResTimeUs();
++                    if (!gapStartUs) gapStartUs = awakeStartUs;
++                }
+                 ++awakeSpins;
+ #if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+                 if (awakeSpins & 1023) {
+@@ -426,7 +441,7 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 std::this_thread::yield();
+ #endif
+                 if ((awakeSpins & 31) ||
+-                    gfxstream::base::getHighResTimeUs() - awakeStartUs < mAwakeSpinUs) {
++                    gfxstream::base::getHighResTimeUs() - awakeStartUs < mSpinBudget.limitUs()) {
+                     continue;
+                 }
+                 awakeSpins = 0;
+@@ -475,8 +490,9 @@ const unsigned char* RingStream::readRaw(void* buf, size_t* inout_len) {
+                 }
+                 // Compare both modes with the same notification and sleep counters.
+                 // With diagnostics off these helpers leave the original wait unchanged.
+-                host::asgAwakeNoteSleep();
++                host::asgAwakeNoteSleep(mSpinBudget.limitUs() < mAwakeSpinUs);
+                 host::asgStatsMaybeLog();
++                sleptInGap = true;
+ 
+                 bool sleeping = false;
+                 do {
+diff --git a/host/ring_stream.h b/host/ring_stream.h
+index 2c95af4..f4835ed 100644
+--- a/host/ring_stream.h
++++ b/host/ring_stream.h
+@@ -20,6 +20,7 @@
+ #include <vector>
+ 
+ #include "gfxstream/host/address_space_graphics_types.h"
++#include "gfxstream/host/asg_awake.h"
+ #include "gfxstream/host/iostream.h"
+ #include "render-utils/RenderChannel.h"
+ #include "render-utils/address_space_graphics_types.h"
+@@ -96,6 +97,7 @@ class RingStream final : public IOStream {
+ 
+     const size_t mInitialBufSize;
+     const uint32_t mAwakeSpinUs;
++    host::AsgSpinBudget mSpinBudget{mAwakeSpinUs};
+     uint32_t mBufSize = 0;
+ 
+     // The number of times this RingStream should attempt reading
+diff --git a/host/ring_stream_unittest.cpp b/host/ring_stream_unittest.cpp
+index 0c25509..33955b6 100644
+--- a/host/ring_stream_unittest.cpp
++++ b/host/ring_stream_unittest.cpp
+@@ -202,6 +202,132 @@ TEST(RingStreamAwakeTest, DataOfAForgottenPingIsFoundBeforeSleeping) {
+     EXPECT_EQ(forgotten, 2);
+ }
+ 
++constexpr uint32_t kShortSpinUs = AsgSpinBudget::kShortUs;
++
++AsgSpinBudget MakeShortBudget(uint32_t fullUs) {
++    AsgSpinBudget budget(fullUs);
++    for (int i = 0; i < 16; ++i) budget.noteGap(10000, true);
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++    return budget;
++}
++
++TEST(AsgSpinBudgetTest, FullSpinUntilMostGapsOutlastIt) {
++    AsgSpinBudget budget(200);
++    for (int i = 0; i < 9; ++i) {
++        EXPECT_EQ(budget.limitUs(), 200u) << i;
++        budget.noteGap(10000, true);
++    }
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++}
++
++TEST(AsgSpinBudgetTest, FullSpinAgainWhenItCoversHalfOfTheGaps) {
++    AsgSpinBudget budget = MakeShortBudget(200);
++    for (int i = 0; i < 8; ++i) {
++        EXPECT_EQ(budget.limitUs(), kShortSpinUs) << i;
++        budget.noteGap(i % 2 ? 150 : kShortSpinUs, true);
++    }
++    EXPECT_EQ(budget.limitUs(), 200u);
++
++    // One long gap for each one that the full spin covers, as at the end of a frame.
++    for (int i = 0; i < 100; ++i) {
++        budget.noteGap(10000, true);
++        budget.noteGap(150, false);
++        EXPECT_EQ(budget.limitUs(), 200u) << i;
++    }
++}
++
++TEST(AsgSpinBudgetTest, ManyShortGapsKeepTheFullSpin) {
++    AsgSpinBudget budget(200);
++    for (int i = 0; i < 1000; ++i) {
++        budget.noteGap(i % 10 ? 60 + i % 140 : 16000, i % 10 == 0);
++        EXPECT_EQ(budget.limitUs(), 200u) << i;
++    }
++}
++
++TEST(AsgSpinBudgetTest, GapsThatBothSpinsCoverDoNotCount) {
++    AsgSpinBudget budget(200);
++    for (int i = 0; i < 9; ++i) {
++        for (int j = 0; j < 100; ++j) budget.noteGap(kShortSpinUs, false);
++        budget.noteGap(10000, true);
++    }
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++}
++
++TEST(AsgSpinBudgetTest, WakeUpTimeCountsOnlyAfterTheShortSpin) {
++    // The gap may have lasted 200 us, the wake-up the rest.
++    AsgSpinBudget budget = MakeShortBudget(200);
++    for (int i = 0; i < 8; ++i) budget.noteGap(200 + AsgSpinBudget::kWakeUs, true);
++    EXPECT_EQ(budget.limitUs(), 200u);
++    // But the full spin does not get to its end.
++    for (int i = 0; i < 9; ++i) budget.noteGap(201, true);
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++
++    // Longer than any wake-up explains.
++    for (int i = 0; i < 100; ++i) budget.noteGap(200 + AsgSpinBudget::kWakeUs + 1, true);
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++}
++
++TEST(AsgSpinBudgetTest, LongGapsCountAsLongAlsoIfTheReaderNeverSlept) {
++    AsgSpinBudget budget(200);
++    for (int i = 0; i < 9; ++i) budget.noteGap(201, false);
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++    for (int i = 0; i < 100; ++i) budget.noteGap(10000, false);
++    EXPECT_EQ(budget.limitUs(), kShortSpinUs);
++    for (int i = 0; i < 8; ++i) budget.noteGap(200, false);
++    EXPECT_EQ(budget.limitUs(), 200u);
++}
++
++TEST(AsgSpinBudgetTest, SmallSpinsAreUsedAsTheyAre) {
++    for (const uint32_t us : {0u, 1u, kShortSpinUs}) {
++        AsgSpinBudget budget(us);
++        for (int i = 0; i < 100; ++i) {
++            EXPECT_EQ(budget.limitUs(), us);
++            budget.noteGap(10000, true);
++        }
++    }
++}
++
++TEST(RingStreamAwakeTest, SpinFollowsTheGaps) {
++    using Clock = std::chrono::steady_clock;
++    constexpr auto kFullSpin = std::chrono::milliseconds(20);
++    std::vector<char> ring(kAsgConsumerRingStorageSize, 0);
++    std::vector<char> aux(kTestSmallAuxBufSize, 0);
++    auto info = MakeCreateInfo(ring.data(), aux.data(), kTestSmallAuxBufSize,
++                               kTestSmallFlushInterval);
++    auto guest = AttachGuestContext(ring.data(), aux.data(), kTestSmallAuxBufSize);
++    std::chrono::milliseconds sleep{0};
++    Clock::time_point start;
++    Clock::duration spin;
++    // Plays the guest: writes something |sleep| after the reader went to sleep.
++    info.callbacks.onUnavailableRead = [&] {
++        spin = Clock::now() - start;
++        if (sleep.count()) std::this_thread::sleep_for(sleep);
++        const struct asg_type1_xfer xfer = {0, 8};
++        EXPECT_EQ(ring_buffer_write(guest.to_host, &xfer, sizeof(xfer), 1), 1);
++        return AsgOnUnavailableReadStatus::kContinue;
++    };
++    RingStream stream(info, 4096, std::chrono::microseconds(kFullSpin).count());
++    const auto nextSpin = [&] {
++        char buf[64] = {};
++        start = Clock::now();
++        EXPECT_EQ(stream.read(buf, sizeof(buf)), 8u);
++        return spin;
++    };
++
++    for (int i = 0; i < 9; ++i) EXPECT_GT(nextSpin(), kFullSpin / 2) << i;
++    // The gaps are longer than the full spin. A busy machine can stretch many of the spins,
++    // but not all of them.
++    sleep = 2 * kFullSpin;
++    int gaps = 1;
++    while (nextSpin() > kFullSpin / 2 && gaps < 100) ++gaps;
++    EXPECT_LT(gaps, 100);
++    // Now they are shorter, although the reader still sleeps in them.
++    sleep = std::chrono::milliseconds(0);
++    gaps = 1;
++    while (nextSpin() < kFullSpin / 2 && gaps < 100) ++gaps;
++    EXPECT_LT(gaps, 100);
++}
++
+ // One ASG context whose guest can disappear at any point, and the thread that works on its
+ // RingStream. That thread shares ownership, so a test can leave it behind if it never finishes.
+ struct ExitTestContext {
+-- 
+2.56.1.windows.2
+

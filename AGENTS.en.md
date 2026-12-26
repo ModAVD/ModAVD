@@ -25,7 +25,7 @@ AI tools working in this repository (Codex, Claude Code and others) read this fi
 - Issues, PRs, comments and commit messages: write Chinese if the person you work for writes Chinese, and English if they write English; do not mix the two in one PR. This file being in Chinese does not mean you have to write Chinese.
 - Change both files of a document pair (`X.md` in Chinese, `X.en.md` in English). If the person you work for writes only one of the two languages, write the other one yourself from the meaning, and say in the PR which file you translated so that someone can check it.
 - A file in `changelog.d` has a Chinese line first and an English line second (the Chinese goes into the notes that MirrorChyan and AUTO-MAS show, the English only onto the GitHub release page). If the person you work for writes only one of the two languages, write the other line yourself from the meaning, and say in the PR which line you translated so that someone can check it.
-- Take terms from the [table of terms](https://github.com/ModAVD/ModAVDManager/blob/main/internal/i18n/README.md#terms); for a word that is not in the table, use the name in the code or the original word rather than inventing a translation. The product is called ModAVD in every language.
+- Take terms from the [table of terms](https://github.com/ModAVD/ModAVDManager/blob/main/docs/i18n.md#terms); for a word that is not in the table, use the name in the code or the original word rather than inventing a translation. The product is called ModAVD in every language.
 - Identifiers in code are English. Comments follow the language the file already uses; a new file can use Chinese or English, but not both in one file.
 
 ## Test it yourself before you hand it in

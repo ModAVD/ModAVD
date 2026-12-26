@@ -3266,6 +3266,12 @@ def next_only_notices(dest):
     table.write_text(render_csv(rows), encoding="utf-8")
 
 
+def place_qemu_img_manifest(emulator, version):
+    # This is a package-owned addition, not an input from the Classic SDK or the frozen donor ZIP.
+    if checks.needs_qemu_img_manifest("v" + version):
+        copy(HERE / "config" / checks.QEMU_IMG_MANIFEST, emulator / checks.QEMU_IMG_MANIFEST)
+
+
 def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, series_path=None,
              inventory=SDK_INVENTORY, optional_inventory=SDK_INVENTORY_OPTIONAL, *, window_input=None,
              window_registration=None, repository=None, require_rebuilt=False):
@@ -3297,6 +3303,8 @@ def copy_sdk(sdk, dest, version, next_engine=None, next_engine_manifest=None, se
         copy(sdk / rel, dest / "sdk/emulator" / rel)
         if rel == WINDOW_PROGRAM:
             meta["window"] = {"file": WINDOW_PROGRAM, "size": (sdk / rel).stat().st_size, "sha256": sha(sdk / rel)}
+    if "qemu-img.exe" in actual:
+        place_qemu_img_manifest(dest / "sdk/emulator", version)
     if bool(next_engine) != bool(next_engine_manifest):
         raise ValueError("--next-engine and --next-engine-manifest go together")
     if next_engine:
@@ -3462,6 +3470,7 @@ def place_next_only_sdk(args, dest, version, registration, data):
     emulator = Path(dest) / "sdk/emulator"
     emulator.mkdir(parents=True)
     copy_next_shared(args, emulator)
+    place_qemu_img_manifest(emulator, version)
     _, assets, _ = component_inputs(args)
     copy(assets["bridge"]["modavd-prefetch"], emulator / checks.NEXT_SHARED_PREFETCH)
     series = Path(args.repository) / "patches/series.json"
