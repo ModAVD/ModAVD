@@ -1,0 +1,1444 @@
+From 6a2e6d95f9ad5467e220bd91856c178301c40e66 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 14:06:19 +0100
+Subject: [PATCH] windows-next: show the guest picture with the graphics card
+
+Fishtank expanded every frame to 32 bits, scaled it, drew it with QPainter and
+copied the window to the screen, all on the CPU. With a moving 1080p picture
+that is most of what the window program uses.
+
+The frame now goes from its slot straight into a texture that the card can copy
+from. The card scales it, with the same filters as before, to the pixels it has in
+the window, and a flip-model swap chain of that size brings it to the screen
+(DirectComposition). Neither Windows nor the monitor's hardware scales it again, so
+it is as sharp as it was. Qt still paints everything else, and still decides where
+the picture goes and which area takes clicks; it only no longer paints for each
+frame.
+
+Qt paints the picture as before while something of the window lies over it (a
+notice, the cover of the boot, a screen mask), in a remote session, without a
+graphics card, and after any error of the card.
+A driver that ends the window at the start is not tried a third time on that day.
+MODAVD_WINDOW_GPU=0 turns it off.
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   3 +
+ .../android/skin/qt/emulator-container.cpp    |  10 +-
+ .../android/skin/qt/emulator-qt-window.cpp    | 170 +++-
+ .../src/android/skin/qt/emulator-qt-window.h  |  17 +
+ .../src/android/skin/qt/fishtank-game-fps.h   |  14 +-
+ .../android/skin/qt/guest-screen-image.cpp    |   1 +
+ .../android/skin/qt/windows-boot-cover.cpp    |   2 +
+ .../skin/qt/windows-gpu-picture-shaders.h     | 110 +++
+ .../android/skin/qt/windows-gpu-picture.cpp   | 758 ++++++++++++++++++
+ .../src/android/skin/qt/windows-gpu-picture.h |  82 ++
+ 10 files changed, 1149 insertions(+), 18 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture-shaders.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 839a8449..b0469b65 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -140,6 +140,9 @@ if(WINDOWS_MSVC_X86_64)
+                        src/android/skin/qt/next-volume.h
+                        src/android/skin/qt/windows-boot-cover.cpp
+                        src/android/skin/qt/windows-boot-cover.h
++                       src/android/skin/qt/windows-gpu-picture.cpp
++                       src/android/skin/qt/windows-gpu-picture.h
++                       src/android/skin/qt/windows-gpu-picture-shaders.h
+                        src/android/skin/qt/windows-lean-frame.cpp
+                        src/android/skin/qt/windows-lean-frame.h
+                        src/android/skin/qt/windows-native-window.cpp
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index f17a7511..b5ed2380 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -614,6 +614,9 @@ void EmulatorContainer::resizeEvent(QResizeEvent* event) {
+ 
+ bool EmulatorContainer::viewportEvent(QEvent* event) {
+     const bool handled = QScrollArea::viewportEvent(event);
++    if (event->type() == QEvent::Resize || event->type() == QEvent::Move) {
++        mEmulatorWindow->guestAreaMoved();
++    }
+     if (event->type() == QEvent::Resize && ToolWindow::inWindowNav() &&
+         mEmulatorWindow->toolWindow()) {
+         mEmulatorWindow->toolWindow()->dockMainWindow();
+@@ -933,11 +936,14 @@ bool EmulatorContainer::nativeEvent(const QByteArray& eventType,
+          mLeanFrame->handleMessage(message, result))) {
+         return true;
+     }
+-    if (mLeanFullScreen && eventType == "windows_generic_MSG" &&
++    if (eventType == "windows_generic_MSG" &&
+         static_cast<const MSG*>(message)->message == WM_DPICHANGED) {
+         // Qt has to see it, or it goes on with the old scale. It also gives
+         // the window the size Windows suggests, so fill the screen again.
+-        refitLeanFullScreenSoon();
++        if (mLeanFullScreen) refitLeanFullScreenSoon();
++        // Without full screen the size in Qt's own units stays, and Qt paints
++        // nothing on its own.
++        QTimer::singleShot(0, this, [this] { mEmulatorWindow->guestAreaMoved(); });
+     }
+ #endif
+     return QScrollArea::nativeEvent(eventType, message, result);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 7dfac348..b3324a56 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -168,6 +168,7 @@
+ #include <windows.h>
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/windows-boot-cover.h"
++#include "android/skin/qt/windows-gpu-picture.h"
+ #include "android/skin/qt/windows-seen-watch.h"
+ #endif
+ 
+@@ -1343,6 +1344,8 @@ EmulatorQtWindow::~EmulatorQtWindow() {
+     }
+ #ifdef _WIN32
+     mSeenWatch.reset();
++    mGpuShown = mGpuFits = false;
++    mGpuPicture.reset();
+ #endif
+     if (mStreamer) {
+         mStreamer.reset();
+@@ -2348,7 +2351,11 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     const QTransform inPixels = toPixels.inverted();
+     const QImage* guestScreen = nullptr;
+     QRect guestPixels;
+-    if (!mGuestScreen.isNull()) {
++    QSize frameSize = mGuestScreen.frameSize();
++#ifdef _WIN32
++    if (mGpuShown) frameSize = mGpuPicture->frameSize();
++#endif
++    if (!frameSize.isEmpty()) {
+         // Draw the guest screen to fill the frame's contents rect or device geometry if available.
+         // The frame is scaled to the window's size in device pixels here, with a filter that
+         // keeps thin lines and small text readable when the window is smaller than the guest
+@@ -2359,7 +2366,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         QPointF topLeft = target.topLeft();
+ #ifdef _WIN32
+         if (mStreamer && !pixelSize.isEmpty()) {
+-            const QSize frame = fishtank::turned(mGuestScreen.frameSize(), turns);
++            const QSize frame = fishtank::turned(frameSize, turns);
+             const QSize fit = frame.scaled(pixelSize, Qt::KeepAspectRatio);
+             if (pixelSize.width() - fit.width() > 1 ||
+                 pixelSize.height() - fit.height() > 1) {
+@@ -2370,8 +2377,11 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             drawSize = fishtank::turned(drawSize, turns);
+         }
+ #endif
+-        guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+-        QSize shownSize = guestScreen->size();
++        QSize shownSize = drawSize;
++        if (!mGuestScreen.isNull()) {
++            guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
++            shownSize = guestScreen->size();
++        }
+ #ifdef _WIN32
+         shownSize = fishtank::turned(shownSize, turns);
+ #endif
+@@ -2408,12 +2418,19 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+         }
+         painter.restore();
+     }
+-    if (guestScreen) {
++    if (!guestScreen && !guestPixels.isEmpty()) {
++        // The graphics card shows the picture over this.
++        painter.save();
++        painter.setWorldTransform(inPixels);
++        painter.fillRect(guestPixels, Qt::black);
++        painter.restore();
++    }
++    if (!guestPixels.isEmpty()) {
+         painter.save();
+ #ifdef _WIN32
+         if (mFishtankView) {
+             painter.setWorldTransform(fishtank::toDisplay(guestPixels, turns) * inPixels);
+-            painter.drawImage(QPoint(), *guestScreen);
++            if (guestScreen) painter.drawImage(QPoint(), *guestScreen);
+             auto& view = *mFishtankView;
+             // The skin already maps guest coordinates. Do not apply the
+             // painter's rotation a second time, or hit bars around old frames.
+@@ -2423,7 +2440,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             view.content = area;
+         } else
+ #endif
+-        {
++        if (guestScreen) {
+             painter.setWorldTransform(inPixels);
+             painter.drawImage(guestPixels.topLeft(), *guestScreen);
+         }
+@@ -2435,11 +2452,32 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             painter.drawPixmap(r, mRotatedScreenMaskPixmap);
+         }
+     }
+-    if (mGameFps) {
+-        double dpr = 1.0;
+-        slot_getDevicePixelRatio(&dpr);
+-        mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
++    double dpr = 1.0;
++    slot_getDevicePixelRatio(&dpr);
++    if (dpr <= 0.0) dpr = 1.0;
++#ifdef _WIN32
++    if (mFishtankView) {
++        mGpuFits = !guestPixels.isEmpty() && fitsGpuPicture();
++        if (mGpuShown && mGpuFits) {
++            const QRect room(mapFrom(parentWidget(), QPoint()), parentWidget()->size());
++            mGpuPicture->place(window()->internalWinId(), guestPixels, turns,
++                               toPixels.mapRect(QRectF(room & rect())).toAlignedRect());
++            QPoint at;
++            const QPixmap badge = mGameFps ? mGameFps->badge(r, dpr, &at) : QPixmap();
++            mGpuRatio = devicePixelRatioF();
++            mGpuPicture->setBadge(badge, toPixels.map(at));
++            mGpuPicture->present();
++            return;
++        }
++        if (mGpuShown) {
++            // Painting again is not possible in here.
++            QMetaObject::invokeMethod(this, [this] {
++                if (!mGpuFits) leaveGpuPicture();
++            }, Qt::QueuedConnection);
++        }
+     }
++#endif
++    if (mGameFps) mGameFps->paint(painter, r, dpr, *event);
+ }
+ 
+ void EmulatorQtWindow::raise() {
+@@ -2635,7 +2673,7 @@ void EmulatorQtWindow::updateFishtankFrame() {
+         if (view.needsNewClockSample(fishtank::captureTime())) resetFishtankLayout();
+         return;
+     }
+-    if (!view.current.install(mGuestScreen)) return;
++    if (!takeFishtankFrame()) return;
+     // During adb reconnect, keep presenting at the last applied angle.
+     // Coordinates stay disabled until a new snapshot confirms the viewport.
+     const int target = view.display >= 0 ? view.display :
+@@ -2655,9 +2693,94 @@ void EmulatorQtWindow::presentFishtankFrame(int turns) {
+         view.settled = -1;
+         applyGuestRotation(static_cast<SkinRotation>((4 - view.display) % 4));
+     }
++    // With the same place as the last picture there is nothing to paint, and the
++    // area that takes clicks stays as it is.
++    if (mGpuShown && view.ready() && mGpuPicture->placed(turns) &&
++        mGpuRatio == devicePixelRatioF() &&
++        view.display == android::lean_title_bar::guestUserRotation(mOrientation) &&
++        !GetWindow(reinterpret_cast<HWND>(window()->internalWinId()), GW_CHILD)) {
++        mGpuPicture->present();
++        return;
++    }
+     update();
+ }
+ 
++// False when a newer frame has already taken the place of this one.
++bool EmulatorQtWindow::takeFishtankFrame() {
++    const auto& frame = mFishtankView->current;
++    if (!mGpuShown) {
++        if (mGpuFits && !mGpuPicture) {
++            mGpuPicture = std::make_unique<WindowsGpuPicture>(
++                    window()->internalWinId(), [this] { gpuPictureChanged(); });
++        }
++        if (!mGpuFits || !mGpuPicture->ready()) return frame.install(mGuestScreen);
++        if (!frame.install(*mGpuPicture)) return false;
++        mGpuShown = true;
++        // Until the first picture is certainly on the screen, the last painted one
++        // stays below it. Then the window is black there: whoever copies only what
++        // is painted shall not get an old picture.
++        QTimer::singleShot(200, this, [this, use = ++mGpuUses] {
++            if (!mGpuShown || use != mGpuUses) return;
++            mGuestScreen.setFrame({});
++            update();
++        });
++        return true;
++    }
++    return frame.install(*mGpuPicture);
++}
++
++// Only the guest's picture may be in the area that the card fills: it covers what
++// Qt paints there.
++bool EmulatorQtWindow::fitsGpuPicture() const {
++    static const bool wanted = WindowsGpuPicture::wanted();
++    if (!wanted || mGpuFailed || mInZoomMode ||
++        !ToolWindow::inWindowNav() || !mRotatedScreenMaskPixmap.isNull() ||
++        (!mGpuShown && !mFishtankView->fresh)) {
++        return false;
++    }
++    // The cover of the boot is a window of the manager.
++    for (HWND child = GetWindow(reinterpret_cast<HWND>(window()->internalWinId()), GW_CHILD);
++         child; child = GetWindow(child, GW_HWNDNEXT)) {
++        if (IsWindowVisible(child)) return false;
++    }
++    // Notices are widgets.
++    const QRect here(mapTo(window(), QPoint()), size());
++    const auto covers = [&](const QObjectList& widgets, const QRect& area) {
++        return std::any_of(widgets.begin(), widgets.end(), [&](const QObject* object) {
++            const auto* widget = qobject_cast<const QWidget*>(object);
++            return widget && !widget->isWindow() && widget->isVisible() &&
++                   !widget->isAncestorOf(this) &&
++                   widget->geometry().adjusted(1, 1, -1, -1).intersects(area);
++        });
++    };
++    return !covers(window()->children(), here) && !covers(children(), rect());
++}
++
++void EmulatorQtWindow::gpuPictureChanged() {
++    const std::string text = mGpuPicture->description().toStdString();
++    if (mGpuPicture->failed()) {
++        dinfo("Window picture: painted by Qt (%s)", text.c_str());
++        mGpuFailed = true;
++        mGpuFits = false;
++        leaveGpuPicture();
++        // Not in here: the call comes from the object itself.
++        QTimer::singleShot(0, this, [this] { mGpuPicture.reset(); });
++    } else {
++        dinfo("Window picture: shown by %s", text.c_str());
++    }
++}
++
++void EmulatorQtWindow::leaveGpuPicture() {
++    if (!mGpuShown) return;
++    // Paint first, then uncover it.
++    const QImage last = mGpuPicture->frame();
++    mGpuShown = false;
++    if (!last.isNull()) mGuestScreen.setFrame(last);
++    repaint();
++    mGpuPicture->hide();
++    if (last.isNull()) resetFishtankLayout();
++}
++
+ void EmulatorQtWindow::lostGuestRotation(int reason) {
+     if (!mFishtankView || mFishtankView->display == reason) return;
+     mFishtankView->turn(reason);
+@@ -2703,15 +2826,28 @@ void EmulatorQtWindow::sampleFishtankLayout() {
+             // No new frame (e.g. a still desktop on attach). screencap is
+             // already in display coordinates. Discard earlier stream frames.
+             view.after = fishtank::captureTime();
+-            mGuestScreen.setFrame(shot);
++            if (mGpuShown) {
++                mGpuPicture->setFrame(shot);
++            } else {
++                mGuestScreen.setFrame(shot);
++            }
+             presentFishtankFrame(0);
+         }
+     });
+ }
+ #endif
+ 
++void EmulatorQtWindow::guestAreaMoved() {
++#ifdef _WIN32
++    if (mGpuShown) update();
++#endif
++}
++
+ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+     // This code runs safely on the UI thread.
++#ifdef _WIN32
++    leaveGpuPicture();
++#endif
+     mGuestScreen.setFrame(frame);
+     // Trigger a repaint of the window to display the new pixmap.
+     update();
+@@ -3086,6 +3222,8 @@ void EmulatorQtWindow::slot_clearInstance() {
+     }
+ #ifdef _WIN32
+     mSeenWatch.reset();
++    mGpuShown = mGpuFits = false;
++    mGpuPicture.reset();
+ #endif
+     if (mStreamer) {
+         mStreamer.reset();
+@@ -3891,6 +4029,9 @@ void EmulatorQtWindow::updateStreamPaused() {
+ #endif
+         mStreamer->setPaused(unseen);
+     }
++#ifdef _WIN32
++    if (mGpuPicture) mGpuPicture->setPaused(unseen);
++#endif
+     if (mGameFps) {
+         mGameFps->setPaused(unseen);
+     }
+@@ -5704,6 +5845,9 @@ bool EmulatorQtWindow::filterFishtankInput(QEvent* event) {
+             invalidateFishtankInput();
+             if (event->type() == QEvent::WindowDeactivate) update();
+             return false;
++        case QEvent::Move:
++            guestAreaMoved();
++            return false;
+         case QEvent::MouseButtonPress:
+         case QEvent::MouseButtonDblClick:
+         case QEvent::MouseButtonRelease:
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index f7690f55..395ab2d0 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -81,6 +81,7 @@ class FishtankGameFps;
+ class FishtankView;
+ class MultiDisplayWidget;
+ class SharedMemoryRenderer;
++class WindowsGpuPicture;
+ class WindowsSeenWatch;
+ namespace android {
+ class DecoupledExitPolicy;
+@@ -333,6 +334,9 @@ public:
+     // there: held on after the menu has closed, it still is not the guest's.
+     bool titleBarTakesKey(quint32 scancode, bool repeat);
+     bool titleBarTookKey(quint32 scancode) const;
++    // The guest's picture has another place in the window, which painting finds out.
++    // The graphics card does not move it along with the widget.
++    void guestAreaMoved();
+     // Says |text| over the top of the guest screen for some seconds.
+     void showLeanNotice(const QString& text);
+     CarClusterWindow* carClusterWindow() const;
+@@ -625,6 +629,11 @@ private:
+     void cancelUnmappedTouches(std::optional<quintptr> device);
+     void updateFishtankFrame();
+     void presentFishtankFrame(int turns);
++    bool takeFishtankFrame();
++    // The guest's picture shown by the graphics card, see WindowsGpuPicture.
++    bool fitsGpuPicture() const;
++    void gpuPictureChanged();
++    void leaveGpuPicture();
+     void invalidateFishtankInput();
+     void resetFishtankLayout();
+     void sampleFishtankLayout();
+@@ -637,6 +646,14 @@ private:
+ #ifdef _WIN32
+     // Knows when nobody can see the window without Qt noticing.
+     std::unique_ptr<WindowsSeenWatch> mSeenWatch;
++    std::unique_ptr<WindowsGpuPicture> mGpuPicture;
++    // Whether new frames go to mGpuPicture instead of mGuestScreen, and whether
++    // the last paint has found nothing that speaks against it.
++    bool mGpuShown = false;
++    bool mGpuFits = false;
++    bool mGpuFailed = false;
++    unsigned mGpuUses = 0;
++    qreal mGpuRatio = 0;
+ #endif
+     std::atomic<uint32_t> mActiveDisplayId{0};
+     QPixmap mScreenMaskPixmap;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+index a7c20df1..59c69f7b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+@@ -59,12 +59,20 @@ public:
+         reconcile();
+     }
+ 
+-    void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
+-        if (!mRunning || mRate == guest_present_fps_wire::kUnknownRate || !p.isActive()) return;
++    // What to show over the guest's picture at |at|, null for nothing.
++    QPixmap badge(const QRect& guest, qreal dpr, QPoint* at) {
++        if (!mRunning || mRate == guest_present_fps_wire::kUnknownRate) return {};
+         if (mBadge.isNull() || mBadge.devicePixelRatio() != dpr) renderBadge(dpr);
+         mBadgeRect = QRect(guest.topLeft() + QPoint(8, 8),
+                            mBadge.deviceIndependentSize().toSize());
+-        p.drawPixmap(mBadgeRect.topLeft(), mBadge);
++        *at = mBadgeRect.topLeft();
++        return mBadge;
++    }
++
++    void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
++        QPoint at;
++        const QPixmap shown = p.isActive() ? badge(guest, dpr, &at) : QPixmap();
++        if (!shown.isNull()) p.drawPixmap(at, shown);
+     }
+ 
+ #ifdef _WIN32
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
+index d33bd96c..638a8796 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
+@@ -17,6 +17,7 @@ void GuestScreenImage::setFrame(const QImage& frame) {
+     mScaledValid = false;
+     if (frame.isNull()) {
+         mSource = QImage();
++        mScaled = QImage();
+         return;
+     }
+     // RGB888 is the format the screenshot stream uses; convert it with libyuv
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
+index 13fe9a4a..0cc94b43 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-boot-cover.cpp
+@@ -113,6 +113,8 @@ private:
+             mWatch.start(100);
+         }
+         SetPropW(mOwner, kAccepted, mCover);
++        // The picture below it is painted, not shown by the graphics card.
++        mGuest->update();
+     }
+ 
+     void release() {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture-shaders.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture-shaders.h
+new file mode 100644
+index 00000000..d69f3c4f
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture-shaders.h
+@@ -0,0 +1,110 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// The two shaders of WindowsGpuPicture, compiled, since the build has no step
++// for them. From this source, as scale.hlsl:
++//
++//     Texture2D picture : register(t0);
++//     SamplerState smooth : register(s0);
++//
++//     struct Corner {
++//         float4 place : SV_Position;
++//         float2 at : TEXCOORD0;
++//     };
++//
++//     // One triangle that covers the whole target.
++//     Corner cover(uint id : SV_VertexID) {
++//         Corner corner;
++//         corner.at = float2((id << 1) & 2, id & 2);
++//         corner.place = float4(corner.at * float2(2, -2) + float2(-1, 1), 0, 1);
++//         return corner;
++//     }
++//
++//     float4 scale(Corner corner) : SV_Target {
++//         return picture.Sample(smooth, corner.at);
++//     }
++//
++//     fxc /T vs_4_0 /E cover /O3 /Qstrip_debug /Qstrip_reflect /Fh vs.h scale.hlsl
++//     fxc /T ps_4_0 /E scale /O3 /Qstrip_debug /Qstrip_reflect /Fh ps.h scale.hlsl
++constexpr unsigned char kCoverShader[] = {
++        0x44, 0x58, 0x42, 0x43, 0x65, 0xf2, 0xfa, 0xf5, 0x57, 0x5b, 0x9c, 0xec,
++        0xf4, 0x2b, 0xe6, 0x70, 0x22, 0x98, 0x90, 0x72, 0x01, 0x00, 0x00, 0x00,
++        0xd8, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
++        0x60, 0x00, 0x00, 0x00, 0xb8, 0x00, 0x00, 0x00, 0x49, 0x53, 0x47, 0x4e,
++        0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++        0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
++        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
++        0x53, 0x56, 0x5f, 0x56, 0x65, 0x72, 0x74, 0x65, 0x78, 0x49, 0x44, 0x00,
++        0x4f, 0x53, 0x47, 0x4e, 0x50, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++        0x08, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x0f, 0x00, 0x00, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++        0x03, 0x0c, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x50, 0x6f, 0x73, 0x69, 0x74,
++        0x69, 0x6f, 0x6e, 0x00, 0x54, 0x45, 0x58, 0x43, 0x4f, 0x4f, 0x52, 0x44,
++        0x00, 0xab, 0xab, 0xab, 0x53, 0x48, 0x44, 0x52, 0x18, 0x01, 0x00, 0x00,
++        0x40, 0x00, 0x01, 0x00, 0x46, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x04,
++        0x12, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00,
++        0x67, 0x00, 0x00, 0x04, 0xf2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x01, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x03, 0x32, 0x20, 0x10, 0x00,
++        0x01, 0x00, 0x00, 0x00, 0x68, 0x00, 0x00, 0x02, 0x01, 0x00, 0x00, 0x00,
++        0x29, 0x00, 0x00, 0x07, 0x12, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x0a, 0x10, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00,
++        0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07, 0x12, 0x00, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x01, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x07,
++        0x42, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x10, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x01, 0x40, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
++        0x56, 0x00, 0x00, 0x05, 0x32, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x86, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x00, 0x00, 0x0f,
++        0x32, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46, 0x00, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40,
++        0x00, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x80, 0xbf, 0x00, 0x00, 0x80, 0x3f,
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x05,
++        0x32, 0x20, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x46, 0x00, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x08, 0xc2, 0x20, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f,
++        0x3e, 0x00, 0x00, 0x01,
++};
++
++constexpr unsigned char kScaleShader[] = {
++        0x44, 0x58, 0x42, 0x43, 0x6c, 0x81, 0x1e, 0xef, 0x82, 0xbe, 0x6c, 0x15,
++        0x1c, 0xb0, 0x7f, 0x89, 0xca, 0x6b, 0x4d, 0x54, 0x01, 0x00, 0x00, 0x00,
++        0x24, 0x01, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00,
++        0x84, 0x00, 0x00, 0x00, 0xb8, 0x00, 0x00, 0x00, 0x49, 0x53, 0x47, 0x4e,
++        0x50, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
++        0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++        0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
++        0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x03, 0x00, 0x00,
++        0x53, 0x56, 0x5f, 0x50, 0x6f, 0x73, 0x69, 0x74, 0x69, 0x6f, 0x6e, 0x00,
++        0x54, 0x45, 0x58, 0x43, 0x4f, 0x4f, 0x52, 0x44, 0x00, 0xab, 0xab, 0xab,
++        0x4f, 0x53, 0x47, 0x4e, 0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
++        0x08, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x0f, 0x00, 0x00, 0x00, 0x53, 0x56, 0x5f, 0x54, 0x61, 0x72, 0x67, 0x65,
++        0x74, 0x00, 0xab, 0xab, 0x53, 0x48, 0x44, 0x52, 0x64, 0x00, 0x00, 0x00,
++        0x40, 0x00, 0x00, 0x00, 0x19, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x03,
++        0x00, 0x60, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x58, 0x18, 0x00, 0x04,
++        0x00, 0x70, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x55, 0x55, 0x00, 0x00,
++        0x62, 0x10, 0x00, 0x03, 0x32, 0x10, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00,
++        0x65, 0x00, 0x00, 0x03, 0xf2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x45, 0x00, 0x00, 0x09, 0xf2, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x46, 0x10, 0x10, 0x00, 0x01, 0x00, 0x00, 0x00, 0x46, 0x7e, 0x10, 0x00,
++        0x00, 0x00, 0x00, 0x00, 0x00, 0x60, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00,
++        0x3e, 0x00, 0x00, 0x01,
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.cpp
+new file mode 100644
+index 00000000..624edcee
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.cpp
+@@ -0,0 +1,758 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/windows-gpu-picture.h"
++
++#include <windows.h>
++
++#include <d3d11.h>
++#include <dcomp.h>
++#include <dxgi1_3.h>
++#include <wrl/client.h>
++
++#include <QCoreApplication>
++#include <QDate>
++#include <QPointer>
++#include <QSettings>
++#include <QStringList>
++#include <QTimer>
++#include <QTransform>
++
++#include <atomic>
++#include <cstring>
++#include <thread>
++#include <utility>
++
++#include "android/skin/qt/fishtank-presentation.h"
++#include "android/skin/qt/frame-scaler.h"
++#include "android/skin/qt/windows-gpu-picture-shaders.h"
++
++using Microsoft::WRL::ComPtr;
++
++namespace {
++
++constexpr int kUploads = 3;
++// While Windows does not take the next picture yet: how soon to ask again, and
++// how soon once it has not for a while, for example with the monitor off.
++constexpr int kRetryMs = 3;
++constexpr int kSlowRetryMs = 100;
++constexpr int kFastRetries = 100;
++constexpr int kFirstPictureMs = 100;
++// A driver that takes the window down with it does so early.
++constexpr int kTrialMs = 5000;
++constexpr int kMaxEnded = 2;
++constexpr char kTrials[] = "modavd/window_gpu_trials";
++// How often to ask whether the card and the desktop are still there.
++constexpr int kWatchMs = 2000;
++
++// The release tool allows only certain system libraries in the import table, and
++// a missing one is no reason not to start.
++template <typename Fn>
++Fn systemFunction(const wchar_t* dll, const char* name) {
++    const HMODULE module =
++            LoadLibraryExW(dll, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    return module ? reinterpret_cast<Fn>(GetProcAddress(module, name))
++                  : nullptr;
++}
++
++QString hex(HRESULT hr) {
++    return QStringLiteral("0x%1").arg(static_cast<quint32>(hr), 8, 16,
++                                      QLatin1Char('0'));
++}
++
++// The card that drives |monitor|. Its pictures reach the screen without a copy
++// to another card, whichever card the emulator itself uses.
++ComPtr<IDXGIAdapter1> adapterOf(IDXGIFactory1* factory, HMONITOR monitor) {
++    ComPtr<IDXGIAdapter1> adapter, first;
++    for (UINT i = 0; factory->EnumAdapters1(i, &adapter) == S_OK; ++i) {
++        if (!first) first = adapter;
++        ComPtr<IDXGIOutput> output;
++        for (UINT k = 0; adapter->EnumOutputs(k, &output) == S_OK; ++k) {
++            DXGI_OUTPUT_DESC desc;
++            if (SUCCEEDED(output->GetDesc(&desc)) && desc.Monitor == monitor) {
++                return adapter;
++            }
++            output.Reset();
++        }
++        adapter.Reset();
++    }
++    return first;
++}
++
++// A driver can take the whole program down. So that it does not do that at every
++// start, each window leaves a mark before it loads the driver, and takes it back
++// once the picture has been on the screen for a while, or when it closes.
++class Trial {
++public:
++    // False when the last windows with this driver ended early. It is tried again
++    // the next day, or with another driver.
++    static bool begin(const QString& driver) {
++        QSettings settings;
++        settings.beginGroup(QLatin1String(kTrials));
++        int ended = 0;
++        for (const QString& mark : settings.childKeys()) {
++            if (running(mark)) continue;  // another window that is starting now
++            const QStringList left = settings.value(mark).toStringList();
++            if (left == valueFor(driver)) {
++                ++ended;
++            } else if (left.value(1) != valueFor(driver)[1]) {
++                settings.remove(mark);  // from another day
++            }
++        }
++        if (ended >= kMaxEnded) return false;
++        settings.endGroup();
++        set(driver);
++        return true;
++    }
++
++    static void set(const QString& driver) {
++        QSettings settings;
++        settings.beginGroup(QLatin1String(kTrials));
++        settings.setValue(own(), valueFor(driver));
++        settings.sync();
++    }
++
++    // This driver works, which also speaks for it in the windows that ended.
++    static void passed(const QString& driver) {
++        QSettings settings;
++        settings.beginGroup(QLatin1String(kTrials));
++        for (const QString& mark : settings.childKeys()) {
++            if (mark == own() ||
++                (settings.value(mark).toStringList().value(0) == driver && !running(mark))) {
++                settings.remove(mark);
++            }
++        }
++    }
++
++private:
++    static QStringList valueFor(const QString& driver) {
++        return {driver, QDate::currentDate().toString(Qt::ISODate)};
++    }
++
++    // A process number comes again, together with the time of the start it does not.
++    static QString markOf(HANDLE process, DWORD id) {
++        FILETIME created{}, exited, kernel, user;
++        GetProcessTimes(process, &created, &exited, &kernel, &user);
++        return QStringLiteral("%1-%2").arg(id).arg(
++                (static_cast<quint64>(created.dwHighDateTime) << 32) |
++                created.dwLowDateTime);
++    }
++
++    static QString own() { return markOf(GetCurrentProcess(), GetCurrentProcessId()); }
++
++    static bool running(const QString& mark) {
++        const DWORD id = mark.section(QLatin1Char('-'), 0, 0).toUInt();
++        const HANDLE process = OpenProcess(
++                PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, id);
++        if (!process) return false;
++        const bool same = WaitForSingleObject(process, 0) == WAIT_TIMEOUT &&
++                          markOf(process, id) == mark;
++        CloseHandle(process);
++        return same;
++    }
++};
++struct Device {
++    ComPtr<ID3D11Device> device;
++    ComPtr<ID3D11DeviceContext> context;
++    ComPtr<IDXGIFactory2> factory;
++    ComPtr<IDCompositionDevice> composition;
++    QString text;  // the card, or what went wrong
++    QString card;
++    bool ok = false;
++};
++
++Device makeDevice(HMONITOR monitor, std::atomic<bool>* marked) {
++    Device made;
++    const auto failed = [&made](const char* step, HRESULT hr) {
++        made.text = QStringLiteral("%1: %2").arg(QLatin1String(step), hex(hr));
++        return made;
++    };
++    static const auto createFactory =
++            systemFunction<decltype(&CreateDXGIFactory1)>(L"dxgi.dll",
++                                                          "CreateDXGIFactory1");
++    if (!createFactory) return failed("dxgi.dll", E_NOTIMPL);
++    HRESULT hr = createFactory(IID_PPV_ARGS(&made.factory));
++    if (FAILED(hr)) return failed("CreateDXGIFactory1", hr);
++    const auto adapter = adapterOf(made.factory.Get(), monitor);
++    DXGI_ADAPTER_DESC1 desc{};
++    if (!adapter || FAILED(hr = adapter->GetDesc1(&desc))) {
++        return failed("no display adapter", hr);
++    }
++    LARGE_INTEGER version{};
++    adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version);
++    const QString driver =
++            QStringLiteral("%1.%2.%3.%4")
++                    .arg(HIWORD(version.HighPart)).arg(LOWORD(version.HighPart))
++                    .arg(HIWORD(version.LowPart)).arg(LOWORD(version.LowPart));
++    const QString card =
++            QStringLiteral("%1 (%2:%3, driver %4)")
++                    .arg(QString::fromWCharArray(desc.Description))
++                    .arg(desc.VendorId, 4, 16, QLatin1Char('0'))
++                    .arg(desc.DeviceId, 4, 16, QLatin1Char('0'))
++                    .arg(driver);
++    made.card = card;
++    if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) {
++        made.text = QStringLiteral("no graphics card, only ") + card;
++        return made;
++    }
++    if (qgetenv("MODAVD_WINDOW_GPU") != "1") {
++        if (!Trial::begin(card)) {
++            made.text = QStringLiteral("until tomorrow, since the last windows ended early with ") + card;
++            return made;
++        }
++        *marked = true;
++    }
++    static const auto createDevice =
++            systemFunction<decltype(&D3D11CreateDevice)>(L"d3d11.dll",
++                                                         "D3D11CreateDevice");
++    static const auto createComposition =
++            systemFunction<decltype(&DCompositionCreateDevice)>(
++                    L"dcomp.dll", "DCompositionCreateDevice");
++    if (!createDevice || !createComposition) {
++        return failed("d3d11.dll or dcomp.dll", E_NOTIMPL);
++    }
++    const D3D_FEATURE_LEVEL levels[] = {
++            D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
++    hr = createDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
++                      D3D11_CREATE_DEVICE_BGRA_SUPPORT, levels, ARRAYSIZE(levels),
++                      D3D11_SDK_VERSION, &made.device, nullptr, &made.context);
++    if (FAILED(hr)) return failed("D3D11CreateDevice", hr);
++    ComPtr<IDXGIDevice1> dxgi;
++    if (FAILED(hr = made.device.As(&dxgi))) return failed("IDXGIDevice1", hr);
++    // One small copy per picture should not queue behind a game that keeps the
++    // card busy. Nothing is lost if Windows does not allow it.
++    dxgi->SetGPUThreadPriority(5);
++    hr = createComposition(dxgi.Get(), IID_PPV_ARGS(&made.composition));
++    if (FAILED(hr)) return failed("DCompositionCreateDevice", hr);
++    made.text = card;
++    made.ok = true;
++    return made;
++}
++
++}  // namespace
++
++struct WindowsGpuPicture::Impl {
++    Device gpu;
++    bool ready = false;
++    bool failed = false;
++    std::thread maker;
++    QObject context;  // its queued calls end with this object
++    QTimer retry;
++    QTimer watch;
++    QTimer trial;
++    std::atomic<bool> marked{false};  // also set by |maker|
++    bool tried = false;               // place() has been called
++    int retries = 0;
++    bool paused = false;
++    std::function<void()> changed;
++
++    // The pictures on their way to the card, and the newest of them.
++    ComPtr<ID3D11Texture2D> uploads[kUploads];
++    QSize size;
++    int newest = -1;
++    bool dirty = false;
++
++    // The swap chain has the size that the picture has in the window, before it is
++    // turned, and is made for pictures of the size |chainFrame|. When the sizes
++    // differ, the picture goes through |scaled|, which holds it halved |halvings|
++    // times as well.
++    ComPtr<IDXGISwapChain2> chain;
++    ComPtr<ID3D11Texture2D> back;
++    ComPtr<ID3D11RenderTargetView> canvas;
++    QSize chainSize, chainFrame;
++    ComPtr<ID3D11Texture2D> scaled;
++    ComPtr<ID3D11ShaderResourceView> scaledView;
++    ComPtr<ID3D11SamplerState> smooth;
++    UINT halvings = 0;
++    D3D11_BOX used{};
++    ComPtr<ID3D11VertexShader> cover;
++    ComPtr<ID3D11PixelShader> scale;
++    HANDLE wait = nullptr;
++    bool turnTaken = false;  // |wait| was signalled and not used yet
++
++    HWND window = nullptr;
++    ComPtr<IDCompositionTarget> target;
++    ComPtr<IDCompositionVisual> root, picture, badge;
++    QRect pixels, clip;
++    int turns = 0;
++    qint64 badgeKey = 0;
++    QPoint badgeAt;
++
++    ~Impl() {
++        if (maker.joinable()) maker.join();
++        // The card may still work on these.
++        if (target) target->SetRoot(nullptr);
++        if (gpu.composition) gpu.composition->Commit();
++        if (wait) CloseHandle(wait);
++        if (marked) Trial::passed(gpu.card);
++    }
++
++    bool check(HRESULT hr, const char* step) {
++        if (SUCCEEDED(hr)) return true;
++        if (!failed) {
++            gpu.text = QStringLiteral("%1: %2").arg(QLatin1String(step), hex(hr));
++            if (gpu.device && (hr == DXGI_ERROR_DEVICE_REMOVED ||
++                               hr == DXGI_ERROR_DEVICE_RESET)) {
++                gpu.text += QStringLiteral(" (%1)").arg(
++                        hex(gpu.device->GetDeviceRemovedReason()));
++            }
++        }
++        // Nobody may be calling just now, with a still screen for example.
++        if (!failed) QMetaObject::invokeMethod(&context, changed, Qt::QueuedConnection);
++        failed = true;
++        ready = false;
++        retry.stop();
++        watch.stop();
++        return false;
++    }
++
++    // Three textures in the computer's memory that the card can copy from. The
++    // pictures are written straight into them, and can be read again.
++    bool makeUploads(const QSize& wanted) {
++        if (size == wanted && uploads[0]) return true;
++        newest = -1;
++        dirty = false;
++        for (auto& upload : uploads) {
++            upload.Reset();
++            D3D11_TEXTURE2D_DESC desc{};
++            desc.Width = wanted.width();
++            desc.Height = wanted.height();
++            desc.MipLevels = desc.ArraySize = 1;
++            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++            desc.SampleDesc.Count = 1;
++            desc.Usage = D3D11_USAGE_STAGING;
++            desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE | D3D11_CPU_ACCESS_READ;
++            if (!check(gpu.device->CreateTexture2D(&desc, nullptr, &upload),
++                       "CreateTexture2D")) {
++                return false;
++            }
++        }
++        size = wanted;
++        return true;
++    }
++
++    // One that the card has finished with, never the newest picture. Only when it
++    // has two copies outstanding does this wait for the older one.
++    int mapFree(D3D11_MAPPED_SUBRESOURCE* mapped) {
++        const int start = newest + 1;
++        for (int i = 0; i < kUploads; ++i) {
++            const int at = (start + i) % kUploads;
++            if (at == newest) continue;
++            const HRESULT hr = gpu.context->Map(uploads[at].Get(), 0, D3D11_MAP_WRITE,
++                                                D3D11_MAP_FLAG_DO_NOT_WAIT, mapped);
++            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) continue;
++            return check(hr, "Map") ? at : -1;
++        }
++        const int at = start % kUploads;
++        return check(gpu.context->Map(uploads[at].Get(), 0, D3D11_MAP_WRITE, 0, mapped),
++                     "Map") ? at : -1;
++    }
++
++    // The same filters as FrameScaler: halved, each pixel the mean of four, while
++    // the picture is at least twice as large as wanted, then bilinear. A last row or
++    // column that cannot be halved is left out there and here; without that the card
++    // would skip lines in the middle.
++    bool makeScaling(const QSize& wanted) {
++        halvings = 0;
++        while ((size.width() >> (halvings + 1)) >= wanted.width() &&
++               (size.height() >> (halvings + 1)) >= wanted.height()) {
++            ++halvings;
++        }
++        auto* device = gpu.device.Get();
++        if (!cover &&
++            (!check(device->CreateVertexShader(kCoverShader, sizeof(kCoverShader), nullptr,
++                                               &cover), "CreateVertexShader") ||
++             !check(device->CreatePixelShader(kScaleShader, sizeof(kScaleShader), nullptr,
++                                              &scale), "CreatePixelShader"))) {
++            return false;
++        }
++        D3D11_TEXTURE2D_DESC desc{};
++        desc.Width = size.width() >> halvings << halvings;
++        desc.Height = size.height() >> halvings << halvings;
++        used = {0, 0, 0, desc.Width, desc.Height, 1};
++        desc.MipLevels = halvings + 1;
++        desc.ArraySize = 1;
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
++        desc.MiscFlags = halvings ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
++        D3D11_SAMPLER_DESC sampler{};
++        sampler.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
++        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
++        sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
++        sampler.MaxAnisotropy = 1;
++        sampler.MinLOD = sampler.MaxLOD = static_cast<float>(halvings);
++        scaledView.Reset();
++        return check(device->CreateTexture2D(&desc, nullptr, &scaled), "CreateTexture2D") &&
++               check(device->CreateShaderResourceView(scaled.Get(), nullptr, &scaledView),
++                     "CreateShaderResourceView") &&
++               check(device->CreateSamplerState(&sampler, &smooth), "CreateSamplerState") &&
++               check(device->CreateRenderTargetView(back.Get(), nullptr, &canvas),
++                     "CreateRenderTargetView");
++    }
++
++    bool makeChain(const QSize& wanted) {
++        DXGI_SWAP_CHAIN_DESC1 desc{};
++        desc.Width = wanted.width();
++        desc.Height = wanted.height();
++        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
++        desc.BufferCount = 2;
++        desc.Scaling = DXGI_SCALING_STRETCH;
++        desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
++        desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
++        desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
++        ComPtr<IDXGISwapChain1> made;
++        ComPtr<IDXGISwapChain2> next;
++        if (!check(gpu.factory->CreateSwapChainForComposition(gpu.device.Get(), &desc,
++                                                              nullptr, &made),
++                   "CreateSwapChainForComposition") ||
++            !check(made.As(&next), "IDXGISwapChain2") ||
++            !check(next->SetMaximumFrameLatency(1), "SetMaximumFrameLatency")) {
++            return false;
++        }
++        if (wait) CloseHandle(wait);
++        wait = next->GetFrameLatencyWaitableObject();
++        turnTaken = false;
++        canvas.Reset();
++        back.Reset();
++        scaledView.Reset();
++        scaled.Reset();
++        chain = std::move(next);
++        chainSize = wanted;
++        chainFrame = size;
++        return check(chain->GetBuffer(0, IID_PPV_ARGS(&back)), "GetBuffer") &&
++               (wanted == size || makeScaling(wanted));
++    }
++
++    void draw() {
++        auto* context = gpu.context.Get();
++        auto* upload = uploads[newest].Get();
++        if (!scaled) {
++            context->CopyResource(back.Get(), upload);
++            return;
++        }
++        context->CopySubresourceRegion(scaled.Get(), 0, 0, 0, 0, upload, 0, &used);
++        if (halvings) context->GenerateMips(scaledView.Get());
++        const D3D11_VIEWPORT all = {0, 0, static_cast<float>(chainSize.width()),
++                                    static_cast<float>(chainSize.height()), 0, 1};
++        context->RSSetViewports(1, &all);
++        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        context->VSSetShader(cover.Get(), nullptr, 0);
++        context->PSSetShader(scale.Get(), nullptr, 0);
++        context->PSSetSamplers(0, 1, smooth.GetAddressOf());
++        context->PSSetShaderResources(0, 1, scaledView.GetAddressOf());
++        // Presenting takes the target away each time.
++        context->OMSetRenderTargets(1, canvas.GetAddressOf(), nullptr);
++        context->Draw(3, 0);
++        ID3D11ShaderResourceView* none = nullptr;
++        context->PSSetShaderResources(0, 1, &none);
++    }
++
++    bool makeTarget(HWND wanted) {
++        auto* dc = gpu.composition.Get();
++        // A window takes one target of this kind at a time.
++        target.Reset();
++        window = nullptr;
++        if (!root) {
++            if (!check(dc->CreateVisual(&root), "CreateVisual") ||
++                !check(dc->CreateVisual(&picture), "CreateVisual") ||
++                !check(dc->CreateVisual(&badge), "CreateVisual")) {
++                return false;
++            }
++            root->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
++            root->AddVisual(picture.Get(), FALSE, nullptr);
++            root->AddVisual(badge.Get(), TRUE, picture.Get());
++        }
++        if (!check(dc->CreateTargetForHwnd(wanted, FALSE, &target),
++                   "CreateTargetForHwnd")) {
++            return false;
++        }
++        window = wanted;
++        return true;
++    }
++
++    // Copies the newest picture into the swap chain, if Windows takes one now.
++    // False when it does not, or when there is nothing new.
++    bool flip() {
++        if (failed || !dirty || newest < 0 || !chain || chainFrame != size) return false;
++        if (!turnTaken && WaitForSingleObject(wait, 0) != WAIT_OBJECT_0) {
++            // Interval by interval, not a loop: the newest picture is sent as soon
++            // as there is room, also when no other follows it.
++            const bool slow = ++retries > kFastRetries;
++            retry.setTimerType(slow ? Qt::CoarseTimer : Qt::PreciseTimer);
++            if (!paused) retry.start(slow ? kSlowRetryMs : kRetryMs);
++            return false;
++        }
++        turnTaken = true;
++        draw();
++        if (!check(chain->Present(0, 0), "Present")) return false;
++        turnTaken = false;
++        dirty = false;
++        retries = 0;
++        retry.stop();
++        return true;
++    }
++
++    // Waits until the card has drawn the first picture of a new swap chain. Shown
++    // before that, the chain is black, for as long as a game keeps the card busy.
++    void finishFirst() {
++        ComPtr<IDXGIDevice2> dxgi;
++        const HANDLE drawn = CreateEventW(nullptr, FALSE, FALSE, nullptr);
++        if (drawn && SUCCEEDED(gpu.device.As(&dxgi)) &&
++            SUCCEEDED(dxgi->EnqueueSetEvent(drawn))) {
++            WaitForSingleObject(drawn, kFirstPictureMs);
++        }
++        if (drawn) CloseHandle(drawn);
++    }
++
++    // The card's driver and the desktop window manager can restart, and then the
++    // picture is gone. With a still screen no other call would notice.
++    void checkDevice() {
++        BOOL valid = TRUE;
++        if (check(gpu.composition->CheckDeviceState(&valid), "CheckDeviceState") && !valid) {
++            check(DXGI_ERROR_DEVICE_REMOVED, "DirectComposition");
++        }
++    }
++};
++
++WindowsGpuPicture::WindowsGpuPicture(WId window, std::function<void()> changed)
++    : mImpl(std::make_unique<Impl>()) {
++    auto* impl = mImpl.get();
++    impl->changed = std::move(changed);
++    impl->retry.setSingleShot(true);
++    QObject::connect(&impl->retry, &QTimer::timeout, [impl] { impl->flip(); });
++    impl->watch.setInterval(kWatchMs);
++    impl->watch.setTimerType(Qt::VeryCoarseTimer);
++    QObject::connect(&impl->watch, &QTimer::timeout, [impl] { impl->checkDevice(); });
++    impl->trial.setSingleShot(true);
++    QObject::connect(&impl->trial, &QTimer::timeout, [impl] {
++        if (impl->marked.exchange(false)) Trial::passed(impl->gpu.card);
++    });
++    const HMONITOR monitor = MonitorFromWindow(reinterpret_cast<HWND>(window),
++                                               MONITOR_DEFAULTTONEAREST);
++    impl->maker = std::thread([impl, monitor] {
++        // ~Impl waits for this thread, and |context| drops the call after that.
++        auto made = std::make_shared<Device>(makeDevice(monitor, &impl->marked));
++        QMetaObject::invokeMethod(&impl->context, [impl, made] {
++            impl->gpu = std::move(*made);
++            impl->ready = impl->gpu.ok;
++            impl->failed = !impl->gpu.ok;
++            // The driver has not taken the window with it so far. Without a mark the
++            // next step for it is place().
++            if (impl->marked) impl->trial.start(impl->failed ? 0 : kTrialMs);
++            impl->changed();
++        }, Qt::QueuedConnection);
++    });
++}
++
++WindowsGpuPicture::~WindowsGpuPicture() = default;
++
++bool WindowsGpuPicture::wanted() {
++    // In a remote session the picture is sent over the network, not shown by a card.
++    return qgetenv("MODAVD_WINDOW_GPU") != "0" && !GetSystemMetrics(SM_REMOTESESSION);
++}
++
++bool WindowsGpuPicture::ready() const { return mImpl->ready; }
++bool WindowsGpuPicture::failed() const { return mImpl->failed; }
++QString WindowsGpuPicture::description() const { return mImpl->gpu.text; }
++QSize WindowsGpuPicture::frameSize() const { return mImpl->size; }
++
++void WindowsGpuPicture::setFrame(const QImage& frame) {
++    auto& d = *mImpl;
++    if (!d.ready || frame.isNull() || !d.makeUploads(frame.size())) return;
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    const int at = d.mapFree(&mapped);
++    if (at < 0) return;
++    auto* out = static_cast<uint8_t*>(mapped.pData);
++    const int stride = static_cast<int>(mapped.RowPitch);
++    if (frame.format() != QImage::Format_RGB888 ||
++        !android::skin::FrameScaler::rgb888ToArgb(
++                frame.constBits(), static_cast<int>(frame.bytesPerLine()), out,
++                stride, frame.width(), frame.height())) {
++        const QImage rgb = frame.convertToFormat(QImage::Format_RGB32);
++        for (int y = 0; y < rgb.height(); ++y) {
++            std::memcpy(out + static_cast<size_t>(y) * stride, rgb.constScanLine(y),
++                        static_cast<size_t>(rgb.width()) * 4);
++        }
++    }
++    d.gpu.context->Unmap(d.uploads[at].Get(), 0);
++    d.newest = at;
++    d.dirty = true;
++    // It may need another place. present() or place() come next.
++    d.retry.stop();
++}
++
++QImage WindowsGpuPicture::frame() {
++    auto& d = *mImpl;
++    if (!d.ready || d.newest < 0) return {};
++    D3D11_MAPPED_SUBRESOURCE mapped;
++    auto* upload = d.uploads[d.newest].Get();
++    if (!d.check(d.gpu.context->Map(upload, 0, D3D11_MAP_READ, 0, &mapped), "Map")) {
++        return {};
++    }
++    const QImage copy = QImage(static_cast<const uchar*>(mapped.pData), d.size.width(),
++                               d.size.height(), static_cast<qsizetype>(mapped.RowPitch),
++                               QImage::Format_RGB32).copy();
++    d.gpu.context->Unmap(upload, 0);
++    return copy;
++}
++
++bool WindowsGpuPicture::placed(int turns) const {
++    const auto& d = *mImpl;
++    return d.ready && d.window && d.chain && d.chainFrame == d.size && d.turns == turns;
++}
++
++void WindowsGpuPicture::place(WId window, const QRect& pixels, int turns,
++                              const QRect& clip) {
++    auto& d = *mImpl;
++    if (!d.ready || d.newest < 0 || pixels.isEmpty()) return;
++    const auto hwnd = reinterpret_cast<HWND>(window);
++    const bool newTarget = d.window != hwnd;
++    const QSize upright = fishtank::turned(pixels.size(), turns);
++    // A turn changes the picture as well, so it takes the same way as a new size.
++    const bool newChain = !d.chain || d.chainFrame != d.size || d.chainSize != upright ||
++                          d.turns != turns;
++    if (!newTarget && !newChain && d.pixels == pixels && d.turns == turns &&
++        d.clip == clip) {
++        return;
++    }
++    if (!d.tried) {
++        d.tried = true;
++        if (qgetenv("MODAVD_WINDOW_GPU") != "1") {
++            if (!d.marked.exchange(true)) Trial::set(d.gpu.card);
++            d.trial.start(kTrialMs);
++        }
++    }
++    if (newTarget && !d.makeTarget(hwnd)) return;
++    if (newChain) {
++        // The picture is in the new swap chain before the old one leaves the
++        // screen, and its place changes in the same step.
++        if (!d.makeChain(upright)) return;
++        d.dirty = true;
++        if (d.flip()) d.finishFirst();
++        if (d.failed || !d.check(d.picture->SetContent(d.chain.Get()), "SetContent")) return;
++    }
++    d.pixels = pixels;
++    d.turns = turns;
++    d.clip = clip;
++    // Pixel for pixel: scaled by Windows, or by the monitor's own hardware, the
++    // picture could be softer, and differently so with each card.
++    const QTransform to = fishtank::toDisplay(pixels, turns);
++    const D2D_MATRIX_3X2_F matrix = {
++            static_cast<float>(to.m11()), static_cast<float>(to.m12()),
++            static_cast<float>(to.m21()), static_cast<float>(to.m22()),
++            static_cast<float>(to.dx()),  static_cast<float>(to.dy())};
++    const D2D_RECT_F area = {static_cast<float>(clip.left()), static_cast<float>(clip.top()),
++                             static_cast<float>(clip.left() + clip.width()),
++                             static_cast<float>(clip.top() + clip.height())};
++    d.picture->SetBitmapInterpolationMode(
++            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
++    if (!d.check(d.picture->SetTransform(matrix), "SetTransform") ||
++        !d.check(d.root->SetClip(area), "SetClip") ||
++        (newTarget && !d.check(d.target->SetRoot(d.root.Get()), "SetRoot"))) {
++        return;
++    }
++    d.check(d.gpu.composition->Commit(), "Commit");
++    if (newChain) {
++        // Lets go of the old swap chain now, not with the next picture.
++        d.gpu.context->Flush();
++        // A new one can stay black until its second picture, which a still screen
++        // would not bring.
++        d.dirty = true;
++    }
++    if (!d.paused && !d.watch.isActive()) d.watch.start();
++}
++
++void WindowsGpuPicture::setBadge(const QPixmap& badge, const QPoint& at) {
++    auto& d = *mImpl;
++    if (!d.ready || !d.badge) return;
++    const qint64 key = badge.isNull() ? 0 : badge.cacheKey();
++    if (key == d.badgeKey && at == d.badgeAt) return;
++    if (key != d.badgeKey) {
++        ComPtr<IDCompositionSurface> surface;
++        if (key) {
++            const QImage image =
++                    badge.toImage().convertToFormat(QImage::Format_ARGB32_Premultiplied);
++            const UINT width = image.width(), height = image.height();
++            ComPtr<ID3D11Texture2D> texture;
++            POINT offset{};
++            if (!d.check(d.gpu.composition->CreateSurface(
++                                 width, height, DXGI_FORMAT_B8G8R8A8_UNORM,
++                                 DXGI_ALPHA_MODE_PREMULTIPLIED, &surface),
++                         "CreateSurface") ||
++                !d.check(surface->BeginDraw(nullptr, IID_PPV_ARGS(&texture), &offset),
++                         "BeginDraw")) {
++                return;
++            }
++            const D3D11_BOX box = {static_cast<UINT>(offset.x), static_cast<UINT>(offset.y), 0,
++                                   offset.x + width, offset.y + height, 1};
++            d.gpu.context->UpdateSubresource(texture.Get(), 0, &box, image.constBits(),
++                                             static_cast<UINT>(image.bytesPerLine()), 0);
++            if (!d.check(surface->EndDraw(), "EndDraw")) return;
++        }
++        if (!d.check(d.badge->SetContent(surface.Get()), "SetContent")) return;
++        d.badgeKey = key;
++    }
++    d.badgeAt = at;
++    d.badge->SetOffsetX(static_cast<float>(at.x()));
++    d.badge->SetOffsetY(static_cast<float>(at.y()));
++    d.check(d.gpu.composition->Commit(), "Commit");
++}
++
++void WindowsGpuPicture::present() {
++    auto& d = *mImpl;
++    if (d.ready) d.flip();
++}
++
++void WindowsGpuPicture::setPaused(bool paused) {
++    auto& d = *mImpl;
++    if (d.paused == paused) return;
++    d.paused = paused;
++    if (paused) {
++        d.retry.stop();
++        d.watch.stop();
++    } else if (d.ready && d.window) {
++        d.retries = 0;
++        d.watch.start();
++        d.checkDevice();
++        d.flip();
++    }
++}
++
++void WindowsGpuPicture::hide() {
++    auto& d = *mImpl;
++    d.retry.stop();
++    d.watch.stop();
++    if (d.target) {
++        d.target->SetRoot(nullptr);
++        d.picture->SetContent(nullptr);
++        d.gpu.composition->Commit();
++    }
++    // The next picture starts from the beginning, not from what was shown last.
++    d.target.Reset();
++    d.window = nullptr;
++    d.canvas.Reset();
++    d.back.Reset();
++    d.scaledView.Reset();
++    d.scaled.Reset();
++    d.chain.Reset();
++    d.chainSize = d.chainFrame = {};
++    for (auto& upload : d.uploads) upload.Reset();
++    d.size = {};
++    d.newest = -1;
++    d.dirty = false;
++    // Direct3D frees released textures only with the next work for the card.
++    if (d.gpu.context) d.gpu.context->Flush();
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.h
+new file mode 100644
+index 00000000..d58ca72f
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-gpu-picture.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QImage>
++#include <QPixmap>
++#include <QPoint>
++#include <QRect>
++#include <QSize>
++#include <QString>
++#include <qwindowdefs.h>
++
++#include <functional>
++#include <memory>
++
++// Shows the guest's picture with the graphics card instead of QPainter. The
++// pixels go into a texture, the card scales them to the size they have in the
++// window, and Windows places and turns that over the window (DirectComposition).
++// It lies above everything that Qt paints in the window, and below native child
++// windows and other windows.
++//
++// Used on the UI thread. An error is final: failed() stays true, and the owner
++// goes back to painting. Nothing here waits for the graphics card or the
++// monitor, except setFrame() when three pictures are still being copied, and
++// place() for the first picture in a new size, for a tenth of a second at most.
++class WindowsGpuPicture {
++public:
++    // Makes the device for the monitor that shows |window|, on a thread of its
++    // own since loading a driver takes long. |changed| is called on the UI thread
++    // once ready() or failed() is true, and when it fails later.
++    WindowsGpuPicture(WId window, std::function<void()> changed);
++    ~WindowsGpuPicture();
++    WindowsGpuPicture(const WindowsGpuPicture&) = delete;
++    WindowsGpuPicture& operator=(const WindowsGpuPicture&) = delete;
++
++    // MODAVD_WINDOW_GPU=0 turns it off, and it is not tried in a remote session.
++    // With 1 it is tried even if the window ended early the last times.
++    static bool wanted();
++
++    bool ready() const;
++    bool failed() const;
++    // Which card, or what went wrong, for the log.
++    QString description() const;
++
++    // The newest picture, in any format. It is shown by the next present().
++    void setFrame(const QImage& frame);
++    QSize frameSize() const;
++    // The newest picture again, to go on without the card. Null after an error.
++    QImage frame();
++
++    // Where the picture goes in |window|, in its device pixels: |pixels| is the
++    // area after |turns| counter-clockwise quarter turns, |clip| what may be
++    // covered at all.
++    void place(WId window, const QRect& pixels, int turns, const QRect& clip);
++    // Whether the newest picture fits where place() has put the last one.
++    bool placed(int turns) const;
++    // A small picture over the guest's, at |at| in device pixels; null for none.
++    void setBadge(const QPixmap& badge, const QPoint& at);
++
++    // Brings the newest picture to the screen, or as soon as Windows takes the
++    // next one. The last picture before a pause is never left out.
++    void present();
++    // While nobody can see the window: nothing is retried or watched.
++    void setPaused(bool paused);
++    // Off the screen; the pictures are gone, too.
++    void hide();
++
++private:
++    struct Impl;
++    std::unique_ptr<Impl> mImpl;
++};
+-- 
+2.56.1.windows.2
+
