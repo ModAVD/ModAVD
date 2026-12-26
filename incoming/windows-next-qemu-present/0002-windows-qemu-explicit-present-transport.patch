@@ -1,14 +1,16 @@
-From 32b0490e8c48d66d09559bdcb7f63972ae88b71e Mon Sep 17 00:00:00 2001
+From 31fd96578b7b00541d3cd1eab4847065a5ad01cb Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:28:36 +0900
 Subject: [PATCH] windows-qemu: bind the renderer lease transport
 
 ---
- hw/char/modavd-present-port.c | 113 ++++++++++++++++++++++++++++++++++
- 1 file changed, 113 insertions(+)
+ hw/char/modavd-present-port.c    | 128 ++++++++++++++++++++++++++++++-
+ hw/char/modavd-present-wire.h    |   5 ++
+ hw/display/virtio-gpu-rutabaga.c |  13 ++++
+ 3 files changed, 145 insertions(+), 1 deletion(-)
 
 diff --git a/hw/char/modavd-present-port.c b/hw/char/modavd-present-port.c
-index 8d8dad8..03c2d31 100644
+index 8d8dad8..a8e49af 100644
 --- a/hw/char/modavd-present-port.c
 +++ b/hw/char/modavd-present-port.c
 @@ -12,6 +12,7 @@
@@ -19,7 +21,7 @@ index 8d8dad8..03c2d31 100644
  
  #define TYPE_MODAVD_PRESENT_PORT "modavd-present-port"
  OBJECT_DECLARE_SIMPLE_TYPE(ModavdPresentPort, MODAVD_PRESENT_PORT)
-@@ -21,6 +22,111 @@ typedef int (*PresentRequest)(void *endpoint, const void *request,
+@@ -21,6 +22,123 @@ typedef int (*PresentRequest)(void *endpoint, const void *request,
                                uint32_t request_size, void *response,
                                uint32_t response_capacity);
  typedef void (*PresentClose)(void *endpoint);
@@ -86,7 +88,8 @@ index 8d8dad8..03c2d31 100644
 +        return false;
 +    }
 +    HMODULE module = NULL;
-+    if (!GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++    if (!GetModuleHandleExW(0, L"gfxstream_backend.dll", &module) &&
++        !GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
 +        return false;
 +    }
 +    PresentTransportStart start;
@@ -128,10 +131,31 @@ index 8d8dad8..03c2d31 100644
 +    close_pipe(&producer_read);
 +    close_pipe(&producer_write);
 +}
++
++bool modavd_present_transport_auto_start(void)
++{
++    take_present_transport();
++    return start_present_transport();
++}
++
++void modavd_present_transport_stop(void)
++{
++    stop_present_transport();
++}
  
  struct ModavdPresentPort {
      VirtIOSerialPort parent_obj;
-@@ -124,6 +230,11 @@ static bool open_pair(void)
+@@ -86,7 +204,8 @@ static bool open_endpoint(ModavdPresentPort *s)
+     /* Never load a DLL named by the guest or search arbitrary directories.
+      * Only bind the already loaded renderer in this instance's process. Hold
+      * a module reference for the endpoint lifetime. */
+-    if (!GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++    if (!GetModuleHandleExW(0, L"gfxstream_backend.dll", &module) &&
++        !GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
+         return false;
+     }
+     QEMU_BUILD_BUG_ON(sizeof(open) != sizeof(proc));
+@@ -124,6 +243,11 @@ static bool open_pair(void)
          reset_pair();
          return false;
      }
@@ -143,7 +167,7 @@ index 8d8dad8..03c2d31 100644
      /* Register both roles before the first HELLO, regardless of guest
       * service startup order. Each guest service still has to negotiate
       * on its private node; possession of a renderer context is not enough. */
-@@ -278,6 +389,7 @@ static void present_realize(DeviceState *dev, Error **errp)
+@@ -278,6 +402,7 @@ static void present_realize(DeviceState *dev, Error **errp)
          error_setg(errp, "modavd-present-port requires a unique vport0 controller");
          return;
      }
@@ -151,7 +175,7 @@ index 8d8dad8..03c2d31 100644
      ports[s->role - 1] = s;
      s->enabled = true;
      virtio_serial_open(port);
-@@ -290,6 +402,7 @@ static void present_unrealize(DeviceState *dev)
+@@ -290,6 +415,7 @@ static void present_unrealize(DeviceState *dev)
      if (s->role && ports[s->role - 1] == s) {
          ports[s->role - 1] = NULL;
      }
@@ -159,3 +183,65 @@ index 8d8dad8..03c2d31 100644
  }
  
  static void present_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/char/modavd-present-wire.h b/hw/char/modavd-present-wire.h
+index 834b604..24b34b9 100644
+--- a/hw/char/modavd-present-wire.h
++++ b/hw/char/modavd-present-wire.h
+@@ -65,4 +65,9 @@ static inline bool modavd_present_reply_ok(const uint8_t *p, uint32_t op,
+     return token == (role == MODAVD_PRESENT_HWC && op == 2 &&
+                      modavd_present_le(p + 12, 4) == 1);
+ }
++
++#ifdef _WIN32
++bool modavd_present_transport_auto_start(void);
++void modavd_present_transport_stop(void);
++#endif
+ #endif
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index 046dee6..d297b69 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -20,6 +20,9 @@
+ #include <glib/gmem.h>
+ #include <glib/gstdio.h>
+ #include <rutabaga_gfx/rutabaga_gfx_ffi.h>
++#ifdef _WIN32
++#include "hw/char/modavd-present-wire.h"
++#endif
+ 
+ /*
+  * 1 -> 2: the renderer state directory is keyed by snapshot name
+@@ -1474,6 +1477,10 @@ static void virtio_gpu_rutabaga_realize(DeviceState *qdev, Error **errp)
+         goto err_bh;
+     }
+ 
++#ifdef _WIN32
++    (void)modavd_present_transport_auto_start();
++#endif
++
+     if (!virtio_gpu_rutabaga_get_num_capsets(gpudev, &num_capsets, errp)) {
+         goto err_rutabaga;
+     }
+@@ -1494,6 +1501,9 @@ static void virtio_gpu_rutabaga_realize(DeviceState *qdev, Error **errp)
+     return;
+ 
+ err_rutabaga:
++#ifdef _WIN32
++    modavd_present_transport_stop();
++#endif
+     rutabaga_finish(&vr->rutabaga);
+     virtio_gpu_rutabaga_discard_async_signaled_fences(vr);
+ err_bh:
+@@ -1511,6 +1521,9 @@ static void virtio_gpu_rutabaga_unrealize(DeviceState *qdev)
+     VirtioDeviceClass *parent_vdc =
+         VIRTIO_DEVICE_CLASS(object_class_by_name(TYPE_VIRTIO_GPU));
+ 
++#ifdef _WIN32
++    modavd_present_transport_stop();
++#endif
+     if (vr->vm_state_entry) {
+         qemu_del_vm_change_state_handler(vr->vm_state_entry);
+         vr->vm_state_entry = NULL;
+-- 
+2.56.1.windows.2
+

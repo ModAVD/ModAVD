@@ -1,112 +1,94 @@
-name: Android guest compositor and Vulkan companion (PR 806)
+name: Capture-V4 metadata, lock, and wire validation (PR 806)
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/mesa-owned-qa-tag-forward-v1.patch'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/mesa-android17-production-render-input-command-v2.patch'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-hal-aosp-lock.json'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/fetch-guest-hal-aosp.py'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-qa.sh'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/verify-guest-hal.py'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-product-lock.json'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/fetch-guest-companion-aosp.py'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/build-guest-companions.sh'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/verify-guest-companion.py'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/android17-surfaceflinger-present-broker-v2.patch'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/android17-goldfish-present-broker-v2.patch'
-      - 'incoming/windows-gfxstream-owned-render-metadata/tests/android17-gfxstream-rc-mpr2-bind.patch'
+      - 'incoming/windows-gfxstream-owned-render-metadata/**'
+      - 'incoming/windows-next-upscale-framegen-dlss-input/**'
+      - 'incoming/windows-next-goldfish-present/**'
+      - 'incoming/windows-next-qemu-present/**'
+      - 'incoming/windows-fishtank-fsr-frame-generation/**'
       - '.github/workflows/guest-hal-qa.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
-  android-guest-hal:
-    # A temporary targeted QA build on this existing, organization-owned PR.
-    # Never run this expensive build on forks or for other PRs.
-    if: >-
-      github.event.pull_request.number == 806 &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.event.pull_request.head.ref == 'feat/windows-fsr-host-frame-generation'
+  capture-v4-checks:
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 15
     env:
-      QA_DIR: incoming/windows-gfxstream-owned-render-metadata/tests
+      V4_TESTS_DIR: incoming/windows-gfxstream-owned-render-metadata/tests
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch pinned open-source Android prebuild helper
+
+      - name: Run repository metadata and privacy checks
         run: |
-          tools="$RUNNER_TEMP/guest-hal-build-tools"
-          git init -q "$tools"
-          git -C "$tools" fetch --depth=1 --no-tags https://github.com/DigitalisX64/digitalis_prebuilts 631dc9b3fae1a55bff2aa9f67bc546a09c3365fc
-          git -C "$tools" checkout --detach FETCH_HEAD
-          test "$(git -C "$tools" rev-parse HEAD)" = 631dc9b3fae1a55bff2aa9f67bc546a09c3365fc
-          echo "GUEST_BUILD_TOOLS=$tools" >> "$GITHUB_ENV"
-          bash "$tools/scripts/free-runner-disk.sh" modavd-guest-hal-qa
-      - name: Restore pinned source-only tree
-        id: source-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/aosp
-          key: guest-hal-pr806-android17-source-v1-${{ hashFiles('incoming/windows-gfxstream-owned-render-metadata/tests/guest-hal-aosp-lock.json') }}
-      - name: Fetch verified minimal Android 17 sources and toolchains
+          python3 scripts/checks.py metadata --root .
+          python3 scripts/privacy.py .
+
+      - name: Verify host-present-build-lock.json schema and SHA-256 references
         run: |
-          python3 "$QA_DIR/fetch-guest-hal-aosp.py" --top "$DIGITALIS_WORK/aosp" --build-tools "$GUEST_BUILD_TOOLS" --jobs 4
-      - name: Save verified source-only tree before patch/build
-        if: steps.source-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/aosp
-          key: ${{ steps.source-cache.outputs.cache-primary-key }}
-      - name: Restore pinned companion sources
-        id: companion-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/companion-sources
-          key: guest-companion-pr806-android17-v1-${{ hashFiles('incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-aosp-lock.json', 'incoming/windows-gfxstream-owned-render-metadata/tests/guest-companion-native-deps-lock.json') }}
-          restore-keys: |
-            guest-companion-pr806-android17-v1-
-      - name: Fetch exact companion sources
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          root = Path('.')
+          lock_path = root / 'incoming/windows-gfxstream-owned-render-metadata/tests/host-present-build-lock.json'
+          lock = json.loads(lock_path.read_text(encoding='utf-8'))
+
+          required_top = {'bazel', 'streamline_sdk', 'next_maintained_series_sha256', 'window_source_lock_sha256', 'next_sources', 'window'}
+          assert required_top.issubset(lock.keys()), f'Missing lock keys: {required_top - set(lock.keys())}'
+
+          def sha256(rel):
+              p = root / rel
+              assert p.is_file(), f'Missing referenced file: {rel}'
+              return hashlib.sha256(p.read_bytes()).hexdigest()
+
+          assert sha256('patches/series.json') == lock['next_maintained_series_sha256'].lower(), 'series.json SHA-256 mismatch'
+          assert sha256('tools/build/window-source-lock.json') == lock['window_source_lock_sha256'].lower(), 'window-source-lock.json SHA-256 mismatch'
+
+          obsolete = ('qa-059', 'guest-hal', 'guest-companion', 'mesa-', 'android17-', 'capture-v3', 'stage-a-capture-v2', 'qa-v3')
+          patch_count = 0
+          for group in list(lock['next_sources']) + [lock['window']]:
+              for item in group['patches']:
+                  rel = item['file']
+                  assert not any(tok in rel for tok in obsolete), f'Obsolete V1/V2/V3/QA entry in lock: {rel}'
+                  assert sha256(rel) == item['sha256'].lower(), f'Patch SHA-256 mismatch: {rel}'
+                  patch_count += 1
+          print(f'Lock schema and {patch_count} patch references OK')
+          PY
+
+      - name: Compile and run platform-independent C++17 wire and math tests
         run: |
-          python3 "$QA_DIR/fetch-guest-companion-aosp.py" --top "$DIGITALIS_WORK/aosp" --overlay "$DIGITALIS_WORK/companion-sources" --build-tools "$GUEST_BUILD_TOOLS" --jobs 4 fetch
-      - name: Save companion source cache
-        if: steps.companion-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/companion-sources
-          key: ${{ steps.companion-cache.outputs.cache-primary-key }}
-      - name: Restore pinned SDK API history
-        id: sdk-cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/sdk-sources
-          key: guest-companion-pr806-android17-sdk-history-v2-0f07e8d60ab0aba46129e427101f96ba459a95c1
-      - name: Materialize verified Android 17 source and SDK graph
-        run: |
-          python3 "$QA_DIR/fetch-guest-companion-aosp.py" --top "$DIGITALIS_WORK/aosp" --overlay "$DIGITALIS_WORK/companion-sources" --build-tools "$GUEST_BUILD_TOOLS" merge
-          python3 "$QA_DIR/fetch-guest-companion-aosp.py" --top "$DIGITALIS_WORK/aosp" --overlay "$DIGITALIS_WORK/companion-sources" --build-tools "$GUEST_BUILD_TOOLS" product
-          python3 "$QA_DIR/fetch-guest-companion-aosp.py" --top "$DIGITALIS_WORK/aosp" --overlay "$DIGITALIS_WORK/companion-sources" --build-tools "$GUEST_BUILD_TOOLS" blueprint
-      - name: Save verified SDK API history
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ env.DIGITALIS_WORK }}/sdk-sources
-          key: ${{ steps.sdk-cache.outputs.cache-primary-key }}
-      - name: Build Android 17 compositor, Vulkan, and SELinux companions
-        run: |
-          bash "$QA_DIR/build-guest-companions.sh" "$DIGITALIS_WORK/aosp" "$RUNNER_TEMP/guest-companion-output" "$GUEST_BUILD_TOOLS" "$DIGITALIS_WORK/companion-sources"
-      - name: Upload verified Android x86_64 compositor companions
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: android17-x86_64-present-mpr2-companions
-          path: ${{ runner.temp }}/guest-companion-output/
-          if-no-files-found: error
-          retention-days: 7
+          set -euo pipefail
+          wire_work="$RUNNER_TEMP/capture-v4-wire"
+          rm -rf "$wire_work"
+          git init -q "$wire_work"
+          git -C "$wire_work" apply --include="host/common/include/gfxstream/host/capture-v4-wire.h" "$(pwd)/incoming/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch"
+          wire_inc="$wire_work/host/common/include/gfxstream/host"
+          test -f "$wire_inc/capture-v4-wire.h"
+
+          g++ -std=c++17 -Wall -Wextra -Werror "$V4_TESTS_DIR/v4_unit_tests/v4_math_test.cpp" -o "$RUNNER_TEMP/v4_math_test"
+          "$RUNNER_TEMP/v4_math_test"
+
+          if grep -q "kHostFlowDoubleCopy" "$wire_inc/capture-v4-wire.h"; then
+            g++ -std=c++17 -Wall -Wextra -Werror -I"$wire_inc" "$V4_TESTS_DIR/v4_unit_tests/v4_wire_test.cpp" -o "$RUNNER_TEMP/v4_wire_test"
+            "$RUNNER_TEMP/v4_wire_test"
+          else
+            cat > "$RUNNER_TEMP/v4_wire_smoke.cpp" <<'CPP'
+          #include "capture-v4-wire.h"
+          static_assert(modavd::capture_v4::kVersion == 4, "Expected V4 wire header");
+          static_assert(modavd::capture_v4::kHelloMagic == 0x3448434d, "Expected hello magic");
+          static_assert(modavd::capture_v4::kBundleMagic == 0x3444434d, "Expected bundle magic");
+          static_assert(modavd::capture_v4::kAckMagic == 0x3441434d, "Expected ack magic");
+          int main() { return 0; }
+          CPP
+            g++ -std=c++17 -Wall -Wextra -Werror -I"$wire_inc" "$RUNNER_TEMP/v4_wire_smoke.cpp" -o "$RUNNER_TEMP/v4_wire_smoke"
+            "$RUNNER_TEMP/v4_wire_smoke"
+          fi

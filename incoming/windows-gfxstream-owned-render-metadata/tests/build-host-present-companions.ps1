@@ -130,7 +130,8 @@ Apply-Incoming (Join-Path $window $lock.window.project) $lock.window.patches
 $objs=Join-Path $window 'objs'
 Push-Location (Join-Path $window 'external/qemu')
 try {
-    $options=@('--cmake_option',"MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT=$sdk")
+    $v4Include = (Join-Path $next 'hardware/google/gfxstream/host/common/include/gfxstream/host') -replace '\\', '/'
+    $options=@('--cmake_option',"MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT=$sdk",'--cmake_option',"MODAVD_CAPTURE_V4_INCLUDE_DIR=$v4Include")
     if ($paths.fsr) { $options+=@('--cmake_option',"MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT=$($paths.fsr)") }
     if ($paths.xess) { $options+=@('--cmake_option',"MODAVD_HOST_FRAMEGEN_XESS_SDK_ROOT=$($paths.xess)") }
     $disabled=@('clean','removeleftover','compile','distribution','prebuilts','ctest','emugentest','genentriestest','coveragereport','packagesamples','zipintegrationtests','integrationtest')

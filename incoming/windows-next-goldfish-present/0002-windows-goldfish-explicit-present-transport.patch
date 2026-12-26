@@ -1,14 +1,15 @@
-From ca321fdb32952668e38c378c370d9710597c1c6e Mon Sep 17 00:00:00 2001
+From 21f66134917464c54fe5c69d2c8328aa27ad8af3 Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:29:17 +0900
 Subject: [PATCH] windows-goldfish: pass authenticated presentation transport
  handles
 
 ---
- emulator/launcher/launch_qemu/launch_qemu.cc  | 71 ++++++++++++++++++-
- .../include/goldfish/async/launch_config.h    |  9 +++
- emulator/libs/async/libuv_process_launcher.cc | 16 ++++-
- 3 files changed, 93 insertions(+), 3 deletions(-)
+ emulator/launcher/launch_qemu/launch_qemu.cc  |  71 ++++++++++-
+ .../include/goldfish/async/launch_config.h    |   9 ++
+ emulator/libs/async/libuv_process_launcher.cc |  16 ++-
+ .../virtio_gpu_gfxstream.c                    | 117 ++++++++++++++++++
+ 4 files changed, 210 insertions(+), 3 deletions(-)
 
 diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
 index fdd2c9f..bb459ae 100644
@@ -176,3 +177,162 @@ index 9f3c23f..9e06956 100644
          .stdio = stdio,
      };
  
+diff --git a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+index 414a7b5..6cc6f7f 100644
+--- a/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
++++ b/emulator/plugin/hal/virtio_gpu_gfxstream/virtio_gpu_gfxstream.c
+@@ -29,6 +29,11 @@
+ #include "gfxstream_renderer.h"
+ #include "virtio_gpu_gfxstream_internal.h"
+ 
++#ifdef _WIN32
++#include <io.h>
++#include <windows.h>
++#endif
++
+ /*
+  * QEMU's trace events and qemu_log_mask() (VIRTIO_GPU_FILL_CMD) reference
+  * trace/log state that is not exported to the plugin: trace points are
+@@ -1477,6 +1482,114 @@ static void virtio_gpu_gfxstream_handle_ctrl(VirtIODevice* vdev, VirtQueue* vq)
+ 
+ static void virtio_gpu_gfxstream_vm_state_change(void* opaque, bool running, RunState state);
+ 
++#ifdef _WIN32
++typedef int (*ModavdPresentTransportStartFn)(uint64_t read_handle, uint64_t write_handle);
++typedef int (*ModavdPresentTransportReadyFn)(void);
++typedef void (*ModavdPresentTransportStopFn)(void);
++
++static HANDLE modavd_producer_read = NULL;
++static HANDLE modavd_producer_write = NULL;
++static bool modavd_transport_considered = false;
++static HMODULE modavd_transport_module = NULL;
++static ModavdPresentTransportReadyFn modavd_transport_ready = NULL;
++static ModavdPresentTransportStopFn modavd_transport_stop = NULL;
++
++static void modavd_close_pipe_handle(HANDLE* h) {
++    if (*h) {
++        CloseHandle(*h);
++        *h = NULL;
++    }
++}
++
++static void modavd_take_present_transport(void) {
++    if (modavd_transport_considered) {
++        return;
++    }
++    modavd_transport_considered = true;
++    const char* value = getenv("MODAVD_PRESENT_PIPE_FDS");
++    if (!value || strcmp(value, "3,4") != 0) {
++        return;
++    }
++    _putenv_s("MODAVD_PRESENT_PIPE_FDS", "");
++    SetEnvironmentVariableA("MODAVD_PRESENT_PIPE_FDS", NULL);
++    intptr_t r = _get_osfhandle(3);
++    intptr_t w = _get_osfhandle(4);
++    if (r == -1 || w == -1 || !r || !w || r == w ||
++        GetFileType((HANDLE)r) != FILE_TYPE_PIPE ||
++        GetFileType((HANDLE)w) != FILE_TYPE_PIPE) {
++        return;
++    }
++    HANDLE self = GetCurrentProcess();
++    bool ok = DuplicateHandle(self, (HANDLE)r, self, &modavd_producer_read,
++                              0, FALSE, DUPLICATE_SAME_ACCESS) &&
++              DuplicateHandle(self, (HANDLE)w, self, &modavd_producer_write,
++                              0, FALSE, DUPLICATE_SAME_ACCESS);
++    _close(3);
++    _close(4);
++    if (!ok) {
++        modavd_close_pipe_handle(&modavd_producer_read);
++        modavd_close_pipe_handle(&modavd_producer_write);
++    }
++}
++
++static bool modavd_start_present_transport(void) {
++    if (modavd_transport_module) {
++        return modavd_transport_ready && modavd_transport_ready() != 0;
++    }
++    modavd_take_present_transport();
++    if (!modavd_producer_read || !modavd_producer_write) {
++        return false;
++    }
++    HMODULE module = NULL;
++    if (!GetModuleHandleExW(0, L"gfxstream_backend.dll", &module) &&
++        !GetModuleHandleExW(0, L"libgfxstream_backend.dll", &module)) {
++        return false;
++    }
++    ModavdPresentTransportStartFn start_fn = NULL;
++    ModavdPresentTransportReadyFn ready_fn = NULL;
++    ModavdPresentTransportStopFn stop_fn = NULL;
++    FARPROC proc = NULL;
++    QEMU_BUILD_BUG_ON(sizeof(start_fn) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(ready_fn) != sizeof(proc));
++    QEMU_BUILD_BUG_ON(sizeof(stop_fn) != sizeof(proc));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_start");
++    memcpy(&start_fn, &proc, sizeof(start_fn));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_ready");
++    memcpy(&ready_fn, &proc, sizeof(ready_fn));
++    proc = GetProcAddress(module, "stream_renderer_modavd_present_transport_stop");
++    memcpy(&stop_fn, &proc, sizeof(stop_fn));
++    if (!start_fn || !ready_fn || !stop_fn ||
++        start_fn((uint64_t)(uintptr_t)modavd_producer_read,
++                 (uint64_t)(uintptr_t)modavd_producer_write) != 1) {
++        FreeLibrary(module);
++        return false;
++    }
++    modavd_producer_read = NULL;
++    modavd_producer_write = NULL;
++    modavd_transport_module = module;
++    modavd_transport_ready = ready_fn;
++    modavd_transport_stop = stop_fn;
++    return ready_fn() != 0;
++}
++
++static void modavd_stop_present_transport(void) {
++    if (modavd_transport_module) {
++        if (modavd_transport_stop) {
++            modavd_transport_stop();
++        }
++        FreeLibrary(modavd_transport_module);
++        modavd_transport_module = NULL;
++        modavd_transport_ready = NULL;
++        modavd_transport_stop = NULL;
++    }
++    modavd_close_pipe_handle(&modavd_producer_read);
++    modavd_close_pipe_handle(&modavd_producer_write);
++}
++#else
++static inline bool modavd_start_present_transport(void) { return false; }
++static inline void modavd_stop_present_transport(void) {}
++#endif
++
+ static void virtio_gpu_gfxstream_realize(DeviceState* qdev, Error** errp) {
+     uint32_t num_capsets;
+     VirtIOGPUBase* bdev = VIRTIO_GPU_BASE(qdev);
+@@ -1508,6 +1621,8 @@ static void virtio_gpu_gfxstream_realize(DeviceState* qdev, Error** errp) {
+         goto err_bh;
+     }
+ 
++    (void)modavd_start_present_transport();
++
+     if (!virtio_gpu_gfxstream_get_num_capsets(gpudev, &num_capsets, errp)) {
+         goto err_gfxstream;
+     }
+@@ -1528,6 +1643,7 @@ static void virtio_gpu_gfxstream_realize(DeviceState* qdev, Error** errp) {
+     return;
+ 
+ err_gfxstream:
++    modavd_stop_present_transport();
+     gfxstream_finish(&vr->gfxstream);
+     virtio_gpu_gfxstream_discard_async_signaled_fences(vr);
+ err_bh:
+@@ -1543,6 +1659,7 @@ static void virtio_gpu_gfxstream_unrealize(DeviceState* qdev) {
+      */
+     VirtioDeviceClass* parent_vdc = VIRTIO_DEVICE_CLASS(object_class_by_name(TYPE_VIRTIO_GPU));
+ 
++    modavd_stop_present_transport();
+     if (vr->vm_state_entry) {
+         qemu_del_vm_change_state_handler(vr->vm_state_entry);
+         vr->vm_state_entry = NULL;
+-- 
+2.56.1.windows.2
+
