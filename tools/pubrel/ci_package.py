@@ -1,14 +1,17 @@
-"""Take the package that GitHub Actions assembled into a release: download it from its workflow run, unpack it into the
-folder release.ps1 would have written, and check that it was made from what this release selected.
+"""Take the package that GitHub Actions assembled into a release, without its large files. The run of package-windows.yml
+leaves one artifact for each package and for the source bundle, and a small one with the records: everything the later
+steps read, laid out like the output folder of release.ps1. The packages stay on GitHub.
 
-  fetch   the artifact of a run of package-windows.yml, checked against what GitHub says about the run. --run may also be
-          an artifact that is already here (ZIP or folder); then nothing says where it is from, so release-chain.ps1 only
-          allows that in a dry run. Prints one JSON object about it.
-  import  restore the output folder (release/ and source/ are not uploaded, they are unpacked again from the packages)
-          and compare what the package was made from with this release's own inputs.
+  record   in the workflow, before the upload: check the packages once more and write the records.
+  fetch    the records of a run, checked against what GitHub says about the run. --run may also be records that are
+           already here (ZIP or folder); then nothing says where they are from, so release-chain.ps1 only allows that in
+           a dry run. Prints one JSON object about it.
+  import   make the output folder from the records and compare what the package was made from with this release's inputs.
+  check    the records in the output folder against each other, for a chain that goes on with it.
+  package  download one file of the run, the standard package for the regression, and check it against the records.
 
-A run does not tell its inputs, so logs/built-from.json does: the tools on main write it during the run. release-chain.ps1
-calls both and repeats every check that follows assembly.
+A run does not tell its inputs, so logs/built-from.json does: the tools on main write it during the run. The hashes in the
+records are held against the real files by release-draft.yml, which makes the draft release out of the other artifacts.
 """
 import argparse
 from contextlib import contextmanager
@@ -31,14 +34,35 @@ REPO = "ModAVD/ModAVD"
 WORKFLOW = ".github/workflows/package-windows.yml"
 OWNER = ".modavd-release.json"
 BUILT_FROM = "logs/built-from.json"
+SUMS = "SHA256SUMS.txt"
+# What is copied out of the output folder. The source archives, the packages and their unpacked folders stay behind.
+RECORDS = (OWNER, "snapshot.json", SUMS, "release-assets.json", "release-notes.md", "removed-files.txt", "patches/BASE.md",
+           "patches/series.json", f"source/{SUMS}", "source/SOURCES.txt", BUILT_FROM, "logs/incoming.json", "logs/patch-dirs.json",
+           "logs/patch-series.json", "logs/privacy.json", "logs/verify-zip.json")
+MORE_RECORDS = ("logs/*", "patches/**/*", "source/engine-sources.json", "source/manifest-*.xml")
+
+
+def records_name(version):
+    """The artifact with the records. The others are named after their one file, without the extension."""
+    return f"ModAVD-{version}-records"
+
+
+def manifest_records(version):
+    """The manifests of the standard and the full package, where the packages would have them unpacked"""
+    return [f"release/{Path(p['file']).stem}/{release.MANIFEST}" for p in release.release_records.release_packages(version)]
+
+
+def origin(run):
+    """Where a run is from: the repositories, the workflow file and the branch"""
+    return {**{key: (run.get(key) or {}).get("full_name") for key in ("repository", "head_repository")},
+            "path": str(run.get("path")).split("@")[0], "head_branch": run.get("head_branch")}
 
 
 def check_run(run, artifacts, name):
     """The one artifact `name` that the latest attempt of this run left. Everything here is GitHub's own statement."""
     want = {"repository": REPO, "head_repository": REPO, "path": WORKFLOW,
             "event": "workflow_dispatch", "head_branch": "main", "status": "completed", "conclusion": "success"}
-    got = {**{key: run.get(key) for key in want}, "path": str(run.get("path")).split("@")[0],
-           **{key: (run.get(key) or {}).get("full_name") for key in ("repository", "head_repository")}}
+    got = {**{key: run.get(key) for key in want}, **origin(run)}
     for key, value in want.items():
         if got[key] != value:
             raise ValueError(f"Run {run.get('id')}: {key} is {got[key]!r}, expected {value!r}")
@@ -68,32 +92,40 @@ def download(artifact, target):
     part.replace(target)
 
 
+def list_run(run_id):
+    """The run and its artifacts, as GitHub has them"""
+    return api(f"repos/{REPO}/actions/runs/{run_id}"), api(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
+
+
+def take_file(run, listed, name, target):
+    """The file `name`, alone in its artifact. Whether it is the right one is up to the caller, who has its hash."""
+    archive = target.with_name(name + ".artifact.zip")
+    download(check_run(run, listed, Path(name).stem), archive)
+    try:
+        with zipfile.ZipFile(archive) as z:
+            members = safe_members(z)
+            if set(members) != {name}:
+                raise ValueError(f"The artifact {Path(name).stem} must hold {name} alone, it has {', '.join(sorted(members)[:5])}")
+            with z.open(members[name]) as stream:
+                write_new(target, stream)
+    finally:
+        archive.unlink()
+
+
 @contextmanager
 def artifact_files(path):
-    """({path below the output folder: opener}) of an artifact, a ZIP or a folder. The upload keeps the output folder's own
-    name above its files or not, depending on what else is uploaded: the ownership marker says where it is."""
+    """{path below the output folder: opener} of the records, a ZIP or a folder"""
     path = Path(path)
     if path.is_dir():
         release.no_links(path)
-        with_prefix = {p.relative_to(path).as_posix(): p for p in path.rglob("*") if p.is_file()}
-        yield below_marker(with_prefix, lambda p: p.open("rb"))
+        yield {p.relative_to(path).as_posix(): (lambda p=p: p.open("rb")) for p in path.rglob("*") if p.is_file()}
         return
     with zipfile.ZipFile(path) as archive:
-        yield below_marker(safe_members(archive), archive.open)
+        yield {name: (lambda info=info: archive.open(info)) for name, info in safe_members(archive).items()}
 
 
-def below_marker(files, opener):
-    markers = [name for name in files if name.rsplit("/", 1)[-1] == OWNER]
-    if len(markers) != 1 or markers[0].count("/") > 1:
-        raise ValueError(f"Not an artifact of a package: {len(markers)} files named {OWNER}")
-    prefix = markers[0].removesuffix(OWNER)
-    if outside := sorted(name for name in files if not name.startswith(prefix)):
-        raise ValueError(f"The artifact has files outside its package folder: {', '.join(outside[:5])}")
-    return {name[len(prefix):]: (lambda entry=entry: opener(entry)) for name, entry in files.items()}
-
-
-def safe_members(archive, top=""):
-    """{path below `top`: entry} of the files in a ZIP, with only paths that are written as they are read, on Windows too."""
+def safe_members(archive):
+    """{path: entry} of the files in a ZIP, with only paths that are written as they are read, on Windows too."""
     found, folded = {}, set()
     for info in archive.infolist():
         name = info.orig_filename
@@ -104,12 +136,10 @@ def safe_members(archive, top=""):
             raise ValueError(f"Not a plain file: {name}")
         if any(not part or part in (".", "..") or part[-1] in ". " or re.search(r'[<>:"|?*\x00-\x1f]', part) for part in name.split("/")):
             raise ValueError(f"Unsafe path: {name!r}")
-        if not name.startswith(top):
-            raise ValueError(f"{name} is not below {top}")
         if name.lower() in folded:
             raise ValueError(f"Twice the same path: {name}")
         folded.add(name.lower())
-        found[name[len(top):]] = info
+        found[name] = info
     return found
 
 
@@ -119,34 +149,63 @@ def write_new(target, stream):
         shutil.copyfileobj(stream, out, 1 << 20)
 
 
-def unpack(archive, folder, top="", skip=()):
-    with zipfile.ZipFile(archive) as z:
-        for name, info in safe_members(z, top).items():
-            if name not in skip:
-                with z.open(info) as stream:
-                    write_new(folder / name, stream)
+def recorded_files(version, assets, sums_text, where=""):
+    """{name: (bytes, sha256)} of every package and source bundle, and the packages. The two records must agree."""
+    packages = release.release_records.recorded_packages(version, assets)
+    names = release.release_records.release_files(version, packages)
+    sums = release.parse_sums(sums_text, f"{where}{SUMS}")
+    if set(sums) != set(names):
+        raise ValueError(f"{where}{SUMS} lists {', '.join(sorted(sums))}, expected {', '.join(sorted(names))}")
+    files = {}
+    for name in sums:
+        size, digest = assets[name].get("bytes"), assets[name].get("sha256")
+        if digest != sums[name] or type(size) is not int or size <= 0:
+            raise ValueError(f"The assets.json and SHA256SUMS.txt records differ for {name}")
+        files[name] = (size, digest)
+    return files, packages
+
+
+def check_records(folder, version):
+    """The records of the two Windows packages say the same thing everywhere: what verify-zip compared when the packages
+    were unpacked, as far as it does not take the packages. Other platforms may have joined."""
+    folder = Path(folder)
+    manifests = manifest_records(version)
+    if missing := [name for name in (*RECORDS, *manifests) if not (folder / name).is_file()]:
+        raise ValueError(f"The records lack {', '.join(missing)}: not those of a package, or assembled with older tools; run the workflow again")
+    data, assets = release.load(folder / "snapshot.json"), release.load(folder / "release-assets.json")
+    files, packages = recorded_files(version, assets, (folder / SUMS).read_text(encoding="utf-8"))
+    windows = [p for p in packages if p["platform"] == release.release_records.WINDOWS]
+    if data.get("version") != version or data.get("packages") != packages or windows != release.release_records.release_packages(version):
+        raise ValueError(f"The records are not of the two Windows packages of {version}")
+    if release.read_sums(folder / f"source/{SUMS}") != {n: r["sha256"] for n, r in assets.items() if n not in files}:
+        raise ValueError(f"release-assets.json and source/{SUMS} list different source files")
+    release.checks.check_notes(folder / "release-notes.md", folder / SUMS, {n: size for n, (size, _) in files.items()})
+    standard, full = ((folder / name).read_bytes() for name in manifests)
+    if standard != full:
+        raise ValueError(f"The full package has another {release.MANIFEST} than the standard one")
+    manifest = json.loads(standard)
+    expected = {"version": f"v{version}", "build": release.build_number(data["build"]),
+                **{k: data.get(k) for k in ("upstream", "components", "engine_next", "window", "next_only", "min_updater")}}
+    if differ := [k for k, value in expected.items() if manifest.get(k) != value]:
+        raise ValueError(f"{release.MANIFEST} differs from the packing snapshot: {', '.join(differ)}")
+    verified = release.load(folder / "logs/verify-zip.json")
+    if verified.get("files") != len(manifest["files"]) + 1 or verified.get("hash_differences") != 0:
+        raise ValueError(f"logs/verify-zip.json is not of the package with this {release.MANIFEST}")
+    if release.load(folder / "logs/privacy.json")["failures"]:
+        raise ValueError("logs/privacy.json has failures")
 
 
 def restore(path, output, version, build):
-    """The output folder as release.ps1 leaves it, but for work/. The full package's folder has only what it adds."""
+    """The output folder with the records in it. The owner is this machine, not the runner."""
     output = Path(output)
     output.mkdir(parents=True)
     release.owned(SimpleNamespace(output=str(output), build=build), create=True)
     with artifact_files(path) as files:
         for name, stream in files.items():
-            if name == OWNER:
-                continue
-            with stream() as source:
-                write_new(output / name, source)
-    data = release.load(output / "snapshot.json")
-    if data.get("version") != version or data.get("packages") != release.release_records.release_packages(version):
-        raise ValueError(f"The artifact is not the two Windows packages of {version}")
-    standard = output / "release" / release.package_name(version)
-    unpack(output / (standard.name + ".zip"), standard)
-    unpack(output / (release.full_package_folder(output, data).name + ".zip"), release.full_package_folder(output, data),
-           skip=set(release.map_files(standard)))
-    unpack(output / f"ModAVD-{version}-sources.zip", output / "source", top=f"ModAVD-{version}-sources/")
-    return data
+            if name != OWNER:
+                with stream() as source:
+                    write_new(output / name, source)
+    check_records(output, version)
 
 
 def check_inputs(output, expected):
@@ -170,17 +229,52 @@ def without_paths(own):
                    if isinstance(part, dict) else part) for name, part in own.items()}
 
 
-def adopt_components(output, args):
-    """Work out the components again here, from their releases, and compare. The later steps read their sources, so the
-    snapshot gets the checkouts of this machine."""
-    path = Path(output) / "snapshot.json"
-    data = release.load(path)
+def check_components(output, args):
+    """Work out the components again here, from their releases, and compare."""
+    data = release.load(Path(output) / "snapshot.json")
     own = json.loads(json.dumps(release.public_sources(args)))
     own["modavd"]["commit"] = args.content
     here, there = without_paths(own), without_paths(data["own"])
     if differ := sorted(name for name in here.keys() | there.keys() if here.get(name) != there.get(name)):
         raise ValueError(f"The package from GitHub has other components: {', '.join(differ)}")
-    release.save(path, {**data, "own": own})
+
+
+def record_command(args):
+    """verify-zip (step 3 of release.ps1) compared the packages with their folders and each other. Nothing may have
+    touched them since: hash what is uploaded now, and take the manifests out of these very files."""
+    package, target, version = args.package, args.records, args.version
+    files, _ = recorded_files(version, release.load(package / "release-assets.json"), (package / SUMS).read_text(encoding="utf-8"))
+    for name, (size, digest) in files.items():
+        if (package / name).stat().st_size != size or release.sha(package / name) != digest:
+            raise ValueError(f"{name} is not the file that {SUMS} lists")
+        with zipfile.ZipFile(package / name) as archive:
+            safe_members(archive)
+    target.mkdir(parents=True)
+    for name in {*RECORDS, *(p.relative_to(package).as_posix() for glob in MORE_RECORDS for p in package.glob(glob) if p.is_file())}:
+        if (package / name).is_file():   # check_records names what is missing
+            release.copy(package / name, target / name)
+    for name in manifest_records(version):
+        with zipfile.ZipFile(package / (Path(name).parent.name + ".zip")) as archive, archive.open(release.MANIFEST) as stream:
+            write_new(target / name, stream)
+    check_records(target, version)
+    size = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
+    print(f"Records of {version}: {size:,} bytes; {len(files)} files to upload have the recorded hashes")
+
+
+def package_command(args):
+    """One package of the run, for the regression. The records say which file it has to be."""
+    names = release.release_records.release_files(args.version, release.release_records.release_packages(args.version))
+    name = names[("standard", "full", "sources").index(args.which)]
+    expected = release.read_sums(args.output / SUMS)[name]
+    target = args.folder.absolute() / name
+    if not target.is_file() or release.sha(target) != expected:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+        take_file(*list_run(int(args.run)), name, target)
+        if (actual := release.sha(target)) != expected:
+            target.unlink()
+            raise ValueError(f"{name} of run {args.run} has SHA-256 {actual}, the records say {expected}")
+    print(f"{expected}  {target}")
 
 
 def fetch_command(args):
@@ -196,9 +290,8 @@ def fetch_command(args):
         known.sort(key=lambda candidate: candidate[0])
         about = release.load(known[-1][1]) if known else None
         if not about or not Path(about["path"]).is_file() or "sha256:" + release.sha(about["path"]) != about["digest"]:
-            run = api(f"repos/{REPO}/actions/runs/{args.run}")
-            listed = api(f"repos/{REPO}/actions/runs/{args.run}/artifacts?per_page=100")["artifacts"]
-            artifact = check_run(run, listed, release.package_name(args.version))
+            run, listed = list_run(args.run)
+            artifact = check_run(run, listed, records_name(args.version))
             folder.mkdir(parents=True, exist_ok=True)
             target = folder / f"{args.run}-{run['run_attempt']}.zip"
             download(artifact, target)
@@ -207,7 +300,7 @@ def fetch_command(args):
             release.save(target.with_suffix(".json"), about)
     with artifact_files(about["path"]) as files:
         if BUILT_FROM not in files:
-            raise ValueError(f"The artifact has no {BUILT_FROM}: it was assembled with older tools, run the workflow again")
+            raise ValueError(f"The artifact has no {BUILT_FROM}: not the records of a package, or assembled with older tools; run the workflow again")
         with files[BUILT_FROM]() as stream:
             built = json.loads(stream.read(1 << 20))
     if about["run"] and (built.get("run_id"), built.get("tools")) != (about["run"], about["tools"]):
@@ -224,9 +317,14 @@ def import_command(args):
         "version": args.version, "build": args.build, "content commit": args.content, "Next-only": True,
         "minimum updater": args.min_updater.removeprefix("v"), "new engine": release.sha(args.next_engine),
         "window": release.sha(args.window_archive), "component table": release.sha(args.resolved_components)})
-    adopt_components(args.output, args)
+    check_components(args.output, args)
     release.sync_manifests(Path(args.output) / "source", Path(args.repository))
-    print(f"Package of {args.version} restored from {Path(args.path).name}: same content, engine, window and components")
+    print(f"Package of {args.version} taken in from {Path(args.path).name}: same content, engine, window and components")
+
+
+def check_command(args):
+    check_records(args.output, args.version)
+    print(f"Records of {args.version}: checksums, assets, announcement, manifests and snapshot agree")
 
 
 def main():
@@ -242,7 +340,20 @@ def main():
         q.add_argument("--" + name, required=True)
     q.add_argument("--protect", action="append", default=[])
     q.set_defaults(action=import_command)
-    for command in (p, q):
+    r = sub.add_parser("record")
+    r.add_argument("--package", required=True, type=Path, help="output folder of release.ps1")
+    r.add_argument("--records", required=True, type=Path, help="new folder")
+    r.set_defaults(action=record_command)
+    c = sub.add_parser("check")
+    c.add_argument("--output", required=True, type=Path)
+    c.set_defaults(action=check_command)
+    d = sub.add_parser("package")
+    d.add_argument("--run", required=True, type=int)
+    d.add_argument("--output", required=True, type=Path, help="output folder with the records")
+    d.add_argument("--folder", required=True, type=Path, help="where the package goes")
+    d.add_argument("--which", choices=("standard", "full", "sources"), default="standard")
+    d.set_defaults(action=package_command)
+    for command in (p, q, r, c, d):
         command.add_argument("--version", required=True)
     args = parser.parse_args()
     try:
