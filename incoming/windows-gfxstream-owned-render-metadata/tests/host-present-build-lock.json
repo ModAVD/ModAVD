@@ -35,6 +35,10 @@
         {
           "file": "incoming/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch",
           "sha256": "99f7b2233ad6d4d3e78016ddd632e9bf056c46a0e853734cfa71f6c19289d0d2"
+        },
+        {
+          "file": "incoming/windows-gfxstream-owned-render-metadata/0009-windows-gfxstream-depth-compareop-fix.patch",
+          "sha256": "a1130234178ca944931059afaf1f435772a770610d8b0d6c16424e8f249e4362"
         }
       ]
     },

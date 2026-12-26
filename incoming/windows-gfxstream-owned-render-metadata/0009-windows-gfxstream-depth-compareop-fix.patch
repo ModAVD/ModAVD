@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 22:19:00 +0800
+Subject: [PATCH] gfxstream: avoid poisoning depth compareOp on non-directional ops
+
+Ignore ALWAYS/EQUAL/NOT_EQUAL/NEVER when tracking depth compareOp so they do
+not mark compareAmbiguous=true, and allow depthClearValue classification when
+no directional compareOp was seen and compareAmbiguous is false.
+---
+ host/vulkan/host-depth-capture.h        | 24 ++++++++++++------------
+ host/vulkan/vk_decoder_global_state.cpp | 30 ++++++++++++++++--------------
+ 2 files changed, 28 insertions(+), 26 deletions(-)
+
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index 855d8c2..3f16aa1 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -139,24 +139,19 @@ inline DepthPassSelectionResult classifyDepthCandidate(const DepthPassCandidate&
+     }
+ 
+     using DC = modavd::capture_v4::DepthConvention;
+-    if (c.compareAmbiguous || !c.hasCompareOp) {
+-        res.rejectReason = "ambiguous_compare_op";
+-        return res;
+-    }
+-
+-    const bool isLess = (c.compareOp == VK_COMPARE_OP_LESS ||
+-                         c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-    const bool isGreater = (c.compareOp == VK_COMPARE_OP_GREATER ||
+-                            c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++    const bool isLess = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_LESS ||
++                                           c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++    const bool isGreater = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_GREATER ||
++                                              c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+ 
+-    if (c.hasDepthClear) {
+-        if (c.depthClearValue == 0.0f && isGreater) {
++    if (c.hasDepthClear && !c.compareAmbiguous) {
++        if (c.depthClearValue == 0.0f && (isGreater || !c.hasCompareOp)) {
+             res.convention = DC::Reversed;
+             res.depthClearObserved = true;
+             res.accepted = true;
+             return res;
+         }
+-        if (c.depthClearValue == 1.0f && isLess) {
++        if (c.depthClearValue == 1.0f && (isLess || !c.hasCompareOp)) {
+             res.convention = DC::Standard;
+             res.depthClearObserved = true;
+             res.accepted = true;
+@@ -166,6 +161,11 @@ inline DepthPassSelectionResult classifyDepthCandidate(const DepthPassCandidate&
+         return res;
+     }
+ 
++    if (c.compareAmbiguous || !c.hasCompareOp) {
++        res.rejectReason = "ambiguous_compare_op";
++        return res;
++    }
++
+     if (isGreater) {
+         res.convention = DC::Reversed;
+         res.depthClearObserved = false;
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index b5f3bf3..9124aad 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -14932,20 +14945,22 @@ class VkDecoderGlobalState::Impl {
+         if (!testEnable || !writeEnable) return;
+ 
+         if (pass.depthWriteDraws != UINT32_MAX) ++pass.depthWriteDraws;
+-        if (!pass.hasCompareOp) {
+-            pass.hasCompareOp = true;
+-            pass.compareOp = cmpOp;
+-        } else if (pass.compareOp != cmpOp) {
+-            const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
+-                                   pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-            const bool curLess =
+-                (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-            const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
+-                                      pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+-            const bool curGreater =
+-                (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+-            if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
+-                pass.compareAmbiguous = true;
++        const bool curLess =
++            (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++        const bool curGreater =
++            (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++        if (curLess || curGreater) {
++            if (!pass.hasCompareOp) {
++                pass.hasCompareOp = true;
++                pass.compareOp = cmpOp;
++            } else if (pass.compareOp != cmpOp) {
++                const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
++                                       pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++                const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
++                                          pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++                if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
++                    pass.compareAmbiguous = true;
++                }
+             }
+         }
+ #else
+-- 
+2.47.0
