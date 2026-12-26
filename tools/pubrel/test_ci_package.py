@@ -90,13 +90,14 @@ class Artifact(unittest.TestCase):
         """`ci_package.py fetch` against a fake gh; its JSON"""
         def gh(cmd, stdout, check):
             self.assertEqual(cmd[-1], "repos/ModAVD/ModAVD/actions/artifacts/5/zip")
+            self.downloaded += 1
             stdout.write(data if served is None else served)
             return SimpleNamespace(returncode=code)
 
         def api(path):
             self.asked += 1
             return {"artifacts": [artifact(data)]} if "artifacts" in path else (answer or run())
-        self.asked, printed = 0, io.StringIO()
+        self.asked, self.downloaded, printed = 0, 0, io.StringIO()
         with mock.patch.object(ci, "api", side_effect=api), mock.patch.object(ci.subprocess, "run", side_effect=gh), contextlib.redirect_stdout(printed):
             ci.fetch_command(SimpleNamespace(version=VERSION, run=which, folder=self.dir / "ci"))
         return json.loads(printed.getvalue())
@@ -111,6 +112,44 @@ class Artifact(unittest.TestCase):
         (self.dir / "ci/77-2.zip").write_bytes(b"damaged")
         self.assertEqual(self.fetch(data), about)
         self.assertEqual(self.asked, 2)
+
+    def keep(self, attempt, data):
+        folder = self.dir / "ci"
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"77-{attempt}.zip"
+        target.write_bytes(data)
+        release.save(target.with_suffix(".json"), {"run": "77", "attempt": str(attempt), "tools": TOOLS,
+                                                  "digest": "sha256:" + sha(data), "path": str(target)})
+
+    def test_latest_cached_attempt_uses_its_number(self):
+        data = zipped(uploaded())
+        self.keep(2, data)
+        self.keep(10, data)
+        about = self.fetch(data)
+        self.assertEqual((about["attempt"], about["path"], self.asked, self.downloaded),
+                         ("10", str(self.dir / "ci/77-10.zip"), 0, 0))
+
+    def test_missing_or_damaged_old_attempt_does_not_hide_newer(self):
+        data = zipped(uploaded())
+        folder = self.dir / "ci"
+        self.keep(10, data)
+        old = {"run": "77", "attempt": "2", "tools": TOOLS, "digest": "sha256:" + sha(data), "path": str(folder / "77-2.zip")}
+        for damaged in (False, True):
+            with self.subTest(damaged=damaged):
+                if damaged:
+                    (folder / "77-2.zip").write_bytes(b"damaged")
+                release.save(folder / "77-2.json", old)
+                about = self.fetch(data)
+                self.assertEqual((about["attempt"], about["path"], self.asked, self.downloaded),
+                                 ("10", str(folder / "77-10.zip"), 0, 0))
+
+    def test_unrelated_cache_names_are_ignored(self):
+        data = zipped(uploaded())
+        self.keep(2, data)
+        (self.dir / "ci/77-tmp.json").write_text("not JSON", encoding="utf-8")
+        about = self.fetch(data)
+        self.assertEqual((about["attempt"], about["path"], self.asked, self.downloaded),
+                         ("2", str(self.dir / "ci/77-2.zip"), 0, 0))
 
     def test_broken_or_foreign_downloads_are_not_kept(self):
         data = zipped(uploaded())
