@@ -50,6 +50,9 @@ param(
     # scan with the public rules only, where the private ones must not be (GitHub Actions). The report says so, and a
     # package scanned this way needs the full scan before it is published; not with -DraftRelease.
     [switch]$PublicRulesOnly,
+    # step 8 also refuses this computer's own home folder, in any spelling: for a package that is
+    # assembled with the public rules on somebody's computer. Not on GitHub: components are built in the same home folder.
+    [switch]$CheckHome,
     # step 8 skips files that the last scan found clean and that have not changed since (same SHA-256 at the same path,
     # same scanner and rules, every exception they need still in the allowlist). The cache is local, outside the
     # repository and the output: PrivacyCache in the local configuration, else <OutputRoot>\privacy-cache.json.
@@ -299,7 +302,7 @@ Step 8 '隐私扫描（含全部源码包成员，加上仓库外的私有规则
     $cacheArgs = if ($PrivacyCache) { @('--privacy-cache', $PrivacyCache) } else { @() }
     # 真要上传的这一轮不信缓存：照格式写的「干净」记录（手改的，或者缓存逻辑以后出了错）不能决定发出去的东西
     if ($DraftRelease -and $PrivacyCache) { $cacheArgs += '--privacy-cache-write-only' }
-    $ruleArgs = if ($PublicRulesOnly) { @('--public-rules-only') } else { @('--private-rules', $PrivateRules) }
+    $ruleArgs = @(if ($PublicRulesOnly) { '--public-rules-only' } else { '--private-rules', $PrivateRules }; if ($CheckHome) { '--own-home' })
     Run-Python (@('privacy-release') + $ruleArgs + @('--repository', $Repository) + $cacheArgs + $common)
 }
 if ($DraftRelease) {

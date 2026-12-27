@@ -6029,6 +6029,9 @@ def privacy_release(args):
     if not public_only and not privacy.PRIVATE_RULES_LOADED:
         raise ValueError(f"Private privacy rules not loaded (release.ps1 -PrivateRules, PrivateRules in the local "
                          f"configuration, or {privacy.PRIVATE_RULES_ENV}); refusing to scan with the public rules only")
+    own_home = getattr(args, "own_home", False)
+    if own_home:
+        privacy.use_rules(privacy.PRIVATE_RULES_FILE, own_home=True)
     out = Path(args.output)
     files = []
     for scope in ["release", "patches", "source"]:
@@ -6055,6 +6058,8 @@ def privacy_release(args):
         report = privacy.scan_files(files, allowlist)
     if public_only:
         report["rules"] = "public"
+    if own_home:
+        report["own_home"] = True
     save(out / "logs/privacy.json", report)
     from_cache = (f" ({report['cache']['hits']} files from the cache {cache}{', ' + report['cache']['note'] if report['cache']['note'] else ''}; "
                   f"{report['cache']['scanned']} scanned)" if cache else " (no cache)")
@@ -6308,6 +6313,8 @@ def main():
     parser.add_argument("--privacy-cache-write-only", action="store_true")
     # privacy-release on GitHub Actions, where the private rules must not be; logs/privacy.json records it
     parser.add_argument("--public-rules-only", action="store_true")
+    # privacy-release: also refuse the home folder of whoever runs this
+    parser.add_argument("--own-home", action="store_true")
     # Directories the release checkout must not be in (source trees, backups, production); repeatable.
     parser.add_argument("--protect", action="append", default=[])
     parser.add_argument("--min-free-gb", type=int, default=120)

@@ -35,7 +35,7 @@ if ($errors) { throw "release-chain.ps1 does not parse: $($errors[0].Message)" }
 $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponents', 'Get-ReleaseVersionLine', 'Invoke-Package', 'Stop-PackageHeadMismatch', 'Get-PackageFingerprint', 'Test-PackageReuse', 'Done', 'Save-State', 'Write-Lf',
     'Assert-ReleaseTools', 'Assert-AttachmentPackage', 'Get-ReleaseBase', 'Get-ReleaseRoute', 'New-ReleaseWorktree', 'Open-ReleaseWorktree', 'Complete-AttachmentRelease', 'Write-ReleaseRecords', 'Test-Privacy', 'Get-TreeHash', 'Get-PackageWorktreeKey', 'Test-PackageWorktree', 'Save-PackageTransition', 'Write-ReleaseCommits', 'Sha',
     'Test-NextEngineShipped', 'Invoke-ReplayNextGoldfish', 'Invoke-ReplayNextQemu', 'Invoke-ReplayNextGfxstream', 'Invoke-ReplayNextLibslirp', 'Invoke-ReplayNextSources', 'Invoke-ReplayNextDependency', 'Invoke-ReplayWindow', 'Write-Plan', 'Get-PatchId', 'Get-DefaultSdk',
-    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'ConvertTo-EngineDir', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
+    'Get-PatchExport', 'Get-PreviousEngineRegistration', 'ConvertTo-EngineDir', 'Get-PreviousPublishedSeries', 'Get-RegisteredSourceTagHead', 'Get-BuildTrees', 'Get-ByHand', 'Find-Issues', 'Get-IssuePr', 'Get-IncomingPr', 'Get-IssuePatchText', 'Get-EngineSummaryLine',
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
@@ -1089,7 +1089,20 @@ Write-Host '== Repackage after automatic changelog commits'
         $PwshExe = { [IO.File]::WriteAllText($changelog, '["collected"]') }
         & $stages | Out-Null
         Check (-not $scan.files -and (Invoke-Git $Wt rev-parse HEAD) -cne $head) 'without them nothing is scanned'
+        Check (@($printed | Where-Object { $_ -match 'workflow run' })[-1] -match '-f content=[0-9a-f]{40}$') 'the command has no reasons then'
         Invoke-Git $Wt reset -q --hard $head
+        # 版本理由交给工作流就公开了：一样先扫，再写进命令
+        foreach ($which in 'minor', 'major') {
+            $MinorReason, $MajorReason = if ($which -eq 'minor') { "it's new", '' } else { '', "it's new" }
+            $State = @{ stages = @{} }; $scan.fails = $true; $scan.files = @()
+            Check-Throws { & $stages | Out-Null } 'private name' "private names in a $which reason stop it too"
+            Check ([IO.File]::ReadAllText($scan.files[0]) -ceq "it's new") "the $which reason is scanned"
+            $scan.fails = $false; $State = @{ stages = @{} }
+            & $stages | Out-Null
+            Check (@($printed | Where-Object { $_ -match 'workflow run' })[-1].EndsWith(" -f '${which}_reason=it''s new'")) "the $which reason goes to the workflow, quoted"
+            Invoke-Git $Wt reset -q --hard $head
+        }
+        $MinorReason = $MajorReason = ''
         $scan.fails = $false
     }
     Run-To package '一'
@@ -1323,6 +1336,7 @@ Write-Host '== Package from GitHub'
     Run-Import
     Check ((@($toolCalls | ForEach-Object { ($_ -split ' ')[0] }) -join ' ') -ceq 'import notes incoming') 'taking a package in repeats what the records allow'
     Check ($toolCalls[0].Contains("--content $content") -and $toolCalls[2].Contains('--keep-incoming window/later')) 'with this release''s content and holds'
+    & { $MinorReason = 'why now'; Run-Import; Check (@($toolCalls -match '^import ')[0].Contains('--minor-reason=why now --major-reason=')) 'and the reasons of this release, to compare' }
     Run-Import
     Check (($toolCalls[0] -split ' ')[0] -ceq 'check-owned') 'an earlier output is removed only when it is ours'
     $fake.changes = 'release-notes.md'
@@ -2117,6 +2131,42 @@ Check ((Invoke-Git $replay rev-parse "$NextTag~2") -eq $q -and (Invoke-Git $repl
 $again = Invoke-ReplayNextQemu $false
 Check ($again.Head -eq $patched.Head -and $again.Prev -eq $q) 'QEMU rerun preserves both head and previous release'
 Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10') 'QEMU issue appears in the patch scan'
+# 引擎在别的电脑上编的：构建清单里的提交不在本机。只少了逐提交的比对，提交数和最后的树照样核。
+& {
+    $here = $built | ConvertTo-Json -Depth 6
+    $elsewhere = $here | ConvertFrom-Json
+    foreach ($g in $elsewhere.groups) { $g.head = 'e' * 40 }
+    [IO.File]::WriteAllText($NextEngineManifest, ($elsewhere | ConvertTo-Json -Depth 6))
+    $sourceTree = $NextSrc
+    foreach ($NextSrc in $sourceTree, '') {
+        $where = if ($NextSrc) { 'a source tree without that commit' } else { 'no source tree' }
+        $said = @($goldThere = Invoke-ReplayNextGoldfish; $qThere = Invoke-ReplayNextQemu $false) 6>&1 | ForEach-Object { "$_" }
+        Check ($goldThere.Head -eq $gold.Head -and $qThere.Head -eq $patched.Head) "built elsewhere, ${where}: the same replay"
+        Check (@($said -match '不在本机').Count -eq 2) "built elsewhere, ${where}: said for both"
+    }
+    $NextSrc = $sourceTree
+    $good = [IO.File]::ReadAllText($seriesPath)
+    foreach ($g in $elsewhere.groups | Where-Object repo -eq 'third_party/qemu') { $g.tree = '9' * 40 }
+    [IO.File]::WriteAllText($NextEngineManifest, ($elsewhere | ConvertTo-Json -Depth 6))
+    [IO.File]::WriteAllText($seriesPath, $good.Replace($qTree, '9' * 40))
+    Check-Throws { Invoke-ReplayNextQemu $false } '最终树.*对不上' 'built elsewhere: another final tree still stops'
+    [IO.File]::WriteAllText($seriesPath, $good)
+    [IO.File]::WriteAllText($NextEngineManifest, $here)
+    # 源码仓库坏了、不在，不是「在别处编的」
+    & {
+        $NextSrc = Join-Path $case 'no-repositories'
+        New-Item -ItemType Directory -Force (Join-Path $NextSrc 'third_party\qemu') | Out-Null
+        Check-Throws { Invoke-ReplayNextGoldfish } 'git -C' 'goldfish: a source tree without the repository stops'
+        Check-Throws { Invoke-ReplayNextQemu $false } 'git -C' 'QEMU: a folder that is no repository stops'
+    }
+    # 提交在本机，却不是在基线上打出来的：不能当成「不在本机」放过去
+    $wrong = $here | ConvertFrom-Json
+    foreach ($g in $wrong.groups) { $g.head = $g.base }
+    [IO.File]::WriteAllText($NextEngineManifest, ($wrong | ConvertTo-Json -Depth 6))
+    Check-Throws { Invoke-ReplayNextGoldfish } '对不上' 'goldfish: a build commit that is here is always compared'
+    Check-Throws { Invoke-ReplayNextQemu $false } '对不上' 'QEMU: a build commit that is here is always compared'
+    [IO.File]::WriteAllText($NextEngineManifest, $here)
+}
 
 # 下一个次版本：上一版已发同一个 engine/qemu 目录，这一版只新增一个补丁。上一版的头故意用和作者时间不同的
 # 提交时间打（0.53.0 的 3d7e5bcd 就是这样），从基线重打必然换提交号；要从上一版的头接着打，新头是它的后代。

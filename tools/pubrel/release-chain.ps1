@@ -568,15 +568,16 @@ if ($PackageRun) {
     if ($PackageRun -notmatch '^[1-9][0-9]*$' -and -not ($DryRun -and (Test-Path -LiteralPath $PackageRun))) {
         Stop-Chain '-PackageRun 要给 package-windows.yml 的运行号；本机的记录说不清来历，只能在 -DryRun 下用'
     }
-    foreach ($name in 'MinorReason', 'MajorReason', 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
+    foreach ($name in 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
         if (Get-Variable -Name $name -ValueOnly) { Stop-Chain "-PackageRun 不和 -$name 一起用：GitHub 上拼包时没有这一项，改在本机打包" }
     }
 }
 # 在 GitHub 上拼的包本机不用私有规则扫：用的是已经公开的 Release，更新说明合 PR 时扫过。拼之前先跑到 changelog 的也算。
-# 只有手写的 -Note、-NoteEn 是新的，给了才要规则
+# 只有手写的 -Note、-NoteEn 和版本理由（交给工作流就公开了）是新的，给了才要规则
 $OnGitHub = [bool]$PackageRun -or $Until -cin 'plan', 'changelog'
+function Get-ByHand { @(@($Note) + @($NoteEn) + $MinorReason + $MajorReason | Where-Object { $_ }) }
 $PrivateRules = ''
-if (-not $OnGitHub -or $Note.Count -or $NoteEn.Count) {
+if (-not $OnGitHub -or (Get-ByHand)) {
     $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
     $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 }
@@ -1039,7 +1040,7 @@ function Import-CiPackage {
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     $import = @('import', '--path', $CiPackage.path, '--version', $Version, '--build', $Build, '--content', $CiPackage.content, '--min-updater', $MinUpdater,
         '--output', $Output, '--repository', $Wt, '--component-cache', $ComponentCache, '--resolved-components', $ComponentSelection,
-        '--next-engine', $NextEngine, '--window-archive', $WindowArchive) + $protect
+        '--next-engine', $NextEngine, '--window-archive', $WindowArchive, "--minor-reason=$MinorReason", "--major-reason=$MajorReason") + $protect
     & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') @import | Out-Host
     if ($LASTEXITCODE) { Stop-Chain "运行 $PackageRun 的包和这一版选定的输入对不上（原因见上面）" }
     # 整包的解包核对、校验表和 ZIP 的哈希都在那次运行里做过（release.ps1 第 3、6 步，ci_package.py record）。
@@ -1420,6 +1421,18 @@ function Get-ReusedEngineSource($engine, [string]$Name, [string]$Full, [string]$
     [ordered]@{ Name = $Name; Repo = $Full; Dir = $g.dir; Head = $head; Prev = $head; Tag = $Tag; Reused = $true }
 }
 
+# 编译时每个提交的树，给回放逐个比。引擎在别的电脑上编的，构建清单里的提交不在本机的 NextSrc 里：返回 $null，
+# 只核提交数和最后的树（和 series.json、构建清单一致），回放打的就是登记的那些补丁。提交在本机就一定要比，一个都没有也算
+function Get-BuildTrees([string]$srcTree, [string]$base, [string]$head) {
+    if ($srcTree) {
+        Invoke-Git $srcTree rev-parse --git-dir | Out-Null   # 仓库不在、打不开是错，不是「在别处编的」
+        # 不带 ^{commit}：没有这个提交才返回非 0，提交坏了的让下面的 log 报错停下
+        & $GitExe -C $srcTree cat-file -e $head 2>$null
+        if (-not $LASTEXITCODE) { return , @(Invoke-Git $srcTree log --reverse --format=%T "$base..$head") }
+    }
+    Note "构建时的提交 $($head.Substring(0, 12)) 不在本机$(if ($srcTree) { " $srcTree" })：引擎在别处编的，只核提交数和最后的树"
+}
+
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $previousEngine = Get-PreviousEngineRegistration
@@ -1430,7 +1443,7 @@ function Invoke-ReplayNextGoldfish {
     $groups = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and $_.repo -eq 'hardware/generic/goldfish' })
     if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 engine/ 组" }
     $r = Join-Path $SrcRoot 'goldfish'
-    $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
+    $srcTree = if ($NextSrc) { Join-Path $NextSrc 'hardware\generic\goldfish' }
     # 构建清单里每组的头就是构建时源码树里的提交（series.json 的头是同一次回放的记录，没给清单时用它）
     $builtGroups = @()
     if ($NextEngineManifest -and (Test-Path -LiteralPath $NextEngineManifest -PathType Leaf)) {
@@ -1481,8 +1494,9 @@ function Invoke-ReplayNextGoldfish {
         $built = $builtGroups | Where-Object { (ConvertTo-EngineDir $_.dir) -ceq (ConvertTo-EngineDir $dir) } | Select-Object -First 1
         $origHead = if ($built -and $built.head) { "$($built.head)".Trim() } else { $s.head }
         $ours = @(Invoke-Git $r log --reverse --format=%T "$($s.base)..$ReleaseBranch")
-        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$($s.base)..$origHead")
-        if ($ours.Count -ne [int]$s.count -or ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "goldfish：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($origHead.Substring(0, 12)) 对不上" }
+        $orig = Get-BuildTrees $srcTree $s.base $origHead
+        if ($ours.Count -ne [int]$s.count) { Stop-Chain "goldfish：回放出 $($ours.Count) 个提交，series.json 记的是 $($s.count)" }
+        if ($null -ne $orig -and ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "goldfish：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($origHead.Substring(0, 12)) 对不上" }
         $co = @(Invoke-Git $r log --format=%B "$($s.base)..$ReleaseBranch" | Select-String -Pattern '^Co-authored-by:').Count
         if ($co) { Stop-Chain "goldfish：有 $co 行 Co-authored-by" }
         $from = if ($prevHead) { $prevHead } else { $s.base }
@@ -1491,7 +1505,7 @@ function Invoke-ReplayNextGoldfish {
         if ($big) { Stop-Chain "goldfish：有超过 GitHub 上限（100 MB）的文件：$($big -join '、')" }
         $authors = @(Invoke-Git $r log --format='%an' "$($s.base)..$ReleaseBranch" | Sort-Object -Unique)
         $headSha = "$(Invoke-Git $r rev-parse $ReleaseBranch)".Trim()
-        Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；逐提交的树一致；作者 $($authors.Count) 种"
+        Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；$(if ($null -ne $orig) { '逐提交的树' } else { '最后的树' })一致；作者 $($authors.Count) 种"
         $entry = [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = $dir; Head = $headSha; Prev = $prevHead }
         if (-not $prevHead) { $entry.New = $true }
         # 沿用引擎的版本不建源码分支：上一版的头在编那个引擎的版本的分支上，不在上一版的
@@ -1585,9 +1599,9 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
             Stop-Chain "${DisplayName}：补丁数量和 $($group.dir) 不匹配"
         }
         # 构建和发布分别回放，提交号可能不同。核对时用构建清单的 head，不用导出补丁时的 head。
-        $srcTree = Join-Path $NextSrc $group.repo
-        Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null
-        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$commit..$($g.head)")
+        $srcTree = if ($NextSrc) { Join-Path $NextSrc $group.repo }
+        $orig = Get-BuildTrees $srcTree $commit $g.head
+        if ($null -ne $orig) { Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null }
         # 照 goldfish：上一版已经发过同一个补丁目录（同一基线）时，从上一版的头接着打新增的补丁，
         # 新头才是上一版头的后代（发布脚本核「上一版远端分支是祖先」）。第一次、换目录或换基线才从基线打整组。
         $start = $commit; $skip = 0
@@ -1617,7 +1631,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
         }
         $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
         $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
-        if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($ours -join ',') -cne ($orig -join ',')) {
+        if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($null -ne $orig -and ($ours -join ',') -cne ($orig -join ','))) {
             Stop-Chain "${DisplayName}：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
         }
         if ($skip) { Ok "${Name}：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
@@ -2220,9 +2234,9 @@ try {
         }
     }
     if ($NextEngine -and -not $Unattended) {
+        # 引擎可以是在别的电脑上编的，那时本机没有它的源码树；配了就要在
         if (-not $NextSrc) { $NextSrc = Use-Local NextSrc $null '-NextSrc' -Optional }
-        if (-not $NextSrc) { Stop-Chain '带新引擎时要有 NextSrc（本机配置，见 tools\local.example.psd1）：新引擎的源码树和回放仓库都在它下面' }
-        if (-not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
+        if ($NextSrc -and -not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
     }
     if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
     Assert-ReleaseTools
@@ -2355,9 +2369,9 @@ try {
         # 在 GitHub 上拼包的只扫手写的说明，其余的合 PR 时扫过
         if (-not $OnGitHub) {
             Test-Privacy @($Changelog, (Join-Path $config 'changelog-held.json'), (Join-Path $Wt $table) | Where-Object { Test-Path -LiteralPath $_ })
-        } elseif ($Note.Count -or $NoteEn.Count) {
+        } elseif (Get-ByHand) {
             $written = Join-Path $WorkRoot 'notes-by-hand.txt'
-            Write-Lf $written ((@($Note) + @($NoteEn)) -join "`n")
+            Write-Lf $written (@(Get-ByHand) -join "`n")
             Test-Privacy @($written)
         }
         $notePaths = 'tools/pubrel/config', $table
@@ -2404,7 +2418,8 @@ try {
             $content = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
             Write-Host "在 GitHub 上拼包：推这个提交（fork 就行），触发工作流，跑完用同一条命令加 -PackageRun <运行号>、去掉 -Until 接着往下"
             Write-Host "  git -C `"$Wt`" push origin HEAD:refs/heads/$RelBranch"
-            Write-Host "  gh workflow run package-windows.yml --repo $Org/ModAVD --ref main -f version=$Version -f content=$content"
+            $reasons = "$(if ($MinorReason) { " -f $(Q "minor_reason=$MinorReason")" })$(if ($MajorReason) { " -f $(Q "major_reason=$MajorReason")" })"
+            Write-Host "  gh workflow run package-windows.yml --repo $Org/ModAVD --ref main -f version=$Version -f content=$content$reasons"
         }
         return
     }
