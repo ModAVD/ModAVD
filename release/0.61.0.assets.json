@@ -15,6 +15,16 @@
     "bytes": 918919975,
     "sha256": "81be49b7e823ca8d5adf6a48e95abf79c3c73f3f320f4c0fc6bd091c5dd004d6"
   },
+  "ModAVD-0.61.0-linux-x64.tar.gz": {
+    "bytes": 99081630,
+    "sha256": "a1a4acd48b928bc66c39b4535c22c5234b31c9e018e0d1c77d986ed88b70c5c9",
+    "platform": "linux-x64",
+    "full": false
+  },
+  "ModAVD-0.61.0-linux-x64-sources.tar.gz": {
+    "bytes": 9857366,
+    "sha256": "3ce303fa2e47ef2d2529509ff287c39258206c0b437b882a462352f4e2d65eac"
+  },
   "7zip-24.09.tar.gz": {
     "bytes": 2189204,
     "sha256": "e4757b307925227724a2044651193664ba3d04e9ac13b8e631f1667896014bbf"
