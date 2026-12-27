@@ -35,12 +35,12 @@ def gh(*args, **options):
 
 
 def check_commit(version, commit):
-    """The records count only as they are at the head of the protected release branch. That does not say that anyone
+    """The records count only as they are in the protected release branch; what was merged after them is for the next version. That does not say that anyone
     reviewed them: the maintainer's script compares with the release PR before it publishes."""
     branch = f"release/{version.rpartition('.')[0]}"
-    data = ci.api(f"repos/{REPO}/branches/{branch.replace('/', '%2F')}")
-    if data["commit"]["sha"] != commit or data["protected"] is not True:
-        raise ValueError(f"{commit} is not the head of the protected branch {branch} ({data['commit']['sha']})")
+    protected = ci.api(f"repos/{REPO}/branches/{branch.replace('/', '%2F')}")["protected"]
+    if protected is not True or ci.api(f"repos/{REPO}/compare/{commit}...{branch}?per_page=1")["status"] not in ("ahead", "identical"):
+        raise ValueError(f"{commit} is not in the history of the protected branch {branch}")
 
 
 def read_record(version, commit, suffix):
@@ -56,13 +56,13 @@ def no_release(version):
                          "delete the draft first, a published one stays as it is")
 
 
-def take_windows(version, run_id, names, folder):
-    """The named files out of the artifacts of the packaging run, one artifact each."""
+def take_windows(run_id, files, folder):
+    """The files {name: (bytes, sha256)} out of the artifacts of the packaging run, one artifact each."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("The Windows packages need the number of the package-windows.yml run")
     run, listed = ci.list_run(run_id)
-    for name in names:
-        ci.take_file(run, listed, name, folder / name)
+    for name, (_, digest) in files.items():
+        ci.take_file(run, listed, name, folder / name, digest)
 
 
 def take_platform(version, platform, raw_pins, folder):
@@ -79,8 +79,7 @@ def check_files(files, folder):
     for name, (size, digest) in files.items():
         path = folder / name
         if path.stat().st_size != size or release.sha(path) != digest:
-            raise ValueError(f"{name} is not the file that the release PR recorded. If somebody pressed Re-run on the packaging run, it "
-                             "assembled other files: package again with a new run and commit the records of that one")
+            raise ValueError(f"{name} is not the file that the release PR recorded")
         print(f"ok {digest}  {name}", flush=True)
 
 
@@ -107,13 +106,18 @@ def made_draft(version, attempts=4):
                      "delete the draft and run the workflow again")
 
 
-def check_draft(draft, version, notes, wanted, *, public=False):
-    """What GitHub stored, by its own digests. `wanted` is {name: (bytes, sha256)}."""
-    got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in draft["assets"]}
-    if (draft["draft"] is public or type(draft["draft"]) is not bool or draft["name"] != f"ModAVD {version}" or normal(draft["body"]) != normal(notes)
-            or got != wanted or len(draft["assets"]) != len(wanted)):
-        raise ValueError(f"The published release {draft['html_url']} is not what the records say; it stays as it is, look at it" if public else
-                         f"The draft {draft['html_url']} is not what was uploaded; delete it and run the workflow again")
+def differences(made, version, notes, wanted):
+    """What of a release is not as recorded: name, notes, prerelease, files. `wanted` is {name: (bytes, sha256)}; GitHub has digests of its own."""
+    got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in made["assets"]}
+    same = {"name": made["name"] == f"ModAVD {version}", "notes": normal(made["body"] or "") == normal(notes),
+            "prerelease": made["prerelease"] is False, "files": got == wanted and len(made["assets"]) == len(wanted)}
+    return [part for part, right in same.items() if not right]
+
+
+def check_draft(draft, version, notes, wanted):
+    wrong = differences(draft, version, notes, wanted)
+    if draft["draft"] is not True or draft["tag_name"] != f"v{version}" or wrong:
+        raise ValueError(f"The draft {draft['html_url']} is not what was uploaded ({', '.join(wrong) or 'tag or state'}); delete it and run the workflow again")
 
 
 def main():
@@ -135,7 +139,7 @@ def main():
         folder.mkdir(parents=True)
         windows = [p for p in packages if p["platform"] == records.WINDOWS]
         if windows:
-            take_windows(version, args.run, records.release_files(version, windows), folder)
+            take_windows(args.run, {name: files[name] for name in records.release_files(version, windows)}, folder)
         for package in packages:
             if package["platform"] != records.WINDOWS:
                 take_platform(version, package["platform"], inputs.PINS.read_text(encoding="utf-8"), folder)

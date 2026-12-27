@@ -330,7 +330,8 @@ class Artifact(unittest.TestCase):
         for served in (good[name] + b"x", good[FULL]):
             code, text = take(served)
             self.assertEqual((code, list((self.dir / "ci").iterdir())), (1, []), text)
-            self.assertIn("the records say", text)
+            self.assertIn(f"it has {sha(served)}", text)
+            self.assertIn("not Re-run", text)
         code, text = take(b"", members={name: b"x", "other": b"x"})
         self.assertEqual((code, list((self.dir / "ci").iterdir())), (1, []), text)
         self.assertIn("alone", text)

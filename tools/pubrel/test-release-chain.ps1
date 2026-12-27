@@ -40,7 +40,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
     'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
-    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork')
+    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -63,7 +63,7 @@ function Write-Packages {
 function Ok([string]$m) { Write-Host "   ok  $m" }
 function Note([string]$m) { Write-Host "   $m" }
 function Stop-Chain([string]$m) { throw $m }
-function Q([string]$s) { "'" + $s.Replace("'", "''") + "'" }
+
 function Invoke-Git { $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest; if ($LASTEXITCODE) { throw "git -C $dir $($rest -join ' ') returned $LASTEXITCODE" }; $o }
 function Try-Git { $dir = $args[0]; $rest = @($args | Select-Object -Skip 1); $o = & $GitExe -C $dir @rest 2>$null; if ($LASTEXITCODE) { return $null }; $o }
 $script:CurrentStage = 'test'
@@ -227,7 +227,8 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     Remove-Item (Join-Path $repo 'scripts/untracked')
     $DryRun = $false; $Unattended = $true
     $here = "$(Invoke-Git $repo rev-parse HEAD)".Trim()
-    $docs = Add-Commit $repo 'README.md' 'new' 'only docs'
+    Add-Commit $repo 'README.md' 'new' 'only docs' | Out-Null
+    $docs = Add-Commit $repo 'tools/pubrel/test_x.py' 'new' 'only a test'
     $tools = Add-Commit $repo 'scripts/check' 'newer' 'other tools'
     & $GitExe -C $repo checkout -q --detach $here
     Invoke-Git $repo update-ref refs/remotes/upstream/main $docs
@@ -260,6 +261,9 @@ Write-Host '== -Unattended'
     $Route = @{ Head = $base }
     $names = 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL', 'GIT_COMMITTER_DATE'
     try {
+        $GhExe = { if ($args[1] -cne 'repos/ModAVD/ModAVD/git/ref/heads/release-prep/0.60.1') { throw "unexpected $args" }; $global:LASTEXITCODE = $answer[0]; $answer[1] }
+        $answer = 1, 'gh: Not Found (HTTP 404)'
+        $show = { param($sha) @(0, (@{ ref = "refs/heads/$RelBranch"; object = @{ sha = $sha } } | ConvertTo-Json -Compress)) }
         Check-Throws { Initialize-Unattended } '还没有 release/0.60' 'unattended: the first version of a line is not made here'
         Invoke-Git $repo update-ref "refs/remotes/upstream/$ReleaseBranch" $base
         $script:ResolvedComponents = ''
@@ -274,15 +278,30 @@ Write-Host '== -Unattended'
             Invoke-Git $repo rev-parse HEAD
         }
         Check ($made[0] -ceq $made[1]) 'unattended: the same content is the same commit, whenever it is made'
+        # 本地引用名不可信：在 Windows 上它可能是只差大小写的另一条分支
         Invoke-Git $repo update-ref "refs/remotes/upstream/$RelBranch" $made[0]
+        Initialize-Unattended
+        Check (-not $script:ResolvedComponents) 'unattended: only what GitHub says about the branch counts'
+        $answer = 1, 'gh: Server Error (HTTP 502)'
+        Check-Throws { Initialize-Unattended } '查不到 release-prep' 'unattended: an error is not a missing branch'
+        $answer = 0, '{"ref":"refs/heads/Release-prep/0.60.1","object":{"sha":"aa"}}'
+        Check-Throws { Initialize-Unattended } '认不出' 'unattended: nor is another branch the one'
+        $answer = & $show $made[0]
         Initialize-Unattended
         Check ([IO.File]::ReadAllText($script:ResolvedComponents) -ceq "{`n  `"x`": 1`n}`n") 'unattended: the components that were pushed are taken again, byte for byte'
         Check ($null -eq $script:PushedIssues) 'unattended: before the records are pushed the issues are looked up'
-        foreach ($case in @('[]', 0), @('[{"issue": 7}, {"issue": 9}]', 2)) {
-            Invoke-Git $repo update-ref "refs/remotes/upstream/$RelBranch" (Add-Commit $repo 'release/0.60.1.issues.json' "{`"issues`": $($case[0])}" 'records')
+        function Get-GhJson { throw 'nothing is asked again' }
+        foreach ($case in @('[]', ''), @('[{"issue": 7, "prs": ["ModAVD#5", "ModAVD#6"], "kind": "close", "note": ""}, {"issue": 9, "prs": [], "kind": "hold", "note": "wait"}]', '7 close ModAVD#5,ModAVD#6 |9 hold  wait')) {
+            $answer = & $show (Add-Commit $repo 'release/0.60.1.issues.json' "{`"issues`": $($case[0])}" 'records')
             Initialize-Unattended
-            Check ($null -ne $script:PushedIssues -and $script:PushedIssues.Count -eq $case[1]) "unattended: the same $($case[1]) issues are looked at again, whatever got the label meanwhile"
+            $taken = Find-Issues @()
+            Check ((@($taken | ForEach-Object { "$($_.Issue) $($_.Kind) $($_.Prs -join ',') $($_.Note)" }) -join '|') -ceq $case[1]) "unattended: the $(@($taken).Count) issues are those that were pushed, whatever happened to them since"
         }
+        # 合进了发版分支却没算数的：重新选
+        $Route.Head = Add-Commit $repo 'b' 'b' 'something else in the release branch'
+        $script:ResolvedComponents = ''
+        Initialize-Unattended
+        Check (-not $script:ResolvedComponents -and $null -eq $script:PushedIssues) 'unattended: a merge that did not count is made anew from the start'
         Check ((Get-Fork $repo) -ceq 'ModAVD') 'unattended: the release branch is in the main repository'
     } finally {
         foreach ($name in $names) { Remove-Item "env:$name" -ErrorAction Ignore }
@@ -1219,6 +1238,19 @@ Write-Host '== Package from GitHub'
             Check-Throws { Assert-CiTools @{ tools = $used } } "$(($file -replace '/(a|tool)$')) 在运行 77 之后变了" "tools changed since the run: $file"
             Invoke-Git $root reset -q --hard HEAD~1
         }
+        # release.yml：拼包跑在触发那一刻的 main 上，比这里检出的新
+        $Unattended = $true; $DryRun = $false; $Version = '0.60.1'
+        $here = "$(Invoke-Git $root rev-parse HEAD)".Trim()
+        foreach ($case in @(@('docs/a', $true), @('tools/pubrel/README.md', $true), @('tools/pubrel/test-x.ps1', $true), @('tools/pubrel/release-notes.template.md', $false),
+                @('scripts/a', $false), @('.github/workflows/package-windows.yml', $false))) {
+            $newer = Add-Commit $root $case[0] 'newer' 'newer'
+            Invoke-Git $root update-ref refs/remotes/upstream/main $newer
+            & $GitExe -C $root checkout -q --detach $here
+            if ($case[1]) { Assert-CiTools @{ tools = $newer }; Check $true "unattended: main went on, the tools did not: $($case[0])" }
+            else { Check-Throws { Assert-CiTools @{ tools = $newer } } '发版工具和这次的不同.*版本号填 0\.60\.1' "unattended: the run had other tools: $($case[0])" }
+        }
+        Invoke-Git $root update-ref refs/remotes/upstream/main $here
+        Check-Throws { Assert-CiTools @{ tools = $newer } } '不在 main 上' 'unattended: a run of tools that are not on main'
     }
 
     # 沿用：GitHub 上拼的看两个包的清单在不在，不要 ZIP
@@ -1658,8 +1690,9 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
 & {
     $Unattended = $true
     function Warn([string]$m) { Note $m }
-    $held = @(Find-Issues (@($classicSource) + $entries))
-    Check ($held.Count -and @($held | Where-Object { $_.Kind -ceq 'hold' -and $_.Note -match '找不到修它的 PR' }).Count) 'unattended: such an issue is held, not closed, and does not stop the release'
+    $held = Find-Issues (@($classicSource) + $entries)
+    $unsure = @($held | Where-Object { $_.Kind -ceq 'hold' -and $_.Note -ceq '找不到修它的 PR，要人核对。' })
+    Check ($unsure.Count -eq 1 -and $unsure[0].Issue -eq 8) 'unattended: such an issue is held, not closed, and does not stop the release'
     $PushedIssues = @()
     $none = Find-Issues (@($classicSource) + $entries)
     Check ($none.Count -eq 0) 'unattended: a release without issues stays one'
@@ -1885,6 +1918,10 @@ Check-Throws { Invoke-ReplayNextQemu $true } '先把上游这个提交取进本�
 $FirstNext = $false
 $entry = Invoke-ReplayNextQemu $FirstNext
 Check ($entry.Prev -eq $q -and $entry.PrevBranch -eq 'next/release/0.51') 'later release: Prev and PrevBranch'
+# 弯引号对 PowerShell 也是引号：清单里的文字要原样读得回来
+foreach ($text in "it's", "doesn$([char]0x2019)t", "$([char]0x2018)x$([char]0x2019)", "x$([char]0x2019); Kind = $([char]0x2018)close", 'a "b" $c `d') {
+    Check ((& ([scriptblock]::Create((Q $text)))) -ceq $text) "the plan keeps $text"
+}
 
 # 同一个次版本从上游原样换到有补丁的 QEMU。构建用真实的回放和清单取值函数，发布仓库里只有上游提交。
 Write-Host '== Patched QEMU 11'
@@ -2108,6 +2145,18 @@ $afterRepack = Invoke-ReplayNextQemu $false
 Check ($afterRepack.Prev -eq $drift -and (Invoke-Git $replay rev-parse "$($afterRepack.Head)~1") -eq $drift -and (Get-Tree $replay $afterRepack.Head) -eq $q3Tree) 'rebuild after a repack applies only the third patch on the published head'
 $issueText = Get-IssuePatchText @($afterRepack) @(Get-PreviousPublishedSeries (Get-PreviousEngineRegistration))
 Check ($issueText -match 'QEMU patch three' -and $issueText -notmatch 'QEMU patch two') 'rebuild after a repack includes the third patch in issue planning'
+# 沿用引擎的那一版进了第二位：它没有自己的源码分支，上一版的头在编那个引擎的版本的分支上
+Add-Commit $Repository 'release/0.53.0.engine-sources.json' (ConvertTo-Json -InputObject $carried -Depth 5) 'carried over a minor version' | Out-Null
+$prevTag = 'v0.53.0'
+Invoke-Git $Repository tag $prevTag
+$acrossMinor = Invoke-ReplayNextQemu $false
+Check ($acrossMinor.Prev -eq $drift -and $acrossMinor.PrevBranch -ceq 'next/release/0.52') 'a rebuild after an engine carried over a minor version names the branch that has the previous head'
+$goldRepo = Join-Path $SrcRoot 'goldfish'
+$goldRow = $oldRows | Where-Object repo -ceq 'hardware/generic/goldfish'
+$goldOld = & $GitExe -C $goldRepo rev-list --all | Where-Object { (Get-Tree $goldRepo $_) -ceq $goldRow.tree } | Select-Object -First 1
+Invoke-Git $goldRepo tag -f $carried.tag $goldOld | Out-Null
+$goldAcross = Invoke-ReplayNextGoldfish
+Check ($goldAcross.Prev -eq $goldOld -and $goldAcross.PrevBranch -ceq 'release/0.52') 'and so does goldfish'
 $prevTag = $previousBuiltTag
 # 换了目录：上一版没有这个目录，从基线整组打
 $qDir2 = Join-Path $Wt 'patches\engine\qemu\2'
@@ -2338,7 +2387,14 @@ Write-Host '== Open-ReleasePr: already merged release PR'
     $asked = [Collections.Generic.List[string]]::new()
     $GhExe = { $asked.Add("$args"); $global:LASTEXITCODE = 0 }
     function Find-Pr { [pscustomobject]@{ number = 716; state = 'OPEN'; url = 'https://example.invalid/pull/716' } }
-    function Get-GhJson { [pscustomobject]@{ body = "Package-Run: 77`nReviewed-Head: $('e' * 40)`n" } }
+    function Get-GhJson { throw 'the text of the open PR is not taken over' }
+    $snapshot = Get-Content -LiteralPath (Join-Path $Output 'snapshot.json') -Raw | ConvertFrom-Json -AsHashtable
+    $snapshot.own = @{ manager = @{ version = '1.0.0' }; extras = @{ version = '1.0.0' }; ime = @{ version = '1.0.0' }; launcher = @{ version = '1.0.0'; commit = 'c'; sha256 = 'd' } }
+    $Output = Join-Path $WorkRoot 'out'; New-Item -ItemType Directory $Output | Out-Null
+    Write-Lf (Join-Path $Output 'snapshot.json') ($snapshot | ConvertTo-Json -Depth 12)
+    Write-Lf (Join-Path $Output 'SHA256SUMS.txt') "$('a' * 64)  ModAVD-x.zip`n"
+    Add-Commit $Wt 'patches/series.json' '[]' 'series' | Out-Null
+    $prevTag = 'v0.52.0'; & $realGit -C $Wt tag $prevTag
     $PwshExe = (Get-Command pwsh -CommandType Application | Select-Object -First 1).Source
     & $PwshExe -NoProfile -File (Join-Path $PSScriptRoot 'release-pr.ps1') -PlanFile $PlanPath -Repository $Wt -Python $Python | Out-Null   # 发版提交里已经有的那份
     & $realGit -C $Wt add -A; & $realGit -C $Wt commit -q -m records
@@ -2346,7 +2402,8 @@ Write-Host '== Open-ReleasePr: already merged release PR'
     Open-ReleasePr @($gold, $patched) @()
     $text = [IO.File]::ReadAllText((Join-Path $WorkRoot 'pr-release.md'))
     Check ($asked.Count -eq 1 -and $asked[0].StartsWith('api -X PATCH repos/ModAVD/ModAVD/pulls/716 -F body=@') -and
-        $text.Contains("Reviewed-Head: $head") -and $text.Contains('Package-Run: 77')) 'unattended: the open PR is taken again and its head counts as reviewed'
+        $text.Contains("Reviewed-Head: $head") -and $text.Contains("`nPackage-Run: 77`n") -and $text.Contains('不要手动合并') -and
+        $text.Contains('引擎和窗口沿用 v0.52.0，没有上机回归。')) 'unattended: the open PR is taken again and its head counts as reviewed'
     $GitExe = { if ($args -contains 'push') { $global:LASTEXITCODE = 1; return }; & $realGit @args }
     Check-Throws { Open-ReleasePr @($gold, $patched) @() } '不是这一版现在做出来的提交' 'unattended: a branch with other commits stops'
 }

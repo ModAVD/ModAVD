@@ -58,23 +58,32 @@ def origin(run):
             "path": str(run.get("path")).split("@")[0], "head_branch": run.get("head_branch")}
 
 
+WANTED = {"repository": REPO, "head_repository": REPO, "path": WORKFLOW, "event": "workflow_dispatch", "head_branch": "main"}
+
+
 def check_run(run, artifacts, name):
     """The one artifact `name` that the latest attempt of this run left. Everything here is GitHub's own statement."""
-    want = {"repository": REPO, "head_repository": REPO, "path": WORKFLOW,
-            "event": "workflow_dispatch", "head_branch": "main", "status": "completed", "conclusion": "success"}
+    check_origin(run, {**WANTED, "status": "completed", "conclusion": "success"})
+    # Another attempt's artifact of the same name stays listed.
+    found = [a for a in artifacts if a["name"] == name and a["created_at"] >= run["run_started_at"]]
+    if len(found) != 1:
+        raise ValueError(f"Run {run['id']} attempt {run['run_attempt']} has {len(found)} artifacts named {name}, expected one")
+    if not usable(found[0]):
+        raise ValueError(f"Run {run['id']}: the artifact {name} has expired or has no digest; run the workflow again")
+    return found[0]
+
+
+def usable(artifact):
+    return not artifact.get("expired") and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", str(artifact.get("digest"))))
+
+
+def check_origin(run, want=WANTED):
     got = {**{key: run.get(key) for key in want}, **origin(run)}
     for key, value in want.items():
         if got[key] != value:
             raise ValueError(f"Run {run.get('id')}: {key} is {got[key]!r}, expected {value!r}")
     if not re.fullmatch(r"[0-9a-f]{40}", str(run.get("head_sha"))):
         raise ValueError(f"Run {run.get('id')}: no commit")
-    # Another attempt's artifact of the same name stays listed.
-    found = [a for a in artifacts if a["name"] == name and a["created_at"] >= run["run_started_at"]]
-    if len(found) != 1:
-        raise ValueError(f"Run {run['id']} attempt {run['run_attempt']} has {len(found)} artifacts named {name}, expected one")
-    if found[0].get("expired") or not re.fullmatch(r"sha256:[0-9a-f]{64}", str(found[0].get("digest"))):
-        raise ValueError(f"Run {run['id']}: the artifact {name} has expired or has no digest; run the workflow again")
-    return found[0]
 
 
 def api(path):
@@ -97,19 +106,28 @@ def list_run(run_id):
     return api(f"repos/{REPO}/actions/runs/{run_id}"), api(f"repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100")["artifacts"]
 
 
-def take_file(run, listed, name, target):
-    """The file `name`, alone in its artifact. Whether it is the right one is up to the caller, who has its hash."""
-    archive = target.with_name(name + ".artifact.zip")
-    download(check_run(run, listed, Path(name).stem), archive)
-    try:
-        with zipfile.ZipFile(archive) as z:
-            members = safe_members(z)
-            if set(members) != {name}:
-                raise ValueError(f"The artifact {Path(name).stem} must hold {name} alone, it has {', '.join(sorted(members)[:5])}")
-            with z.open(members[name]) as stream:
-                write_new(target, stream)
-    finally:
-        archive.unlink()
+def take_file(run, listed, name, target, digest):
+    """The file `name` with this SHA-256, alone in its artifact. Every attempt of a run assembles other files, and those of an earlier
+    attempt stay: the hash says which one it is, whatever became of the run since."""
+    check_origin(run)
+    archive, seen = target.with_name(name + ".artifact.zip"), []
+    for artifact in sorted((a for a in listed if a["name"] == Path(name).stem and usable(a)), key=lambda a: a["created_at"], reverse=True):
+        download(artifact, archive)
+        try:
+            with zipfile.ZipFile(archive) as z:
+                members = safe_members(z)
+                if set(members) != {name}:
+                    raise ValueError(f"The artifact {Path(name).stem} must hold {name} alone, it has {', '.join(sorted(members)[:5])}")
+                with z.open(members[name]) as stream:
+                    write_new(target, stream)
+        finally:
+            archive.unlink()
+        seen.append(release.sha(target))
+        if seen[-1] == digest:
+            return
+        target.unlink()
+    raise ValueError(f"Run {run['id']} has no {name} with the recorded SHA-256 {digest}; it has {', '.join(seen) or 'none that has not expired'}. Before "
+                     "the release PR is merged: start package-windows.yml anew (not Re-run), take in the new run and commit its records")
 
 
 @contextmanager
@@ -261,15 +279,6 @@ def record_command(args):
     print(f"Records of {version}: {size:,} bytes; {len(files)} files to upload have the recorded hashes")
 
 
-def rerun_hint(run, taken):
-    """Why files of the run that the records came from can be other files: every assembly makes ZIPs with other hashes."""
-    if str(run["run_attempt"]) == str(taken):
-        return "The records are of this very attempt: something changed the file"
-    return (f"The records are of attempt {taken}, but somebody pressed Re-run and attempt {run['run_attempt']} assembled the package "
-            "again, with other hashes. The first files are gone: start package-windows.yml anew, take in the new run and commit "
-            "its release records")
-
-
 def package_command(args):
     """One package of the run, for the regression. The records say which file it has to be."""
     names = release.release_records.release_files(args.version, release.release_records.release_packages(args.version))
@@ -279,12 +288,7 @@ def package_command(args):
     if not target.is_file() or release.sha(target) != expected:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.unlink(missing_ok=True)
-        run, listed = list_run(int(args.run))
-        take_file(run, listed, name, target)
-        if (actual := release.sha(target)) != expected:
-            target.unlink()
-            raise ValueError(f"{name} of run {args.run} has SHA-256 {actual}, the records say {expected}. "
-                             + rerun_hint(run, release.load(args.output / BUILT_FROM).get("run_attempt")))
+        take_file(*list_run(int(args.run)), name, target, expected)
     print(f"{expected}  {target}")
 
 

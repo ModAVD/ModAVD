@@ -8,23 +8,34 @@ The package assembles binaries; it does not build, sign or publish components. T
 
 This is how to release a version that only changes the manager, other components or the packaged scripts. It needs nobody's computer and no test on a device: the engine and the window are the ones that were tested for the previous version. Somebody in the `maintainers` team has to approve it.
 
-1. Publish the component Releases that go in, and merge packaged changes into `release/<X>.<Y>` first.
-2. Open the [Release workflow](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml) and press Run workflow on `main`. Leave the version empty for the next patch version. If you are not sure, tick the dry run first: it assembles everything on GitHub, lists what changes and which issues would be closed, and pushes and releases nothing.
-3. Open the new run, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough.
-4. Wait for it, usually a bit over an hour. The summary of the run lists the components that changed, the files that were released and the issues that were closed.
+1. Publish the component Releases that go in, and merge packaged changes into `release/<X>.<Y>` first. If an issue should not be closed with this version, take its `0-pending-release` label off.
+2. Open the [Release workflow](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml) and press Run workflow on `main`. Leave the version empty for the next patch version.
+3. Open the new run and wait for its first job (about ten minutes). **Read the summary below it**: the version, the commits on the release branch, the old and new version of each component, the notes in Chinese and English, the notes that are held back, and the issues that will be closed.
+4. If all is well, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough. It approves what the summary shows and the release code at the commit of this run. If a component is released or the branch moves on before that, the run stops; start again and read the new summary.
+5. Wait for it, usually a bit over an hour. The summary lists the files that were released and the issues that were closed.
 
-It selects the latest stable Release of each component, collects the notes, pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, waits for the issues and Mirror 酱, and merges back to `main`.
+If you are not sure, tick the dry run first. It needs no approval, assembles everything on GitHub, shows the release PR it would open, and pushes and releases nothing. It cannot try out the token, pushing, starting other workflows, merging, tagging, publishing or merging back.
 
-**When it stops halfway**, the summary says where and what to do. Then press Run workflow again **with the same version** (it asks for approval again). What is already done is checked and skipped.
+After the approval it pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, waits for the issues and Mirror 酱, and merges back to `main`.
 
-- Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes than the records that are committed. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
+No button to approve? The first job is probably still running, or an earlier run is waiting for approval or still at work. Only one runs at a time; cancel the one you do not need.
+
+**When it stops halfway**, the summary says where and what to do. Then press Run workflow again **with the same version** and approve it again. What is already done is checked and skipped. Do not press Re-run on that run: it would use the old tools.
+
+- Do not merge the release PR yourself. If it happened, the workflow still goes on from there once its checks have passed.
+- The components and the list of issues are settled once `release-prep/<version>` is pushed. A new run uses the same ones; the summary points out components that have a newer release since. To change them, close the release PR, delete `release-prep/<version>` and start again.
+- Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
 - Other commits on `release-prep/<version>`: see who pushed them. If they are not needed, close the PR, delete the branch and start again.
-- A wrong draft: delete it and start again. **Never change or delete a published Release**; release the next version instead.
-- Issues without a fixing PR are not closed. They keep their label and are listed in the summary for somebody to check.
+- A wrong draft: delete it and start again.
+- Stopped after creating the tag and before publishing: go on soon. Until then anybody with write access can publish the draft on the web page.
+- **Never delete a published Release or change its files**; release the next version instead. Correcting the text of the notes is fine.
+- A conflict when merging back to `main`: make a branch from `main`, merge `release/<X>.<Y>` into it and solve the conflict there, open a PR, have an admin merge it with a merge commit (not squash, not through the queue), and start again.
 
-It stops, and the local procedure below applies, when the engine, the window or the patches differ from the previous version, when the major or minor version changes, when notes have to be written by hand (`-Note`) or held back (`-Hold`), for the first version of a release line, and for a version without Windows. It also stops when nothing changed since the previous version.
+It stops, and the local procedure below applies, when the engine, the window or the patches differ from the previous version, when the major or minor version changes, for the first version of a release line, and for a version without Windows. It also stops when nothing changed since the previous version.
 
-`core-contributors` can press Run workflow but cannot approve, and nothing happens without approval.
+**Two things it cannot see, so you have to**: something the user has to do needs a note written by hand (`-Note`), and a note that should not be announced with this version has to be held back (`-Hold`), such as a component's note that is only about macOS. If the summary has such a thing, do not approve; use the local procedure.
+
+`core-contributors` can press Run workflow but cannot approve. Without approval only the first job runs, and it can only read.
 
 ### The identity it releases with
 
@@ -34,9 +45,18 @@ The workflow writes with one-hour tokens of the GitHub App `modavd-release`, for
 | --- | --- |
 | Contents: write | push `release-prep/<version>`, merge the two PRs, see the draft, create the tag, publish |
 | Pull requests: write | open the release PR and the PR that merges back to main |
-| Workflows: write | push the branch, create the tag, publish: GitHub asks for it when the workflow files on the release branch differ from `main` |
+| Workflows: write | push the branch, merge, create the tag, publish: the release branch may have other workflow files than `main` |
 
-The rulesets have to let it through: creating version tags, and `main` for pull requests only (the merge back needs a merge commit and does not go through the merge queue).
+Rulesets:
+
+| What | The app may |
+| --- | --- |
+| Create `v*` tags | yes |
+| Change or delete `v*` tags | no |
+| `main` | for pull requests only: merging back needs a merge commit and does not go through the merge queue |
+| Create and push `release-prep/*` | yes. Apart from admins nobody else can, so what is on it was made by the workflow |
+
+`release/*` needs no exception: it requires a pull request with no approvals.
 
 ## Prepare components and build inputs
 

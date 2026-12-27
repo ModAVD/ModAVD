@@ -24,9 +24,6 @@ outputs:
   token:
     description: The token; revoked when the job ends
     value: ${{ steps.app.outputs.token }}
-  login:
-    description: Who GitHub says did what this token does
-    value: ${{ steps.app.outputs.app-slug }}[bot]
 
 runs:
   using: composite
