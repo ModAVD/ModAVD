@@ -1,7 +1,7 @@
 {
   "bazel": "9.3.3",
   "streamline_sdk": "2.14.16",
-  "next_maintained_series_sha256": "be8cbeb662ec13dddb99b66fabadaa4100b86a21d17592037eed613133ee89db",
+  "next_maintained_series_sha256": "2fab15544fd322a71f61b99f659e4fbe3b550c904ded6d72a2f8073be0869969",
   "window_source_lock_sha256": "7598f7394b2a491164955bf82057d3c4440539252f02fe12b685ce20ebec78bc",
   "next_sources": [
     {
