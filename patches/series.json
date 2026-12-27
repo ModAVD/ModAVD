@@ -971,10 +971,10 @@
   {
     "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
     "dir": "engine/goldfish/17124834",
-    "head": "3d6ea5d237c173239589a41bc82e83f1b6ecf003",
+    "head": "1068c98a733716af5d327654a52f78e2a3239a1e",
     "repo": "hardware/generic/goldfish",
     "upstream": "platform/hardware/generic/goldfish",
-    "count": 35,
+    "count": 37,
     "platforms": [
       [
         "all"
@@ -1080,17 +1080,23 @@
       ],
       [
         "windows"
+      ],
+      [
+        "all"
+      ],
+      [
+        "windows"
       ]
     ],
-    "tree": "9e756eed37ac5e61dae2d4832f6c7d80e958434b"
+    "tree": "8e858409b234e224e83cac1aea264654c63b43a1"
   },
   {
     "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
     "dir": "engine/qemu/17124834",
-    "head": "ce195ef2f530d131512b0df50c7c12d48b007bb0",
+    "head": "32e1eba0ac9f34776fec8699693e5ff01d35c7e4",
     "repo": "third_party/qemu",
     "upstream": "platform/external/qemu",
-    "count": 22,
+    "count": 23,
     "platforms": [
       [
         "windows"
@@ -1157,9 +1163,12 @@
       ],
       [
         "windows"
+      ],
+      [
+        "windows"
       ]
     ],
-    "tree": "f6f6858763c0b15c2274c8b164634a65e260788a"
+    "tree": "1a3168b6b9398210282681e61b3c95762939bf06"
   },
   {
     "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
