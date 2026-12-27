@@ -1,5 +1,109 @@
 [
   {
+    "version": "v0.60.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "问题包按模拟器日志列出 Vulkan 宿主内存分配失败、设备内存分配失败和设备丢失 (ModAVD/ModAVDManager#700)",
+        "排查开不了机、花屏时要改的开关都写进 modavd.toml，不用再设环境变量；还能跳过显卡检查 (ModAVD/ModAVDManager#718)"
+      ],
+      "变更": [
+        "Windows 新建带 KernelSU 的新引擎 Play 实例时，关蓝牙和设置流量提醒同时进行 (ModAVD/ModAVDManager#703)",
+        "磁盘操作、游戏导入和实例组件出错时会说明发生了什么，技术细节另存供排查 (ModAVD/ModAVDManager#715)",
+        "实例复制、应用安装和设置失败时，提示会说明哪一步出错，原始输出单独保留 (ModAVD/ModAVDManager#712)",
+        "管理器在操作失败时说明哪一步没完成，技术信息另列 (ModAVD/ModAVDManager#714)",
+        "实例新建、开关机和显示失败时，提示说明发生了什么，技术信息另列 (ModAVD/ModAVDManager#713)",
+        "更新、下载组件和安装应用出错时，会说明哪一步失败，并将技术细节单独列出 (ModAVD/ModAVDManager#716)",
+        "开机或新建失败时，报错正文说明原因，原始日志可在「问题反馈」的「详细信息」中查看 (ModAVD/ModAVDManager#709)",
+        "ARM64 双线程持续分配和释放内存的测试耗时降低，队列容量不变 (ModAVD/ModAVD#871)",
+        "《明日方舟》点「开始唤醒」后约早 2 秒进主界面，其他 ARM64 应用也用同样的优化 (ModAVD/ModAVDDigitalis#21)"
+      ],
+      "修复": [
+        "检查更新时会提示引擎文件能否补齐，版本未知时不再重复提示有新版本 (ModAVD/ModAVDManager#721)",
+        "下载时遇到格式错误的重定向地址，日志和错误详情不再记录该地址及其签名参数 (ModAVD/ModAVDManager#720)",
+        "新建失败时直接写明原因，显卡驱动过旧时给出当前版本和需要的版本 (ModAVD/ModAVDManager#708)",
+        "更新失败时设置页可展开查看原始错误，问题包收录更新日志 (ModAVD/ModAVDManager#719)",
+        "引擎文件缺失（例如被杀毒软件隔离）时仍可更新，并会补齐缺少的文件 (ModAVD/ModAVDManager#717)",
+        "修复多线程 ARM64 应用派生子进程时或子进程运行后可能卡住的问题 (ModAVD/ModAVD#868)",
+        "修正 ARM64 应用的浮点取整、异常标志和部分处理器上的双精度乘加误差 (ModAVD/ModAVDDigitalis#18)",
+        "修复 ARM64 应用更新代码后，另一线程用 ISB 同步仍可能执行旧代码的问题 (ModAVD/ModAVD#874)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Problem reports list Vulkan host and device memory allocation failures and device loss by emulator log (ModAVD/ModAVDManager#700)",
+        "Troubleshooting switches are now in modavd.toml instead of environment variables, with a new one to skip the GPU check (ModAVD/ModAVDManager#718)"
+      ],
+      "Changed": [
+        "On Windows, disable Bluetooth and set data alerts in parallel when creating a Next Play instance with KernelSU (ModAVD/ModAVDManager#703)",
+        "Disk, game import and instance component errors now explain what happened, with technical details kept separately (ModAVD/ModAVDManager#715)",
+        "Errors when copying instances, installing apps or changing settings now explain which step failed and keep logs separate (ModAVD/ModAVDManager#712)",
+        "Manager errors now explain which step failed and show technical details separately (ModAVD/ModAVDManager#714)",
+        "Instance creation, startup, shutdown and display errors now explain what happened, with technical details kept separate (ModAVD/ModAVDManager#713)",
+        "Update, component download and app installation errors now name the failed step and list technical details separately (ModAVD/ModAVDManager#716)",
+        "Startup and creation errors explain the problem. Find raw logs under Details in Feedback (ModAVD/ModAVDManager#709)",
+        "The ARM64 two-thread allocation and free stress test ran faster with the same 1024-slot queue (ModAVD/ModAVD#871)",
+        "Arknights reaches its home screen about 2 s sooner after \"Start\"; other ARM64 apps get the same optimization (ModAVD/ModAVDDigitalis#21)"
+      ],
+      "Fixed": [
+        "Update checks show whether engine files can be restored and avoid duplicate notices for unknown versions (ModAVD/ModAVDManager#721)",
+        "Download logs and error details no longer include malformed redirect URLs or their signed parameters (ModAVD/ModAVDManager#720)",
+        "A failed creation now says why; for an old graphics driver it names the current and the needed version (ModAVD/ModAVDManager#708)",
+        "When an update fails, Settings shows the raw error on demand, and problem reports include the update log (ModAVD/ModAVDManager#719)",
+        "Updating now works when engine files are missing, such as after an antivirus quarantine, and puts them back (ModAVD/ModAVDManager#717)",
+        "Fixes hangs when multithreaded ARM64 apps create child processes or run code in them (ModAVD/ModAVD#868)",
+        "Fixed rounding and floating-point flags in ARM64 apps, and double-precision fused multiply-add on FMA3 CPUs (ModAVD/ModAVDDigitalis#18)",
+        "Fix ARM64 apps sometimes running old code after an ISB when another thread updates it (ModAVD/ModAVD#874)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.6.1",
+        "to": "v1.7.0",
+        "items": {
+          "新增": [
+            0,
+            1
+          ],
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "变更": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        }
+      },
+      "digitalis": {
+        "from": "v1.2.3",
+        "to": "v1.2.5",
+        "items": {
+          "修复": [
+            5,
+            6,
+            7
+          ],
+          "变更": [
+            7,
+            8
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.60.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
