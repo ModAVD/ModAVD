@@ -13,7 +13,7 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
 
-  没重编引擎和窗口的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
+  没重编引擎的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +80,8 @@ param(
     # a release without Windows packages: the release branch must be as the previous release left it
     [switch]$WithoutWindows,
     # release.yml on GitHub: no local configuration, no source trees, nobody to ask. Only for a version that keeps the
-    # engine and the window of the previous one; it is not tested on a device again, so the head of its PR counts as reviewed
+    # engine of the previous one. With the same window it is not tested on a device again, so the head of its PR counts as
+    # reviewed; with a new one release_on_github.py waits for the Regression line in the PR as well
     [switch]$Unattended
 )
 $ErrorActionPreference = 'Stop'
@@ -222,6 +223,20 @@ function Invoke-WithReleaseToken([scriptblock]$command) {
     if (-not $env:RELEASE_TOKEN) { return & $command }
     $reading = $env:GH_TOKEN
     try { $env:GH_TOKEN = $env:RELEASE_TOKEN; & $command } finally { $env:GH_TOKEN = $reading }
+}
+# 换了窗口的版本，发版 PR 里等着填回归结果的那一行（release_on_github.py 的 RESULT 认它）。正文每次整份重写：已经填好、对的还是这个头和
+# 这次拼包的，原样留下；对别的头或别的包的作废
+function Get-RegressionText([string]$before, [string]$old, [string]$head, $ci) {
+    $mark = "head=$head run=$($ci.run) attempt=$($ci.attempt)"
+    $line = "Regression: pending $mark"; $void = @()
+    $found = @([regex]::Matches($old, '(?m)^Regression:[ \t]*(https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) (head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=[1-9][0-9]*)[ \t]*\r?$'))
+    if ($found.Count -eq 1) {
+        $was = $found[0].Groups
+        if ($was[2].Value -ceq $mark) { $line = "Regression: $($was[1].Value) $mark" }
+        else { $void = @('', "以前的回归结果是 $($was[3].Value.Substring(0, 12))、拼包运行 $($was[4].Value) 的，包变过，作废了：按现在的包重新回归。") }
+    }
+    @("引擎沿用 $prevTag，窗口从 $before 换到 $Version，要上机回归这次拼的包。过了，把下面一行的 pending 换成回归结果的链接（在 https://github.com/ModAVD/ 下面，比如这个 PR 里的一条评论），后面的不动，再点一次 Release 工作流，版本号填 $Version。") +
+        $void + @('', $line)
 }
 # 改 GitHub 的命令都走这里：-DryRun 只打出来
 function Invoke-GhChange {
@@ -2150,9 +2165,14 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             $ko = $own.kernelsu_next.files.'kernelsu.ko'
             $engineLine = @($engineLine) + "新引擎随包带 KernelSU $($own.kernelsu_next.version)，模块来自 [$($ko.repo) $($ko.tag)]($($ko.url))。"
         }
-        $tested = if ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
+        $inputs = Join-Path $WorkRoot 'inputs.json'
+        $about = if ($Unattended -and (Test-Path -LiteralPath $inputs)) { Get-Content -Raw -LiteralPath $inputs -Encoding utf8 | ConvertFrom-Json }
+        $tested = if ($about.window_before) {
+            $old = if ($pr) { "$((Get-GhJson pr view $pr.number --repo $full --json body).body)" } else { '' }
+            Get-RegressionText $about.window_before $old $head $CiPackage
+        } elseif ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
         $runLine = if ($CiPackage.run) { @('', "Package-Run: $($CiPackage.run)") } else { @() }
-        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
+        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($about.window_before) { '回归过了由 `.github/workflows/release.yml` 合，不要手动合并' } elseif ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
@@ -2160,7 +2180,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + $runLine + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
-        @('', '## 回归', '', $tested, '')
+        @('', '## 回归', '') + $tested + @('')
         Write-Lf $body ($text -join "`n")
     }
     $rp = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
