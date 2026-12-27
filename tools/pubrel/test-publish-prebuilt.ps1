@@ -292,3 +292,5 @@ try {
     if (Test-Path -LiteralPath $WorkDir) { Remove-Item -LiteralPath $WorkDir -Recurse -Force }
 }
 Write-Host "publish-prebuilt（假 GitHub）：$script:count checks passed"
+# 最后一个用例是故意让脚本失败的，$LASTEXITCODE 还是 1，GitHub 的步骤会拿它当结果。有一项不过前面就已经抛错了
+exit 0
