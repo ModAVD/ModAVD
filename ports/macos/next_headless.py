@@ -34,9 +34,12 @@ SCOPE = "N2/N3 isolated local packaging and tests only"
 MARKER = ".modavd-next-local.json"
 CONFIG = "mas-avd.json"
 CATALOGS = {
-    "/repository2-3.xml": ("sdk.xml", "6673061ae88325abbee208c52bcab1e9a5cfd3c73fbbaab9df155639d1c62d2e"),
+    "/repository2-3.xml": ("sdk.xml", {
+        "6673061ae88325abbee208c52bcab1e9a5cfd3c73fbbaab9df155639d1c62d2e",  # N0a
+        "352f67bfc17d846b95cd794866e6d13ee234ea20a2f4b37370471b78794f5665",  # 2026-12-27 UTC
+    }),
     "/sys-img/google_apis_playstore/sys-img2-3.xml":
-        ("play.xml", "4fec2f65616f6daabf4e0a37bb275924bea37c6948a74b4631dd1c8e56e67e66"),
+        ("play.xml", {"4fec2f65616f6daabf4e0a37bb275924bea37c6948a74b4631dd1c8e56e67e66"}),
 }
 PROGRAMS = {"emulators;17204250": "engine-next", "emulator": "emulator"}
 COMPONENTS = {"platform-tools": "platform-tools",
@@ -97,9 +100,9 @@ def check_consent(path, schema=2):
 
 def catalogs(directory):
     result = {}
-    for route, (name, digest) in CATALOGS.items():
+    for route, (name, digests) in CATALOGS.items():
         data = read_file(directory / name, 16 << 20)
-        require(hashlib.sha256(data).hexdigest() == digest, f"Catalog changed: {name}")
+        require(hashlib.sha256(data).hexdigest() in digests, f"Catalog changed: {name}")
         result[route] = data
     return result
 

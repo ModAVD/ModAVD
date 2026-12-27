@@ -79,6 +79,19 @@ class NextPackage(unittest.TestCase):
                 nextpkg.stage_inputs(temp, temp, self.pool)
             run.assert_not_called()
 
+    def test_catalog_pins_are_per_file(self):
+        sdk, play = self.pool / "sdk.xml", self.pool / "play.xml"
+        play.write_bytes(b"play")
+        pins = {"/sdk": (sdk.name, {hashlib.sha256(data).hexdigest() for data in (b"old", b"new")}),
+                "/play": (play.name, {hashlib.sha256(b"play").hexdigest()})}
+        with mock.patch.object(nextpkg, "CATALOGS", pins):
+            for data in (b"old", b"new"):
+                sdk.write_bytes(data)
+                self.assertEqual(nextpkg.catalogs(self.pool), {"/sdk": data, "/play": b"play"})
+            play.write_bytes(b"new")
+            with self.assertRaisesRegex(ValueError, "Catalog changed: play.xml"):
+                nextpkg.catalogs(self.pool)
+
     def test_license_selection_matches_manager_whitespace(self):
         sample = "  terms & conditions — 示例\n".encode()
         key = "android-sdk-preview-license"

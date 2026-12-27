@@ -10,7 +10,7 @@ Run from the Core repository root. Set the following variables to absolute paths
 
 - `MANAGER` points to a clean, matching Manager checkout at a verified commit.
 - `ARCHIVES` contains the [four original ZIP files](../../ports/macos/next-headless.json) named after the last segment of each URL. The standard SDK 37.3.10 supplies tools. N11 37.1.11 runs the guest. The other two inputs are platform-tools 37.0.1 and the Android 17 Google Play ARM64 r08 image.
-- `CATALOGS` contains the matching N0a copies of `repository2-3.xml` and the Play `sys-img2-3.xml`, saved as `sdk.xml` and `play.xml`. Both catalog hashes are pinned. A newer catalog will fail verification.
+- `CATALOGS` contains the [SDK catalog](https://dl.google.com/android/repository/repository2-3.xml) and the [Play system image catalog](https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml), saved as `sdk.xml` and `play.xml`. Both must match the [pinned SHA-256 hashes](../../ports/macos/next_headless.py). The SDK catalog can be the N0a copy or the copy verified on 2026-12-27 UTC. The original hashes still apply to the Play catalog, license texts and four archives. Keep verified copies in case the online catalogs change.
 
 ~~~sh
 umask 077

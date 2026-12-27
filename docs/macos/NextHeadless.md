@@ -10,7 +10,7 @@
 
 - `MANAGER` 指向配套的干净 Manager 检出，固定到核对过的提交。
 - `ARCHIVES` 保存[四份原始 ZIP](../../ports/macos/next-headless.json)，按 URL 末尾的文件名存放。普通 SDK 37.3.10 提供工具，N11 37.1.11 是实际启动的引擎，另有 platform-tools 37.0.1 和 Android 17 Google Play ARM64 r08。
-- `CATALOGS` 保存同批 N0a 的 `repository2-3.xml` 和 Play 的 `sys-img2-3.xml`，分别命名为 `sdk.xml` 和 `play.xml`。脚本固定两份文件的 SHA-256，拒绝换用新版目录。
+- `CATALOGS` 保存 [SDK 目录](https://dl.google.com/android/repository/repository2-3.xml)和 [Play 镜像目录](https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml)，分别命名为 `sdk.xml` 和 `play.xml`。两份文件都按 [SHA-256 清单](../../ports/macos/next_headless.py)核对。SDK 目录可用 N0a 或 2026-12-27 UTC 核对的副本。Play 目录、许可文本和四份归档仍使用原来的摘要。在线目录会更新，摘要不匹配时请保留已有的已核验副本。
 
 ~~~sh
 umask 077
