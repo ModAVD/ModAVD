@@ -10,23 +10,25 @@ This is how to release a version that only changes the manager, other components
 
 1. Publish the component Releases that go in, and merge packaged changes into `release/<X>.<Y>` first. If an issue should not be closed with this version, take its `0-pending-release` label off.
 2. Open the [Release workflow](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml) and press Run workflow on `main`. Leave the version empty for the next patch version.
-3. Open the new run and wait for its first job (about ten minutes). **Read the summary below it**: the version, the commits on the release branch, the old and new version of each component, the notes in Chinese and English, the notes that are held back, and the issues that will be closed.
-4. If all is well, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough. It approves what the summary shows and the release code at the commit of this run. If a component is released or the branch moves on before that, the run stops; start again and read the new summary.
+3. Open the new run and wait for its first job (about ten minutes). **Read the summary below it**: the version, the old and new version of each component, the commits on the release branch, the packaged files that changed, the notes in Chinese and English, the notes that are held back, and the issues that will be closed.
+4. If all is well, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough. It approves what the summary shows and the release code at the commit of this run. If a component is released or the branch moves on before that, the run stops; start again and read the new summary. The list of issues is made once more when the release PR is opened and may differ from the summary.
 5. Wait for it, usually a bit over an hour. The summary lists the files that were released and the issues that were closed.
 
 If you are not sure, tick the dry run first. It needs no approval, assembles everything on GitHub, shows the release PR it would open, and pushes and releases nothing. It cannot try out the token, pushing, starting other workflows, merging, tagging, publishing or merging back.
 
-After the approval it pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, waits for the issues and Mirror 酱, and merges back to `main`.
+After the approval it pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, merges back to `main`, and waits for the issues and Mirror 酱.
 
 No button to approve? The first job is probably still running, or an earlier run is waiting for approval or still at work. Only one runs at a time; cancel the one you do not need.
 
 **When it stops halfway**, the summary says where and what to do. Then press Run workflow again **with the same version** and approve it again. What is already done is checked and skipped. Do not press Re-run on that run: it would use the old tools.
 
 - Do not merge the release PR yourself. If it happened, the workflow still goes on from there once its checks have passed.
-- The components and the list of issues are settled once `release-prep/<version>` is pushed. A new run uses the same ones; the summary points out components that have a newer release since. To change them, close the release PR, delete `release-prep/<version>` and start again.
+- The components are settled once `release-prep/<version>` is pushed, the list of issues once the release PR is open. A new run uses the same ones; the summary points out components that have a newer release since. To change them, close the release PR, delete `release-prep/<version>` and start again.
+- The release PR is merged, there is no tag yet, and you want other components or its checks really cannot pass: delete the whole packaging run (Package for Windows) and start again. The components are chosen and everything is made anew. Repair what is wrong on `release/<X>.<Y>` first.
+- `release-prep/<version>` no longer fits: the release branch, or the release tools on `main`, changed after it was pushed. Close the release PR, delete the branch and start again.
 - Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
 - Other commits on `release-prep/<version>`: see who pushed them. If they are not needed, close the PR, delete the branch and start again.
-- A wrong draft: delete it and start again.
+- A wrong draft: delete it and start again. If the tag exists already and the packaged files are gone, have an admin delete that unpublished tag first, then delete the packaging run.
 - Stopped after creating the tag and before publishing: go on soon. Until then anybody with write access can publish the draft on the web page.
 - **Never delete a published Release or change its files**; release the next version instead. Correcting the text of the notes is fine.
 - A conflict when merging back to `main`: make a branch from `main`, merge `release/<X>.<Y>` into it and solve the conflict there, open a PR, have an admin merge it with a merge commit (not squash, not through the queue), and start again.

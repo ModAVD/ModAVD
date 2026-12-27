@@ -265,8 +265,10 @@ function Assert-ReleaseTools {
     if ($Unattended) {
         # 一次要跑一两个小时，中间 main 会前进：工具没变就接着用这一份
         if (-not (Test-Ancestor $root 'HEAD' 'refs/remotes/upstream/main')) { Stop-Chain '发版工具的提交不在 main 上' }
+        # 包已经拼好了：main 上的工具再变也不影响它。包和这里的工具一不一样由 Assert-CiTools 核
+        if ($PackageRun) { return }
         if (Get-ToolChanges $root 'refs/remotes/upstream/main') {
-            Stop-Chain 'main 上的发版工具在这次运行开始以后变了：重新点一次 Run workflow，会用新的工具接着做'
+            Stop-Chain 'main 上的发版工具在这次运行开始以后变了：重新点一次 Run workflow，会用新的工具重新做'
         }
         return
     }
@@ -390,6 +392,9 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     }
     $upRef = "refs/remotes/upstream/$ReleaseBranch"
     $up = Try-Git $Repository rev-parse --verify --quiet "$upRef^{commit}"
+    if ($Unattended -and $up -and -not (Test-Ancestor $wtPath $up $head)) {
+        Stop-Chain "$ReleaseBranch 在做这一版的时候进了提交：关掉发版 PR（有的话）、删掉 $RelBranch，再点一次 Run workflow，版本号填 $Version，会重新做"
+    }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $wtPath $up $head)) {
         $worktreeArg = "'" + $wtPath.Replace("'", "''") + "'"
         $fetchRef = "refs/heads/$($ReleaseBranch):$upRef"
@@ -1748,13 +1753,17 @@ function Get-IssuePr([string]$repo, [int]$num) {
         if ($pr.headRefName -cmatch "^(rel/$v(-prep)?|release-prep/$v|release-files/$v(-\d+)?)$") { return }
     }
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
-    if ($incoming) { return Get-IncomingPr $repo $num $pr.mergeCommit.oid }
+    if ($incoming) {
+        $found = Get-IncomingPr $repo $num $pr.mergeCommit.oid
+        $found.base = $pr.baseRefName
+        return $found
+    }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
     if (-not $code.Count) { return }
     $platforms = @(if ($repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/|^tools/pubrel/config/package-inputs\.json$').Count) {
         (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).platforms
     })
-    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms }
+    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms; base = $pr.baseRefName }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1788,7 +1797,7 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @(); $onMain = @(); $inBranch = $false
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
@@ -1813,14 +1822,19 @@ function Find-Issues([object[]]$sources) {
                                 $unshipped += "$ref 不在本版组件提交 $selectedCommit"
                                 return
                             }
-                        } elseif ($Unattended -and -not ($pr.merge -and (Test-Ancestor $Repository $pr.merge $Route.Head))) {
-                            $unshipped += "$ref 还没进 $ReleaseBranch"
-                            return
+                        } elseif ($Unattended) {
+                            if (-not ($pr.merge -and (Test-Ancestor $Repository $pr.merge $Route.Head))) {
+                                $onMain += "$ref 还没进 $ReleaseBranch"
+                                return
+                            }
+                            if ($pr.base -ceq $ReleaseBranch) { $inBranch = $true }
                         }
                         "$short#$num"
                     }
                 }
             } | Sort-Object -Unique)
+        # 同一个修复在 main 和发版分支各合一次的：发版分支上那个进来了就算发了
+        if (-not $inBranch) { $unshipped += $onMain }
         # 只发了一部分也不能关：必要补丁的 hold 优先于其它仓库已发的 PR；显式 -IssuesFile 已在循环开头处理。
         if ($kept) {
             $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'

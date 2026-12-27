@@ -314,6 +314,8 @@ def check_pr(gh, key, release_commit, tags, notes, *, independent=False):
             return f"{key} 还没合（{pr.get('state')}）"
         if independent and name in COMPONENT_REPOS:
             commit = pr["merge_commit_sha"]
+        elif name == "ModAVD" and gh.compare_status(repo, pr["merge_commit_sha"], release_commit) in ("ahead", "identical"):
+            return ""   # merged into the release branch, which may not be back in main yet
         else:
             commit, why = resolve_main_commit(gh, repo, number, pr["merge_commit_sha"], pr["merged_at"])
             if not commit:

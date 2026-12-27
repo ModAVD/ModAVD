@@ -123,7 +123,7 @@ def check_draft(draft, version, notes, wanted):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--commit", required=True, help="head of release/<X.Y> after the release PR was merged")
+    parser.add_argument("--commit", required=True, help="release commit: the merge commit of the release PR")
     parser.add_argument("--run", default="", help="run of package-windows.yml; leave empty for a release without Windows")
     parser.add_argument("--folder", required=True, type=Path, help="new folder for the downloads")
     args = parser.parse_args()

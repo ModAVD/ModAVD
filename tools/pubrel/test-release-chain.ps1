@@ -235,8 +235,13 @@ $Tool = Join-Path $ToolRoot 'release_tools.py'
     Assert-ReleaseTools
     Invoke-Git $repo update-ref refs/remotes/upstream/main $tools
     Check-Throws { Assert-ReleaseTools } 'main 上的发版工具在这次运行开始以后变了' 'unattended: other tools on main stop the run'
+    $PackageRun = '7'
+    Assert-ReleaseTools   # 包已经拼好，由 Assert-CiTools 核
+    Assert-CiTools @{ tools = $docs }
+    Check-Throws { Assert-CiTools @{ tools = $tools } } '用的发版工具和这次的不同' 'unattended: the package has to be made with the tools that are here'
     Invoke-Git $repo update-ref refs/remotes/upstream/main $head
     Check-Throws { Assert-ReleaseTools } '不在 main 上' 'unattended: the tools have to be on main'
+    Check-Throws { Assert-CiTools @{ tools = $docs } } '不在 main 上' 'unattended: those of the package as well'
 }
 
 # ================= release.yml 跑的 -Unattended
@@ -307,6 +312,18 @@ Write-Host '== -Unattended'
         foreach ($name in $names) { Remove-Item "env:$name" -ErrorAction Ignore }
         Remove-Variable -Scope Script -Name ResolvedComponents, PushedIssues -ErrorAction Ignore
     }
+}
+& {
+    # 做到一半发版分支进了提交：runner 上没人能去合，写明怎么重来
+    $Unattended = $true; $Version = '0.60.1'
+    $ReleaseBranch = 'release/0.60'; $RelBranch = 'release-prep/0.60.1'
+    $Repository = New-Repo (Join-Path $OwnRoot 'moved'); $Wt = Join-Path $OwnRoot 'moved-wt'
+    $base = Add-Commit $Repository 'a' 'a' 'base'
+    $Route = @{ Head = $base; Attachments = $false }
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" $base
+    Invoke-Git $Repository worktree add -q -b $RelBranch $Wt $base | Out-Null
+    Invoke-Git $Repository update-ref "refs/remotes/upstream/$ReleaseBranch" (Add-Commit $Repository 'b' 'b' 'more')
+    Check-Throws { Confirm-WindowReleaseWorktree } '^(?!.*git -C).*进了提交：关掉发版 PR（有的话）、删掉 release-prep/0\.60\.1，再点一次' 'unattended: the release branch moved on, start over'
 }
 & {
     # 只有改 GitHub 的命令用发布的令牌
@@ -1815,6 +1832,17 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $ReleaseBranch = 'release/0.53'; $Route = @{ Head = Invoke-Git $Repository rev-parse HEAD }
     $got = Find-Issues @()
     Check ($got.Count -eq 1 -and $got[0].Kind -eq 'hold' -and $got[0].Note -match 'ModAVD/ModAVD#563 还没进 release/0\.53' -and -not $got[0].Prs) 'unattended: a fix that is only on main holds its issue'
+    # 挑进发版分支的另有一个 PR：它进来了，main 上那个就不算没发
+    $timeline['535'] = @('ModAVD#563', 'ModAVD#582')
+    foreach ($case in @(@('release/0.53', $Route.Head, 'close', 'ModAVD#582'), @('main', $Route.Head, 'hold', ''), @('release/0.53', ('e' * 40), 'hold', ''))) {
+        function Get-GhJson {
+            if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
+            $picked = $args[2] -eq 582
+            @{ headRefName = 'fix/feature'; baseRefName = $(if ($picked) { $case[0] } else { 'main' }); files = @(@{ path = 'file' }); mergeCommit = @{ oid = $(if ($picked) { $case[1] } else { 'e' * 40 }) } }
+        }
+        $got = Find-Issues @()
+        Check ($got[0].Kind -ceq $case[2] -and ($got[0].Prs -join ',') -ceq $case[3]) "unattended: a fix picked into the release branch counts ($($case[0]), $($case[2]))"
+    }
 }
 
 # 下一版：上一版分支已有前两个补丁，只打新增的第三个

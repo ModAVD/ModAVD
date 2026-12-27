@@ -13,7 +13,7 @@ on:
         required: true
         type: string
       commit:
-        description: Head of release/X.Y after the release PR was merged (full 40-character SHA)
+        description: Release commit, the merge commit of the release PR (full 40-character SHA)
         required: true
         type: string
       run:

@@ -87,7 +87,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           $flags = @(if ($env:DRY_RUN -eq 'true') { '--dry-run' })
-          python -B -I -X utf8 $env:TOOL show --version $env:VERSION --previous $env:PREVIOUS --work $env:WORK --output $env:GITHUB_OUTPUT @flags
+          python -B -I -X utf8 $env:TOOL show --version $env:VERSION --previous $env:PREVIOUS --repository . --work $env:WORK --output $env:GITHUB_OUTPUT @flags
 
       - name: 'Dry run: assemble it and go on as far as the release PR'
         id: rehearse
@@ -110,6 +110,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           '', '### 会开的发版 PR', '' >> $env:GITHUB_STEP_SUMMARY
           Get-Content (Join-Path $env:WORK 'pr-release.md') >> $env:GITHUB_STEP_SUMMARY
+          # What the release PR and the merge back would run into
+          $made = Join-Path $env:WORK 'ModAVD'
+          python -B -X utf8 (Join-Path $made 'scripts/checks.py') metadata
+          if ($LASTEXITCODE) { throw '做出来的发版提交过不了 checks.py metadata（原因见上面）' }
+          python -B -X utf8 (Join-Path $made 'scripts/privacy.py') $made
+          if ($LASTEXITCODE) { throw '做出来的发版提交过不了 privacy.py（原因见上面）' }
+          git -C $made merge-tree --write-tree refs/remotes/upstream/main HEAD
+          if ($LASTEXITCODE) { throw '发版分支和 main 有冲突，公开以后并不回去：先在发版分支或 main 上解决（冲突的文件见上面）' }
 
       - name: How to go on
         if: ${{ always() && (inputs.dry_run || failure()) }}
@@ -146,6 +154,9 @@ jobs:
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write # everything the later tokens ask for; this one is not used
+          pull-requests: write
+          workflows: write
       - name: Checkout with history and tags, without persistent credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -298,13 +309,6 @@ jobs:
           COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
         run: python -B -I -X utf8 $env:TOOL publish --version $env:VERSION --commit $env:COMMIT --output $env:GITHUB_OUTPUT
 
-      - name: Wait for the issues to be closed and for Mirror 酱
-        id: follow
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.start.outputs.version }}
-        run: python -B -I -X utf8 $env:TOOL follow --version $env:VERSION
-
       - name: Token to merge back
         id: back-token
         if: ${{ !cancelled() && steps.publish.outputs.public == 'true' }}
@@ -325,6 +329,14 @@ jobs:
           COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
         run: python -B -I -X utf8 $env:TOOL merge-back --version $env:VERSION --commit $env:COMMIT
 
+      - name: Wait for the issues to be closed and for Mirror 酱
+        id: follow
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }} # whether or not it was merged back
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+        run: python -B -I -X utf8 $env:TOOL follow --version $env:VERSION
+
       - name: What was released, or how to go on
         if: ${{ always() }}
         env:
@@ -337,7 +349,7 @@ jobs:
             identity=${{ steps.identity.outcome }} start=${{ steps.start.outcome }} prepare=${{ steps.prepare.outcome }} agree=${{ steps.agree.outcome }}
             push=${{ steps.push.outcome }} package=${{ steps.package.outcome }}
             pull-request=${{ steps.pull-request.outcome }} checks=${{ steps.checks.outcome }} merge=${{ steps.merge.outcome }}
-            draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }} follow=${{ steps.follow.outcome }}
-            merge-back=${{ steps.merge-back.outcome }}
+            draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }}
+            merge-back=${{ steps.merge-back.outcome }} follow=${{ steps.follow.outcome }}
         run: |
           python -B -I -X utf8 $env:TOOL report "--version=$env:VERSION" "--previous=$env:PREVIOUS" "--commit=$env:COMMIT" "--job=$env:JOB" @(-split $env:STEPS)
