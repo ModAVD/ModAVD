@@ -3359,9 +3359,19 @@ class ReleaseChecks(unittest.TestCase):
         self.assertEqual(json.loads(printed.call_args.args[0])["omitted"],
                          [{"path": "patches/engine/qemu/42/0002.patch", "pr": 7, "issues": [], "fragments": ["later.fix.md"]}])
 
-        # The same groups under the new name: nothing to look up, and the row and the offer name the folder of this checkout.
+        # The same groups under the new name: still the engine of 0.50.0, whose source tags the offer names, and nothing is left out.
         release.save(record_path, [now[0], dict(qemu, dir="engine/qemu/42")])
-        same = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        release.git(root, "rm", "-q", "patches/engine/qemu/42/0002.patch")
+        self.commit_files(root, {}, message="Without the later patch (#9)")
+        unmoved = release.next_engine_info(archive, manifest, "0.50.1", record_path, base, repository=root)
+        self.assertEqual(unmoved["reuse"]["tag"], "v0.50.0")
+        with mock.patch("builtins.print") as printed:
+            release.next_reuse_plan(SimpleNamespace(repository=root, version="0.50.1", next_engine=archive,
+                                                    next_engine_manifest=manifest, require_rebuilt_engine=False, hold=[]))
+        self.assertEqual(json.loads(printed.call_args.args[0])["omitted"], [])
+
+        # Without a repository to look into, the row and the offer name the folder of this checkout.
+        same = release.next_engine_info(archive, manifest, "0.50.1", record_path, base)
         self.assertNotIn("reuse", same)
         self.assertEqual([g["dir"] for g in same["series"]], ["engine/goldfish/42", "engine/qemu/42"])
         self.assertIn("patches/engine/goldfish/42/", release.engine_next_sources_text(same, "0.50.1"))

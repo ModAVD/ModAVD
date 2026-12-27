@@ -12,6 +12,8 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
 
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
+
+  没重编引擎和窗口的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
 #>
 [CmdletBinding()]
 param(
@@ -76,7 +78,10 @@ param(
     # with -DryRun: folders with a Linux or macOS package and its sources that are not registered yet, one for each platform
     [string[]]$DesktopAssets = @(),
     # a release without Windows packages: the release branch must be as the previous release left it
-    [switch]$WithoutWindows
+    [switch]$WithoutWindows,
+    # release.yml on GitHub: no local configuration, no source trees, nobody to ask. Only for a version that keeps the
+    # engine and the window of the previous one; it is not tested on a device again, so the head of its PR counts as reviewed
+    [switch]$Unattended
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
@@ -133,6 +138,15 @@ if ($WithoutWindows) {
         Stop-Chain '-WithoutWindows 要给 -Version，并用 -Note、-NoteEn 写明这一版带来什么：发版分支上没有新的更新说明'
     }
 }
+if ($Unattended) {
+    foreach ($name in 'WithoutWindows', 'Note', 'NoteEn', 'Hold', 'Unhold', 'KeepIncoming', 'MinorReason', 'MajorReason', 'IssuesFile', 'ReviewedHead', 'ModavdBase',
+        'SrcRoot', 'NextSrc', 'NextEngine', 'NextEngineManifest', 'WindowArchive', 'WindowManifest', 'WindowSource', 'WindowReusePackage',
+        'NextSharedRuntime', 'NextSharedSources', 'RequireRebuiltEngine', 'DesktopAssets', 'NoFetch') {
+        if ($PSBoundParameters.ContainsKey($name)) { Stop-Chain "-Unattended 不和 -$name 一起用：要用它的版本在维护者的电脑上发，见 RELEASING.md" }
+    }
+    if (-not $NextOnly -or -not $WorkRoot -or -not $Version) { Stop-Chain '-Unattended 要和 -NextOnly、-Version、-WorkRoot 一起给' }
+    $RequireReleasePr = $true
+}
 if ($NextOnly) {
     if ($Sdk) { Stop-Chain '-NextOnly does not use a Classic -Sdk' }
     if ($MinUpdater -cnotmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
@@ -154,7 +168,7 @@ if ($NextOnly) {
     if (-not $Version -or -not ($WindowSource -or $RegisteredInputs)) {
         Stop-Chain 'Independent window requires explicit -Version and -WindowSource; see tools/build/README.en.md#rotating-the-lock-for-a-new-release'
     }
-    try { $Python = Resolve-ReleasePython $Python; $WindowBaseline = Use-Local Baseline $null '-Baseline' }
+    try { $Python = Resolve-ReleasePython $Python; $WindowBaseline = if ($Unattended) { Join-Path $WorkRoot 'inputs/baseline' } else { Use-Local Baseline $null '-Baseline' } }
     catch { Stop-Chain $_.Exception.Message }
     # This gate runs once at startup, before any git/release stages; assembly rechecks it.
     $minimumArgs = @('next-only-min-updater-check', '--version', $Version, '--min-updater', $MinUpdater)
@@ -183,7 +197,7 @@ if ($WindowReusePackage -and -not (Test-Path -LiteralPath $WindowReusePackage -P
 
 # ---- 参数和本机配置
 if (-not $Repository) { $Repository = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path }
-$SrcRoot = Use-Local SrcRoot $SrcRoot '-SrcRoot'
+$SrcRoot = Use-Local SrcRoot $SrcRoot '-SrcRoot' -Optional:$Unattended
 # 桌面的 APK 和源码克隆：缺了在下面的预检（Get-LauncherPin）里走 Stop-Chain 报，不在这里未包装地 throw
 # 打包指纹要读的两个外部输入（release.ps1 也从本机配置取同样的键）
 $Baseline = Use-Local Baseline $null '-Baseline' -Optional
@@ -203,10 +217,17 @@ function Invoke-Tool { $o = & $Python -I -X utf8 $Tool @args; if ($LASTEXITCODE)
 # 读 gh 的输出（只查询）
 function Invoke-GhRead { $o = & $GhExe @args; if ($LASTEXITCODE) { throw "gh $($args -join ' ') 返回 $LASTEXITCODE" }; $o }
 function Get-GhJson { (Invoke-GhRead @args) -join "`n" | ConvertFrom-Json }
+# release.yml 给了 RELEASE_TOKEN 时，只有推送和改 GitHub 的命令用它；其余一律用只读的 GH_TOKEN
+function Invoke-WithReleaseToken([scriptblock]$command) {
+    if (-not $env:RELEASE_TOKEN) { return & $command }
+    $reading = $env:GH_TOKEN
+    try { $env:GH_TOKEN = $env:RELEASE_TOKEN; & $command } finally { $env:GH_TOKEN = $reading }
+}
 # 改 GitHub 的命令都走这里：-DryRun 只打出来
 function Invoke-GhChange {
     if ($DryRun) { Write-Host "   （试跑，不执行）gh $($args -join ' ')" -ForegroundColor DarkYellow; return $null }
-    $o = & $GhExe @args; if ($LASTEXITCODE) { throw "gh $($args -join ' ') 返回 $LASTEXITCODE" }; $o
+    $change = $args
+    $o = Invoke-WithReleaseToken { & $GhExe @change }; if ($LASTEXITCODE) { throw "gh $($args -join ' ') 返回 $LASTEXITCODE" }; $o
 }
 function Step([string]$m) { Write-Host "== $m" -ForegroundColor Cyan }
 function Ok([string]$m) { Write-Host "   ok  $m" -ForegroundColor Green }
@@ -230,14 +251,79 @@ function Get-ReleaseBase {
     if (Try-Git $Repository rev-parse --verify --quiet "${ref}^{commit}") { return $ref }
     'refs/remotes/upstream/main'
 }
+# $commit 和工具检出之间改过的发版工具。测试和说明不影响做出来的包和记录，不算（release_on_github.py 的 TOOLS 是同一份）
+function Get-ToolChanges([string]$root, [string]$commit) {
+    Invoke-Git $root diff --name-only $commit HEAD '--' scripts tools/pubrel tools/local.ps1 .github/workflows/package-windows.yml `
+        ':(exclude,glob)**/test[_-]*' ':(exclude)tools/pubrel/fixtures' ':(exclude)tools/pubrel/README*.md'
+}
 function Assert-ReleaseTools {
     $root = (Resolve-Path (Join-Path $ToolRoot '../..')).Path
     if (Invoke-Git $root status --porcelain --untracked-files=all '--' tools scripts) {
         Stop-Chain '调用方 tools/ 或 scripts/ 有未提交改动，先核对并提交或还原'
     }
-    if (-not $DryRun -and (Invoke-Git $root rev-parse HEAD) -cne (Invoke-Git $root rev-parse --verify refs/remotes/upstream/main)) {
+    if ($DryRun) { return }
+    if ($Unattended) {
+        # 一次要跑一两个小时，中间 main 会前进：工具没变就接着用这一份
+        if (-not (Test-Ancestor $root 'HEAD' 'refs/remotes/upstream/main')) { Stop-Chain '发版工具的提交不在 main 上' }
+        # 包已经拼好了：main 上的工具再变也不影响它。包和这里的工具一不一样由 Assert-CiTools 核
+        if ($PackageRun) { return }
+        if (Get-ToolChanges $root 'refs/remotes/upstream/main') {
+            Stop-Chain 'main 上的发版工具在这次运行开始以后变了：重新点一次 Run workflow，会用新的工具重新做'
+        }
+        return
+    }
+    if ((Invoke-Git $root rev-parse HEAD) -cne (Invoke-Git $root rev-parse --verify refs/remotes/upstream/main)) {
         Stop-Chain '发版工具检出的 HEAD 必须等于 upstream/main'
     }
+}
+
+# release-prep/<版本> 现在的头，没有就是空的。问 GitHub 要准确的名字：在 Windows 上，只差大小写的分支取下来是同一个引用
+function Get-PushedHead {
+    $said = & $GhExe api "repos/$Org/ModAVD/git/ref/heads/$RelBranch" 2>&1
+    if ($LASTEXITCODE) {
+        if ("$said" -match 'HTTP 404') { return '' }
+        Stop-Chain "查不到 $RelBranch：$said"
+    }
+    $found = ($said -join "`n") | ConvertFrom-Json
+    if ($found.ref -cne "refs/heads/$RelBranch" -or $found.object.sha -cnotmatch '^[0-9a-f]{40}$') { Stop-Chain "$RelBranch 的回答认不出：$($found.ref) $($found.object.sha)" }
+    $found.object.sha
+}
+# 在 GitHub 上没人看着跑的那条路：接着上一次的，和不能走这条路的版本
+function Initialize-Unattended {
+    if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")) { Stop-Chain "还没有 $ReleaseBranch：新发版线的第一版在维护者的电脑上发" }
+    # 同样的输入要做出同一个提交：续跑时推上去才是同一条分支，别人的提交混不进来
+    $date = "$(Invoke-Git $Repository show -s --format=%cI $Route.Head)".Trim()
+    foreach ($who in 'AUTHOR', 'COMMITTER') {
+        Set-Item "env:GIT_${who}_NAME" 'github-actions[bot]'
+        Set-Item "env:GIT_${who}_EMAIL" '41898282+github-actions[bot]@users.noreply.github.com'
+        Set-Item "env:GIT_${who}_DATE" $date
+    }
+    # 组件和 issue 只定一次：上一次已经推上去的接着用，不然做出来的提交就和分支上的不同。后来才有的归下一版
+    $script:PushedIssues = $null
+    $pushed = Get-PushedHead
+    if (-not $pushed) { return }
+    if (-not (Try-Git $Repository rev-parse --verify --quiet "$pushed^{commit}")) { Invoke-Git $Repository fetch -q upstream $pushed | Out-Null }
+    # 已经合进发版分支的那次没算数（release_on_github.py 的 merged_pull），全部重新来
+    if (Test-Ancestor $Repository $pushed $Route.Head) { return }
+    $table = Try-Git $Repository show "${pushed}:release/$Version.components.json"
+    if ($table -and -not (Test-Path -LiteralPath $ComponentSelection)) {
+        $script:ResolvedComponents = Join-Path $WorkRoot 'components.pushed.json'
+        Write-Lf $script:ResolvedComponents (($table -join "`n") + "`n")
+        Note "$RelBranch 已经推过：组件沿用上面选定的"
+    }
+    # 没算数的那次把它的记录留在了发版分支里：包的哈希和那里的不同，才是这一次定的名单（release_on_github.py 的 issues_settled 一样）
+    $sums = foreach ($at in $pushed, $Route.Head) { (Try-Git $Repository show "${at}:release/$Version.SHA256SUMS.txt") -join "`n" }
+    $listed = Try-Git $Repository show "${pushed}:release/$Version.issues.json"
+    if ($listed -and $sums[0] -and $sums[0] -cne $sums[1]) {
+        $script:PushedIssues = @((($listed -join "`n") | ConvertFrom-Json).issues | ForEach-Object {
+                @{ Issue = [int]$_.issue; Prs = @($_.prs); Kind = [string]$_.kind; Note = [string]$_.note } })
+    }
+}
+function Assert-UnattendedInputs {
+    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'release_on_github.py') inputs --version $Version --repository $Repository --base $Route.Head --previous $prevTag `
+        --history $History --engine-manifest $NextEngineManifest --window-manifest $WindowManifest --components $ComponentSelection `
+        --platforms (@($PlatformAssets.Keys) -join ',') --output (Join-Path $WorkRoot 'inputs.json') | Out-Host
+    if ($LASTEXITCODE) { Stop-Chain '这一版不能在 GitHub 上发（原因见上面）' }
 }
 
 function Get-ReleaseRoute {
@@ -308,6 +394,9 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     }
     $upRef = "refs/remotes/upstream/$ReleaseBranch"
     $up = Try-Git $Repository rev-parse --verify --quiet "$upRef^{commit}"
+    if ($Unattended -and $up -and -not (Test-Ancestor $wtPath $up $head)) {
+        Stop-Chain "$ReleaseBranch 在做这一版的时候进了提交：关掉发版 PR（有的话）、删掉 $RelBranch，再点一次 Run workflow，版本号填 $Version，会重新做"
+    }
     if ($up -and -not $ModavdBase -and -not (Test-Ancestor $wtPath $up $head)) {
         $worktreeArg = "'" + $wtPath.Replace("'", "''") + "'"
         $fetchRef = "refs/heads/$($ReleaseBranch):$upRef"
@@ -326,7 +415,9 @@ function Confirm-WindowReleaseWorktree([string]$VerifiedHead) {
     }
     if ($RegisteredInputs -and -not $script:WindowProofTaken) {
         # 核对窗口来源要的公开提交按发版 worktree 里的锁取；窗口沿用更早版本的，再取那一版发布的整包
-        Get-RegisteredFiles @('--parts', 'window-source', '--content', $wtPath) $InputRoot
+        # 没有本机的源码基准时，连它一起取（不给 --parts 就是全部）
+        $parts = @(if (-not $Unattended -or (Test-Path -LiteralPath (Join-Path $WindowBaseline 'SHA256SUMS-sources.txt'))) { '--parts', 'window-source' })
+        Get-RegisteredFiles ($parts + @('--content', $wtPath)) $InputRoot
         Set-RegisteredPaths
         $script:WindowProofTaken = $true
     }
@@ -530,6 +621,7 @@ function Read-ReleaseComponents {
 }
 
 function Get-Fork([string]$repo) {
+    if ($Unattended) { return $Org }   # origin 就是主仓，release-prep/ 分支推在主仓里
     $origin = Invoke-Git $repo remote get-url origin
     if ("$origin" -notmatch 'github\.com[:/]([^/]+)/') { throw "$repo 的 origin 不是 GitHub 上的 fork：$origin" }
     if ($Matches[1] -eq $Org) { throw "$repo 的 origin 是组织仓库，不往那里推：改成你的 fork" }
@@ -571,7 +663,8 @@ function Test-Privacy([string[]]$files) {
 function New-BodyFile([string]$name, [string]$text) {
     $f = Join-Path $WorkRoot "pr-$name.md"; Write-Lf $f $text; Test-Privacy @($f); $f
 }
-function Q([string]$s) { "'" + $s.Replace("'", "''") + "'" }
+# PowerShell 把弯引号也当引号，要用它自己的转义
+function Q([string]$s) { "'" + [Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($s) + "'" }
 $Placeholder = '发布前填写'
 $GoExe = if ($env:MODAVD_GO) { $env:MODAVD_GO } else { (Get-Command go -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source }
 
@@ -904,6 +997,13 @@ function Get-CiPackage {
 # 只在第一次接收时核：之后 main 上的工具再变，包还是那一份，用当前的工具重新核对就够了
 function Assert-CiTools($ci) {
     $root = (Resolve-Path (Join-Path $ToolRoot '../..')).Path
+    if ($Unattended -and -not $DryRun) {
+        # 拼包跑在触发那一刻的 main 上，可能比这里检出的新：都在 main 上、工具没变就行
+        if (-not (Test-Ancestor $root $ci.tools 'refs/remotes/upstream/main')) { Stop-Chain "运行 $PackageRun 用的工具提交 $($ci.tools) 不在 main 上" }
+        $changed = @(Get-ToolChanges $root $ci.tools)
+        if ($changed) { Stop-Chain "运行 $PackageRun 用的发版工具和这次的不同（$(($changed | Select-Object -First 3) -join '、')）：重新点一次 Run workflow，版本号填 $Version，会用新的工具接着做" }
+        return
+    }
     if (-not (Test-Ancestor $root $ci.tools 'HEAD')) { Stop-Chain "运行 $PackageRun 用的工具提交 $($ci.tools) 不在本机工具检出的历史里（main 上没有它？）" }
     foreach ($p in 'scripts', 'tools/pubrel', 'tools/local.ps1') {
         if ((Invoke-Git $root rev-parse "$($ci.tools):$p") -cne (Invoke-Git $root rev-parse "HEAD:$p")) {
@@ -1306,15 +1406,15 @@ function Get-ReusedEngineSource($engine, [string]$Name, [string]$Full, [string]$
     $record = @($engine.series | Where-Object repo -ceq $RepoPath)
     if ($record.Count -ne 1) { Stop-Chain "$Name：沿用的成品缺唯一补丁组 $RepoPath" }
     $g = $record[0]
-    $r = Join-Path $SrcRoot $Name
-    $head = Get-RegisteredSourceTagHead $r $Tag $g.base $g.tree $g.patches
-    if (-not $NoFetch) {
-        $ref = "refs/tags/$Tag"
-        $lines = @(& $GitExe ls-remote --exit-code "https://github.com/$Full.git" $ref "$ref^{}")
-        if ($LASTEXITCODE) { Stop-Chain "$Name：组织仓库没有旧标签 $Tag 或查询失败" }
-        $peeled = @($lines | Where-Object { ($_ -split "`t", 2)[1] -ceq "$ref^{}" })
-        $remote = if ($peeled) { $peeled[0] } else { @($lines | Where-Object { ($_ -split "`t", 2)[1] -ceq $ref })[0] }
-        if (($remote -split "`t", 2)[0] -cne $head) { Stop-Chain "$Name：本机 $Tag 不是组织仓库的旧标签" }
+    if ($NoFetch) { $head = Get-RegisteredSourceTagHead (Join-Path $SrcRoot $Name) $Tag $g.base $g.tree $g.patches }
+    else {
+        # 只问 GitHub，不用本机的源码克隆
+        $at = Get-GhJson api "repos/$Full/commits/tags/$Tag"
+        $head = "$($at.sha)"
+        $span = Get-GhJson api "repos/$Full/compare/$($g.base)...$($head)?per_page=1"
+        if ($head -cnotmatch '^[0-9a-f]{40}$' -or $at.commit.tree.sha -cne $g.tree -or $span.status -cne 'ahead' -or $span.ahead_by -ne $g.patches) {
+            Stop-Chain "$Full 的旧标签 $Tag 与沿用成品登记的树、基线或补丁数对不上"
+        }
     }
     Ok "$Name：沿用 $Tag（只读核对，不建分支、不打 tag）"
     [ordered]@{ Name = $Name; Repo = $Full; Dir = $g.dir; Head = $head; Prev = $head; Tag = $Tag; Reused = $true }
@@ -1394,6 +1494,8 @@ function Invoke-ReplayNextGoldfish {
         Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；逐提交的树一致；作者 $($authors.Count) 种"
         $entry = [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = $dir; Head = $headSha; Prev = $prevHead }
         if (-not $prevHead) { $entry.New = $true }
+        # 沿用引擎的版本不建源码分支：上一版的头在编那个引擎的版本的分支上，不在上一版的
+        elseif ($previousEngine) { $entry.PrevBranch = "release/$(Get-ReleaseVersionLine $previousEngine.tag.Substring(1))" }
         $sources += , $entry
     }
     $sources
@@ -1450,6 +1552,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
     if ($LASTEXITCODE) { Stop-Chain "$r 里没有 $DisplayName 提交 $commit：先把上游这个提交取进本机仓库（git fetch）再跑" }
     $prevNextBranch = "next/release/$(Get-ReleaseVersionLine ($prevTag.Substring(1)))"
     $previousEngine = Get-PreviousEngineRegistration
+    if ($previousEngine) { $prevNextBranch = "next/release/$(Get-ReleaseVersionLine $previousEngine.tag.Substring(1))" }
     $prevHead = ''
     # 可选的组（gfxstream、libslirp）：上一版发布的引擎补丁组里没有它，就按第一次发
     if ($Optional -and -not $FirstNext) {
@@ -1638,7 +1741,7 @@ function Get-IncomingPr([string]$repo, [int]$num, [string]$merge) {
     $refs = @(if ($pr.topics) {
         Get-IncomingIssueRefs (Get-GhJson pr view $num --repo $repo --json body).body
     })
-    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; platforms = $pr.platforms }
+    @{ topics = $pr.topics; only_notes = $pr.only_notes; refs = $refs; platforms = $pr.platforms; merge = $merge }
 }
 
 # 发版工具自己的功能 PR 也可能以「发版」开头。只认发版来源分支（含旧版 rel/）和它对应的目标版本线。
@@ -1652,18 +1755,23 @@ function Get-IssuePr([string]$repo, [int]$num) {
         if ($pr.headRefName -cmatch "^(rel/$v(-prep)?|release-prep/$v|release-files/$v(-\d+)?)$") { return }
     }
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
-    if ($incoming) { return Get-IncomingPr $repo $num $pr.mergeCommit.oid }
+    if ($incoming) {
+        $found = Get-IncomingPr $repo $num $pr.mergeCommit.oid
+        $found.base = $pr.baseRefName; $found.head = $pr.headRefName
+        return $found
+    }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
     if (-not $code.Count) { return }
     $platforms = @(if ($repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/|^tools/pubrel/config/package-inputs\.json$').Count) {
         (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).platforms
     })
-    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms }
+    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms; base = $pr.baseRefName; head = $pr.headRefName }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
 # 找不到就在新补丁目录的提交说明里找「ModAVD/ModAVD#N」（模拟器源码补丁没有 PR）；-IssuesFile 里写了的按它的
 function Find-Issues([object[]]$sources) {
+    if ($null -ne $PushedIssues) { return , $PushedIssues }
     # 参数是 [string[]]，转成数再比（$override 的键是数）
     $nums = @(if ($IssueNumbers.Count) { $IssueNumbers | ForEach-Object { [int]$_ } } else { @(Get-GhJson issue list --repo "$Org/ModAVD" --label 0-pending-release --state open --limit 300 --json number | ForEach-Object number) })
     $override = @{}
@@ -1691,7 +1799,7 @@ function Find-Issues([object[]]$sources) {
         $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
-        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @()
+        $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @(); $onMain = @(); $inBranch = $false
         $prs = @(Invoke-GhRead api "repos/$Org/ModAVD/issues/$n/timeline" --paginate --jq $jq | ForEach-Object {
                 $ref = $_
                 $repo, $num = $ref -split '#'
@@ -1716,11 +1824,19 @@ function Find-Issues([object[]]$sources) {
                                 $unshipped += "$ref 不在本版组件提交 $selectedCommit"
                                 return
                             }
+                        } elseif ($Unattended) {
+                            if (-not ($pr.merge -and (Test-Ancestor $Repository $pr.merge $Route.Head))) {
+                                $onMain += "$ref 还没进 $ReleaseBranch"
+                                return
+                            }
+                            if ($pr.base -ceq $ReleaseBranch -and $pr.head -cne 'main') { $inBranch = $true }   # 把 main 并进来的不是修复
                         }
                         "$short#$num"
                     }
                 }
             } | Sort-Object -Unique)
+        # 同一个修复在 main 和发版分支各合一次的：发版分支上那个进来了就算发了
+        if (-not $inBranch) { $unshipped += $onMain }
         # 只发了一部分也不能关：必要补丁的 hold 优先于其它仓库已发的 PR；显式 -IssuesFile 已在循环开头处理。
         if ($kept) {
             $topics = ($kept | Sort-Object -Unique | ForEach-Object { "incoming/$_" }) -join '、'
@@ -1736,12 +1852,16 @@ function Find-Issues([object[]]$sources) {
         }
         if ($unshipped) {
             $reason = $unshipped -join '；'
-            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的组件版本发出。" }
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = "$reason；保留到含修复的版本发出。" }
             Note "#$n（hold）：$reason"; continue
         }
         # 有修复随这一版的 Windows 包发出就照常处理；只改别的平台的 PR 不拦，在日志里写明
         $others = if ($absent -or $present) { "；另有只改别的平台的 PR：$(($absent + $present) -join '；')" }
-        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）$others"; continue }
+        if ($prs) {
+            $left = if ($inBranch -and $onMain) { "$($onMain -join '；')。" } else { '' }
+            $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = $left }
+            Note "#$n：$($prs -join '、')（$kind）$others$(if ($left) { "；$left" })"; continue
+        }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
             Note "#$n：模拟器源码补丁（$kind）"; continue
@@ -1750,6 +1870,12 @@ function Find-Issues([object[]]$sources) {
             $reason = "修复在这一版不带的平台的包里（$($absent -join '；')）。"
             $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
             Note "#$n（hold）：$reason"; continue
+        }
+        if ($Unattended) {
+            # 没人能写 -IssuesFile：不确定的不关，留着标签给下一版或者人工核。标题是外面的人写的，也会改，不写进清单
+            $reason = if ($present) { "修复在别的平台的包里（$($present -join '；')），要人核对包里有没有。" } else { '找不到修它的 PR，要人核对。' }
+            $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+            Warn "#$n（hold）：$reason"; continue
         }
         if ($present) { $elsewhere += "#$n $($issue.title)（$($present -join '；')）"; continue }
         $missing += "#$n $($issue.title)"
@@ -1965,10 +2091,17 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     $head = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
     if ($DryRun) { Note "（试跑，不推）$RelBranch = $head" }
     else {
-        & $GitExe -C $Wt push -q origin "HEAD:refs/heads/$RelBranch"
+        Invoke-WithReleaseToken { & $GitExe -C $Wt push -q origin "HEAD:refs/heads/$RelBranch" }
+        if ($LASTEXITCODE -and $Unattended) { Stop-Chain "$RelBranch 上有不是这一版现在做出来的提交（$ReleaseBranch 前进了、发版工具更新以后重新拼过包、issue 的处理变了，或者有人往上推过），也可能只是推送失败：看一眼那条分支，确认没用就关掉它的 PR、删掉分支，再点一次 Run workflow，版本号填 $Version" }
         if ($LASTEXITCODE) { Stop-Chain "推 $RelBranch 到 fork 没成（只快进，不 --force）：fork 上这条分支和本地分叉了，看一眼" }
     }
+    if ($Unattended) { $ReviewedHead = $head }
     $pr = if ($DryRun) { $null } else { Find-Pr $full $RelBranch $ReleaseBranch $fork }
+    if ($Unattended -and $pr.state -ceq 'MERGED') {
+        # 合了的那个没算数，另开一个
+        $pr = @(Get-GhJson pr list --repo $full --head $RelBranch --base $ReleaseBranch --state open --json 'number,state,headRepositoryOwner,url' |
+            Where-Object { $_.headRepositoryOwner.login -eq $fork }) | Select-Object -First 1
+    }
     if ($pr -and $pr.state -eq 'MERGED') {
         # 先合了发版 PR、再带 -ReviewedHead 重跑：合的就是回归过的头，只把它写进清单（正文不再改），照常做完
         $merged = "$((Get-GhJson pr view $pr.number --repo $full --json headRefOid).headRefOid)".Trim()
@@ -1992,7 +2125,8 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     Write-Plan $sources $issues
     $reviewed = [bool]($State.reviewed -and $State.reviewed -eq $head)
     $body = Join-Path $WorkRoot 'pr-release.md'
-    if ($pr) {
+    # 没人看着跑的，正文每次整份重写：里面的 Package-Run 要对得上这次的包
+    if ($pr -and -not $Unattended) {
         # 正文里旧的 Reviewed-Head 先去掉：标的就是现在的头，下面 release-pr.ps1 再写回去；标的是旧头，换成一句作废说明
         $text = (Get-GhJson pr view $pr.number --repo $full --json body).body
         $text = [regex]::Replace($text, '(?m)^Reviewed-Head:[ \t]*(\S*)[ \t]*\r?$', {
@@ -2016,15 +2150,17 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             $ko = $own.kernelsu_next.files.'kernelsu.ko'
             $engineLine = @($engineLine) + "新引擎随包带 KernelSU $($own.kernelsu_next.version)，模块来自 [$($ko.repo) $($ko.tag)]($($ko.url))。"
         }
-        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；回归过了再合。", '',
+        $tested = if ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
+        $runLine = if ($CiPackage.run) { @('', "Package-Run: $($CiPackage.run)") } else { @() }
+        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
             '## 补丁目录', '') + @($sources | Where-Object { $_.Dir } | ForEach-Object { "- $($_.Name)：``$($_.Dir)``$(if ($_.Reused -or (ConvertTo-EngineDir $_.Dir) -in $prevDirs) { '（沿用）' } else { '（新）' })" }) + @('', '## 包', '') +
-        @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + @('', '## 这一版关的 issue', '',
+        @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + $runLine + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
-        @('', '## 回归', '', '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）', '')
+        @('', '## 回归', '', $tested, '')
         Write-Lf $body ($text -join "`n")
     }
     $rp = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
@@ -2033,11 +2169,14 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     if ($LASTEXITCODE) { Stop-Chain "release-pr.ps1 返回 $LASTEXITCODE" }
     if (Invoke-Git $Wt status --porcelain) { Stop-Chain "release-pr.ps1 改了 $Wt 里的 issues.json：先把它提交进发版分支（或还原）再重跑；不处理的话第 1 步会先停下" }
     if (-not $CiPackage) { Test-Privacy @($body) }
+    # 应用的令牌只有用得到的权限：走 REST，不用会顺带查别的东西的 gh pr create、gh pr edit
     if ($pr) {
-        Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null
+        if ($Unattended) { Invoke-GhChange api -X PATCH "repos/$full/pulls/$($pr.number)" -F "body=@$body" --jq .html_url | Out-Null }
+        else { Invoke-GhChange pr edit $pr.number --repo $full --body-file $body | Out-Null }
         Ok "发版 PR $($pr.url)：$(if ($reviewed) { "Reviewed-Head $($head.Substring(0, 12))" } else { '还没标回归（没有 Reviewed-Head）' })"
     } else {
-        Invoke-GhChange pr create --repo $full --base $ReleaseBranch --head "${fork}:$RelBranch" --title "发版：ModAVD $Version" --body-file $body --label enhancement | Out-Null
+        if ($Unattended) { Invoke-GhChange api "repos/$full/pulls" -f "title=发版：ModAVD $Version" -f "head=$RelBranch" -f "base=$ReleaseBranch" -F "body=@$body" --jq .html_url | Out-Null }
+        else { Invoke-GhChange pr create --repo $full --base $ReleaseBranch --head "${fork}:$RelBranch" --title "发版：ModAVD $Version" --body-file $body --label enhancement | Out-Null }
         if (-not $DryRun) {
             $pr = Find-Pr $full $RelBranch $ReleaseBranch $fork
             $State.pr = @{ number = [int]$pr.number; head = $head }; Save-State
@@ -2080,7 +2219,7 @@ try {
             if (-not (Test-Path -LiteralPath (Join-Path $KernelsuNextDir $name) -PathType Leaf)) { Stop-Chain "-KernelsuNextDir 缺少 $name" }
         }
     }
-    if ($NextEngine) {
+    if ($NextEngine -and -not $Unattended) {
         if (-not $NextSrc) { $NextSrc = Use-Local NextSrc $null '-NextSrc' -Optional }
         if (-not $NextSrc) { Stop-Chain '带新引擎时要有 NextSrc（本机配置，见 tools\local.example.psd1）：新引擎的源码树和回放仓库都在它下面' }
         if (-not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
@@ -2101,6 +2240,7 @@ try {
     } else {
         Note "发版 PR 路线：$RelBranch -> $ReleaseBranch $($Route.Head)，提交记录、开发版 PR、发布后并回"
     }
+    if ($Unattended) { Initialize-Unattended }
     $platformPlan = @(Get-PlatformPlan)
     Note "平台：win-x64：$(if ($WithoutWindows) { '不带' } else { '带（标准包、full 包）' })；$(if ($platformPlan) { @($platformPlan | ForEach-Object { "$($_.Platform)：$($_.Text)" }) -join '；' } else { '登记表里没有别的平台' })"
     if ($WithoutWindows) {
@@ -2164,6 +2304,7 @@ try {
     if ($WithoutWindows) { $ResolvedComponents = Save-PreviousComponents }
     Initialize-ReleaseComponents
     $ComponentSelectionSha = Sha $ComponentSelection
+    if ($Unattended) { Assert-UnattendedInputs }
     $script:EngineReusePlan = $null
     if ($NextEngine) {
         $reuseArgs = @('next-reuse-plan', '--history', $History, '--repository', $Wt, '--version', $Version,
@@ -2245,6 +2386,17 @@ try {
         } else { Ok '更新内容没变' }
     }
     Done 'changelog'
+    if ($Until -eq 'changelog' -and $Unattended) {
+        if (Compare-Object @((Read-InputTable).keep_incoming | Where-Object { $_ }) @($KeepIncoming | Where-Object { $_ })) {
+            Stop-Chain "这一版要留在 incoming/ 的是 $($KeepIncoming -join '、')，和 config\package-inputs.json 的 keep_incoming 不同：先开 PR 改登记表"
+        }
+        if ($DryRun) {
+            # 批准之前给人看的。引擎是沿用的，关哪些 issue 不用等拼好包就算得出来
+            $planned = Find-Issues @()
+            Write-Lf (Join-Path $WorkRoot 'issues.planned.json') (ConvertTo-Json -InputObject @($planned) -Depth 4)
+        }
+        return
+    }
     if ($Until -eq 'changelog') {
         if ($RegisteredInputs -and -not $Route.Attachments) {
             $extra = @(Compare-Object @((Read-InputTable).keep_incoming | Where-Object { $_ }) @($KeepIncoming | Where-Object { $_ }))
@@ -2323,7 +2475,8 @@ try {
             if (@($packedEngine.series | Where-Object repo -ceq 'third_party/libslirp').Count) {
                 $sources = @($sources) + @(Get-ReusedEngineSource $packedEngine 'libslirp' 'ModAVD/ModAVDLibslirp' 'third_party/libslirp' "next-$tag")
             }
-        } else {
+        } elseif ($Unattended) { Stop-Chain '这个包里的新引擎不是沿用的：重编过引擎的版本在维护者的电脑上发' }
+        else {
             $sources = @($sources) + @(Invoke-ReplayNextSources $FirstNext)
         }
     }
@@ -2358,7 +2511,8 @@ try {
     Open-ReleasePr $sources $issues
     Done 'pr'
     Write-Host ''
-    if ($State.reviewed -and $State.reviewed -eq $State.pr.head -and $State.pr.merged) {
+    if ($Unattended) { Write-Host '做完了，后面由 release.yml 接着做' -ForegroundColor Green }
+    elseif ($State.reviewed -and $State.reviewed -eq $State.pr.head -and $State.pr.merged) {
         Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))，发版 PR 已经合了。接下来：publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green
     } elseif ($State.reviewed -and $State.reviewed -eq $State.pr.head) {
         Write-Host "做完了，回归已标在 $($State.reviewed.Substring(0, 12))。接下来：合发版 PR → publish-release.ps1 -PlanFile $PlanPath" -ForegroundColor Green

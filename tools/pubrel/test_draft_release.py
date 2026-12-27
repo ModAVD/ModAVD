@@ -43,7 +43,8 @@ class GitHub:
         self.assets = {name: {"bytes": len(data), "sha256": sha(data), **kind.get(name, {})} for name, data in files.items()}
         self.assets["engine-source.tar.xz"] = {"bytes": 3, "sha256": "e" * 64}   # not published on its own
         self.sums = "".join(f"{sha(data)}  {name}\n" for name, data in sorted(files.items()))
-        self.branch = {"commit": {"sha": COMMIT}, "protected": True}
+        self.branch, self.compared = {"commit": {"sha": "a" * 40}, "protected": True}, "ahead"   # more was merged since
+        self.older = []   # artifacts of earlier attempts: [(name, bytes)]
         self.releases, self.created, self.stored, self.after = [], [], {}, lambda releases: releases
         self.zips = {Path(name).stem: zipped({name: data}) for name, data in artifact.items()}
         self.zips[f"ModAVD-{VERSION}-records"] = zipped({"snapshot.json": b"{}"})
@@ -54,11 +55,15 @@ class GitHub:
     def api(self, path):
         if path == "repos/ModAVD/ModAVD/branches/release%2F1.2":
             return self.branch
+        if path == f"repos/ModAVD/ModAVD/compare/{COMMIT}...release/1.2?per_page=1":
+            return {"status": self.compared}
         if path == "repos/ModAVD/ModAVD/actions/runs/77":
             return self.run
         if path.startswith("repos/ModAVD/ModAVD/actions/runs/77/artifacts"):
             return {"artifacts": [{"id": i, "name": name, "created_at": "2027-01-01T10:20:00Z", "expired": False,
-                                   "digest": "sha256:" + sha(data)} for i, (name, data) in enumerate(self.zips.items())]}
+                                   "digest": "sha256:" + sha(data)} for i, (name, data) in enumerate(self.zips.items())]
+                    + [{"id": 100 + i, "name": name, "created_at": "2027-01-01T09:20:00Z", "expired": False, "digest": "sha256:" + sha(data)}
+                       for i, (name, data) in enumerate(self.older)]}
         if path.startswith("repos/ModAVD/ModAVD/releases"):
             return self.releases
         raise AssertionError(path)
@@ -68,7 +73,7 @@ class GitHub:
             self.created.append(args)
             paths = [Path(a) for a in args[args.index("--notes-file") + 2:]]
             self.stored = {p.name: p.read_bytes() for p in paths}
-            self.releases = [{"id": 9, "tag_name": f"v{VERSION}", "draft": True, "name": f"ModAVD {VERSION}",
+            self.releases = [{"id": 9, "tag_name": f"v{VERSION}", "draft": True, "name": f"ModAVD {VERSION}", "prerelease": False,
                               "body": Path(args[args.index("--notes-file") + 1]).read_text(encoding="utf-8").replace("\n", "\r\n"),
                               "html_url": "https://github.com/ModAVD/ModAVD/releases/9",
                               "assets": [{"name": n, "size": len(d), "digest": "sha256:" + sha(d)} for n, d in self.stored.items()]}]
@@ -80,7 +85,7 @@ class GitHub:
         return {"md": NOTES, "assets.json": json.dumps(self.assets), "SHA256SUMS.txt": self.sums}[record].encode()
 
     def download(self, artifact, target):
-        target.write_bytes(self.zips[artifact["name"]])
+        target.write_bytes(self.older[artifact["id"] - 100][1] if artifact["id"] >= 100 else self.zips[artifact["name"]])
 
 
 class Draft(unittest.TestCase):
@@ -154,11 +159,21 @@ class Draft(unittest.TestCase):
         self.assertEqual(code, 0, text)
         self.assertEqual(set(github.stored), {*LINUX, "SHA256SUMS.txt"})
 
-    def test_only_the_head_of_the_protected_release_branch_counts(self):
-        for branch in ({"commit": {"sha": "a" * 40}, "protected": True}, {"commit": {"sha": COMMIT}, "protected": False}):
+    def test_only_the_history_of_the_protected_release_branch_counts(self):
+        for protected, compared in ((True, "diverged"), (True, "behind"), (False, "ahead")):
             github = GitHub(WINDOWS, WINDOWS)
-            github.branch = branch
-            self.refused(github, "not the head of the protected branch release/1.2")
+            github.branch["protected"], github.compared = protected, compared
+            self.refused(github, "not in the history of the protected branch release/1.2")
+
+    def test_a_run_that_was_run_again_still_has_the_first_files(self):
+        github = GitHub(WINDOWS, {n: d + b"other" for n, d in WINDOWS.items()})
+        github.older = [(Path(n).stem, zipped({n: d})) for n, d in WINDOWS.items()]
+        for state in (dict(status="completed", conclusion="success"), dict(status="in_progress", conclusion=None), dict(status="completed", conclusion="failure")):
+            github.run.update(run_attempt=2, **state)
+            github.releases, github.created = [], []
+            code, text = self.draft(github)
+            self.assertEqual(code, 0, text)
+            self.assertEqual({n: d for n, d in github.stored.items() if n != "SHA256SUMS.txt"}, WINDOWS)
 
     def test_an_existing_release_is_left_alone(self):
         for is_draft in (True, False):
@@ -168,9 +183,12 @@ class Draft(unittest.TestCase):
 
     def test_a_file_that_is_not_the_recorded_one(self):
         name = next(iter(WINDOWS))
-        self.refused(GitHub(WINDOWS, {**WINDOWS, name: b"x" * len(WINDOWS[name])}), "not the file that the release PR recorded")
-        self.refused(GitHub(WINDOWS, {**WINDOWS, name: WINDOWS[name] + b"x"}), "not the file that the release PR recorded")
-        self.refused(GitHub(WINDOWS, {n: d for n, d in WINDOWS.items() if n != name}), f"has 0 artifacts named {Path(name).stem}")
+        self.refused(GitHub(WINDOWS, {**WINDOWS, name: b"x" * len(WINDOWS[name])}), "has no .* with the recorded SHA-256 .*; it has " + sha(b"x" * len(WINDOWS[name])))
+        self.refused(GitHub(WINDOWS, {**WINDOWS, name: WINDOWS[name] + b"x"}), "with the recorded SHA-256")
+        self.refused(GitHub(WINDOWS, {n: d for n, d in WINDOWS.items() if n != name}), "it has none that has not expired")
+        github = GitHub(WINDOWS, WINDOWS)
+        github.assets[name]["bytes"] += 1
+        self.refused(github, "not the file that the release PR recorded")
         github = GitHub(WINDOWS, WINDOWS)
         github.zips[Path(name).stem] = zipped({name: WINDOWS[name], "more": b"x"})
         self.refused(github, "must hold " + name + " alone")
@@ -198,14 +216,15 @@ class Draft(unittest.TestCase):
 
     def test_what_github_stored_is_compared(self):
         wanted = {"a.zip": (3, "1" * 64)}
-        good = {"draft": True, "name": "ModAVD 1.2.3", "body": "x\r\ny \r\n", "html_url": "u",
+        good = {"draft": True, "tag_name": f"v{VERSION}", "prerelease": False, "name": "ModAVD 1.2.3", "body": "x\r\ny \r\n", "html_url": "u",
                 "assets": [{"name": "a.zip", "size": 3, "digest": "sha256:" + "1" * 64}]}
         draft.check_draft(good, VERSION, "x\ny\n", wanted)
-        for change in ({"draft": False}, {"name": "other"}, {"body": "z"}, {"assets": []},
+        for change in ({"draft": False}, {"draft": None}, {"tag_name": "v9.9.9"}, {"prerelease": True}, {"name": "other"}, {"body": "z"}, {"assets": []},
                        {"assets": [{**good["assets"][0], "digest": None}]}, {"assets": [{**good["assets"][0], "size": 4}]},
                        {"assets": good["assets"] + [{**good["assets"][0], "name": "b.zip"}]}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "not what was uploaded"):
                 draft.check_draft({**good, **change}, VERSION, "x\ny\n", wanted)
+        self.assertEqual(draft.differences({**good, "draft": False, "body": None, "name": "x"}, VERSION, "x\ny\n", wanted), ["name", "notes"])
 
 
 if __name__ == "__main__":
