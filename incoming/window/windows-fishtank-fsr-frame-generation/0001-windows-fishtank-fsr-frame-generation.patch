@@ -30,10 +30,10 @@ index 1845f4f0..5eb1fba8 100644
      injectFishtankConsoleAgents();
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-index f437021e..29754a14 100644
+index 1d6e74c..50c30f7 100644
 --- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
 +++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
-@@ -215,3 +215,122 @@ android_add_test(
+@@ -221,3 +221,122 @@ android_add_test(
    DEPS gmock_main ui-frame-scaler webrtc-yuv)
  
  target_include_directories(ui-frame-scaler_unittest PRIVATE src test)
@@ -800,10 +800,10 @@ index 00000000..e2bc1cbf
 +};
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index 7dfac3482b..03e8308218 100644
+index b3324a5..6b26163 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-@@ -1347,6 +1347,9 @@
+@@ -1350,6 +1350,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -813,20 +813,19 @@ index 7dfac3482b..03e8308218 100644
      if (mHostIme) {
          mHostIme->unsubscribe();
          mHostIme.reset();
-@@ -2347,6 +2350,7 @@
+@@ -2350,6 +2353,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
      const QTransform toPixels = painter.deviceTransform();
      const QTransform inPixels = toPixels.inverted();
      const QImage* guestScreen = nullptr;
 +    bool nativePresenting = false;
      QRect guestPixels;
-     if (!mGuestScreen.isNull()) {
-         // Draw the guest screen to fill the frame's contents rect or device geometry if available.
-@@ -2370,8 +2374,22 @@
+     QSize frameSize = mGuestScreen.frameSize();
+ #ifdef _WIN32
+@@ -2376,9 +2380,23 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+             }
              drawSize = fishtank::turned(drawSize, turns);
          }
- #endif
--        guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
--        QSize shownSize = guestScreen->size();
++#endif
 +#ifdef _WIN32
 +        if (mScreenMaskChanged) updateScreenMask();
 +        if (mHostNative) {
@@ -840,16 +839,18 @@ index 7dfac3482b..03e8308218 100644
 +                mGameFps && mGameFps->running());
 +            nativePresenting = mHostNative->presenting();
 +        }
-+#endif
-+        if (!nativePresenting) guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
-+        QSize shownSize = guestScreen ? guestScreen->size() : drawSize;
- #ifdef _WIN32
-         shownSize = fishtank::turned(shownSize, turns);
  #endif
-@@ -2408,6 +2426,15 @@
+         QSize shownSize = drawSize;
+-        if (!mGuestScreen.isNull()) {
++        if (!nativePresenting && !mGuestScreen.isNull()) {
+             guestScreen = &mGuestScreen.scaledTo(drawSize, 1.0);
+             shownSize = guestScreen->size();
+         }
+@@ -2418,14 +2436,23 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
          }
          painter.restore();
      }
+-    if (!guestScreen && !guestPixels.isEmpty()) {
 +#ifdef _WIN32
 +    if (nativePresenting && mFishtankView) {
 +        auto& view = *mFishtankView;
@@ -859,19 +860,37 @@ index 7dfac3482b..03e8308218 100644
 +        view.content = area;
 +    }
 +#endif
-     if (guestScreen) {
++    if (!nativePresenting && !guestScreen && !guestPixels.isEmpty()) {
+         // The graphics card shows the picture over this.
+         painter.save();
+         painter.setWorldTransform(inPixels);
+         painter.fillRect(guestPixels, Qt::black);
+         painter.restore();
+     }
+-    if (!guestPixels.isEmpty()) {
++    if (!nativePresenting && !guestPixels.isEmpty()) {
          painter.save();
  #ifdef _WIN32
-@@ -2435,7 +2462,7 @@
-             painter.drawPixmap(r, mRotatedScreenMaskPixmap);
+         if (mFishtankView) {
+@@ -2457,7 +2484,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     if (dpr <= 0.0) dpr = 1.0;
+ #ifdef _WIN32
+     if (mFishtankView) {
+-        mGpuFits = !guestPixels.isEmpty() && fitsGpuPicture();
++        mGpuFits = !nativePresenting && !guestPixels.isEmpty() && fitsGpuPicture();
+         if (mGpuShown && mGpuFits) {
+             const QRect room(mapFrom(parentWidget(), QPoint()), parentWidget()->size());
+             mGpuPicture->place(window()->internalWinId(), guestPixels, turns,
+@@ -2477,7 +2504,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
          }
      }
--    if (mGameFps) {
-+    if (mGameFps && !nativePresenting) {
-         double dpr = 1.0;
-         slot_getDevicePixelRatio(&dpr);
-         mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
-@@ -2455,8 +2482,18 @@
+ #endif
+-    if (mGameFps) mGameFps->paint(painter, r, dpr, *event);
++    if (mGameFps && !nativePresenting) mGameFps->paint(painter, r, dpr, *event);
+ }
+ 
+ void EmulatorQtWindow::raise() {
+@@ -2493,8 +2520,18 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
      if (mSharedMemoryRenderer) {
          // Connect the signal from the renderer to our slot.
          // Qt will handle the cross-thread invocation automatically.
@@ -892,7 +911,7 @@ index 7dfac3482b..03e8308218 100644
      }
  }
  
-@@ -2478,11 +2515,37 @@
+@@ -2516,11 +2553,37 @@ void EmulatorQtWindow::toggleGameFps() {
  
  void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                                            StreamTransport transport_type) {
@@ -932,7 +951,7 @@ index 7dfac3482b..03e8308218 100644
  
      if (transport_type == StreamTransport::MMAP) {
          const auto* hw = getConsoleAgents()->settings->hw();
-@@ -2506,8 +2569,18 @@
+@@ -2544,8 +2607,18 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
              return;
          }
  
@@ -953,7 +972,7 @@ index 7dfac3482b..03e8308218 100644
      }
  
      const auto fps = isDecoupledClient()
-@@ -2558,6 +2631,10 @@
+@@ -2596,6 +2669,10 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
                      return;
                  }
                  mActiveDisplayId = image->format().display();
@@ -964,7 +983,7 @@ index 7dfac3482b..03e8308218 100644
                  if (transport_type == StreamTransport::MMAP) {
                      mSharedMemoryRenderer->update(image->format().width(),
                                                    image->format().height());
-@@ -3090,6 +3167,9 @@
+@@ -3228,6 +3305,9 @@ void EmulatorQtWindow::slot_clearInstance() {
      if (mStreamer) {
          mStreamer.reset();
      }
@@ -975,10 +994,10 @@ index 7dfac3482b..03e8308218 100644
      if (mToolWindow) {
          delete mToolWindow;
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-index 4920c0ed..f1200307 100644
+index 395ab2d..ca7119d 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
-@@ -28,6 +28,9 @@
+@@ -30,6 +30,9 @@
  #include "android/skin/qt/emulator-container.h"
  #include "android/skin/qt/emulator-overlay.h"
  #include "android/skin/qt/guest-screen-image.h"
@@ -988,7 +1007,7 @@ index 4920c0ed..f1200307 100644
  #include "android/skin/qt/modavd-keymap.h"
  #include "android/skin/qt/error-dialog.h"
  // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
-@@ -676,6 +679,9 @@ private:
+@@ -749,6 +752,9 @@ private:
  
      GuestScreenImage mGuestScreen;
      std::unique_ptr<FishtankGameFps> mGameFps;
@@ -999,10 +1018,10 @@ index 4920c0ed..f1200307 100644
      bool mBackingBitmapChanged = true;
  
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-index a7c20df102..9526bb6d1c 100644
+index 59c69f7..1d265b2 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
-@@ -40,6 +40,8 @@
+@@ -40,6 +40,8 @@ public:
      }
  
      bool enabled() const { return mEnabled; }

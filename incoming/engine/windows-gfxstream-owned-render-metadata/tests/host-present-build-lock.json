@@ -34,7 +34,7 @@
         },
         {
           "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0008-windows-gfxstream-native-capture-v4.patch",
-          "sha256": "99f7b2233ad6d4d3e78016ddd632e9bf056c46a0e853734cfa71f6c19289d0d2"
+          "sha256": "e576b7928217cc937135518c239583422fc8c87cff72ddb896e545b673a084e3"
         },
         {
           "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0009-windows-gfxstream-depth-compareop-fix.patch",
@@ -66,7 +66,7 @@
         },
         {
           "file": "incoming/engine/windows-next-goldfish-present/0002-windows-goldfish-explicit-present-transport.patch",
-          "sha256": "6a9d5891d99c8095fb893f9ef30e3ff17db873cfd5af15dc976600b87fd953de"
+          "sha256": "29ce07f67599bd5119ac0cccf310f8c5f218761881847ee8313a3fa1f19a6b53"
         }
       ]
     }
@@ -77,7 +77,7 @@
     "patches": [
       {
         "file": "incoming/window/windows-fishtank-fsr-frame-generation/0001-windows-fishtank-fsr-frame-generation.patch",
-        "sha256": "1ccbab44f0a71a69839063c3a48766a6c5352ce58ea63134cdc41b96e8d22ef2"
+        "sha256": "2bbe60a2d9c38c4c2bc9870eef0488ecb74c79430b109d6d49498892abcbeea7"
       },
       {
         "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0001-windows-fishtank-explicit-renderer-dlss-consumer.patch",

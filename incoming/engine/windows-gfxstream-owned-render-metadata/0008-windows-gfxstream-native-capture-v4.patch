@@ -1768,7 +1768,7 @@ index ef7a7c5..72e932d 100644
  }
  
 diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
-index bcbec13..5367b50 100644
+index 93faa57..56cfe62 100644
 --- a/host/virtio_gpu_resource.cpp
 +++ b/host/virtio_gpu_resource.cpp
 @@ -20,6 +20,7 @@
@@ -1779,7 +1779,7 @@ index bcbec13..5367b50 100644
  #include "virtio_gpu_format_utils.h"
  
  namespace gfxstream {
-@@ -764,6 +765,10 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
+@@ -837,6 +838,10 @@ int VirtioGpuResource::ReadFromColorBufferToLinear(uint64_t offset, stream_rende
          FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, mCreateArgs->width,
                                                mCreateArgs->height, format, mLinear.data(),
                                                mLinear.size());
@@ -1791,7 +1791,7 @@ index bcbec13..5367b50 100644
  
      return 0;
 diff --git a/host/vulkan/BUILD.bazel b/host/vulkan/BUILD.bazel
-index a3f62bd..270329b 100644
+index 83ae5c4..bd6cb75 100644
 --- a/host/vulkan/BUILD.bazel
 +++ b/host/vulkan/BUILD.bazel
 @@ -111,6 +111,7 @@ cc_library(
@@ -1822,7 +1822,7 @@ index a3f62bd..270329b 100644
          ],
          "//conditions:default": [],
      }),
-@@ -664,3 +670,22 @@ cc_test(
+@@ -666,3 +672,22 @@ cc_test(
          "@com_google_googletest//:gtest_main",
      ],
  )
@@ -4323,7 +4323,7 @@ index a794571..bc3f410 100644
          }
      }
 diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
-index 6978c0c..b1a58d1 100644
+index 8c3982b..8d19702 100644
 --- a/host/vulkan/vk_common_operations.cpp
 +++ b/host/vulkan/vk_common_operations.cpp
 @@ -27,6 +27,7 @@
@@ -4334,7 +4334,7 @@ index 6978c0c..b1a58d1 100644
  #include "gfxstream/Macros.h"
  #include "gfxstream/Optional.h"
  #include "gfxstream/Tracing.h"
-@@ -1255,6 +1256,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1256,6 +1257,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
          deviceInfos[i].hasNvidiaDeviceDiagnosticCheckpointsExtension =
              vk_util::extensionSupported(deviceExts, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
  
@@ -4352,7 +4352,7 @@ index 6978c0c..b1a58d1 100644
          if (emulation->mGetPhysicalDeviceFeatures2Func) {
              VkPhysicalDeviceFeatures2 features2 = {
                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-@@ -1295,6 +1307,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1296,6 +1308,17 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
                  vk_append_struct(&features2Chain, &frameBoundaryFeatures);
              }
  
@@ -4370,7 +4370,7 @@ index 6978c0c..b1a58d1 100644
              VkPhysicalDeviceRobustness2FeaturesEXT robustness2Features = {
                  .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
              const bool robustnessRequested = emulation->mFeatures.VulkanRobustness.enabled();
-@@ -1314,6 +1337,8 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1315,6 +1338,8 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
  
              deviceInfos[i].supportsPrivateData = (privateDataFeatures.privateData == VK_TRUE);
              deviceInfos[i].supportsFrameBoundary = (frameBoundaryFeatures.frameBoundary == VK_TRUE);
@@ -4379,7 +4379,7 @@ index 6978c0c..b1a58d1 100644
  
              // Enable robustness only when requested
              if (robustnessRequested && robustnessSupported) {
-@@ -1531,6 +1556,19 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1532,6 +1557,19 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
          selectedDeviceExtensionNames.emplace(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
      }
  
@@ -4399,7 +4399,7 @@ index 6978c0c..b1a58d1 100644
      std::vector<const char*> selectedDeviceExtensionNamesC;
      selectedDeviceExtensionNamesC.reserve(selectedDeviceExtensionNames.size());
      for (const std::string& name : selectedDeviceExtensionNames) {
-@@ -1614,6 +1652,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1615,6 +1653,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
          }
      }
  
@@ -4414,7 +4414,7 @@ index 6978c0c..b1a58d1 100644
      res = ivk->vkCreateDevice(emulation->mPhysicalDevice, &dCi, nullptr, &emulation->mDevice);
  
      if (res != VK_SUCCESS) {
-@@ -1740,6 +1786,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1741,6 +1787,14 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
      GFXSTREAM_VERBOSE("Vulkan global emulation state successfully initialized.");
      get_gfxstream_vm_operations().add_crash_reporter_log("Vulkan emulation initialized");
  
@@ -4429,7 +4429,7 @@ index 6978c0c..b1a58d1 100644
      return emulation;
  }
  
-@@ -1970,6 +2024,7 @@ VkEmulation::~VkEmulation() {
+@@ -1993,6 +2047,7 @@ VkEmulation::~VkEmulation() {
      mDisplayVk.reset();
      mCompositorVk.reset();
      mUdmabufCreator.reset();
@@ -4438,7 +4438,7 @@ index 6978c0c..b1a58d1 100644
      if (mDvk) {
          for (auto& [cb,fence] : mTransferQueueCommandBufferPool) {
 diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
-index 689f07a..55ccadc 100644
+index 194e384..50d0806 100644
 --- a/host/vulkan/vk_common_operations.h
 +++ b/host/vulkan/vk_common_operations.h
 @@ -77,6 +77,8 @@ namespace gfxstream {
@@ -4450,7 +4450,7 @@ index 689f07a..55ccadc 100644
  using gfxstream::base::UdmabufCreator;
  
  struct VulkanDispatch;
-@@ -235,6 +237,13 @@ class VkEmulation {
+@@ -242,6 +244,13 @@ class VkEmulation {
  
      VkInstance getInstance();
      VulkanDispatch* getGlobalVkDispatch() const { return mGvk; }
@@ -4464,7 +4464,7 @@ index 689f07a..55ccadc 100644
  
      std::string getGpuVendor() const;
      std::string getGpuName() const;
-@@ -593,6 +602,9 @@ class VkEmulation {
+@@ -600,6 +609,9 @@ class VkEmulation {
          bool supportsNvidiaDeviceDiagnosticCheckpoints = false;
          bool supportsPrivateData = false;
          bool supportsFrameBoundary = false;
@@ -4474,7 +4474,7 @@ index 689f07a..55ccadc 100644
  
          std::vector<VkExtensionProperties> extensions;
  
-@@ -858,6 +870,8 @@ class VkEmulation {
+@@ -865,6 +877,8 @@ class VkEmulation {
      // UdmabufCreator
      std::unique_ptr<UdmabufCreator> mUdmabufCreator;
  
@@ -4680,7 +4680,7 @@ index 8632a2f..db38cb5 100644
                  vkStream->unsetHandleMapping();
                  if (m_snapshotsEnabled) {
 diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
-index e60c69e..b5f3bf3 100644
+index 58b58ed..8514c34 100644
 --- a/host/vulkan/vk_decoder_global_state.cpp
 +++ b/host/vulkan/vk_decoder_global_state.cpp
 @@ -12,8 +12,10 @@
@@ -4808,7 +4808,7 @@ index e60c69e..b5f3bf3 100644
          deviceInfo.decompPipelines =
              std::make_unique<GpuDecompressionPipelineManager>(dispatch, *pDevice);
  
-@@ -4023,6 +4099,9 @@ class VkDecoderGlobalState::Impl {
+@@ -4029,6 +4105,9 @@ class VkDecoderGlobalState::Impl {
              fenceInfos.erase(fence);
          }
          deviceInfo.externalFencePool.reset();
@@ -4818,7 +4818,7 @@ index e60c69e..b5f3bf3 100644
  
          // Run the underlying API call.
          {
-@@ -4311,6 +4390,22 @@ class VkDecoderGlobalState::Impl {
+@@ -4317,6 +4396,22 @@ class VkDecoderGlobalState::Impl {
          const VkNativeBufferANDROID* nativeBufferANDROID =
              vk_find_struct<VkNativeBufferANDROID>(pCreateInfo);
  
@@ -4841,7 +4841,7 @@ index e60c69e..b5f3bf3 100644
          // Enable transfer source and destination usage flags for snapshotting when
          // supported by the driver. It is required for some implementations that don't
          // enable these flags by default.
-@@ -4383,6 +4478,7 @@ class VkDecoderGlobalState::Impl {
+@@ -4394,6 +4489,7 @@ class VkDecoderGlobalState::Impl {
          imageInfo.preSnapshotUsage = preSnapshotUsage;
          imageInfo.layout = pCreateInfo->initialLayout;
          imageInfo.anbInfo = std::move(anbInfo);
@@ -4849,7 +4849,7 @@ index e60c69e..b5f3bf3 100644
          if (const auto* extMemCreateInfo =
                  vk_find_struct<VkExternalMemoryImageCreateInfo>(pCreateInfo)) {
              imageInfo.externalHandleTypes = extMemCreateInfo->handleTypes;
-@@ -4465,6 +4561,10 @@ class VkDecoderGlobalState::Impl {
+@@ -4476,6 +4572,10 @@ class VkDecoderGlobalState::Impl {
  
      void destroyImageWithExclusiveInfo(VkDevice device, VulkanDispatch* deviceDispatch,
                                         VkImage image, ImageInfo& imageInfo) {
@@ -4860,7 +4860,7 @@ index e60c69e..b5f3bf3 100644
          if (auto* shadowed = std::get_if<ImageInfo::ShadowedImageMemory>(&imageInfo.memoryState)) {
              if (shadowed->linearImage != VK_NULL_HANDLE) {
                  deviceDispatch->vkDestroyImage(device, shadowed->linearImage, nullptr);
-@@ -5129,6 +5229,7 @@ class VkDecoderGlobalState::Impl {
+@@ -5152,6 +5252,7 @@ class VkDecoderGlobalState::Impl {
          auto& imageViewInfo = mImageViewInfo[*pView];
          imageViewInfo.device = device;
          imageViewInfo.image = originalImage;
@@ -4868,7 +4868,7 @@ index e60c69e..b5f3bf3 100644
          imageViewInfo.needEmulatedAlpha = needEmulatedAlpha;
          imageViewInfo.boundColorBuffer = imageInfo->boundColorBuffer;
          if (imageViewInfo.boundColorBuffer) {
-@@ -7052,6 +7153,33 @@ class VkDecoderGlobalState::Impl {
+@@ -7075,6 +7176,33 @@ class VkDecoderGlobalState::Impl {
              auto& pipelineInfo = mPipelineInfo[pPipelines[i]];
              pipelineInfo.device = device;
  
@@ -4902,9 +4902,9 @@ index e60c69e..b5f3bf3 100644
              pipelineInfo.boxed = new_boxed_non_dispatchable_VkPipeline(pPipelines[i]);
              pPipelines[i] = pipelineInfo.boxed.value();
          }
-@@ -9167,6 +9295,34 @@ class VkDecoderGlobalState::Impl {
-         auto vk = dispatch_VkDevice(boxed_device);
- 
+@@ -9252,6 +9380,34 @@ class VkDecoderGlobalState::Impl {
+     VkResult allocateMemory(VkDevice device, VulkanDispatch* vk,
+                             const VkMemoryAllocateInfo* pAllocateInfo, VkDeviceMemory* pMemory) {
          // Stage 1: Gather per-call device and imported resource inputs.
 +        VkMemoryAllocateInfo localAllocInfo = *pAllocateInfo;
 +#ifdef _WIN32
@@ -4937,7 +4937,7 @@ index e60c69e..b5f3bf3 100644
          VkMemoryAllocationInputs allocInputs = {
              .pAllocateInfo = pAllocateInfo,
          };
-@@ -10019,6 +10175,7 @@ class VkDecoderGlobalState::Impl {
+@@ -10113,6 +10269,7 @@ class VkDecoderGlobalState::Impl {
              VALIDATE_NEW_HANDLE_INFO_ENTRY(mCommandBufferInfo, pCommandBuffers[i]);
              mCommandBufferInfo[pCommandBuffers[i]] = CommandBufferInfo();
              mCommandBufferInfo[pCommandBuffers[i]].device = device;
@@ -4945,7 +4945,7 @@ index e60c69e..b5f3bf3 100644
              mCommandBufferInfo[pCommandBuffers[i]].debugUtilsHelper = deviceInfo->debugUtilsHelper;
              mCommandBufferInfo[pCommandBuffers[i]].cmdPool = pAllocateInfo->commandPool;
              auto boxed = new_boxed_VkCommandBuffer(pCommandBuffers[i], vk);
-@@ -10384,6 +10541,14 @@ class VkDecoderGlobalState::Impl {
+@@ -10478,6 +10635,14 @@ class VkDecoderGlobalState::Impl {
              AstcBc3Stats::get().maybeLog(GpuDecompressionPipelineManager::astcBc3Mode());
          }
  
@@ -4960,7 +4960,7 @@ index e60c69e..b5f3bf3 100644
          std::unordered_set<HandleType> acquiredColorBuffers;
          std::unordered_set<HandleType> releasedColorBuffers;
          VkDevice device = VK_NULL_HANDLE;
-@@ -10475,6 +10640,72 @@ class VkDecoderGlobalState::Impl {
+@@ -10569,6 +10734,72 @@ class VkDecoderGlobalState::Impl {
  
              deviceOpTracker = deviceInfo->deviceOpTracker;
  
@@ -5033,7 +5033,7 @@ index e60c69e..b5f3bf3 100644
              if (mRenderDocWithMultipleVkInstances && m_vkEmulation->supportsFrameBoundary()) {
                  // Check if this is a frame boundary submission, only the first submit call
                  // will be searched to initiate the frame delimiter on renderdoc capture
-@@ -10551,6 +10782,21 @@ class VkDecoderGlobalState::Impl {
+@@ -10645,6 +10876,21 @@ class VkDecoderGlobalState::Impl {
                      builder.OnQueueSubmissionAborted(usedFence);
                      return result;
                  }
@@ -5055,7 +5055,7 @@ index e60c69e..b5f3bf3 100644
              } else {
                  // Special handling of submissions where the signalling will be done later.
                  // (E.g. dEQP-VK.synchronization2.timeline_semaphore.wait_before_signal.*)
-@@ -10593,6 +10839,12 @@ class VkDecoderGlobalState::Impl {
+@@ -10687,6 +10933,12 @@ class VkDecoderGlobalState::Impl {
          }
  
          DeviceOpWaitable queueCompletedWaitable = builder.OnQueueSubmittedWithFence(usedFence);
@@ -5068,7 +5068,7 @@ index e60c69e..b5f3bf3 100644
  
          {
              std::lock_guard<std::mutex> lock(mMutex);
-@@ -11281,6 +11533,12 @@ class VkDecoderGlobalState::Impl {
+@@ -11375,6 +11627,12 @@ class VkDecoderGlobalState::Impl {
              if (cmdBufferInfo) {
                  cmdBufferInfo->computePipeline = pipeline;
              }
@@ -5081,7 +5081,7 @@ index e60c69e..b5f3bf3 100644
          }
      }
  
-@@ -11352,7 +11610,20 @@ class VkDecoderGlobalState::Impl {
+@@ -11446,7 +11704,20 @@ class VkDecoderGlobalState::Impl {
          std::vector<std::vector<VkAttachmentReference>> colorAttachments;
          std::vector<std::vector<VkAttachmentReference>> resolveAttachments;
  
@@ -5103,7 +5103,7 @@ index e60c69e..b5f3bf3 100644
              createInfo = *pCreateInfo;
              attachments.assign(pCreateInfo->pAttachments,
                                 pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
-@@ -11361,6 +11632,12 @@ class VkDecoderGlobalState::Impl {
+@@ -11455,6 +11726,12 @@ class VkDecoderGlobalState::Impl {
                      attachment.format =
                          CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
                  }
@@ -5116,7 +5116,7 @@ index e60c69e..b5f3bf3 100644
                  attachment.initialLayout =
                      m_vkEmulation->adjustImageLayout(attachment.initialLayout);
                  attachment.finalLayout = m_vkEmulation->adjustImageLayout(attachment.finalLayout);
-@@ -11426,9 +11703,32 @@ class VkDecoderGlobalState::Impl {
+@@ -11520,9 +11797,32 @@ class VkDecoderGlobalState::Impl {
          renderPassInfo.device = device;
          if (pCreateInfo->pAttachments) {
              renderPassInfo.attachmentFinalLayouts.reserve(pCreateInfo->attachmentCount);
@@ -5151,7 +5151,7 @@ index e60c69e..b5f3bf3 100644
              }
          }
  
-@@ -11453,54 +11753,77 @@ class VkDecoderGlobalState::Impl {
+@@ -11547,54 +11847,77 @@ class VkDecoderGlobalState::Impl {
          std::vector<std::vector<VkAttachmentReference2>> colorAttachments;
          std::vector<std::vector<VkAttachmentReference2>> resolveAttachments;
  
@@ -5262,7 +5262,7 @@ index e60c69e..b5f3bf3 100644
              pCreateInfo = &createInfo;
          }
  
-@@ -11521,9 +11844,32 @@ class VkDecoderGlobalState::Impl {
+@@ -11615,9 +11938,32 @@ class VkDecoderGlobalState::Impl {
          renderPassInfo.device = device;
          if (pCreateInfo->pAttachments) {
              renderPassInfo.attachmentFinalLayouts.reserve(pCreateInfo->attachmentCount);
@@ -5297,7 +5297,7 @@ index e60c69e..b5f3bf3 100644
              }
          }
  
-@@ -11642,6 +11988,61 @@ class VkDecoderGlobalState::Impl {
+@@ -11736,6 +12082,61 @@ class VkDecoderGlobalState::Impl {
                  }
              }
          }
@@ -5359,7 +5359,7 @@ index e60c69e..b5f3bf3 100644
          return true;
      }
  
-@@ -11746,6 +12147,56 @@ class VkDecoderGlobalState::Impl {
+@@ -11840,6 +12241,56 @@ class VkDecoderGlobalState::Impl {
                                  const VkRenderingInfo* pRenderingInfo) {
          auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
          auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
@@ -5416,7 +5416,7 @@ index e60c69e..b5f3bf3 100644
          if (registerRenderingInfo(commandBuffer, pRenderingInfo)) {
              if (vk->vkCmdBeginRendering) {
                  vk->vkCmdBeginRendering(commandBuffer, pRenderingInfo);
-@@ -11889,6 +12340,8 @@ class VkDecoderGlobalState::Impl {
+@@ -11983,6 +12434,8 @@ class VkDecoderGlobalState::Impl {
          VALIDATE_NEW_HANDLE_INFO_ENTRY(mFramebufferInfo, *pFramebuffer);
          auto& framebufferInfo = mFramebufferInfo[*pFramebuffer];
          framebufferInfo.device = device;
@@ -5425,7 +5425,7 @@ index e60c69e..b5f3bf3 100644
  
          if ((pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) == 0 &&
              pCreateInfo->pAttachments) {
-@@ -11897,13 +12350,19 @@ class VkDecoderGlobalState::Impl {
+@@ -11991,13 +12444,19 @@ class VkDecoderGlobalState::Impl {
              // It might be better to check for VK_QUEUE_FAMILY_EXTERNAL in pipeline barrier.
              // But the guest does not always add it to pipeline barrier.
              framebufferInfo.attachedImages.reserve(pCreateInfo->attachmentCount);
@@ -5445,7 +5445,7 @@ index e60c69e..b5f3bf3 100644
                  if (imageViewInfo->boundColorBuffer.has_value()) {
                      framebufferInfo.attachedColorBuffers.push_back(
                          imageViewInfo->boundColorBuffer.value());
-@@ -14442,7 +14901,204 @@ class VkDecoderGlobalState::Impl {
+@@ -14541,7 +15000,204 @@ class VkDecoderGlobalState::Impl {
      bool mUseOldMemoryCleanupPath = false;
  
      std::mutex mMutex;
@@ -5650,7 +5650,7 @@ index e60c69e..b5f3bf3 100644
      bool isBindingFeasibleForAlloc(const DescriptorPoolInfo::PoolState& poolState,
                                     const VkDescriptorSetLayoutBinding& binding) {
          if (binding.descriptorCount && (poolState.type != binding.descriptorType)) {
-@@ -16472,6 +17128,28 @@ void VkDecoderGlobalState::deviceMemoryTransform_fromhost(
+@@ -16571,6 +17227,28 @@ void VkDecoderGlobalState::deviceMemoryTransform_fromhost(
  
  VkDecoderSnapshot* VkDecoderGlobalState::snapshot() { return mImpl->snapshot(); }
  
@@ -5793,6 +5793,7 @@ index 2bb73b3..6a7b2cd 100644
      }
  };
  
+
 -- 
 2.56.1.windows.2
 
