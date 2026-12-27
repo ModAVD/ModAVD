@@ -40,7 +40,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
     'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
-    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums')
+    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -2495,6 +2495,31 @@ Write-Host '== Open-ReleasePr: already merged release PR'
     Check ($asked.Count -eq 1 -and $asked[0].StartsWith('api -X PATCH repos/ModAVD/ModAVD/pulls/716 -F body=@') -and
         $text.Contains("Reviewed-Head: $head") -and $text.Contains("`nPackage-Run: 77`n") -and $text.Contains('不要手动合并') -and
         $text.Contains('引擎和窗口沿用 v0.52.0，没有上机回归。')) 'unattended: the open PR is taken again and its head counts as reviewed'
+    Check (-not $text.Contains('Regression:')) 'unattended: with the window of the previous version nobody is asked for a result'
+
+    # 换了窗口：正文里留一行等着填回归结果；重写正文时，对的留下，对别的头或别的包的作废
+    Write-Lf (Join-Path $WorkRoot 'inputs.json') '{ "window_before": "0.52.0" }'
+    $CiPackage = @{ run = '77'; attempt = '1' }
+    $link = 'https://github.com/ModAVD/ModAVD/pull/716#issuecomment-1'
+    $good = "Regression: $link head=$head run=77 attempt=1"
+    $other = 'e' * 40
+    foreach ($case in @(
+            @('no line', "x`r`n", "Regression: pending head=$head run=77 attempt=1", ''),
+            @('a result for this head and package', "x`r`n$good`r`ny", $good, ''),
+            @('a result for another head', "Regression: $link head=$other run=77 attempt=1", "Regression: pending head=$head run=77 attempt=1", 'eeeeeeeeeeee、拼包运行 77 的'),
+            @('a result for another run', "Regression: $link head=$head run=76 attempt=1", "Regression: pending head=$head run=77 attempt=1", '拼包运行 76 的'),
+            @('a result for another attempt', "Regression: $link head=$head run=77 attempt=2", "Regression: pending head=$head run=77 attempt=1", '拼包运行 77 的'),
+            @('two results', "$good`n$good", "Regression: pending head=$head run=77 attempt=1", ''),
+            @('a link to somewhere else', "Regression: https://example.com/x head=$head run=77 attempt=1", "Regression: pending head=$head run=77 attempt=1", ''))) {
+        $oldBody = $case[1]
+        function Get-GhJson { [pscustomobject]@{ body = $oldBody } }
+        Open-ReleasePr @($gold, $patched) @()
+        $text = [IO.File]::ReadAllText((Join-Path $WorkRoot 'pr-release.md'))
+        $lines = @($text -split "`n" | Where-Object { $_.StartsWith('Regression:') })
+        Check ($lines.Count -eq 1 -and $lines[0] -ceq $case[2] -and $text.Contains('作废了') -eq [bool]$case[3] -and (-not $case[3] -or $text.Contains($case[3])) -and
+            $text.Contains("窗口从 0.52.0 换到 $Version，要上机回归") -and -not $text.Contains('没有上机回归') -and $text.Contains("Reviewed-Head: $head") -and
+            $text.Contains("`nPackage-Run: 77`n")) "unattended, new window: $($case[0])"
+    }
     $GitExe = { if ($args -contains 'push') { $global:LASTEXITCODE = 1; return }; & $realGit @args }
     Check-Throws { Open-ReleasePr @($gold, $patched) @() } '不是这一版现在做出来的提交' 'unattended: a branch with other commits stops'
 }
