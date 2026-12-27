@@ -760,7 +760,9 @@ function Get-NextInputModuleVersion([string]$Manifest, [string]$Name) {
 function Get-NextThirdPartyInputs([string]$SourceRoot, [string]$OutputBase, [string[]]$Lines) {
     $repos = Read-NextDependencyRepos $Lines
     $external = Join-Path $OutputBase 'external'
-    $ffmpeg = Join-Path $external $repos.ffmpeg
+    # repo makes .git a relative link. Seen through the link that Bazel puts in external/, it can lead nowhere: read the checkout itself.
+    $ffmpeg = Get-Item -LiteralPath (Join-Path $external $repos.ffmpeg) -Force
+    $ffmpeg = ($ffmpeg.ResolveLinkTarget($true) ?? $ffmpeg).FullName
     $x264 = Join-Path $external $repos.x264
     $sevenzip = Join-Path $external $repos['7za']
     $glib = Join-Path $external $repos.glib
@@ -827,6 +829,14 @@ function Get-NextCommonArguments([string]$NetsimDir, [string]$DismDir, [int]$Job
 function Get-NextVersionArguments { return @('version') }
 
 # bazel version 的输出可能是一整行（前面还带 JVM 警告），也可能分成多行；
+# 编引擎用的 Bazel 要和源码树的 .bazelversion 一致。源码树 prebuilts 里自带的那个版本可能不同。
+function Assert-NextBazelVersion([string]$Version, [string]$SourceRoot) {
+    $wanted = (Get-Content -LiteralPath (Join-Path $SourceRoot '.bazelversion') -TotalCount 1).Trim()
+    if ($Version -cne $wanted) {
+        throw "-Bazel is version $Version, but .bazelversion asks for $wanted; get it from https://github.com/bazelbuild/bazel/releases/tag/$wanted"
+    }
+}
+
 # 只取 Build label: 后面的版本号，取不到就报错并带上原文。
 function Get-NextBazelVersion([string[]]$Lines) {
     $text = @($Lines) -join "`n"
@@ -1416,6 +1426,7 @@ if ($MyInvocation.InvocationName -ne '.') {
         $versionLines = @(& $bazelProgram @startupArgs @(Get-NextVersionArguments) 2>&1 | ForEach-Object { "$_" })
         if ($LASTEXITCODE -ne 0) { throw "bazel version failed: $($versionLines -join ' ')" }
         $bazelVersion = Get-NextBazelVersion $versionLines
+        Assert-NextBazelVersion $bazelVersion $source
 
         $phases = Get-NextBuildPhases $commonArgs $target
         Invoke-NextBazelPhases -BazelProgram $bazelProgram -StartupArguments $startupArgs -Phases $phases `
