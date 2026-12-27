@@ -462,7 +462,7 @@ class Release(unittest.TestCase):
                 self.plan("1.2.1")
                 text = self.summary()
                 self.assertRegex(text, re.escape(where))
-                self.assertIn(f"依次{left}", text)
+                self.assertIn(f"依次：{left}", text)
                 self.assertIn("修好了 (#5)" if place in ("push", "pull-request") else "What's new", text)
 
     def test_a_dry_run_shows_the_same_and_asks_for_nothing(self):

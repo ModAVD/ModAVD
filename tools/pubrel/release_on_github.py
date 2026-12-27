@@ -340,12 +340,13 @@ def show_command(args, gh, _):
                       *([f"- **{n} 已经有 {new}，这一版带的还是 {old}**" for n, old, new in newer])]
         lines += [*([f"- 带 {'、'.join(about['platforms'])} 的包"] if about["platforms"] else []),
                   "", f"### {line_of(version)} 从 {tag} 以来的提交", "", f"现在的头 `{base}`。随包文件改了 {len(about['files'])} 个。", "", *(commits or ["- 没有"]),
-                  "", "### 更新内容", "", *(part for english in (False, True) for part in release.render_release_changes(entry, english)),
+                  "", "### 更新内容", "", *(re.sub(r"^#+ ", "#### ", part.strip(), flags=re.M) + "\n" for english in (False, True)
+                                       for part in release.render_release_changes(entry, english) if part.strip()),
                   "", "### 扣下、不公布的说明", "", *([f"- {repo}：{'、'.join(names)}" for repo, names in held.items()] or ["- 没有"]),
                   "", "### issue", "", *issue_lines(issues), "",
                   "只和别的平台有关的组件说明、没写进说明的手动操作，工作流看不出来：上面读一遍，不对就先别批准。"]
     if not args.dry_run:
-        lines += ["", "### 批准以后", "", "依次" + "、".join(rest) + "。批准等于放行这次运行那个提交上的发版代码。",
+        lines += ["", "### 批准以后", "", "依次：" + " → ".join(rest) + "。\n\n批准等于放行这次运行那个提交上的发版代码。",
                   "", "组件、发版分支或更新内容在批准前又变了，会停下，要重新点一次。"]
     summary("\n".join(lines) + "\n")
     print(json.dumps(plan, ensure_ascii=False))
