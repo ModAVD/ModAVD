@@ -405,6 +405,19 @@ class CloseIssues(unittest.TestCase):
         self.assertEqual((code, s.gh.calls), (0, []))
         self.assertIn("树不同", "\n".join(lines))
 
+    def test_a_fix_merged_into_the_release_branch(self):
+        """The issues are closed when the release is published, before the release branch is merged back into main."""
+        s = Scenario()
+        fix, later = s.gh.commit(REPO, "fix", ["m1"]), s.gh.commit(REPO, "later", ["rel"])
+        s.gh.parents[s.rel] = [fix]
+        s.gh.pulls[(REPO, 300)], s.gh.pulls[(REPO, 301)] = merged(300, fix, BRANCH), merged(301, later, BRANCH)
+        s.entries = [entry(201, ["ModAVD#300"]), entry(210, ["ModAVD#301"])]   # the second one came after the release
+        s.write()
+        code, lines = s.run()
+        self.assertEqual(code, 0)
+        self.assertEqual([n for op, n in s.gh.calls if op == "close"], [201])
+        self.assertIn("不在 main 上", "\n".join(lines))
+
     def test_close_after_comment_only_closes(self):
         s = Scenario()
         s.gh.comments[201] = [f"随 ModAVD {TAG} 发布：{URL}"]

@@ -32,7 +32,9 @@ def zipped(files, top=""):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for name, data in files.items():
-            z.writestr(top + name, data)
+            info = zipfile.ZipInfo(top + name)   # its fixed date: the same files are always the same bytes
+            info.external_attr = 0o600 << 16
+            z.writestr(info, data)
     return raw.getvalue()
 
 
@@ -330,7 +332,8 @@ class Artifact(unittest.TestCase):
         for served in (good[name] + b"x", good[FULL]):
             code, text = take(served)
             self.assertEqual((code, list((self.dir / "ci").iterdir())), (1, []), text)
-            self.assertIn("the records say", text)
+            self.assertIn(f"it has {sha(served)}", text)
+            self.assertIn("not Re-run", text)
         code, text = take(b"", members={name: b"x", "other": b"x"})
         self.assertEqual((code, list((self.dir / "ci").iterdir())), (1, []), text)
         self.assertIn("alone", text)

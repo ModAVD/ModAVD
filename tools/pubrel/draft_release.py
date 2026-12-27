@@ -6,6 +6,7 @@ config/package-inputs.json. Nothing out of a package is run. Publishing the draf
 which compares it with the same records once more.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -34,12 +35,12 @@ def gh(*args, **options):
 
 
 def check_commit(version, commit):
-    """The records count only as they are at the head of the protected release branch. That does not say that anyone
+    """The records count only as they are in the protected release branch; what was merged after them is for the next version. That does not say that anyone
     reviewed them: the maintainer's script compares with the release PR before it publishes."""
     branch = f"release/{version.rpartition('.')[0]}"
-    data = ci.api(f"repos/{REPO}/branches/{branch.replace('/', '%2F')}")
-    if data["commit"]["sha"] != commit or data["protected"] is not True:
-        raise ValueError(f"{commit} is not the head of the protected branch {branch} ({data['commit']['sha']})")
+    protected = ci.api(f"repos/{REPO}/branches/{branch.replace('/', '%2F')}")["protected"]
+    if protected is not True or ci.api(f"repos/{REPO}/compare/{commit}...{branch}?per_page=1")["status"] not in ("ahead", "identical"):
+        raise ValueError(f"{commit} is not in the history of the protected branch {branch}")
 
 
 def read_record(version, commit, suffix):
@@ -55,13 +56,13 @@ def no_release(version):
                          "delete the draft first, a published one stays as it is")
 
 
-def take_windows(version, run_id, names, folder):
-    """The named files out of the artifacts of the packaging run, one artifact each."""
+def take_windows(run_id, files, folder):
+    """The files {name: (bytes, sha256)} out of the artifacts of the packaging run, one artifact each."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("The Windows packages need the number of the package-windows.yml run")
     run, listed = ci.list_run(run_id)
-    for name in names:
-        ci.take_file(run, listed, name, folder / name)
+    for name, (_, digest) in files.items():
+        ci.take_file(run, listed, name, folder / name, digest)
 
 
 def take_platform(version, platform, raw_pins, folder):
@@ -82,6 +83,13 @@ def check_files(files, folder):
         print(f"ok {digest}  {name}", flush=True)
 
 
+def upload_list(files):
+    """SHA256SUMS.txt as it is uploaded, with the line ends that the release tools write on Windows, and {name: (bytes, sha256)}
+    of everything a release has. `files` is the same without it."""
+    sums = "".join(f"{digest}  {name}\r\n" for name, (_, digest) in files.items()).encode()
+    return sums, {**files, SUMS: (len(sums), hashlib.sha256(sums).hexdigest())}
+
+
 def normal(text):
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n")).rstrip("\n")
 
@@ -98,18 +106,24 @@ def made_draft(version, attempts=4):
                      "delete the draft and run the workflow again")
 
 
+def differences(made, version, notes, wanted):
+    """What of a release is not as recorded: name, notes, prerelease, files. `wanted` is {name: (bytes, sha256)}; GitHub has digests of its own."""
+    got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in made["assets"]}
+    same = {"name": made["name"] == f"ModAVD {version}", "notes": normal(made["body"] or "") == normal(notes),
+            "prerelease": made["prerelease"] is False, "files": got == wanted and len(made["assets"]) == len(wanted)}
+    return [part for part, right in same.items() if not right]
+
+
 def check_draft(draft, version, notes, wanted):
-    """What GitHub stored, by its own digests. `wanted` is {name: (bytes, sha256)}."""
-    got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in draft["assets"]}
-    if (draft["draft"] is not True or draft["name"] != f"ModAVD {version}" or normal(draft["body"]) != normal(notes)
-            or got != wanted or len(draft["assets"]) != len(wanted)):
-        raise ValueError(f"The draft {draft['html_url']} is not what was uploaded; delete it and run the workflow again")
+    wrong = differences(draft, version, notes, wanted)
+    if draft["draft"] is not True or draft["tag_name"] != f"v{version}" or wrong:
+        raise ValueError(f"The draft {draft['html_url']} is not what was uploaded ({', '.join(wrong) or 'tag or state'}); delete it and run the workflow again")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--version", required=True)
-    parser.add_argument("--commit", required=True, help="head of release/<X.Y> after the release PR was merged")
+    parser.add_argument("--commit", required=True, help="release commit: the merge commit of the release PR")
     parser.add_argument("--run", default="", help="run of package-windows.yml; leave empty for a release without Windows")
     parser.add_argument("--folder", required=True, type=Path, help="new folder for the downloads")
     args = parser.parse_args()
@@ -125,16 +139,14 @@ def main():
         folder.mkdir(parents=True)
         windows = [p for p in packages if p["platform"] == records.WINDOWS]
         if windows:
-            take_windows(version, args.run, records.release_files(version, windows), folder)
+            take_windows(args.run, {name: files[name] for name in records.release_files(version, windows)}, folder)
         for package in packages:
             if package["platform"] != records.WINDOWS:
                 take_platform(version, package["platform"], inputs.PINS.read_text(encoding="utf-8"), folder)
         check_files(files, folder)
-        # The record with the line ends that the release tools give the uploaded file, which is written on Windows.
-        sums = "".join(f"{digest}  {name}\r\n" for name, (_, digest) in files.items()).encode()
+        sums, wanted = upload_list(files)
         (folder / SUMS).write_bytes(sums)
         (folder / "notes.md").write_text(notes, encoding="utf-8", newline="\n")
-        wanted = {**files, SUMS: (len(sums), release.sha(folder / SUMS))}
         # No --target: GitHub may refuse this token a commit whose workflows are not those of main. The maintainer's script
         # makes the tag on `commit` before it publishes, and then the target of the draft does not count.
         gh("release", "create", f"v{version}", "--repo", REPO, "--draft", "--title", f"ModAVD {version}",

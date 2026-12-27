@@ -2603,6 +2603,11 @@ def next_engine_info(archive, manifest_path, version, series_path=None, base_md=
             raise ValueError(f"{exc}：补丁系列变了，要重编 / the patch series changed, so the old engine cannot be "
                              f"reused: rebuild it for {version}") from None
         reuse, series = historical_next_sources(Path(repository), version, marker_version, digest, manifest.get("groups"))
+    if (repository and not reuse and marker_key < package_key
+            and any(g["repo"] == NEXT_PATCH_REPOS["qemu"] for g in series)):   # without, that release has no record to go by
+        # Nothing moved, but it is an engine of an earlier release all the same: name the source tags that release made. This
+        # one makes none.
+        reuse, series = historical_next_sources(Path(repository), version, marker_version, digest, manifest.get("groups"))
     info = {"version": marker_version, "base_commit": base_commit, "series": series, "upstream": upstream,
             "artifact": {"name": artifact.get("name"), "size": size, "sha256": digest}}
     if reuse:

@@ -4,7 +4,65 @@
 
 The package assembles binaries; it does not build, sign or publish components. The manager is versioned independently. Several bundle versions (B) can ship the same manager (M). Do not publish a manager just to build a bundle: use a published component and verify its frozen repository, tag, commit and assets. The capture library, host IME, KernelSU modules, launcher and Digitalis translator are independently versioned too. A feature or removal bumps the minor version; fixes and changes bump the patch version. Only a maintainer decides to bump the major version. After its CI passes, release each component independently of the bundle by pushing a `vX.Y.Z` tag on a commit already merged into main of its own repository.
 
+## Releasing on GitHub (engine and window not rebuilt)
+
+This is how to release a version that only changes the manager, other components or the packaged scripts. It needs nobody's computer and no test on a device: the engine and the window are the ones that were tested for the previous version. Somebody in the `maintainers` team has to approve it.
+
+1. Publish the component Releases that go in, and merge packaged changes into `release/<X>.<Y>` first. If an issue should not be closed with this version, take its `0-pending-release` label off.
+2. Open the [Release workflow](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml) and press Run workflow on `main`. Leave the version empty for the next patch version.
+3. Open the new run and wait for its first job (about ten minutes). **Read the summary below it**: the version, the old and new version of each component, the commits on the release branch, the packaged files that changed, the notes in Chinese and English, the notes that are held back, and the issues that will be closed.
+4. If all is well, press Review deployments, tick `release`, and press Approve and deploy. One approval is enough. It approves what the summary shows and the release code at the commit of this run. If a component is released or the branch moves on before that, the run stops; start again and read the new summary. The list of issues is made once more when the release PR is opened and may differ from the summary.
+5. Wait for it, usually a bit over an hour. The summary lists the files that were released and the issues that were closed.
+
+If you are not sure, tick the dry run first. It needs no approval, assembles everything on GitHub, shows the release PR it would open, and pushes and releases nothing. It cannot try out the token, pushing, starting other workflows, merging, tagging, publishing or merging back.
+
+After the approval it pushes `release-prep/<version>`, assembles the package, opens the release PR, merges it when all checks pass, makes the draft, checks it against the records on the release branch, creates the tag, publishes, merges back to `main`, and waits for the issues and Mirror 酱.
+
+No button to approve? The first job is probably still running, or an earlier run is waiting for approval or still at work. Only one runs at a time; cancel the one you do not need.
+
+**When it stops halfway**, the summary says where and what to do. Then press Run workflow again **with the same version** and approve it again. What is already done is checked and skipped. Do not press Re-run on that run: it would use the old tools.
+
+- Do not merge the release PR yourself. If it happened, the workflow still goes on from there once its checks have passed.
+- The components are settled once `release-prep/<version>` is pushed, the list of issues once the release PR is open. A new run uses the same ones; the summary points out components that have a newer release since. To change them, close the release PR, delete `release-prep/<version>` and start again.
+- The release PR is merged, there is no tag yet, and you want other components or its checks really cannot pass: delete the whole packaging run (Package for Windows) and start again. The components are chosen and everything is made anew. If there is a draft already, delete that first. Repair what is wrong on `release/<X>.<Y>` first.
+- `release-prep/<version>` no longer fits: the release branch, or the release tools on `main`, changed after it was pushed. Close the release PR, delete the branch and start again.
+- Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
+- Other commits on `release-prep/<version>`: see who pushed them. If they are not needed, close the PR, delete the branch and start again.
+- A wrong draft: delete it and start again. If the tag exists already and the packaged files are gone, have an admin delete that unpublished tag first, then delete the packaging run.
+- Stopped after creating the tag and before publishing: go on soon. Until then anybody with write access can publish the draft on the web page.
+- **Never delete a published Release or change its files**; release the next version instead. Correcting the text of the notes is fine.
+- A conflict when merging back to `main`: make a branch from `main`, merge `release/<X>.<Y>` into it and solve the conflict there, open a PR, have an admin merge it with a merge commit (not squash, not through the queue), and start again.
+
+It stops, and the local procedure below applies, when the engine, the window or the patches differ from the previous version, when the major or minor version changes, for the first version of a release line, and for a version without Windows. It also stops when nothing changed since the previous version.
+
+**Two things it cannot see, so you have to**: something the user has to do needs a note written by hand (`-Note`), and a note that should not be announced with this version has to be held back (`-Hold`), such as a component's note that is only about macOS. If the summary has such a thing, do not approve; use the local procedure.
+
+`core-contributors` can press Run workflow but cannot approve. Without approval only the first job runs, and it can only read.
+
+### The identity it releases with
+
+The workflow writes with one-hour tokens of the GitHub App `modavd-release`, for this repository only; each step takes its own with just the permissions it needs. The ID and the private key are in the environment `release` (variable `RELEASE_APP_ID`, secret `RELEASE_APP_PRIVATE_KEY`), which allows only `main` and requires approval from `maintainers`. The token is taken in one place, [`release-token`](.github/actions/release-token/action.yml); that is the file to change for another identity.
+
+| Permission of the app | Used for |
+| --- | --- |
+| Contents: write | push `release-prep/<version>`, merge the two PRs, see the draft, create the tag, publish |
+| Pull requests: write | open the release PR and the PR that merges back to main |
+| Workflows: write | push the branch, merge, create the tag, publish: the release branch may have other workflow files than `main` |
+
+Rulesets:
+
+| What | The app may |
+| --- | --- |
+| Create `v*` tags | yes |
+| Change or delete `v*` tags | no |
+| `main` | for pull requests only: merging back needs a merge commit and does not go through the merge queue |
+| Create and push `release-prep/*` | yes. Apart from admins nobody else can, so what is on it was made by the workflow |
+
+`release/*` needs no exception: it requires a pull request with no approvals.
+
 ## Prepare components and build inputs
+
+From here on: releasing on the maintainer's computer, for versions with a rebuilt engine or window and the other cases listed above.
 
 1. Confirm that the components have published Releases with the required attachments and sources. Check the launcher and IME's production signatures and the InstallerX mirror's source archive. The chain selects the latest stable releases at the start. To hold one back, set a `tag` in the [component policy](tools/pubrel/config/components.json). Do not substitute branch heads or local builds. Windows Next packages require ModAVDDigitalis. Test it before publishing the component. Online builds check both the ZIP and `SHA256SUMS.txt` against the SHA-256 digests from GitHub, including cached copies. Preflight also checks the [size limits and files required by the manager](tools/pubrel/README.en.md). If the selected manager commit still declares `DigitalisDigest`, the digest of the inner `SHA256SUMS` must match it.
 2. Check the [new engine](tools/build/next/README.en.md) and [independent window](tools/build/README.en.md) binaries, source locks and selected patch groups. Whatever was rebuilt goes into a Release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) first and is then registered in [`package-inputs.json`](tools/pubrel/config/package-inputs.json) with a pull request, where `keep_incoming` lists the topics that stay in `incoming/` this time (with their parent directory, such as `window/linux-next-fishtank`); leave the rest alone. The chain takes the engine, the window and the package and sources ZIP of 0.53.0 (`qemu-img.exe`, the other shared files and their sources come from them) only from that table. If the upstream base commit of a patch group changes, or another upstream project is patched, update "MODIFIED SOFTWARE" in [NOTICE.txt](package/LICENSES/NOTICE.txt) too. When nothing about the independent window changed, leave the window of release W in the table: it ships unchanged, with no lock rotation, rebuild, window source branch or tag, and the chain fetches the published package of W itself to check it; see the [build notes](tools/build/README.en.md#reusing-a-released-window-no-lock-rotation) for the conditions and checks.
