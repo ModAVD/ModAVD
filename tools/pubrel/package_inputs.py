@@ -5,6 +5,7 @@ config/package-inputs.json pins each release asset by tag and SHA-256. For win-x
   baseline/                   the frozen source archives, taken out of source bundles that are already published
   window-source/              the few Git objects that prove where the window comes from, not a full checkout
   window-package/             only for a window built for an earlier release: that release's published package
+--parts baseline lays out the frozen source archives alone; publish-prebuilt.ps1 checks a window against them.
 
 For linux-x64 and macos-arm64 every input of its section goes to <output>/<name>/. The names are free, except that `package` is not an
 input but the finished package with its sources, which the release tools take in (--parts package). --parts takes some
@@ -37,6 +38,8 @@ import window_source
 PINS = HERE / "config/package-inputs.json"
 PARTS = ("engine", "window", "shared", "sources", "next-sources")
 WINDOW_SOURCE = "window-source"
+BASELINE = "baseline"
+BUNDLES = ("sources", "next-sources")   # what the baseline is taken out of
 MODAVD = "https://github.com/ModAVD/ModAVD"
 
 
@@ -206,28 +209,9 @@ def window_proof(content, version, root):
         print(f"ok window-package: the window is the one released in {built}")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--platform", default=WINDOWS)
-    parser.add_argument("--content", type=Path, help="checkout of the release branch, for the window's sources")
-    parser.add_argument("--parts", help="only these groups, comma-separated; for win-x64 also window-source")
-    parser.add_argument("--output", required=True, type=Path)
-    args = parser.parse_args()
-    _, parts = load_pins(PINS.read_text(encoding="utf-8"), args.version, args.platform)
-    known = [*parts, *([WINDOW_SOURCE] if args.platform == WINDOWS else [])]
-    chosen = args.parts.split(",") if args.parts else [name for name in known if name != "package"]
-    if unknown := sorted(set(chosen) - set(known)):
-        parser.error(f"{args.platform} has no {', '.join(unknown)}; registered: {', '.join(known)}")
-    if WINDOW_SOURCE in chosen and not args.content:
-        parser.error("window-source needs --content")
-    root = args.output.absolute()
-    download({name: pin for name, pin in parts.items() if name in chosen}, root)
-    if args.parts or args.platform != WINDOWS:
-        if WINDOW_SOURCE in chosen:
-            window_proof(args.content.absolute(), args.version, root)
-        return
-    baseline = root / "baseline"
+def lay_out_baseline(parts, root, keep=()):
+    """The frozen source archives out of the downloaded bundles, which are removed unless they are in `keep`."""
+    baseline = root / BASELINE
     frozen = {n: h for n, h in read_sums(HERE / "config/mas30.SHA256SUMS.txt").items() if not n.endswith(".zip")}
     take_members([root / "sources" / f for f in parts["sources"]["files"]], frozen, baseline / "source")
     (baseline / "SHA256SUMS-sources.txt").write_text("".join(f"{h}  {n}\n" for n, h in frozen.items()), encoding="utf-8")
@@ -238,10 +222,35 @@ def main():
     for name, record in archives.items():
         archive_commit(name, record, baseline / next_sources.BASELINE_DIR)
     # Everything needed is out of these two; the runner's disk is small.
-    for name in ("sources", "next-sources"):
+    for name in set(BUNDLES) - set(keep):
         shutil.rmtree(root / name)
     print(f"ok baseline: {len(frozen)} + {len(extra)} source files")
-    window_proof(args.content.absolute(), args.version, root)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--platform", default=WINDOWS)
+    parser.add_argument("--content", type=Path, help="checkout of the release branch, for the window's sources")
+    parser.add_argument("--parts", help="only these groups, comma-separated; for win-x64 also window-source and baseline")
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    _, parts = load_pins(PINS.read_text(encoding="utf-8"), args.version, args.platform)
+    known = [*parts, *([WINDOW_SOURCE, BASELINE] if args.platform == WINDOWS else [])]
+    chosen = args.parts.split(",") if args.parts else [name for name in known if name != "package"]
+    if unknown := sorted(set(chosen) - set(known)):
+        parser.error(f"{args.platform} has no {', '.join(unknown)}; registered: {', '.join(known)}")
+    if WINDOW_SOURCE in chosen and not args.content:
+        parser.error("window-source needs --content")
+    root = args.output.absolute()
+    # Other platforms name their groups as they like.
+    baseline = args.platform == WINDOWS and BASELINE in chosen
+    needed = {*chosen, *(BUNDLES if baseline else ())}
+    download({name: pin for name, pin in parts.items() if name in needed}, root)
+    if baseline:
+        lay_out_baseline(parts, root, args.parts.split(",") if args.parts else ())
+    if WINDOW_SOURCE in chosen:
+        window_proof(args.content.absolute(), args.version, root)
 
 
 if __name__ == "__main__":

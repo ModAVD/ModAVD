@@ -35,6 +35,6 @@
     # 新引擎用 goldfish\、qemu11\、gfxstream-next\、libslirp\。release-chain.ps1 按这一版的补丁回放分支和 tag，发布脚本从这里推
     SrcRoot        = ''
     # 新引擎构建时的源码树根（emu-main-next 的检出，比如 E:\next\aosp；goldfish 在 hardware\generic\goldfish）：
-    # release-chain.ps1 带 -NextEngine 时用它逐提交核对回放出的树；不带新引擎时不要求有这个键
+    # release-chain.ps1 用它逐提交核对回放出的树。引擎在别的电脑上编的就空着，只核最后的树
     NextSrc        = ''
 }

@@ -39,7 +39,7 @@ Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unl
 
 ## Assembling from published builds only
 
-Build the engine and the window locally, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). What is not built again is not registered again; later versions go on using the old tag. After that, the Windows package is assembled without a local source tree, and the release chain takes the engine, the window and the shared files from the same table, without paths on its command line:
+Build the engine and the window, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) with [`publish-prebuilt.ps1`](#where-to-build-and-uploading-the-result), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). What is not built again is not registered again; later versions go on using the old tag. After that, the Windows package is assembled without a local source tree, and the release chain takes the engine, the window and the shared files from the same table, without paths on its command line:
 
 - **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The standard package, the full package, the source bundle and the records are one artifact each, kept for 30 days. The release chain [takes in the records](#continuing-with-a-package-from-github) with `-PackageRun`.
 - **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same. Add `-Rebuild` to assemble a published version again for comparison; in the workflow, tick `compare`.
@@ -54,7 +54,7 @@ Where each input comes from:
 | Source baseline | Taken out of two published source bundles, each file checked against `mas30.SHA256SUMS.txt` or `next-source-lock.json`; files marked `git-archive` there are made from their public commit |
 | Proof of the window source | Only the commits in `window-source-lock.json` are fetched, about 1 MB, with nothing checked out. If the window's manifest names an earlier version, the window is reused, and the package published for that version is fetched to compare it with |
 
-The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub, and nothing has to be scanned with them locally either: the package is made from releases and commits that are already public, and the release notes were scanned when their pull requests were merged. Only `-Note` and `-NoteEn` are new text; the release chain scans them with the private rules before it commits them.
+The privacy scan uses the public rules only, and `logs/privacy.json` records `"rules": "public"`. The private rules never go to GitHub, and nothing has to be scanned with them locally either: the package is made from releases and commits that are already public, and the release notes were scanned when their pull requests were merged. Only `-Note`, `-NoteEn`, `-MinorReason` and `-MajorReason` are new text; the release chain scans them with the private rules before it commits them.
 
 The path parameters of `release-chain.ps1`, such as `-NextEngine` and `-WindowArchive`, are for offline tests and trial packages. In a real release, files given by path must have the registered hashes.
 
@@ -62,11 +62,37 @@ When a pull request changes these scripts or the pins, the workflow assembles th
 
 This works only for versions released through a release PR. A version whose release records are attachments has no commit with the collected release notes and the component table, so there is nothing to put in `content`: do not register it, and keep the last version that can be assembled again.
 
+## Where to build, and uploading the result
+
+The engine and the window can be built on any Windows computer. Besides the tools named in the two build guides, all it needs is a public checkout of this repository, PowerShell 7.3, Python 3.12 and `gh`: no local configuration and no private rules. To try assembling a package there, install 7-Zip too.
+
+1. Merge the pull request that registers the patches and the window lock first, check out that public commit there, and build as described in [Building the new engine](../build/next/README.en.md) and [Building the window program](../build/README.en.md). Build the engine with `-Version <version of this release>`: without it the build is marked `dev` and cannot be uploaded.
+2. Put the two files into a folder and upload them. Run it with `-CheckOnly` first, then without:
+
+   ```powershell
+   pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <version> -Artifacts <folder> -PublicRulesOnly -CheckOnly
+   ```
+
+   It checks the patch groups, the window lock, the license notices and the public source commits, scans, makes a draft, checks the files and publishes it. `-Kind window` uploads the window; without a source baseline it takes one out of the published source bundles, which downloads about 1.8 GB more.
+3. Register: the same command writes the hashes into `package-inputs.json` of that checkout. When the token there can only write to ModAVDPrebuilts and cannot open a pull request here, write just the table on the computer you open pull requests from, with the hashes that GitHub gives:
+
+   ```powershell
+   pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <version> -FromRelease
+   ```
+
+4. The package is still [assembled on GitHub](#continuing-with-a-package-from-github). To try one on that computer, use `package-from-releases.ps1` with `-CheckHome`.
+
+For the token, use a fine-grained one with read and write access to the Contents of ModAVDPrebuilts alone, in `GH_TOKEN`. Reading the other public repositories needs no further permission.
+
+**Which rules are used**: the private rules are required by default, and without them the script stops. `-PublicRulesOnly` is for a computer that does not have them. It has to be given, and a computer with private rules configured refuses it. It scans with the public rules and one more: the home folder of that computer, with either slash, with or without a drive letter, or as an 8.3 short name. Exceptions for other rules do not count for it; it needs one of its own that pins the hash of the file. Only two upstream files in the Qt sources have one, which name Administrator themselves. `-CheckHome` of `package-from-releases.ps1` looks for the same, and `logs/privacy.json` then records `"own_home": true`.
+
+When the engine was built elsewhere, the release chain does not find the commits it was built from. Its replay of the sources then compares the number of commits and the final tree with what is registered; for an engine built locally it still compares commit by commit.
+
 ## Continuing with a package from GitHub
 
 Instead of assembling the package locally, the release chain can go on with the one that `package-windows.yml` made. It downloads the records only (less than 1 MB); the packages stay on GitHub. The workflow runs once per release:
 
-1. Run the release chain with `-Until changelog`. It commits the collected release notes and the selected component table on the release branch and prints two commands. With `-Note` and `-NoteEn` it scans those two texts with the private rules first.
+1. Run the release chain with `-Until changelog`. It commits the collected release notes and the selected component table on the release branch and prints two commands. With `-Note` and `-NoteEn`, or a reason for the version number, it scans those texts with the private rules first.
 2. Run them: they push the commit to your fork and start the workflow. GitHub serves a fork's commit under the main repository's address too, so no pull request is needed yet.
 3. When the workflow is done, run the command of step 1 again without `-Until changelog` and with `-PackageRun <run number>`. Later runs do not need it again. To go back to assembling locally, use a new `-WorkRoot`.
 
@@ -91,7 +117,7 @@ The package is not made again after that. Committing the patch records and the r
 
 **Do not press Re-run on a packaging run**: every assembly makes ZIP files with other hashes. Once the records are taken in, the first files are still found by their recorded hashes until they expire; before that, the new ones would be taken in. If the artifacts have expired (30 days) or were deleted, start the workflow anew with the same content commit, take in the new run number with `-PackageRun` and commit the release records again.
 
-GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-MinorReason`, `-MajorReason`, `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble.
+GitHub cannot assemble a version whose package content did not change and whose records are attachments, nor one that uses `-KernelsuNextDir` or `-NoNextBridge`; assemble those locally. For the first kind, `-RequireReleasePr` makes it a release with a release PR, which GitHub can assemble. `-MinorReason` and `-MajorReason` go to the workflow with the command that the release chain prints. They become public there, so the chain scans them with the private rules first. Taking the package in checks that both sides say the same.
 
 ### From start to end on GitHub
 

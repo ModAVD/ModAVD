@@ -209,10 +209,35 @@ class Files(unittest.TestCase):
         # The author's inputs are everything but the finished package; the release takes that alone.
         self.assertEqual(self.run_main(data, *linux), ({"window"}, []))
         self.assertEqual(self.run_main(data, *linux, "--parts", "package"), ({"package"}, []))
+        named = Pins.linux(None, baseline=entry)
+        self.assertEqual(self.run_main(named, *linux), ({"baseline"}, []))
         for options in (("--version", "1.2.3", "--parts", "engine,other"), ("--version", "1.2.3", "--parts", "window-source"),
                         ("--version", "1.2.3"), (*linux, "--parts", "window-source")):
             with self.subTest(options=options), self.assertRaises(SystemExit):
                 self.run_main(data, *options)
+
+    def test_baseline_is_laid_out_alone(self):
+        table = self.dir / "table.json"
+        table.write_text(json.dumps(pins()), encoding="utf-8")
+
+        def run(parts):
+            out, seen = self.dir / parts, []
+
+            def download(parts, root):
+                seen.extend(parts)
+                for name in parts:
+                    (root / name).mkdir(parents=True)
+            with mock.patch.object(inputs, "PINS", table), mock.patch.object(inputs, "download", side_effect=download), \
+                    mock.patch.object(sys, "argv", ["x", "--version", "1.2.4", "--output", str(out), "--parts", parts]), \
+                    mock.patch.object(inputs, "take_members", side_effect=lambda bundles, wanted, dest: dest.mkdir(parents=True)) as members, \
+                    mock.patch.object(inputs, "archive_commit"), mock.patch.object(inputs, "window_proof") as proof, mock.patch("builtins.print"):
+                inputs.main()
+            self.assertFalse(proof.called)
+            self.assertEqual([call.args[0][0].parent.name for call in members.call_args_list], ["sources", "next-sources"])
+            self.assertTrue((out / "baseline/SHA256SUMS-sources.txt").read_text(encoding="utf-8"))
+            return sorted(seen), sorted(p.name for p in out.iterdir())
+        self.assertEqual(run("baseline"), (["next-sources", "sources"], ["baseline"]))
+        self.assertEqual(run("baseline,sources"), (["next-sources", "sources"], ["baseline", "sources"]))
 
     def test_window_of_an_earlier_release_brings_its_package(self):
         content = self.dir / "content"
@@ -384,6 +409,63 @@ class Files(unittest.TestCase):
             self.assertEqual(release.load(out / "logs/privacy.json")["rules"], "public")
         with mock.patch.object(privacy, "PRIVATE_RULES_LOADED", True), self.assertRaises(ValueError):
             release.privacy_release(SimpleNamespace(output=str(out), private_rules=None, public_rules_only=True))
+
+    def test_own_home_folder_is_found_in_any_spelling(self):
+        slash = chr(92)
+        users, name = "Us" + "ers", "Buildhost"
+        home = "C:" + slash + users + slash + name
+        with mock.patch.object(privacy.Path, "is_absolute", return_value=True), \
+                mock.patch.object(privacy.Path, "parts", new_callable=mock.PropertyMock, return_value=("C:" + slash, users, name)):
+            pattern, prefixes = privacy.own_home_rule(home)
+        self.assertEqual(prefixes, [users])
+        rule = re.compile(pattern, re.I)
+        for text in (home, home.lower() + slash + "x", home.replace(slash, slash * 2), home.replace(slash, "/"), f"/c/{users}/{name}/x",
+                     f"/mnt/c/{users}/{name}", f"C:{slash}{users}{slash}BUILDH~1{slash}AppData", home + ".",
+                     f"C%3A%5C{users}%5C{name}%5Cx", f"%2fc%2f{users}%2f{name}", f"file:///C%3A/{users}/{name}"):
+            self.assertTrue(rule.search(text), text)
+        for text in (home + "2", f"C:{slash}{users}{slash}runneradmin", f"{name} at work", f"{slash}{users}", home.replace(name, "My" + name)):
+            self.assertFalse(rule.search(text), text)
+
+    def test_own_home_folder_needs_an_exception_of_its_own(self):
+        """An exception for `user-path` excuses that rule only, one for the home folder has to pin the file, and the report
+        says what was looked for."""
+        out, users = self.dir / "package", "Us" + "ers"
+        for name in ("release/a.txt", "patches/a.patch", "source/a.txt", "SHA256SUMS.txt", "release-assets.json", "release-notes.md"):
+            (out / name).parent.mkdir(parents=True, exist_ok=True)
+            (out / name).write_text("plain\n", encoding="utf-8")
+        line = "C:/" + users + "/Buildhost/src"
+        allow = self.dir / "scripts/privacy-allowlist.json"
+        allow.parent.mkdir()
+        allow.write_text(json.dumps({"exceptions": [{"path": "a.txt", "rule": "user-path", "string_sha256": sha(line.encode())}]}), encoding="utf-8")
+        own = mock.patch.object(privacy, "own_home_rule", return_value=("[\\\\/]+" + users + "[\\\\/]+Buildhost", [users]))
+        args = {"output": str(out), "private_rules": None, "public_rules_only": True}
+        previous = privacy.PRIVATE_RULES_FILE
+        try:
+            privacy.use_rules(None)
+            with own, mock.patch.object(release, "REPO", self.dir):
+                release.privacy_release(SimpleNamespace(**args, own_home=True))
+                self.assertIs(release.load(out / "logs/privacy.json")["own_home"], True)
+                privacy.use_rules(None)
+                (out / "release/a.txt").write_text(line, encoding="utf-8")
+                release.privacy_release(SimpleNamespace(**args))
+                self.assertNotIn("own_home", release.load(out / "logs/privacy.json"))
+                with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                    release.privacy_release(SimpleNamespace(**args, own_home=True))
+                self.assertEqual([e["rule"] for e in release.load(out / "logs/privacy.json")["failures"]], [privacy.OWN_HOME])
+                entry = {"path": "a.txt", "rule": privacy.OWN_HOME, "string_sha256": sha(line.encode())}
+                known = json.loads(allow.read_text(encoding="utf-8"))["exceptions"]
+                allow.write_text(json.dumps({"exceptions": [*known, entry]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Privacy failures"):
+                    release.privacy_release(SimpleNamespace(**args, own_home=True))
+                allow.write_text(json.dumps({"exceptions": [*known, {**entry, "file_sha256": sha(line.encode())}]}), encoding="utf-8")
+                release.privacy_release(SimpleNamespace(**args, own_home=True))
+        finally:
+            privacy.use_rules(previous)
+
+    def test_a_home_folder_that_names_nobody_is_an_error(self):
+        for home in ("relative/home", str(Path(self.dir.anchor) / "root"), str(Path(self.dir.anchor) / "home" / "\u00e5sa")):
+            with self.assertRaises(ValueError):
+                privacy.own_home_rule(home)
 
 
 if __name__ == "__main__":
