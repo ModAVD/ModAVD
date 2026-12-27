@@ -12,16 +12,16 @@
                tools/pubrel/config/package-inputs.json 里，不提交，自己开 PR。两种成品一前一后发时，前一次留下的登记改动不碍事
   -PublicRulesOnly  没有私有规则的电脑用：只用公开规则扫，再查这台电脑自己的用户目录。不给就一定要有
                私有规则；有私有规则的电脑不收这个开关
-  -FromRelease 成品已经发布了，只写登记表：哈希照 GitHub 给的，不用成品文件。上传的电脑令牌只能写 ModAVDPrebuilts、
+  -FromRelease 成品已经发布了，只写登记表：下载清单和 SHA256SUMS.txt 与 GitHub 的摘要核对，不下载 ZIP。上传的电脑令牌只能写 ModAVDPrebuilts、
                开不了主仓的 PR 时，在别的电脑上用它
   -CheckOnly   核到第 5 步，要改 GitHub 的命令只打印出来，登记表也不写
 
-  1. 文件：正好两个，清单里的版本和哈希对得上。
+  1. 文件：正好两个，取副本、记下哈希，清单里的版本和哈希对得上。
   2. 成品：用这份检出里的工具核。引擎要是这一版编的，补丁组和 patches/series.json 一致，许可证说明不缺；窗口要和窗口锁一致。
   3. 源码已公开：检出的 HEAD 在主仓的 main 或发版分支上；引擎各组的基线提交在对应的源码仓库里；窗口锁定的提交是从公开仓库现取的。
      v<版本>、next-v<版本> 这些源码 tag 发整包时才推。还没有时，说明里写公开的基线提交和补丁目录，照着做得到同一棵源码树；有了就写 tag。
   4. 隐私扫描：ZIP 解开逐个文件扫，清单、说明一起扫，0 失败才往下。
-  5. 看 tag：已经发布的只核附件和不可变，不重发；有草稿的核附件，不对就停、草稿留着；没有就建草稿、传附件。
+  5. 看 tag：已经发布的只核附件和不可变，不重发；有草稿的核标题、说明和附件，不对就停、草稿留着；没有就建草稿、传附件。
   6. 发布（不标 Latest），读回来核附件摘要和不可变。
   7. 写登记表。
 
@@ -100,7 +100,7 @@ function Invoke-Tool([string]$script, [string[]]$options, [string]$what) {
 }
 # 草稿不绑 tag，只能列出来找
 function Find-Release {
-    $jq = ".[] | select(.tag_name == `"$Tag`") | {id, draft, immutable, html_url, assets: [.assets[] | {name, size, digest}]} | tojson"
+    $jq = ".[] | select(.tag_name == `"$Tag`") | {id, draft, name, body, immutable, html_url, assets: [.assets[] | {name, size, digest}]} | tojson"
     $found = @(Invoke-Gh api "repos/$Repo/releases?per_page=100" --paginate --jq $jq | Where-Object { $_ } | ForEach-Object { $_ | ConvertFrom-Json })
     if ($found.Count -gt 1) { Fail "$Repo 有 $($found.Count) 个 $Tag（含草稿），先人工清理" }
     $found
@@ -108,12 +108,38 @@ function Find-Release {
 function Assert-Immutable($release) {
     if ($release.immutable -ne $true) { Fail "$Tag 不是不可变的：到 $Repo 的设置里核对「不可变 Release」" }
 }
+function Test-ByteCount($value) { ($value -is [long] -or $value -is [int]) -and $value -gt 0 }
+function Read-Manifest([string]$path, [string]$zipSha, $zipSize) {
+    $m = Read-Json $path
+    $archive = if ($Kind -ceq 'engine') { $m.artifact } else { $m.archive }
+    $built = if ($Kind -ceq 'engine') { $archive.marker.version } else { $m.version }
+    if ($built -isnot [string] -or $built -cne $Version) { Fail "清单里的版本是 $built，不是 $Version" }
+    if ($archive.sha256 -isnot [string] -or $archive.sha256 -cne $zipSha) { Fail "$ZipName 的 SHA-256 和清单记的 $($archive.sha256) 不一样" }
+    if (-not (Test-ByteCount $zipSize) -or -not (Test-ByteCount $archive.size) -or $archive.size -ne $zipSize) {
+        Fail "$ZipName 的 ZIP 大小不符，清单和附件的字节数必须是相同的正整数"
+    }
+    $m
+}
+function Assert-AssetNames($release) {
+    $names = @($release.assets.name | Sort-Object)
+    $want = @($ZipName, $ManifestName, 'SHA256SUMS.txt')
+    if ($names.Count -ne $want.Count -or @($want | Where-Object { $_ -cnotin $names }).Count) {
+        Fail "$Tag 的附件是 $($names -join '、')，应该是 $($want -join '、')：$($release.html_url)"
+    }
+}
 function Assert-Assets($release) {
-    $names = @($release.assets.name | Sort-Object) -join '、'; $want = @($Upload.Keys | Sort-Object) -join '、'
-    if ($names -cne $want) { Fail "$Tag 的附件是 $names，应该是 ${want}：$($release.html_url)" }
+    Assert-AssetNames $release
     foreach ($a in $release.assets) {
-        if ($a.size -ne (Get-Item -LiteralPath $Upload[$a.name]).Length -or $a.digest -cne "sha256:$(Sha $Upload[$a.name])") {
+        if (-not (Test-ByteCount $a.size) -or $a.size -ne $sizes[$a.name] -or $a.digest -cne "sha256:$($sha[$a.name])") {
             Fail "$Tag 的附件 $($a.name) 和本机的不是同一份：$($release.html_url)"
+        }
+    }
+}
+function Assert-Originals {
+    foreach ($name in $ZipName, $ManifestName) {
+        $path = Join-Path $Artifacts $name
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Sha $path) -cne $sha[$name]) {
+            Fail "$name 已变，先确认编译完成，再从头核对"
         }
     }
 }
@@ -148,37 +174,56 @@ function Write-Registration([string]$zipSha, [string]$manifestSha) {
     }
 }
 
-if ($FromRelease) {
+function Register-Release {
     Step "$Repo 的 $Tag"
     $release = Find-Release
     if (-not $release -or $release.draft) { Fail "$Repo 还没有发布 $Tag" }
     Assert-Immutable $release
-    $names = @($release.assets.name | Sort-Object) -join '、'; $want = @($ZipName, $ManifestName, 'SHA256SUMS.txt' | Sort-Object) -join '、'
-    if ($names -cne $want) { Fail "$Tag 的附件是 $names，应该是 ${want}：$($release.html_url)" }
+    Assert-AssetNames $release
     $sha = @{}
     foreach ($a in $release.assets) {
         if ($a.digest -cnotmatch '\Asha256:([0-9a-f]{64})\z') { Fail "GitHub 没有给出 $($a.name) 的 SHA-256：$($a.digest)" }
         $sha[$a.name] = $Matches[1]
     }
-    Ok "已发布、不可变：$($release.html_url)"
+    Invoke-Gh release download $Tag --repo $Repo --pattern $ManifestName --pattern SHA256SUMS.txt --dir $Work | Out-Null
+    foreach ($a in $release.assets) {
+        if ($a.name -ceq $ZipName) { $zipSize = $a.size; continue }
+        $path = Join-Path $Work $a.name
+        if (-not (Test-ByteCount $a.size) -or $a.size -ne (Get-Item -LiteralPath $path).Length -or $sha[$a.name] -cne (Sha $path)) {
+            Fail "$($a.name) 和 GitHub 的大小或摘要不符"
+        }
+    }
+    Read-Manifest (Join-Path $Work $ManifestName) $sha[$ZipName] $zipSize | Out-Null
+    $lines = [IO.File]::ReadAllLines((Join-Path $Work 'SHA256SUMS.txt'))
+    if ($lines.Count -ne 2 -or "$($sha[$ZipName])  $ZipName" -cnotin $lines -or "$($sha[$ManifestName])  $ManifestName" -cnotin $lines) {
+        Fail "SHA256SUMS.txt 的内容与 $ZipName、$ManifestName 的摘要不符"
+    }
+    Ok "已发布、不可变，清单和校验文件一致：$($release.html_url)"
     Write-Registration $sha[$ZipName] $sha[$ManifestName]
-    return
 }
 
-$Artifacts = (Resolve-Path -LiteralPath $Artifacts).Path
 $Work = Join-Path $TempRoot "publish-prebuilt-$Kind-$PID"
 if (Test-Path -LiteralPath $Work) { throw "$Work 已经在了" }
-New-Item -ItemType Directory -Path $Work | Out-Null
+$Work = (New-Item -ItemType Directory -Path $Work).FullName
+$locks = @()
 try {
+    if ($FromRelease) { Register-Release; return }
+    $Artifacts = (Resolve-Path -LiteralPath $Artifacts).Path
     Step "1. $Artifacts 里的成品"
     $have = @(Get-ChildItem -LiteralPath $Artifacts -Force | ForEach-Object Name | Sort-Object) -join '、'
     if ($have -cne (@($ZipName, $ManifestName | Sort-Object) -join '、')) { Fail "$Artifacts 里应该正好是 $ZipName 和 $ManifestName，现在是 $have" }
-    $Zip = Join-Path $Artifacts $ZipName; $ManifestFile = Join-Path $Artifacts $ManifestName
-    $manifest = Read-Json $ManifestFile
-    $built, $archive = if ($Kind -ceq 'engine') { $manifest.artifact.marker.version, $manifest.artifact } else { $manifest.version, $manifest.archive }
-    if ($built -cne $Version) { Fail "清单里的版本是 $built，不是 $Version" }
-    if ($archive.sha256 -cne (Sha $Zip)) { Fail "$ZipName 的 SHA-256 和清单记的 $($archive.sha256) 不一样" }
-    Ok "$ZipName：$($archive.sha256)"
+    # 核成品、扫描和上传都用同一份临时副本。Windows 上保持只读共享，直到登记完才允许改写或替换。
+    $sha = @{}; $sizes = @{}
+    foreach ($name in $ZipName, $ManifestName) {
+        $path = Join-Path $Work $name
+        [IO.File]::Copy((Join-Path $Artifacts $name), $path)
+        $locks += [IO.File]::OpenRead($path)
+        $sha[$name] = Sha $path
+        $sizes[$name] = (Get-Item -LiteralPath $path).Length
+    }
+    $Zip = Join-Path $Work $ZipName; $ManifestFile = Join-Path $Work $ManifestName
+    $manifest = Read-Manifest $ManifestFile $sha[$ZipName] $sizes[$ZipName]
+    Ok "$ZipName：$($sha[$ZipName])"
 
     Step '2. 核成品'
     $status = @(& git -C $Repository status --porcelain)
@@ -267,9 +312,14 @@ try {
             '### 许可证 / Licenses', '', "包含 GPL-2.0 的 QEMU 代码和 LGPL-3.0 的 Qt 6.5.3，全部许可证在 zip 的 ``LICENSES`` 目录。对应源码也在 [$bundle]($bundleUrl)。", '',
             "Contains QEMU code under GPL-2.0 and Qt 6.5.3 under LGPL-3.0. All licenses are in the ``LICENSES`` folder of the zip. The corresponding source is also in [$bundle]($bundleUrl).")
     }
-    $NotesFile = Join-Path $Work 'notes.md'; [IO.File]::WriteAllText($NotesFile, ($text -join "`n") + "`n", $Utf8)
+    $notes = ($text -join "`n") + "`n"
+    $NotesFile = Join-Path $Work 'notes.md'; [IO.File]::WriteAllText($NotesFile, $notes, $Utf8)
     $SumsFile = Join-Path $Work 'SHA256SUMS.txt'
-    [IO.File]::WriteAllText($SumsFile, "$(Sha $Zip)  $ZipName`n$(Sha $ManifestFile)  $ManifestName`n", $Utf8)
+    [IO.File]::WriteAllText($SumsFile, "$($sha[$ZipName])  $ZipName`n$($sha[$ManifestName])  $ManifestName`n", $Utf8)
+    $locks += [IO.File]::OpenRead($NotesFile)
+    $locks += [IO.File]::OpenRead($SumsFile)
+    $sha['SHA256SUMS.txt'] = Sha $SumsFile
+    $sizes['SHA256SUMS.txt'] = (Get-Item -LiteralPath $SumsFile).Length
     $Upload = [ordered]@{ $ZipName = $Zip; $ManifestName = $ManifestFile; 'SHA256SUMS.txt' = $SumsFile }
 
     $rulesName = if ($PublicRulesOnly) { '公开规则加本机的用户目录' } else { '私有规则' }
@@ -283,18 +333,32 @@ try {
 
     Step "5. $Repo 的 $Tag"
     $release = Find-Release
+    $retry = "请到 https://github.com/$Repo/releases 核对 $Tag，确认草稿不完整或不符后，删除草稿再重跑"
     if (-not $release) {
         if (Find-Gh api "repos/$Repo/git/ref/tags/$Tag" --jq .object.sha) { Fail "$Repo 已经有 tag $Tag，却没有 Release：人工核" }
-        Invoke-Change (@('release', 'create', $Tag, '--draft', '--repo', $Repo, '--title', $title, '--notes-file', $NotesFile) + @($Upload.Values))
-        if (-not $CheckOnly) { $release = Find-Release; if (-not $release) { Fail '建完草稿以后没找到它' } }
+        Assert-Originals
+        try {
+            Invoke-Change (@('release', 'create', $Tag, '--draft', '--repo', $Repo, '--title', $title, '--notes-file', $NotesFile) + @($Upload.Values))
+            if (-not $CheckOnly) { $release = Find-Release; if (-not $release) { Fail '建完草稿以后没找到它' } }
+        } catch { throw "$($_.Exception.Message)。$retry" }
     }
     if ($release) {
-        Assert-Assets $release
+        try {
+            Assert-Assets $release
+            if ($release.draft -and ($release.name -cne $title -or
+                    ([string]$release.body).Replace("`r`n", "`n").TrimEnd("`n") -cne $notes.TrimEnd("`n"))) {
+                Fail "$Tag 草稿的标题或说明和本次核过的不一致"
+            }
+        } catch {
+            if ($release.draft) { throw "$($_.Exception.Message)。$retry" }
+            throw
+        }
         Ok "$(if ($release.draft) { '草稿' } else { '已经发布过，不重发' })，$($Upload.Count) 个附件和本机一致：$($release.html_url)"
     }
 
     Step '6. 发布'
     if (-not $release -or $release.draft) {
+        Assert-Originals
         $id = if ($release) { "$($release.id)" } else { '<草稿 id>' }
         Invoke-Change @('api', '-X', 'PATCH', "repos/$Repo/releases/$id", '-F', 'draft=false', '-f', 'make_latest=false', '--jq', '.html_url')
         if (-not $CheckOnly) {
@@ -308,5 +372,9 @@ try {
         Ok "已发布、不可变：$($release.html_url)"
     }
 
-    Write-Registration (Sha $Zip) (Sha $ManifestFile)
-} finally { Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue }
+    Assert-Originals
+    Write-Registration $sha[$ZipName] $sha[$ManifestName]
+} finally {
+    foreach ($stream in $locks) { $stream.Dispose() }
+    Remove-Item -LiteralPath $Work -Recurse -Force -ErrorAction SilentlyContinue
+}

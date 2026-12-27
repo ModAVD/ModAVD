@@ -63,11 +63,11 @@ function New-Artifacts([string]$kind, [string]$name, [string]$content = 'program
     $zip = Join-Path $dir $(if ($kind -eq 'engine') { 'sdk-repo-windows-emulator-developer.zip' } else { 'window-win-x64.zip' })
     [IO.Compression.ZipFile]::CreateFromDirectory($payload, $zip)
     if ($kind -eq 'engine') {
-        $manifest = [ordered]@{ bazelVersion = '9.3.3'; artifact = @{ sha256 = (FileSha $zip); marker = @{ version = $version } }
+        $manifest = [ordered]@{ bazelVersion = '9.3.3'; artifact = @{ size = (Get-Item -LiteralPath $zip).Length; sha256 = (FileSha $zip); marker = @{ version = $version } }
             groups = @($groups | ForEach-Object { [ordered]@{ dir = "next/$($_[2])/1"; repo = $_[0]; base = (Hex40 $_[4]); patches = 2; tree = "tree-$($_[2])" } }) }
         Put (Join-Path $dir 'build-next-manifest.json') ($manifest | ConvertTo-Json -Depth 5)
     } else {
-        $manifest = [ordered]@{ version = $version; archive = @{ sha256 = (FileSha $zip) }; source = @{ repo = 'https://github.com/ModAVD/ModAVDQemu'; commit = (Hex40 '7'); toolchain = 'clang-cl 22' } }
+        $manifest = [ordered]@{ version = $version; archive = @{ size = (Get-Item -LiteralPath $zip).Length; sha256 = (FileSha $zip) }; source = @{ repo = 'https://github.com/ModAVD/ModAVDQemu'; commit = (Hex40 '7'); toolchain = 'clang-cl 22' } }
         Put (Join-Path $dir 'window-runtime-manifest.json') ($manifest | ConvertTo-Json -Depth 5)
     }
     $dir
@@ -76,6 +76,7 @@ function New-Artifacts([string]$kind, [string]$name, [string]$content = 'program
 function Get-Release([string]$dir, [bool]$draft, [scriptblock]$change) {
     $files = @(Get-ChildItem -LiteralPath $dir | Sort-Object { $_.Extension -ne '.zip' })
     $sums = ((@($files | ForEach-Object { "$(FileSha $_.FullName)  $($_.Name)" })) -join "`n") + "`n"
+    Put (Join-Path $WorkDir 'SHA256SUMS.txt') $sums
     $assets = @($files | ForEach-Object { [ordered]@{ name = $_.Name; size = $_.Length; digest = "sha256:$(FileSha $_.FullName)" } })
     $assets += [ordered]@{ name = 'SHA256SUMS.txt'; size = $sums.Length; digest = "sha256:$([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($sums))).ToLowerInvariant())" }
     $release = [ordered]@{ id = 9; draft = $draft; immutable = -not $draft; html_url = 'https://example.invalid/r'; assets = $assets }
@@ -85,8 +86,11 @@ function Get-Release([string]$dir, [bool]$draft, [scriptblock]$change) {
 $listRe = 'api repos/ModAVD/ModAVDPrebuilts/releases\?per_page=100 --paginate --jq .*'; $createRe = 'release create .*'; $publishRe = 'api -X PATCH repos/ModAVD/ModAVDPrebuilts/releases/9 .*'
 # $listed：已经在的 Release（空就是没有）；$tagged：源码 tag 和整包都已经发了
 function Set-GitHub([string]$kind, [string]$dir, [string]$listed = '', [bool]$tagged = $false, $more = @()) {
+    $json = (Get-ChildItem -LiteralPath $dir -Filter '*.json').FullName
+    $download = "release download $kind-win-x64-v$(E $Ver) --repo ModAVD/ModAVDPrebuilts --pattern $(E (Split-Path $json -Leaf)) --pattern SHA256SUMS\.txt --dir .+"
     $rules = @($more) + @(
-        (Rule $listRe (Get-Release $dir $false) @{ after = $publishRe }), (Rule $listRe (Get-Release $dir $true) @{ after = $createRe }), (Rule $listRe $listed),
+        (Rule $listRe (Get-Release $dir $false) @{ after = $publishRe }), (Rule $listRe (Get-Release $dir $true) @{ after = $createRe; created = $true }), (Rule $listRe $listed),
+        (Rule $download $null @{ download = @($json, (Join-Path $WorkDir 'SHA256SUMS.txt')) }),
         (Rule $createRe 'https://example.invalid/r'), (Rule $publishRe 'https://example.invalid/r'),
         (Rule "api repos/ModAVD/ModAVDPrebuilts/git/ref/tags/$kind-win-x64-v$(E $Ver) --jq \.object\.sha" $null $none),
         (Rule "api repos/ModAVD/ModAVD/compare/$script:head\.\.\.main\?per_page=1 --jq \.status" 'ahead'),
@@ -147,6 +151,40 @@ try {
     function Reset-Table { [IO.File]::WriteAllText($table, $tableText, $utf8) }
     $engine = New-Artifacts 'engine' 'engine'; $window = New-Artifacts 'window' 'window'
 
+    # 摘要和版本都对，ZIP 大小也要一致，不能用字符串或布尔值代替字节数。
+    foreach ($kind in 'engine', 'window') {
+        $bad = New-Artifacts $kind "size-$kind"
+        $path = (Get-ChildItem -LiteralPath $bad -Filter '*.json').FullName
+        $data = [IO.File]::ReadAllText($path) | ConvertFrom-Json
+        $archive = if ($kind -eq 'engine') { $data.artifact } else { $data.archive }
+        $archive.size = if ($kind -eq 'engine') { $archive.size + 1 } else { [string]$archive.size }
+        Put $path ($data | ConvertTo-Json -Depth 5)
+        Set-GitHub $kind $bad (Get-Release $bad $false)
+        Check-Stop (Run $kind '' @('-FromRelease')) 'ZIP 大小不符' "只登记 $kind 的清单大小不对"
+        Check-Stop (Run $kind $bad) 'ZIP 大小不符' "上传 $kind 的清单大小不对"
+    }
+    foreach ($badSize in @([string](Get-Item -LiteralPath (Join-Path $engine 'sdk-repo-windows-emulator-developer.zip')).Length, $true)) {
+        Set-GitHub 'engine' $engine (Get-Release $engine $false { param($x) $x.assets[0].size = $badSize })
+        Check-Stop (Run 'engine' '' @('-FromRelease')) 'ZIP 大小不符' 'GitHub 的 ZIP 大小不是整数'
+    }
+
+    # 扫描后、建草稿前重编，连第一次上传都不能发生。
+    $changing = New-Artifacts 'window' 'changing'
+    foreach ($name in 'window-runtime-manifest.json', 'window-win-x64.zip') {
+        Set-GitHub 'window' $changing '' $false @((Rule 'api repos/ModAVD/ModAVDPrebuilts/git/ref/tags/.*' $null ($none + @{ rebuild = $name })))
+        Check-Stop (Run 'window' $changing) "$name 已变" '扫描后文件变动'
+    }
+    # 上传时原件重编，不发布草稿。发布时原件重编，不把新哈希写进登记表。
+    foreach ($name in 'window-runtime-manifest.json', 'window-win-x64.zip') {
+        Copy-Item -LiteralPath (Join-Path $window $name) -Destination $changing -Force
+    }
+    Set-GitHub 'window' $changing '' $false @((Rule $createRe $null @{ rebuild = 'window-win-x64.zip' }))
+    Check-Stop (Run 'window' $changing) 'window-win-x64.zip 已变' '建草稿时重编' 1
+    Copy-Item -LiteralPath (Join-Path $window 'window-win-x64.zip') -Destination $changing -Force
+    Set-GitHub 'window' $changing '' $false @((Rule $publishRe $null @{ rebuild = 'window-runtime-manifest.json' }))
+    Check-Stop (Run 'window' $changing) 'window-runtime-manifest.json 已变' '发布时重编' 2
+    Remove-Item -LiteralPath $toolLog
+
     # ======== -CheckOnly：全核一遍，一条改动命令都不到 GitHub，登记表不动 ========
     Set-GitHub 'engine' $engine
     $r = Run 'engine' $engine @('-CheckOnly')
@@ -162,6 +200,7 @@ try {
     # 说明在建草稿的那一刻另存一份看
     $r = Run 'engine' $engine
     Check ($r.Code -eq 0 -and $r.Changes.Count -eq 2 -and $r.Changes[0] -match '^release create .*--draft ' -and $r.Changes[1] -match '-F draft=false -f make_latest=false') "引擎：$($r.Code)`n$($r.Text)"
+    Copy-Item -LiteralPath (Join-Path $WorkDir 'draft.json') -Destination (Join-Path $WorkDir 'engine-draft.json')
     $new = [IO.File]::ReadAllText($table); $now = $new | ConvertFrom-Json -AsHashtable
     $zipSha = FileSha (Join-Path $engine 'sdk-repo-windows-emulator-developer.zip'); $jsonSha = FileSha (Join-Path $engine 'build-next-manifest.json')
     $want = $tableText.Replace('"version": "0.59.0",' + "`n  `"build`"", '"version": "0.60.0",' + "`n  `"build`"").Replace("  `"content`": `"$(Hex40 'e')`",`n", '').Replace('engine-win-x64-v0.59.0', 'engine-win-x64-v0.60.0').Replace('1' * 64, $zipSha).Replace('2' * 64, $jsonSha)
@@ -186,12 +225,22 @@ try {
     Check ($r.Code -eq 0 -and $r.Text.Contains('没有要改的')) "再跑一次：$($r.Code)`n$($r.Text)"
     Reset-Table
     # 草稿在：核过接着发
-    Set-GitHub 'engine' $engine (Get-Release $engine $true)
+    $saved = [IO.File]::ReadAllText((Join-Path $WorkDir 'engine-draft.json')) | ConvertFrom-Json
+    $resume = { param($x) $x.name = $saved.name; $x.body = $saved.body.TrimEnd("`n").Replace("`n", "`r`n") }
+    Set-GitHub 'engine' $engine (Get-Release $engine $true $resume)
     $r = Run 'engine' $engine
     Check ($r.Code -eq 0 -and $r.Changes.Count -eq 1 -and $r.Changes[0] -match 'draft=false') "接着草稿发：$($r.Code)`n$($r.Text)"
     Reset-Table
 
     # ======== 对不上就停 ========
+    foreach ($field in 'name', 'body') {
+        Set-GitHub 'engine' $engine (Get-Release $engine $true { param($x) & $resume $x; $x[$field] += 'old' })
+        Check-Stop (Run 'engine' $engine) '草稿的标题或说明' "草稿 $field 和现在不同"
+    }
+    Set-GitHub 'engine' $engine '' $false @((Rule $createRe $null @{ code = 1; err = 'upload interrupted' }))
+    Check-Stop (Run 'engine' $engine) '删除草稿' '上传中断' 1
+    Set-GitHub 'engine' $engine (Get-Release $engine $true { param($x) $x.assets = @() })
+    Check-Stop (Run 'engine' $engine) '删除草稿' '上一次没传完'
     foreach ($draft in $true, $false) {
         foreach ($case in @(@({ param($x) $x.assets = @($x.assets | Select-Object -First 2) }, '的附件是', '少了附件'), @({ param($x) $x.assets[0].digest = "sha256:$('0' * 64)" }, '和本机的不是同一份', '摘要不对'),
                 @({ param($x) $x.assets[1].size = 1 }, '和本机的不是同一份', '大小不对'))) {
@@ -267,13 +316,34 @@ try {
             $tools[2] -match "--baseline $(E $Matches[1])\\baseline ") "取基线：$($r.Code) $($tools -join ' / ')`n$($r.Text)"
     }
 
-    # ======== -FromRelease：只按 GitHub 给的哈希写登记表，和上传的那台写出来的一样 ========
+    # ======== -FromRelease：清单和校验文件与 GitHub 的摘要一致，登记与上传时相同 ========
     Set-GitHub 'engine' $engine (Get-Release $engine $false)
     $r = Run 'engine' '' @('-FromRelease', '-CheckOnly')
     Check ($r.Code -eq 0 -and $r.Text.Contains('没写') -and [IO.File]::ReadAllText($table) -ceq $tableText) "只登记，先看一遍：$($r.Code)`n$($r.Text)"
     $r = Run 'engine' '' @('-FromRelease')
     Check ($r.Code -eq 0 -and $r.Changes.Count -eq 0 -and [IO.File]::ReadAllText($table) -ceq $want) "只登记：$($r.Code)`n$($r.Text)"
     Reset-Table
+    Set-GitHub 'window' $window (Get-Release $window $false)
+    $r = Run 'window' '' @('-FromRelease', '-CheckOnly')
+    Check ($r.Code -eq 0 -and @($r.Calls -match '^release download .*window-runtime-manifest\.json').Count -eq 1) "只登记窗口：$($r.Code)`n$($r.Text)"
+    Set-GitHub 'window' $old (Get-Release $old $false)
+    Check-Stop (Run 'window' '' @('-FromRelease')) '清单里的版本是 0.59.0' '登记了别的版本'
+    $wrong = New-Artifacts 'engine' 'wrong'
+    [IO.File]::AppendAllText((Join-Path $wrong 'sdk-repo-windows-emulator-developer.zip'), 'x')
+    Set-GitHub 'engine' $wrong (Get-Release $wrong $false)
+    Check-Stop (Run 'engine' '' @('-FromRelease')) '和清单记的' '清单对应别的 ZIP'
+    Set-GitHub 'engine' $engine (Get-Release $engine $false { param($x) $x.assets[1].digest = "sha256:$('3' * 64)" })
+    Check-Stop (Run 'engine' '' @('-FromRelease')) 'build-next-manifest.json 和 GitHub' '下载的清单不对'
+    $sums = Join-Path $WorkDir 'SHA256SUMS.txt'
+    Set-GitHub 'engine' $engine (Get-Release $engine $false)
+    [IO.File]::AppendAllText($sums, 'x')
+    Check-Stop (Run 'engine' '' @('-FromRelease')) 'SHA256SUMS.txt 和 GitHub' '下载的校验文件不对'
+    $badSums = [IO.File]::ReadAllText($sums).TrimEnd('x').Replace($zipSha, '0' * 64)
+    Put $sums $badSums
+    $badDigest = FileSha $sums
+    Set-GitHub 'engine' $engine (Get-Release $engine $false { param($x) $x.assets[2].digest = "sha256:$badDigest" })
+    Put $sums $badSums
+    Check-Stop (Run 'engine' '' @('-FromRelease')) 'SHA256SUMS.txt 的内容' '校验文件里写了别的哈希'
     Set-GitHub 'engine' $engine
     Check-Stop (Run 'engine' '' @('-FromRelease')) '还没有发布 engine-win-x64-v0.60.0' '还没有 Release'
     Set-GitHub 'engine' $engine (Get-Release $engine $true)

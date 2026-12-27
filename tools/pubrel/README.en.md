@@ -73,12 +73,16 @@ The engine and the window can be built on any Windows computer. Besides the tool
    pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <version> -Artifacts <folder> -PublicRulesOnly -CheckOnly
    ```
 
-   It checks the patch groups, the window lock, the license notices and the public source commits, scans, makes a draft, checks the files and publishes it. `-Kind window` uploads the window; without a source baseline it takes one out of the published source bundles, which downloads about 1.8 GB more.
-3. Register: the same command writes the hashes into `package-inputs.json` of that checkout. When the token there can only write to ModAVDPrebuilts and cannot open a pull request here, write just the table on the computer you open pull requests from, with the hashes that GitHub gives:
+   The script copies the ZIP and manifest to a temporary folder and records their SHA-256 hashes. It uses those copies to check the patch groups, window lock, license notices and public source commits, then scans and uploads the same files. Use `-Kind window` for the window. If the source baseline is missing, the script retrieves it from the published source bundles, downloading about 1.8 GB more. Wait for the script to finish before rebuilding in the original folder. It stops if the files change.
+
+   After an interrupted upload, check the draft for this tag in ModAVDPrebuilts. A rerun publishes an existing draft only if its title, notes and all three assets match the current run. If you confirm the draft is incomplete or differs, delete that draft manually and rerun. Published releases are immutable. Corrections require a new version.
+3. Register: the same command writes the verified hashes into `package-inputs.json` in that checkout. If the build computer's token only grants write access to ModAVDPrebuilts, update the table on the computer you use to open pull requests:
 
    ```powershell
    pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <version> -FromRelease
    ```
+
+   `-FromRelease` requires a published, immutable release. It downloads only the manifest and `SHA256SUMS.txt`, checks their sizes and digests against GitHub, then verifies the version, ZIP size and hash in the manifest and both entries in the checksum file. Add `-CheckOnly` to run these checks without writing the table.
 
 4. The package is still [assembled on GitHub](#continuing-with-a-package-from-github). To try one on that computer, use `package-from-releases.ps1` with `-CheckHome`.
 
