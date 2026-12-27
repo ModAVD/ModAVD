@@ -92,10 +92,10 @@ index 0000000..1111111 100644
    ck(slSetConstants(c,token,viewport),"V4 SR constants");barrier(list,output,R,U);
    sl::Resource src(sl::ResourceType::eTex2d,ci,R),dst(sl::ResourceType::eTex2d,output,U),
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
-index cb23a05..ad034e1 100644
+index cb23a05..d64b118 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
-@@ -659,7 +659,12 @@ struct HostNativeFrameWindow::Impl {
+@@ -659,7 +659,15 @@ struct HostNativeFrameWindow::Impl {
               if(kind==Backend::Dlss&&active)cv.wait_for(lock,std::chrono::milliseconds(8),wake);
               else
  #endif
@@ -103,13 +103,16 @@ index cb23a05..ad034e1 100644
 +             if(retryAt!=NativeClock::time_point{}&&kind!=Backend::Dlss){
 +                 const auto now=NativeClock::now();
 +                 const auto wait=retryAt>now?std::chrono::duration_cast<std::chrono::milliseconds>(retryAt-now)+std::chrono::milliseconds(1):std::chrono::milliseconds(0);
-+                 cv.wait_for(lock,std::min(wait,std::chrono::milliseconds(4)),wake);
++                 const auto rejectedSeq=job?job->sequence:0;
++                 cv.wait_for(lock,std::min(wait,std::chrono::milliseconds(4)),[&]{
++                     return stopping||epoch!=currentEpoch||providerUpdate||(job&&job->sequence!=rejectedSeq);
++                 });
 +                 retryAt={};
 +             }else if(ctx&&ctx->asynchronous())cv.wait_for(lock,std::chrono::milliseconds(100),wake);
               else cv.wait(lock,wake);
               if(stopping)break;
               providerUpdate=false;
-@@ -789,6 +794,15 @@ struct HostNativeFrameWindow::Impl {
+@@ -789,6 +797,15 @@ struct HostNativeFrameWindow::Impl {
                          // Cadence is measured from the last actual SDK anchor.
                          // A single miss need not destroy temporal history.
                          continue;

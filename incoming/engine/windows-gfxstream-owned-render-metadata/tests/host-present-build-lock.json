@@ -109,7 +109,7 @@
       },
       {
         "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0008-windows-fishtank-v4-consumer-cadence-and-sr-fixes.patch",
-        "sha256": "76b6a8d0e737a11b8bc5f9256b68107d0a2807e1029a13741af22b35ff16eaaf"
+        "sha256": "14fc3a92663eb97fede71ad5cf006d8743b2158f650075b3cf33d3bc9343219f"
       }
     ],
     "base_tree": "106f3349d351ae98f081ea155ea6f056774d84ac"
