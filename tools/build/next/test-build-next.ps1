@@ -643,6 +643,11 @@ if ((Get-NextBazelVersion @('OpenJDK warning', 'Build label: 9.3.3', 'Build targ
     throw 'Did not read the version from a multi-line bazel version output.'
 }
 Assert-Failure { Get-NextBazelVersion @('Build target: @@//x') } 'Build label'
+$versionRoot = Join-Path $base 'bazel-version'
+New-Item -ItemType Directory -Path $versionRoot | Out-Null
+[IO.File]::WriteAllText((Join-Path $versionRoot '.bazelversion'), "9.3.3`n")
+Assert-NextBazelVersion '9.3.3' $versionRoot
+Assert-Failure { Assert-NextBazelVersion '9.4.0' $versionRoot } 'asks for 9.3.3'
 $fakeVersion = @(& $st.Fake @($st.Startup) version 2>&1 | ForEach-Object { "$_" })
 if ($LASTEXITCODE) { throw "Fake bazel version failed: $($fakeVersion -join ' ')" }
 if ((Get-NextBazelVersion $fakeVersion) -ne '9.3.3') { throw 'The fake version output did not parse.' }
