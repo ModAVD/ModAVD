@@ -32,7 +32,9 @@ def zipped(files, top=""):
     raw = io.BytesIO()
     with zipfile.ZipFile(raw, "w") as z:
         for name, data in files.items():
-            z.writestr(top + name, data)
+            info = zipfile.ZipInfo(top + name)   # its fixed date: the same files are always the same bytes
+            info.external_attr = 0o600 << 16
+            z.writestr(info, data)
     return raw.getvalue()
 
 
