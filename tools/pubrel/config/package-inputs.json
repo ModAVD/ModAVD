@@ -43,5 +43,17 @@
         "ModAVD-0.59.0-sources.zip": "c9df0d8e0eeb20bc4eafd70242011844118d1f2d56ed14704f2d77cbd2d8bd24"
       }
     }
+  },
+  "linux-x64": {
+    "version": "0.61.0",
+    "window": {
+      "repo": "ModAVD/ModAVDPrebuilts",
+      "tag": "window-linux-x64-v0.59.0",
+      "files": {
+        "ModAVD-Fishtank-0.1.0-linux-x64.tar.gz": "e3f124ba9a31ff5fa46793ae01ed7697de6f86a2fd9e31d99be424baaa4e2f92",
+        "ModAVD-Fishtank-0.1.0-linux-x64-sources.tar.gz": "bc516ef8f720891d86fb7676854a0def3db5a3cbce5b1394f9aec39f0090e468",
+        "window-runtime-manifest.json": "b38fc1a0b4bf74357897686cd6d8432211e4a7b21cc60e6f368ac45335143bd3"
+      }
+    }
   }
 }
