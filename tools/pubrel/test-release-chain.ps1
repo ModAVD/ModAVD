@@ -1810,6 +1810,11 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     $KeepIncoming = @()
     $got = Find-Issues @()
     Check ($got[0].Kind -eq 'close' -and $got[0].Prs -join ',' -eq 'ModAVD#563,ModAVDManager#386') 'without KeepIncoming both PRs count'
+    # release.yml：修复合进了 main、没进发版分支的，这一版里没有
+    $Unattended = $true
+    $ReleaseBranch = 'release/0.53'; $Route = @{ Head = Invoke-Git $Repository rev-parse HEAD }
+    $got = Find-Issues @()
+    Check ($got.Count -eq 1 -and $got[0].Kind -eq 'hold' -and $got[0].Note -match 'ModAVD/ModAVD#563 还没进 release/0\.53' -and -not $got[0].Prs) 'unattended: a fix that is only on main holds its issue'
 }
 
 # 下一版：上一版分支已有前两个补丁，只打新增的第三个
