@@ -1,16 +1,15 @@
 {
   "schema": 1,
-  "version": "0.60.0",
+  "version": "0.61.0",
   "build": "0.53",
-  "content": "4f3a1fcd37ad348d938aed9e77ae092a81f66e56",
   "keep_incoming": ["window/linux-next-fishtank"],
   "win-x64": {
     "engine": {
       "repo": "ModAVD/ModAVDPrebuilts",
-      "tag": "engine-win-x64-v0.60.0",
+      "tag": "engine-win-x64-v0.61.0",
       "files": {
-        "sdk-repo-windows-emulator-developer.zip": "0fb9d94aedc57b0f941610282f9d127b545a8263259184770ee0646412d87b1d",
-        "build-next-manifest.json": "f933c5e0f31d58ff8b7a6a4b074227551d7ab4393787de215476471d624a3dcb"
+        "sdk-repo-windows-emulator-developer.zip": "750899a78bcf7003245036ced4e7d3d6e592db7e2dd2e565cd2e9a9affeb38ee",
+        "build-next-manifest.json": "649e67e62baa579cf7e47c5042aaf704ab59ac46439645bd3f6cb00f83299f28"
       }
     },
     "window": {
