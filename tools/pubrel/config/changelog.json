@@ -1,5 +1,47 @@
 [
   {
+    "version": "v0.61.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "变更": [
+        "新引擎内置录屏按原画面比例录制较低分辨率的视频时更省内存 (#965)",
+        "Windows 新引擎暂停实例时可释放一部分闲置内存 (#973)"
+      ],
+      "修复": [
+        "问题包摘要能识别更多 Vulkan 内存分配失败日志，以及紧接在客体内核输出后的错误 (ModAVD/ModAVDManager#727)",
+        "Windows 新引擎开机时，设备刚连接就从 ADB 列表消失会自动补登记一次，减少等待 (ModAVD/ModAVDManager#728)",
+        "同一显示器的两台模拟器窗口排成一行时，贴齐工作区顶部，不再垂直居中 (ModAVD/ModAVDManager#729)"
+      ]
+    },
+    "changes_en": {
+      "Changed": [
+        "The new engine’s built-in recorder uses less memory when recording at a lower resolution with the same aspect ratio (#965)",
+        "On Windows, pausing an instance with the new engine can free some unused memory (#973)"
+      ],
+      "Fixed": [
+        "The report summary recognizes more Vulkan allocation failures and errors joined to guest kernel output (ModAVD/ModAVDManager#727)",
+        "On Windows, re-register a Next instance once if it vanishes from ADB just after connecting during boot (ModAVD/ModAVDManager#728)",
+        "Align two emulator windows tiled in one row on the same monitor to the top of its work area instead of centering them (ModAVD/ModAVDManager#729)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.7.0",
+        "to": "v1.7.1",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.60.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
