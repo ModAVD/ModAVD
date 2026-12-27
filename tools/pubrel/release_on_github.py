@@ -138,10 +138,11 @@ def ci_state(gh, pull):
     runs the same checks without main, and anybody can open another pull request with the same commit from a fork."""
     latest = {}
     for run in sorted(gh.get(f"{ACTIONS}/runs?event=pull_request&head_sha={pull['head']['sha']}&per_page=100")["workflow_runs"], key=lambda r: r["id"]):
-        # The same branch may have a pull request to somewhere else. Once a pull request is closed GitHub lists none here.
+        # GitHub lists every open pull request of the branch here, not the one that started the run: with another one open this cannot tell
+        # their runs apart, and a merged one is not listed.
         numbers = [p["number"] for p in run.get("pull_requests") or []]
         if ((run.get("head_repository") or {}).get("full_name") == REPO and run["head_branch"] == pull["head"]["ref"]
-                and (not numbers or pull["number"] in numbers)):
+                and (pull["merged_at"] or not numbers or pull["number"] in numbers)):
             latest[run["path"].split("@")[0]] = run
     done = {path: run["conclusion"] for path, run in latest.items() if run["status"] == "completed"}
     bad = [f"{latest[path]['html_url']}（{result}）" for path, result in done.items() if result not in ("success", "skipped", "neutral")]
@@ -319,12 +320,20 @@ def check_fits(gh, repo, checkout, version, content):
         return ""
     pull = open_pull(gh, prep_of(version), line_of(version))
     fits = git(checkout, "merge-base", "--is-ancestor", content, head, check=False).returncode == 0
-    if fits and pull and head != content:   # its records are of one packaging run
-        fits = str(packaged(gh, repo, version, content)) == package_run(pull)
+    if fits and head != content:   # its records are of one packaging run
+        run, named = packaged(gh, repo, version, content), PACKAGE_RUN.findall(pull["body"].replace("\r\n", "\n")) if pull and pull["body"] else []
+        fits = run is not None and named in ([], [str(run)])   # release-chain.ps1 writes the text anew
     if not fits:
         raise ValueError(f"上次推的 {prep_of(version)} 接不上了：{line_of(version)} 或 main 上的发版工具后来变过，或者拼包的运行没了。"
                          f"关掉它的发版 PR（有的话）、删掉这条分支，再点一次 Run workflow，会重新做")
     return head
+
+
+def issues_settled(checkout, version, head, base):
+    """Whether the list of issues at the pushed `head` is of this time. A merge that did not count left its records in the release branch."""
+    sums = f"release/{version}.{draft.SUMS}"
+    return (shown(checkout, head, sums) not in (None, shown(checkout, base, sums))
+            and shown(checkout, head, f"release/{version}.issues.json") is not None)
 
 
 def progress(gh, version, pull, void):
@@ -386,7 +395,7 @@ def compare_link(before, after):
 
 def issue_lines(entries, state=lambda _: ""):
     kinds = {"close": "随这一版关", "comment": "补评论", "keep": "评论，不关", "hold": "留着，不关"}
-    lines = [f"- #{e['issue']}（{kinds[e['kind']]}{state(e['issue'])}）：{ci.md('、'.join(e['prs']) or e['note'])}" for e in entries]
+    lines = [f"- #{e['issue']}（{kinds[e['kind']]}{state(e['issue'])}）：{ci.md('；'.join(filter(None, ('、'.join(e['prs']), e['note']))))}" for e in entries]
     return lines or ["- 没有"]
 
 
@@ -397,7 +406,7 @@ def show_command(args, gh, _):
     if not pull:
         content = git(work / "ModAVD", "rev-parse", "HEAD").stdout.strip()
         head = check_fits(gh, args.repository, work / "ModAVD", version, content)
-        settled = bool(head) and shown(work / "ModAVD", head, f"release/{version}.issues.json") is not None
+        settled = bool(head) and issues_settled(work / "ModAVD", version, head, base_of(work / "ModAVD", version))
     where, rest = progress(gh, version, pull, void)
     lines = [f"## 要发的版本：{version}", ""]
     if where:
@@ -420,10 +429,11 @@ def show_command(args, gh, _):
         held = {repo: names for repo, names in release.load(checkout / "tools/pubrel/config/changelog-held.json").get(f"v{version}", {}).items()
                 if not repo.startswith("_") and names}
         commits = [f"- `{sha}` {ci.md(subject)}（{ci.md(author)}）" for sha, subject, author in (
-            line.split("\0") for line in git(checkout, "log", "--format=%h%x00%s%x00%an", f"{tag}..{base}").stdout.splitlines())]
+            zip(*[iter(git(checkout, "log", "-z", "--format=%h%x00%s%x00%an", f"{tag}..{base}").stdout.split("\0"))] * 3))]
         issues = [{key.lower(): value for key, value in e.items()} for e in release.load(work / "issues.planned.json")]
         lines += [f"上一版 {tag}。引擎沿用 `{about['engine'][:12]}`，窗口沿用 {about['window']} 的，补丁不变，所以不上机回归。", "",
-                  "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in about["components"]] or ["- 没换"])]
+                  "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in about["components"]] or ["- 没换"]),
+                  *(f"- {r['repo']} 钉在 {r['tag']}，最新是 {r['latest']}" for r in table.values() if r.get("latest", r["tag"]) != r["tag"])]
         if (work / "components.pushed.json").is_file():
             newer = newer_components(table)
             lines += ["", f"组件{'和 issue 名单' if settled else ''}沿用上次推到 `{prep_of(version)}` 的。要换就关掉它的发版 PR、删掉这条分支，再点一次 Run workflow。",
@@ -513,7 +523,10 @@ def dispatch(gh, workflow, title, values):
 
 def wait_run(gh, number, minutes, what):
     def done():
-        run = gh.get(f"{ACTIONS}/runs/{int(number)}")
+        try:
+            run = gh.get(f"{ACTIONS}/runs/{int(number)}")
+        except ci.NotFound:   # GitHub gives out the number of a new run a few seconds before it can be read
+            return None
         return run if run["status"] == "completed" else None
     run = wait(done, minutes, what)
     if run["conclusion"] != "success":
@@ -813,13 +826,13 @@ def merge_back_command(args, gh, write):
 
 
 FROZEN = ("组件在推了 release-prep/<版本> 以后就定了，issue 名单在开了发版 PR 以后定。要换组件：发版 PR 还没合的，关掉它、删掉那条分支，再点一次；"
-          "已经合了、还没建 tag 的，把拼包的那次运行整个删掉，再点一次。")
+          "已经合了、还没建 tag 的，把拼包的那次运行整个删掉，再点一次；已经建了草稿的，先把草稿也删掉。")
 NEXT = {
     "identity": "拿不到发布用的应用的令牌：环境 release 里的 RELEASE_APP_ID、RELEASE_APP_PRIVATE_KEY 不对，或者应用没装在主仓。找仓库管理员。",
     "start": "看上面的报错。版本号不对就改对再点。",
     "prepare": "看这一步日志里「停在」那一行。要改说明文件、登记表或钉住的组件，先合进 main 或发版分支；release-prep/<版本> 已经推过的，还要删掉那条分支。" + FROZEN,
     "show": "看上面的报错。",
-    "rehearse": "看这一步日志里「停在」那一行。",
+    "rehearse": "看这一步日志的最后几行。",
     "agree": "什么都还没推。",
     "push": "看 release-prep/<版本> 上是谁的提交。",
     "package": "看那次拼包运行的日志。不要在它上面点 Re-run：重拼出来的 ZIP 哈希不一样。" + FROZEN,

@@ -24,7 +24,7 @@ No button to approve? The first job is probably still running, or an earlier run
 
 - Do not merge the release PR yourself. If it happened, the workflow still goes on from there once its checks have passed.
 - The components are settled once `release-prep/<version>` is pushed, the list of issues once the release PR is open. A new run uses the same ones; the summary points out components that have a newer release since. To change them, close the release PR, delete `release-prep/<version>` and start again.
-- The release PR is merged, there is no tag yet, and you want other components or its checks really cannot pass: delete the whole packaging run (Package for Windows) and start again. The components are chosen and everything is made anew. Repair what is wrong on `release/<X>.<Y>` first.
+- The release PR is merged, there is no tag yet, and you want other components or its checks really cannot pass: delete the whole packaging run (Package for Windows) and start again. The components are chosen and everything is made anew. If there is a draft already, delete that first. Repair what is wrong on `release/<X>.<Y>` first.
 - `release-prep/<version>` no longer fits: the release branch, or the release tools on `main`, changed after it was pushed. Close the release PR, delete the branch and start again.
 - Do not press Re-run on the packaging run (Package for Windows): the ZIP files it makes have other hashes. Flaky checks and Mirror 酱 uploads can be run again in their own runs with Re-run failed jobs.
 - Other commits on `release-prep/<version>`: see who pushed them. If they are not needed, close the PR, delete the branch and start again.

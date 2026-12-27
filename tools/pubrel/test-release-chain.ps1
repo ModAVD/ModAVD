@@ -296,6 +296,7 @@ Write-Host '== -Unattended'
         Check ([IO.File]::ReadAllText($script:ResolvedComponents) -ceq "{`n  `"x`": 1`n}`n") 'unattended: the components that were pushed are taken again, byte for byte'
         Check ($null -eq $script:PushedIssues) 'unattended: before the records are pushed the issues are looked up'
         function Get-GhJson { throw 'nothing is asked again' }
+        Add-Commit $repo 'release/0.60.1.SHA256SUMS.txt' 'first package' 'sums' | Out-Null
         foreach ($case in @('[]', ''), @('[{"issue": 7, "prs": ["ModAVD#5", "ModAVD#6"], "kind": "close", "note": ""}, {"issue": 9, "prs": [], "kind": "hold", "note": "wait"}]', '7 close ModAVD#5,ModAVD#6 |9 hold  wait')) {
             $answer = & $show (Add-Commit $repo 'release/0.60.1.issues.json' "{`"issues`": $($case[0])}" 'records')
             Initialize-Unattended
@@ -307,6 +308,13 @@ Write-Host '== -Unattended'
         $script:ResolvedComponents = ''
         Initialize-Unattended
         Check (-not $script:ResolvedComponents -and $null -eq $script:PushedIssues) 'unattended: a merge that did not count is made anew from the start'
+        # 重做时先推的只有内容，旧记录是从发版分支带来的
+        $answer = & $show (Add-Commit $repo 'release/0.60.1.components.json' '{"x": 2}' 'content again')
+        Initialize-Unattended
+        Check ($script:ResolvedComponents -and $null -eq $script:PushedIssues) 'unattended: the issues of a merge that did not count are looked up again'
+        $answer = & $show (Add-Commit $repo 'release/0.60.1.SHA256SUMS.txt' 'second package' 'records again')
+        Initialize-Unattended
+        Check (@($script:PushedIssues).Count -eq 2) 'unattended: until the records of this time are pushed'
         Check ((Get-Fork $repo) -ceq 'ModAVD') 'unattended: the release branch is in the main repository'
     } finally {
         foreach ($name in $names) { Remove-Item "env:$name" -ErrorAction Ignore }
@@ -1834,14 +1842,14 @@ Check-Throws { Find-Issues (@($classicSource) + $entries) } '这几个 issue 找
     Check ($got.Count -eq 1 -and $got[0].Kind -eq 'hold' -and $got[0].Note -match 'ModAVD/ModAVD#563 还没进 release/0\.53' -and -not $got[0].Prs) 'unattended: a fix that is only on main holds its issue'
     # 挑进发版分支的另有一个 PR：它进来了，main 上那个就不算没发
     $timeline['535'] = @('ModAVD#563', 'ModAVD#582')
-    foreach ($case in @(@('release/0.53', $Route.Head, 'close', 'ModAVD#582'), @('main', $Route.Head, 'hold', ''), @('release/0.53', ('e' * 40), 'hold', ''))) {
+    foreach ($case in @(@('release/0.53', $Route.Head, 'close', 'ModAVD#582', 'fix/feature'), @('main', $Route.Head, 'hold', '', 'fix/feature'), @('release/0.53', ('e' * 40), 'hold', '', 'fix/feature'), @('release/0.53', $Route.Head, 'hold', '', 'main'))) {
         function Get-GhJson {
             if ($args[0] -eq 'issue') { return @{ state = 'OPEN'; title = 'fix' } }
             $picked = $args[2] -eq 582
-            @{ headRefName = 'fix/feature'; baseRefName = $(if ($picked) { $case[0] } else { 'main' }); files = @(@{ path = 'file' }); mergeCommit = @{ oid = $(if ($picked) { $case[1] } else { 'e' * 40 }) } }
+            @{ headRefName = $(if ($picked) { $case[4] } else { 'fix/feature' }); baseRefName = $(if ($picked) { $case[0] } else { 'main' }); files = @(@{ path = 'file' }); mergeCommit = @{ oid = $(if ($picked) { $case[1] } else { 'e' * 40 }) } }
         }
         $got = Find-Issues @()
-        Check ($got[0].Kind -ceq $case[2] -and ($got[0].Prs -join ',') -ceq $case[3]) "unattended: a fix picked into the release branch counts ($($case[0]), $($case[2]))"
+        Check ($got[0].Kind -ceq $case[2] -and ($got[0].Prs -join ',') -ceq $case[3] -and $got[0].Note.Contains('ModAVD/ModAVD#563 还没进 release/0.53')) "unattended: a fix picked into the release branch counts, the one left on main is named ($($case[4]) to $($case[0]), $($case[2]))"
     }
 }
 

@@ -311,8 +311,10 @@ function Initialize-Unattended {
         Write-Lf $script:ResolvedComponents (($table -join "`n") + "`n")
         Note "$RelBranch 已经推过：组件沿用上面选定的"
     }
+    # 没算数的那次把它的记录留在了发版分支里：包的哈希和那里的不同，才是这一次定的名单（release_on_github.py 的 issues_settled 一样）
+    $sums = foreach ($at in $pushed, $Route.Head) { (Try-Git $Repository show "${at}:release/$Version.SHA256SUMS.txt") -join "`n" }
     $listed = Try-Git $Repository show "${pushed}:release/$Version.issues.json"
-    if ($listed) {
+    if ($listed -and $sums[0] -and $sums[0] -cne $sums[1]) {
         $script:PushedIssues = @((($listed -join "`n") | ConvertFrom-Json).issues | ForEach-Object {
                 @{ Issue = [int]$_.issue; Prs = @($_.prs); Kind = [string]$_.kind; Note = [string]$_.note } })
     }
@@ -1755,7 +1757,7 @@ function Get-IssuePr([string]$repo, [int]$num) {
     # 只加 changelog.d 说明文件的 PR（比如给模拟器源码补丁补的更新说明）不算修它的。
     if ($incoming) {
         $found = Get-IncomingPr $repo $num $pr.mergeCommit.oid
-        $found.base = $pr.baseRefName
+        $found.base = $pr.baseRefName; $found.head = $pr.headRefName
         return $found
     }
     $code = @($pr.files | Where-Object { -not $_.path.StartsWith('changelog.d/', [StringComparison]::Ordinal) })
@@ -1763,7 +1765,7 @@ function Get-IssuePr([string]$repo, [int]$num) {
     $platforms = @(if ($repo -ceq "$Org/ModAVD" -and @($code.path -cmatch '^(ports|tests)/|^tools/pubrel/config/package-inputs\.json$').Count) {
         (Get-PrRules "$repo#$num" (ConvertTo-Json -Compress @($pr.files.path)) $pr.mergeCommit.oid).platforms
     })
-    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms; base = $pr.baseRefName }
+    @{ topics = @(); only_notes = $false; merge = $pr.mergeCommit.oid; platforms = $platforms; base = $pr.baseRefName; head = $pr.headRefName }
 }
 
 # 这一版关的 issue：带 0-pending-release 的（或 -IssueNumbers），逐个从时间线找修它的、已合的 PR（ModAVD 和组件仓库，去掉发版 PR），
@@ -1827,7 +1829,7 @@ function Find-Issues([object[]]$sources) {
                                 $onMain += "$ref 还没进 $ReleaseBranch"
                                 return
                             }
-                            if ($pr.base -ceq $ReleaseBranch) { $inBranch = $true }
+                            if ($pr.base -ceq $ReleaseBranch -and $pr.head -cne 'main') { $inBranch = $true }   # 把 main 并进来的不是修复
                         }
                         "$short#$num"
                     }
@@ -1855,7 +1857,11 @@ function Find-Issues([object[]]$sources) {
         }
         # 有修复随这一版的 Windows 包发出就照常处理；只改别的平台的 PR 不拦，在日志里写明
         $others = if ($absent -or $present) { "；另有只改别的平台的 PR：$(($absent + $present) -join '；')" }
-        if ($prs) { $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = '' }; Note "#$n：$($prs -join '、')（$kind）$others"; continue }
+        if ($prs) {
+            $left = if ($inBranch -and $onMain) { "$($onMain -join '；')。" } else { '' }
+            $out += , @{ Issue = $n; Prs = $prs; Kind = $kind; Note = $left }
+            Note "#$n：$($prs -join '、')（$kind）$others$(if ($left) { "；$left" })"; continue
+        }
         if ($patchText -match "ModAVD/ModAVD#$n(?!\d)") {
             $out += , @{ Issue = $n; Prs = @(); Kind = $kind; Note = "修改是模拟器源码补丁（没有 PR），随 $Version 重编的模拟器一起发。" }
             Note "#$n：模拟器源码补丁（$kind）"; continue

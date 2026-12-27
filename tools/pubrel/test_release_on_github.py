@@ -55,16 +55,17 @@ class Hub:
         self.ci, self.follow, self.draft_ok, self.returns_id = "success", "success", True, False
         self.change_draft = self.race = self.tagging = self.publishing = lambda _: None
         self.closed_issues, self.community = set(), "sha256:" + "c" * 64
+        self.unseen, self.asked = 0, {}   # how often a new run cannot be read yet
 
     def ref(self, name):
         found = subprocess.run(["git", "-C", str(self.bare), "rev-parse", "--verify", "--quiet", f"refs/{name}^{{commit}}"],
                                capture_output=True, encoding="utf-8")
         return found.stdout.strip()
 
-    def run(self, workflow, event, title, sha, branch, conclusion, repo=flow.REPO, pulls=()):
+    def run(self, workflow, event, title, sha, branch, conclusion, repo=flow.REPO):
         made = {"id": len(self.runs) + 1, "path": f".github/workflows/{workflow}", "event": event, "display_title": title, "head_sha": sha,
                 "head_branch": branch, "status": "completed", "conclusion": conclusion, "run_attempt": 1, "run_started_at": "2027-01-01T10:00:00Z",
-                "html_url": f"https://example.invalid/runs/{len(self.runs) + 1}", "pull_requests": [{"number": n} for n in pulls],
+                "html_url": f"https://example.invalid/runs/{len(self.runs) + 1}",
                 "repository": {"full_name": flow.REPO}, "head_repository": {"full_name": repo}}
         self.runs.append(made)
         return made
@@ -77,7 +78,7 @@ class Hub:
         clean = not subprocess.run(["git", "-C", str(self.bare), "merge-tree", "--write-tree", base, head], capture_output=True).returncode
         pull["mergeable"] = clean
         if clean:   # GitHub runs nothing for a pull request with conflicts
-            self.run("check.yml", "pull_request", "x", self.ref(f"heads/{head}"), head, self.ci, pulls=[pull["number"]])
+            self.run("check.yml", "pull_request", "x", self.ref(f"heads/{head}"), head, self.ci)
         return self.seen(pull)
 
     def seen(self, pull):
@@ -94,8 +95,6 @@ class Hub:
         merged = git(self.bare, "commit-tree", tree, "-p", base, "-p", sha, "-m", "merge")
         git(self.bare, "update-ref", base, merged)
         pull.update(state="closed", merged_at="2027-01-01T11:00:00Z", merge_commit_sha=merged)
-        for run in self.runs:   # GitHub only lists the open ones
-            run["pull_requests"] = [p for p in run["pull_requests"] if p["number"] != number]
 
     def started(self, workflow, values):
         main = self.ref("heads/main")
@@ -136,8 +135,14 @@ class Client(flow.GitHub):
         if m := re.fullmatch(r"actions/workflows/([a-z_.-]+)/runs\?event=(\w+)&per_page=100", path):
             return {"workflow_runs": [r for r in hub.runs if r["path"].endswith("/" + m[1]) and r["event"] == m[2]]}
         if m := re.fullmatch(r"actions/runs\?event=pull_request&head_sha=(\w+)&per_page=100", path):
-            return {"workflow_runs": [r for r in hub.runs if r["event"] == "pull_request" and r["head_sha"] == m[1]]}
+            # Listed are all open pull requests of the branch, whichever of them started the run
+            return {"workflow_runs": [{**r, "pull_requests": [{"number": p["number"]} for p in hub.pulls if p["state"] == "open" and p["branch"] == r["head_branch"]
+                                                              and r["head_repository"]["full_name"] == flow.REPO]}
+                                      for r in hub.runs if r["event"] == "pull_request" and r["head_sha"] == m[1]]}
         if m := re.fullmatch(r"actions/runs/(\d+)", path):
+            if hub.unseen and hub.asked.setdefault(m[1], 0) < hub.unseen:
+                hub.asked[m[1]] += 1
+                raise ci.NotFound(path)
             return hub.runs[int(m[1]) - 1]
         if m := re.fullmatch(r"actions/runs/(\d+)/artifacts\?per_page=100", path):
             run = hub.runs[int(m[1]) - 1]
@@ -321,8 +326,11 @@ class Release(unittest.TestCase):
         with self.fixed_dates():
             head = commit(self.checkout, self.record_files("1.2.1", run))
         git(self.checkout, "push", "-q", "origin", "HEAD:refs/heads/release-prep/1.2.1")
-        if not any(p["state"] == "open" for p in self.hub.pulls):
-            self.hub.open_pull("release-prep/1.2.1", "release/1.2", f"text\r\nPackage-Run: {run}\r\n\r\nReviewed-Head: {head}\r\n")
+        body = f"text\r\nPackage-Run: {run}\r\n\r\nReviewed-Head: {head}\r\n"
+        if opened := [p for p in self.hub.pulls if p["state"] == "open" and p["base"]["ref"] == "release/1.2"]:
+            opened[0]["body"] = body
+        else:
+            self.hub.open_pull("release-prep/1.2.1", "release/1.2", body)
 
     PLACES = ("push", "package", "pull-request", "checks", "merge", "draft", "publish", "merge-back", "follow")
 
@@ -423,6 +431,8 @@ class Release(unittest.TestCase):
         for part in ("### 发布了 ModAVD 1.2.1", "`ModAVD-1.2.1-win-x64.zip`", "- 没换", "#7（随这一版关，现在已关）：ModAVD#5", "#8（留着，不关，现在开着）：later"):
             self.assertIn(part, text)
         self.assertNotIn("怎么接着做", text)
+        self.assertEqual(flow.issue_lines([{"issue": 7, "prs": ["ModAVD#5", "ModAVD#6"], "kind": "close", "note": "ModAVD/ModAVD#4 还没进 release/1.2。"}]),
+                         ["- #7（随这一版关）：ModAVD#5、ModAVD#6；ModAVD/ModAVD#4 还没进 release/1.2。"])
 
     def test_goes_on_after_every_step(self):
         for place in self.PLACES:
@@ -456,11 +466,11 @@ class Release(unittest.TestCase):
     # ---- what is approved
 
     def test_the_summary_shows_what_would_be_released(self):
-        self.manager = "v9.0.0"
+        self.manager, self.latest = "v9.0.0", "v7.0.0"
         head = self.move(files={"package/a.bat": "new"})
         _, plan = self.plan()
         text = self.summary()
-        for part in ("## 要发的版本：1.2.1", "上一版 v1.2.0", "- ModAVD/ModAVDManager：v1.0.0 → v9.0.0", f"现在的头 `{head}`", "### 改了的随包文件：1 个\n\n- a\n", f"- `{head[:7]}` x（t）",
+        for part in ("## 要发的版本：1.2.1", "上一版 v1.2.0", f"- ModAVD/ModAVDHostIME 钉在 {COMPONENTS['components']['ime']['tag']}，最新是 v7.0.0", "- ModAVD/ModAVDManager：v1.0.0 → v9.0.0", f"现在的头 `{head}`", "### 改了的随包文件：1 个\n\n- a\n", f"- `{head[:7]}` x（t）",
                      f"[全部改动](https://github.com/ModAVD/ModAVD/compare/v1.2.0...{head})", f"main 的 `{'5' * 40}`，[和 v1.2.0 比改了什么](https://github.com/ModAVD/ModAVD/compare/v1.2.0...{'5' * 40})",
                      f"- ModAVD/ModAVD-NuxtUI：`{self.hub.community}`", "issue 名单在开发版 PR 时再定一次",
                      "- 修好了 (#5)", "- Fixed it (#5)", "- ModAVDManager：mac.fix.md", "- #7（随这一版关）：ModAVD#5", "- #8（留着，不关）：later", "窗口沿用 1.2.0", "### 批准以后"):
@@ -603,13 +613,17 @@ class Release(unittest.TestCase):
             self.hub.runs[-1]["conclusion"] = "success"
             self.step(*look(), fails="CI 没过")
 
-    def test_checks_of_the_same_branch_for_another_pull_request(self):
-        for ours, theirs in (("failure", "success"), ("success", "failure")):
-            self.setUp()
-            self.hub.ci = ours
-            self.go(until="pull-request")
-            self.hub.run("check.yml", "pull_request", "x", self.hub.ref("heads/release-prep/1.2.1"), "release-prep/1.2.1", theirs, pulls=[99])
-            self.step("checks", "--version", "1.2.1", "--checkout", str(self.checkout), fails="CI 没过" if ours == "failure" else None)
+    def test_the_branch_has_another_pull_request_that_stays_open(self):
+        self.go(until="checks")
+        self.hub.open_pull("release-prep/1.2.1", "main", "")
+        done = self.go()
+        self.assertEqual(self.hub.ref("tags/v1.2.1"), done)
+        self.assertEqual([p["state"] for p in self.hub.pulls], ["closed", "open", "closed"])
+
+    def test_a_new_run_cannot_be_read_at_once(self):
+        self.hub.returns_id, self.hub.unseen = True, 3
+        self.check_released(self.go())
+        self.assertEqual(self.hub.asked, {"1": 3, "3": 3}, "the package and the draft")
 
     def test_which_runs_are_the_checks(self):
         def run(workflow, conclusion, **more):
@@ -634,6 +648,31 @@ class Release(unittest.TestCase):
         self.hub.pulls[0]["state"] = "closed"
         git(self.hub.bare, "update-ref", "-d", "refs/heads/release-prep/1.2.1")
         self.check_released(self.go(), pulls=3, packages=2)
+
+    def test_the_tools_change_after_the_pull_request_was_closed(self):
+        self.hub.ci = "failure"
+        self.go(checks="CI 没过")
+        self.hub.pulls[0]["state"] = "closed"
+        self.move("main", {"tools/pubrel/x.py": "fixed"})
+        self.go(show="接不上了")
+        self.assertEqual(sum(r["path"].endswith("package-windows.yml") for r in self.hub.runs), 1)
+
+    def test_the_text_of_the_open_pull_request_is_made_anew(self):
+        self.go(until="pull-request")
+        self.hub.pulls[0]["body"] = None
+        self.check_released(self.go())
+
+    def test_the_issues_of_a_merge_that_did_not_count(self):
+        self.go(until="merge")
+        self.hub.runs[0]["deleted"] = True
+        self.go(until="push")   # on top of the old records
+        self.summary()
+        self.plan()
+        self.assertIn("issue 名单在开发版 PR 时再定一次", self.summary())
+        self.go(until="pull-request")
+        self.summary()
+        self.plan()
+        self.assertNotIn("issue 名单在开发版 PR 时再定一次", self.summary())
 
     def test_checks_that_never_start_or_end(self):
         self.go(until="pull-request")
@@ -954,7 +993,7 @@ class Release(unittest.TestCase):
             return real(client, repo, number)
         with mock.patch.object(Client, "pull", pull):
             self.go("1.2.1", merge_back="release/1.2 又进了提交.*会带上它")
-        self.hub.run("check.yml", "pull_request", "x", moved[0], "release/1.2", "success", pulls=[2])
+        self.hub.run("check.yml", "pull_request", "x", moved[0], "release/1.2", "success")
         self.check_released(self.go("1.2.1"))
 
     def test_a_release_from_a_computer_that_is_not_merged_back(self):
@@ -1064,6 +1103,7 @@ class Release(unittest.TestCase):
     def test_nothing_in_the_summary_can_look_like_a_part_of_it(self):
         git(self.repo, "checkout", "-q", "--detach", "origin/release/1.2") if git(self.repo, "branch", "-r") else git(self.repo, "checkout", "-q", "release/1.2")
         git(self.repo, "commit", "-q", "--allow-empty", "-m", "tidy</li></ul><h3>更新内容</h3><details>")
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "odd\u2028one\x85two\vthree\ffour")
         side = git(self.repo, "rev-parse", "HEAD")
         (self.repo / "package/a.bat").write_text("hidden", encoding="utf-8")
         git(self.repo, "add", "-A")
@@ -1073,7 +1113,7 @@ class Release(unittest.TestCase):
         self.plan()
         text = self.summary()
         self.assertNotIn("<", text)
-        for part in ("tidy&lt;/li>", f"- `{merged[:7]}` a merge that changes something", "修好了&lt;details>", "31 个", "- package/29\n- ……一共 31 个，只列了前 30 个"):
+        for part in ("tidy&lt;/li>", "odd\u2028one\x85two\vthree\ffour（t）", f"- `{merged[:7]}` a merge that changes something", "修好了&lt;details>", "31 个", "- package/29\n- ……一共 31 个，只列了前 30 个"):
             self.assertIn(part, text)
         self.assertNotIn("- package/30", text)
 
