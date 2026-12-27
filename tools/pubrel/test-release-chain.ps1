@@ -2151,6 +2151,7 @@ Check ((Get-IssuePatchText @($gold, $patched) $oldRows) -match 'ModAVD/ModAVD#10
     [IO.File]::WriteAllText($seriesPath, $good.Replace($qTree, '9' * 40))
     Check-Throws { Invoke-ReplayNextQemu $false } '最终树.*对不上' 'built elsewhere: another final tree still stops'
     [IO.File]::WriteAllText($seriesPath, $good)
+    [IO.File]::WriteAllText($NextEngineManifest, $here)
     # 源码仓库坏了、不在，不是「在别处编的」
     & {
         $NextSrc = Join-Path $case 'no-repositories'
