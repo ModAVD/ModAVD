@@ -800,7 +800,7 @@ index 00000000..e2bc1cbf
 +};
 +}
 diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
-index b3324a5..6b26163 100644
+index b3324a5..038889c 100644
 --- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 +++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
 @@ -1350,6 +1350,9 @@ EmulatorQtWindow::~EmulatorQtWindow() {
@@ -877,7 +877,7 @@ index b3324a5..6b26163 100644
  #ifdef _WIN32
      if (mFishtankView) {
 -        mGpuFits = !guestPixels.isEmpty() && fitsGpuPicture();
-+        mGpuFits = !nativePresenting && !guestPixels.isEmpty() && fitsGpuPicture();
++        mGpuFits = !mHostNative && !guestPixels.isEmpty() && fitsGpuPicture();
          if (mGpuShown && mGpuFits) {
              const QRect room(mapFrom(parentWidget(), QPoint()), parentWidget()->size());
              mGpuPicture->place(window()->internalWinId(), guestPixels, turns,
@@ -983,6 +983,15 @@ index b3324a5..6b26163 100644
                  if (transport_type == StreamTransport::MMAP) {
                      mSharedMemoryRenderer->update(image->format().width(),
                                                    image->format().height());
+@@ -2733,7 +2810,7 @@ bool EmulatorQtWindow::takeFishtankFrame() {
+ // Qt paints there.
+ bool EmulatorQtWindow::fitsGpuPicture() const {
+     static const bool wanted = WindowsGpuPicture::wanted();
+-    if (!wanted || mGpuFailed || mInZoomMode ||
++    if (!wanted || mHostNative || mGpuFailed || mInZoomMode ||
+         !ToolWindow::inWindowNav() || !mRotatedScreenMaskPixmap.isNull() ||
+         (!mGpuShown && !mFishtankView->fresh)) {
+         return false;
 @@ -3228,6 +3305,9 @@ void EmulatorQtWindow::slot_clearInstance() {
      if (mStreamer) {
          mStreamer.reset();

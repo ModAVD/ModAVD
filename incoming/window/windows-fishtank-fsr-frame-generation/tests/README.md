@@ -1,6 +1,6 @@
 # Windows Next 帧生成测试
 
-基线：窗口 0.59.0 的源码锁 0aba71b44b8d15a803e894630f6d98ebcaded65f。
+基线：窗口 0.60.0（`patches/window/qemu/0.60.0`，`f8066786cc`）。
 
 从官方 AMD FidelityFX SDK 2.4.0、Intel XeSS SDK 3.0.2、NVIDIA Streamline SDK 2.14.16 获取所需头文件与可再分发运行库，分别通过 MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT、MODAVD_HOST_FRAMEGEN_XESS_SDK_ROOT、MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT 指定 SDK 根目录；FSR1 超分还需要 DXC。没有对应 SDK 的构建不编译该提供者。签名库与许可证应通过正式发布流程部署，本 PR 不分发二进制。
 

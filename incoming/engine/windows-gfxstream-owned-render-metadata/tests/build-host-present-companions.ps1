@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
 if (-not $IsWindows) { throw 'A Windows C++ builder is required.' }
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '../../..')).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '../../../..')).Path
 $next = (Resolve-Path $NextSource).Path
 $window = (Resolve-Path $WindowSource).Path
 $dest = [IO.Path]::GetFullPath($Output)

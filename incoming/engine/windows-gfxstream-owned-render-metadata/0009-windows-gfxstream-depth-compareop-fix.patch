@@ -22,7 +22,7 @@ Subject: [PATCH] gfxstream: fix V4 real depth capture, sub-decoder hooks, and st
  4 files changed, 136 insertions(+), 42 deletions(-)
 
 diff --git a/host/vulkan/capture_v4_producer.cpp b/host/vulkan/capture_v4_producer.cpp
-index d810bed..bf21475 100644
+index d810bed..fe98e77 100644
 --- a/host/vulkan/capture_v4_producer.cpp
 +++ b/host/vulkan/capture_v4_producer.cpp
 @@ -830,16 +830,10 @@ struct CaptureV4Producer::Impl {
@@ -65,6 +65,38 @@ index d810bed..bf21475 100644
      void present(const capture_v4_bridge::PresentColorRequest& req) noexcept {
          if (!capture_v4_bridge::isTransportActive()) {
              capture_v4_bridge::recordSkippedNoTransport();
+@@ -1391,11 +1388,8 @@ bool CaptureV4Producer::init() noexcept {
+     std::lock_guard<std::mutex> lock(mMutex);
+     if (mTornDown) return false;
+     if (mInitialized) return true;
+-    std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
+-    if (!impl || !impl->init()) {
+-        return false;
+-    }
+-    mImpl = std::move(impl);
++    // Defer D3D12 device and pipeline creation until the transport channel is
++    // active and the first frame arrives in onPresent().
+     mInitialized = true;
+     capture_v4_bridge::registerProducerCallbacks(&CaptureV4Producer::onPresentStatic,
+                                                  &CaptureV4Producer::onShutdownStatic, this);
+@@ -1422,7 +1416,16 @@ void CaptureV4Producer::teardown() noexcept {
+ void CaptureV4Producer::onPresent(const capture_v4_bridge::PresentColorRequest& req) noexcept {
+ #ifdef _WIN32
+     std::lock_guard<std::mutex> lock(mMutex);
+-    if (!mInitialized || mTornDown || !mImpl) return;
++    if (!mInitialized || mTornDown) return;
++    if (!mImpl) {
++        std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
++        if (!impl || !impl->init()) {
++            GFXSTREAM_WARNING("CaptureV4Producer lazy initialization skipped or unsupported on host GPU.");
++            mTornDown = true;
++            return;
++        }
++        mImpl = std::move(impl);
++    }
+     mImpl->present(req);
+ #else
+     (void)req;
 diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
 index 855d8c2..fff2f57 100644
 --- a/host/vulkan/host-depth-capture.h
@@ -203,10 +235,29 @@ index 855d8c2..fff2f57 100644
          for (size_t i = 0; i < 2; ++i) {
              VkExternalMemoryImageCreateInfo extImg{
 diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
-index b5f3bf3..5ce49ef 100644
+index 8514c34..faefd29 100644
 --- a/host/vulkan/vk_decoder_global_state.cpp
 +++ b/host/vulkan/vk_decoder_global_state.cpp
-@@ -10641,7 +10641,7 @@ class VkDecoderGlobalState::Impl {
+@@ -3150,7 +3150,7 @@ class VkDecoderGlobalState::Impl {
+         };
+         VkPhysicalDeviceVulkan12Features depthVk12Storage{};
+         std::vector<VkBaseOutStructure> depthPnextScratch;
+-        if (!qaProtectedRequested && !snapshotsEnabled()) {
++        if (!qaProtectedRequested && !snapshotsEnabled() && capture_v4_bridge::isTransportActive()) {
+             VkPhysicalDeviceProperties props{};
+             vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
+             auto hasExtension=[](const auto& extensions,const char* name) {
+@@ -4399,7 +4399,8 @@ class VkDecoderGlobalState::Impl {
+         bool trackedDepthCandidate = false;
+         VkImageCreateInfo depthCreateInfo;
+ #ifdef _WIN32
+-        if (deviceInfo->depthWin32InteropCapable && !nativeBufferANDROID && !needDecompression &&
++        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
++            !nativeBufferANDROID && !needDecompression &&
+             depth_classifier::isDepthFormat(pCreateInfo->format) &&
+             pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->extent.width >= 320 &&
+             pCreateInfo->extent.height >= 180 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT) {
+@@ -10735,7 +10736,7 @@ class VkDecoderGlobalState::Impl {
              deviceOpTracker = deviceInfo->deviceOpTracker;
  
  #ifdef _WIN32
@@ -215,7 +266,53 @@ index b5f3bf3..5ce49ef 100644
                  capture_v4_bridge::isTransportActive()) {
                  std::vector<depth_classifier::DepthPassCandidate> submittedCands;
                  for (uint32_t i = 0; i < submitCount; i++) {
-@@ -14932,20 +14932,22 @@ class VkDecoderGlobalState::Impl {
+@@ -11628,6 +11629,9 @@ class VkDecoderGlobalState::Impl {
+                 cmdBufferInfo->computePipeline = pipeline;
+             }
+         } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++#ifdef _WIN32
++            if (!capture_v4_bridge::isTransportActive()) return;
++#endif
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+             if (cmdBufferInfo) {
+@@ -11706,7 +11710,8 @@ class VkDecoderGlobalState::Impl {
+ 
+         bool hasDepthStoreOverride = false;
+ #ifdef _WIN32
+-        if (deviceInfo->depthWin32InteropCapable && pCreateInfo->pAttachments) {
++        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
++            pCreateInfo->pAttachments) {
+             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+                 if (depth_classifier::isDepthFormat(pCreateInfo->pAttachments[i].format) &&
+                     pCreateInfo->pAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+@@ -11727,7 +11732,7 @@ class VkDecoderGlobalState::Impl {
+                         CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
+                 }
+ #ifdef _WIN32
+-                if (deviceInfo->depthWin32InteropCapable &&
++                if (hasDepthStoreOverride &&
+                     depth_classifier::isDepthFormat(attachment.format)) {
+                     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                 }
+@@ -11849,7 +11854,7 @@ class VkDecoderGlobalState::Impl {
+ 
+         bool hasDepthStoreOverride2 = false;
+ #ifdef _WIN32
+-        if (pCreateInfo->pAttachments) {
++        if (capture_v4_bridge::isTransportActive() && pCreateInfo->pAttachments) {
+             auto* dInfo = gfxstream::base::find(mDeviceInfo, device);
+             if (dInfo && dInfo->depthWin32InteropCapable) {
+                 for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+@@ -15008,6 +15013,7 @@ class VkDecoderGlobalState::Impl {
+    public:
+     void trackDepthDraw(VkCommandBuffer cmd) {
+ #ifdef _WIN32
++        if (!capture_v4_bridge::isTransportActive()) return;
+         std::lock_guard<std::mutex> lock(mMutex);
+         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+         if (!cbi || !cbi->activeDepthPass.active) return;
+@@ -15031,20 +15037,22 @@ class VkDecoderGlobalState::Impl {
          if (!testEnable || !writeEnable) return;
  
          if (pass.depthWriteDraws != UINT32_MAX) ++pass.depthWriteDraws;
@@ -252,7 +349,7 @@ index b5f3bf3..5ce49ef 100644
              }
          }
  #else
-@@ -15021,9 +15023,33 @@ class VkDecoderGlobalState::Impl {
+@@ -15120,9 +15128,33 @@ class VkDecoderGlobalState::Impl {
          cbi->activeDepthPass = {};
  
          if (!pass.active || pass.dynamic != dynamic || !pass.isPrimaryCmd ||
@@ -483,5 +580,6 @@ index fccf1d9..0738ecf 100644
                  }
                  if (snapshotsEnabled()) {
                      this->snapshot()->vkCmdSetDepthCompareOpEXT(
+
 -- 
 2.47.0
