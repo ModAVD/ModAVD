@@ -77,7 +77,7 @@ flowchart LR
 |---|---|
 | Windows 10 / 11 x64 | [正式发布](https://github.com/ModAVD/ModAVD/releases/latest) |
 | macOS（Apple Silicon） | 正在支持中，欢迎参与开发。还没有整包，见[打包说明](ports/macos/README.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
-| Linux x64 | 正在支持中，欢迎参与开发。还没有整包，见[管理器的 Linux 指南](https://github.com/ModAVD/ModAVDManager/blob/main/docs/zh/linux.md)、[#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| Linux x64 | 实验性。0.61.0 起有整包，在 [Releases](https://github.com/ModAVD/ModAVD/releases) 下载；引擎和系统镜像要自己准备，步骤见包里的 `README.md`。欢迎参与开发，见 [#27](https://github.com/ModAVD/ModAVD/issues/27) |
 
 ## 许可证与源码
 
