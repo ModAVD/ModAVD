@@ -1,5 +1,131 @@
 [
   {
+    "version": "v0.61.2",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 新引擎新建或复制实例时，可以选择其他本地文件夹或磁盘存放实例数据。外部实例暂不支持窗口按键映射 (ModAVD/ModAVDManager#574)",
+        "GitHub 更新包下载失败时默认自动尝试镜像，可关闭或自定义镜像，也可单独设置更新代理 (ModAVD/ModAVDManager#738)",
+        "`layer-fps` 可按需测量前台图层的实际呈现帧率，显示虚拟屏和系统渲染频率 (ModAVD/ModAVDManager#733)"
+      ],
+      "变更": [
+        "使用统计从同样的情况每月最多上报一次改为每天最多一次，上报的内容不变 (ModAVD/ModAVD#722)",
+        "普通实例共享的历史日志上限从 1 GiB 降至 512 MiB，下次清理时会更早淘汰旧日志 (ModAVD/ModAVDManager#760)",
+        "Windows 新引擎的开机计时日志会记录 adb 设备是否离线或消失 (ModAVD/ModAVDManager#740)",
+        "使用统计新增运行环境和固定的随机 ID，关闭统计会清除本机的统计 ID (ModAVD/ModAVDManager#750)",
+        "用命令行打开应用时减少启动前的等待，更快确认应用已切到前台 (ModAVD/ModAVDManager#757)",
+        "「后台开机」移到「⋯」顶部，开机后同一个按钮用来切换后台运行和打开窗口 (ModAVD/ModAVDManager#758)",
+        "管理器刷新实例列表时减少重复读取和解析，Windows 下查询模拟器进程时也减少了 CPU 开销 (ModAVD/ModAVDManager#736)",
+        "查询单台实例时减少配置文件读取，预览等待屏幕方向时同一帧复用方向设置 (ModAVD/ModAVDManager#756)",
+        "Linux 新引擎 Play 实例默认用 KernelSU 加载 Digitalis，不可用时退回 Google 转译 (ModAVD/ModAVDManager#759)",
+        "打开管理器时，实例卡片可以更早显示 (ModAVD/ModAVDManager#757)",
+        "经典引擎和新引擎都在后台清理旧日志，Windows 新引擎开机时还会避免重复设置日志缓冲区 (ModAVD/ModAVDManager#757)",
+        "Windows 新引擎开机就绪并恢复输入后，直接显示桌面，跳过收尾动画 (ModAVD/ModAVDManager#757)",
+        "Windows 新引擎在开机时提前提高模拟器进程优先级，减少电脑繁忙时的等待 (ModAVD/ModAVDManager#757)",
+        "Windows 新引擎首次准备系统镜像副本更快，日常开机也减少了等待 (ModAVD/ModAVDManager#757)",
+        "Windows 运行模拟器时减少日志采集和开机守护的后台唤醒及进程扫描 (ModAVD/ModAVDManager#755)"
+      ],
+      "修复": [
+        "后台运行实例的放大预览支持长按（松开后执行） (ModAVD/ModAVDManager#763)",
+        "电脑的第一个 DNS 没有回应时，新引擎实例会自动换用能用的，不再没有网络 (ModAVD/ModAVD#1021)",
+        "下载源给出的续传长度不符时，保留原有下载进度 (ModAVD/ModAVDManager#754)",
+        "较早版本建的安卓 17 实例满 7 天后更新，开机时不再停在「允许 USB 调试吗？」，管理器会自动点「允许」 (ModAVD/ModAVD#866)",
+        "Windows 上设置新实例时，若连接服务短暂失联后恢复，管理器会自动重试一次 (ModAVD/ModAVDManager#743)",
+        "外部实例删除中断后可继续删除，复制中断且磁盘无法访问时可移除登记 (ModAVD/ModAVDManager#739)",
+        "最后一台实例关机后自动清理空闲的私有 ADB 服务，避免后台进程占用内存和文件 (ModAVD/ModAVDManager#749)",
+        "GitHub 更新包下载完成但尚未校验发布时中断，下次验证通过后直接使用，不再重复下载 (ModAVD/ModAVDManager#761)",
+        "Linux 新引擎降档时，保留在 Android 中手动修改的刷新率设置 (ModAVD/ModAVDManager#735)",
+        "修复「机型」页的 CPU 和 GPU 名称被输入框挡住 (ModAVD/ModAVDManager#768)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "On Windows, create or clone Next instances in another local folder or drive. Their windows have no key mapping yet (ModAVD/ModAVDManager#574)",
+        "GitHub update downloads now try mirrors on failure. Disable or customize mirrors and set an update proxy separately (ModAVD/ModAVDManager#738)",
+        "Use `layer-fps` to measure foreground layer FPS alongside display and system render rates (ModAVD/ModAVDManager#733)"
+      ],
+      "Changed": [
+        "The usage count now reports the same case at most once a day instead of once a month; what it reports is unchanged (ModAVD/ModAVD#722)",
+        "Ordinary instances now share 512 MiB of log history instead of 1 GiB. Cleanup removes older logs sooner (ModAVD/ModAVDManager#760)",
+        "Windows Next boot timing logs show whether the adb device went offline or disappeared (ModAVD/ModAVDManager#740)",
+        "Usage reports include the environment and a persistent random ID. Turning reporting off clears local IDs (ModAVD/ModAVDManager#750)",
+        "The CLI spends less time preparing to open an app and detects foreground changes sooner (ModAVD/ModAVDManager#757)",
+        "Start hidden is now at the top of ⋯; once the instance has started, the same button hides or opens its window (ModAVD/ModAVDManager#758)",
+        "Reduce repeated reads on list refresh and use less CPU to find emulator processes on Windows (ModAVD/ModAVDManager#736)",
+        "Read fewer files for a single instance and reuse its orientation within each preview frame while rotation is unknown (ModAVD/ModAVDManager#756)",
+        "Linux Next Play loads Digitalis with KernelSU by default and falls back to Google translation when unavailable (ModAVD/ModAVDManager#759)",
+        "Instance cards can appear sooner when opening the manager (ModAVD/ModAVDManager#757)",
+        "Classic and Next clean up old logs in the background. Next on Windows skips duplicate log buffer setup at boot (ModAVD/ModAVDManager#757)",
+        "On Windows, Next skips the closing animation once startup is complete and input is restored (ModAVD/ModAVDManager#757)",
+        "On Windows, Next raises the emulator process priority earlier to reduce startup delays when the PC is busy (ModAVD/ModAVDManager#757)",
+        "Windows Next prepares the system image copy faster and spends less time on setup at each boot (ModAVD/ModAVDManager#757)",
+        "Reduce background wakeups and process scans by the Windows log capture and boot watch helpers (ModAVD/ModAVDManager#755)"
+      ],
+      "Fixed": [
+        "The enlarged preview supports long presses on background instances (sent on release) (ModAVD/ModAVDManager#763)",
+        "New-engine instances switch to a working DNS server when the first one on your PC does not answer (ModAVD/ModAVD#1021)",
+        "Resuming a download now preserves progress when a server reports the wrong response length (ModAVD/ModAVDManager#754)",
+        "Instances from older versions no longer stop at \"Allow USB debugging?\" after an update. The manager presses Allow (ModAVD/ModAVD#866)",
+        "On Windows, the manager retries once if the connection service recovers during instance setup (ModAVD/ModAVDManager#743)",
+        "Resume deleting external instances or remove a registration if the drive goes offline during a copy (ModAVD/ModAVDManager#739)",
+        "Stop the idle private ADB server after the last instance shuts down to release memory and files (ModAVD/ModAVDManager#749)",
+        "Reuse a fully downloaded GitHub update after interruption when its published checksum matches (ModAVD/ModAVDManager#761)",
+        "Linux Next preserves manual Android refresh rate changes when lowering the instance's refresh rate (ModAVD/ModAVDManager#735)",
+        "CPU and GPU names on the Device profile page are no longer covered by their input fields (ModAVD/ModAVDManager#768)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.8.1",
+        "to": "v1.9.0",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "变更": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14
+          ],
+          "新增": [
+            0,
+            1,
+            2
+          ]
+        }
+      },
+      "community_flutter": {
+        "from": "v0.61.0-flutterui.1",
+        "to": "v0.61.1-flutterui.1",
+        "items": {}
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.61.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",

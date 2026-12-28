@@ -1,4 +1,25 @@
 {
+  "v0.61.2": {
+    "ModAVD": [
+      "781-windows-two-packages.change.md",
+      "linux-next-keymap.feat.md",
+      "linux-next-window-fps.feat.md"
+    ],
+    "ModAVDDigitalis": [
+      "784-fp-flags-and-signals.fix.md"
+    ],
+    "ModAVDManager": [
+      "169-macos-mirror-full.fix.md",
+      "169-macos-signature-timeout.fix.md",
+      "169-macos-verified-archive.fix.md",
+      "576-next-keymap-live.fix.md",
+      "linux-x64-manager.feat.md",
+      "macos-update-permissions.fix.md"
+    ],
+    "_auto_modavd": [
+      "linux-next-keymap.feat.md"
+    ]
+  },
   "v0.61.1": {
     "ModAVD": [
       "781-windows-two-packages.change.md",
