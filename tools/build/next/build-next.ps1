@@ -1,4 +1,4 @@
-﻿#requires -Version 7.2
+#requires -Version 7.2
 [CmdletBinding()]
 param(
     # emu-main-next 源码树的根（repo 检出的目录）

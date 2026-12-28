@@ -39,20 +39,10 @@
         {
           "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0009-windows-gfxstream-depth-compareop-fix.patch",
           "sha256": "a4efa2b5e357207b4a3ec17122585399d72a29cfd24444a29d3e40cdde57f58e"
-        }
-      ]
-    },
-    {
-      "project": "third_party/qemu",
-      "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
-      "patches": [
-        {
-          "file": "incoming/engine/windows-next-qemu-present/0001-windows-qemu-privileged-present-ports.patch",
-          "sha256": "4354ec6b72a7699475ba3ade6423ea29f0f0843fc198df4c13c8bffc768baf80"
         },
         {
-          "file": "incoming/engine/windows-next-qemu-present/0002-windows-qemu-explicit-present-transport.patch",
-          "sha256": "08d5c7172d1239f8894199ae6ebc4cd15ba30df7e7b0a2ed2757da0dbe19b0f0"
+          "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0010-windows-gfxstream-idle-hooks-and-producer-retry.patch",
+          "sha256": "61a94c5f385c1c1912e7c586ae32f982c314a3f30205cd83d57f75ffcf1b9bbb"
         }
       ]
     },
@@ -61,19 +51,15 @@
       "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
       "patches": [
         {
-          "file": "incoming/engine/windows-next-goldfish-present/0001-windows-goldfish-trusted-present-launcher.patch",
-          "sha256": "34689b8a16ed04af5e012428c454dd1ebfce9fd1daa5a8234863917678d05bb4"
-        },
-        {
-          "file": "incoming/engine/windows-next-goldfish-present/0002-windows-goldfish-explicit-present-transport.patch",
-          "sha256": "29ce07f67599bd5119ac0cccf310f8c5f218761881847ee8313a3fa1f19a6b53"
+          "file": "incoming/engine/windows-next-goldfish-present/0001-windows-goldfish-explicit-present-transport.patch",
+          "sha256": "944d62c662a4ce56d5ccac9999bce3d9fd6303ef37f9521b262d016cc2cdb438"
         }
       ]
     }
   ],
   "window": {
     "project": "external/qemu",
-    "base": "0aba71b44b8d15a803e894630f6d98ebcaded65f",
+    "base": "f8066786cc3cba1207144af07eea7ac14f465fb1",
     "patches": [
       {
         "file": "incoming/window/windows-fishtank-fsr-frame-generation/0001-windows-fishtank-fsr-frame-generation.patch",
@@ -110,8 +96,12 @@
       {
         "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0008-windows-fishtank-v4-consumer-cadence-and-sr-fixes.patch",
         "sha256": "14fc3a92663eb97fede71ad5cf006d8743b2158f650075b3cf33d3bc9343219f"
+      },
+      {
+        "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0009-windows-fishtank-gpu-picture-after-native-failure.patch",
+        "sha256": "c9e21277c63e3be7b96a78b50b2980f1374107a18d6f3fae8cee55245ecd4f72"
       }
     ],
-    "base_tree": "106f3349d351ae98f081ea155ea6f056774d84ac"
+    "base_tree": "afc9d8024efe3277909be53b11145daf6341ac35"
   }
 }

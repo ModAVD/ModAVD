@@ -19,7 +19,7 @@ All standalone unit/GPU tests live under `incoming/engine/windows-gfxstream-owne
 1. **Repo Checks (`ModAVD`)**:
    - `python scripts/checks.py metadata --root .` exits 0 (`Incoming patches OK`, `Changelog fragments OK`).
    - `python scripts/privacy.py .` exits 0 (`0 failures`).
-   - Legacy V1/V2/V3/guest-HAL/companion files removed; `host-present-build-lock.json` and `.github/workflows/guest-hal-qa.yml` cleanly reference only active V4 artifacts.
+   - Legacy V1/V2/V3/guest-HAL/companion files removed; `host-present-build-lock.json` references only active V4 artifacts.
 2. **Wire & Handshake Unit Tests (`v4_wire_test.cpp`)**:
    - `static_assert` wire packet sizes and `kVersion == 4`, magic constants (`kHelloMagic`, `kBundleMagic`, `kAckMagic`).
    - Encode/decode round-trip for `Hello`, `Request`, `Control` (`Challenge`/`Proof`/`Ready`/`ReadyAck`), `Bundle` (2 resources: `Role::Color` `RGBA8Unorm` + `Role::Depth` `R32Float`), and `Ack`.

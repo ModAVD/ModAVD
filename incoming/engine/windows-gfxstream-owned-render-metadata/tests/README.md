@@ -1,6 +1,6 @@
 # Capture-V4 宿主渲染输入与光流帧生成通道
 
-本目录记录 Windows 宿主统一 **Capture-V4**（`modavd::capture_v4`）渲染输入管道的构建锁、校验文档与独立单元测试。
+本目录记录 Windows 宿主统一 **Capture-V4**（`modavd::capture_v4`）渲染输入管道的构建锁与独立单元测试。
 
 ## 架构概览
 
@@ -17,4 +17,4 @@
 - **独立单元测试（`v4_unit_tests/`）**：
   - `v4_wire_test.cpp`：验证 V4 协议握手状态机、2 资源（Color + Depth）`Bundle`/`Ack` 编解码、异常与损坏包拒绝及 3 槽位 `Ledger`。
   - `v4_math_test.cpp`：验证 `Standard` / `Reversed` 透视投影矩阵及 `sl::matrixFullInvert` 数值精度。
-  - CI（`.github/workflows/guest-hal-qa.yml`）在 `ubuntu-24.04` 上运行 `scripts/checks.py metadata`、`scripts/privacy.py`、锁文件引用/哈希校验以及 `g++ -std=c++17` 线缆与投影数学验证。
+  - 用 C++17 编译器单独编、单独跑，编 `v4_wire_test.cpp` 时把 `capture-v4-wire.h` 所在的目录加进包含路径。这组补丁不改 QEMU，传输通道由 goldfish 的 `virtio-gpu-gfxstream` 设备启动。
