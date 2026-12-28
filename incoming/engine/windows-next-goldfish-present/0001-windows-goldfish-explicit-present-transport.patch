@@ -1,21 +1,29 @@
-From 21f66134917464c54fe5c69d2c8328aa27ad8af3 Mon Sep 17 00:00:00 2001
+From 76f34c0aebbb17f21203633e65ebc5b3843949df Mon Sep 17 00:00:00 2001
 From: wess09 <152146621+wess09@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 21:29:17 +0900
 Subject: [PATCH] windows-goldfish: pass authenticated presentation transport
  handles
 
 ---
- emulator/launcher/launch_qemu/launch_qemu.cc  |  71 ++++++++++-
+ emulator/launcher/launch_qemu/launch_qemu.cc  |  72 ++++++++++-
  .../include/goldfish/async/launch_config.h    |   9 ++
  emulator/libs/async/libuv_process_launcher.cc |  16 ++-
  .../virtio_gpu_gfxstream.c                    | 117 ++++++++++++++++++
- 4 files changed, 210 insertions(+), 3 deletions(-)
+ 4 files changed, 211 insertions(+), 3 deletions(-)
 
 diff --git a/emulator/launcher/launch_qemu/launch_qemu.cc b/emulator/launcher/launch_qemu/launch_qemu.cc
-index fdd2c9f..bb459ae 100644
+index c3e1b3d..d5030f2 100644
 --- a/emulator/launcher/launch_qemu/launch_qemu.cc
 +++ b/emulator/launcher/launch_qemu/launch_qemu.cc
-@@ -28,6 +28,12 @@
+@@ -15,6 +15,7 @@
+ #include "launch_qemu.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <initializer_list>
+ #include <iterator>
+@@ -22,6 +23,12 @@
  #include <sstream>
  #include <string_view>
  #include <vector>
@@ -28,7 +36,7 @@ index fdd2c9f..bb459ae 100644
  
  // Use ABSL_LOG to avoid conflict with crashpadh logging
  #include "absl/log/absl_log.h"
-@@ -64,9 +70,61 @@
+@@ -58,9 +65,61 @@
  #include "snapshot_device.h"
  #include "wifi_device.h"
  
@@ -90,7 +98,7 @@ index fdd2c9f..bb459ae 100644
  // QEMU's virtio-serial-pci defaults to max_ports=31, allocating (31 + 1) * 2 =
  // 64 virtqueues in both host QEMU and the guest virtio_console driver.
  // LaunchQemu attaches at most 6 ports (logcat_null, logcat, uwb, bluetooth,
-@@ -554,13 +612,24 @@ absl::StatusOr<::goldfish::async::LaunchConfig> LaunchQemu::launch_config() {
+@@ -441,13 +500,24 @@ absl::StatusOr<::goldfish::async::LaunchConfig> LaunchQemu::launch_config() {
          ABSL_LOG(INFO) << "Emulator launch command: " << absl::StrJoin(printableArgs, " ");
      }
  
@@ -333,7 +341,6 @@ index b75814c..d9b7f3c 100644
      if (vr->vm_state_entry) {
          qemu_del_vm_change_state_handler(vr->vm_state_entry);
          vr->vm_state_entry = NULL;
-
 -- 
-2.56.1.windows.2
+2.54.0.windows.1
 
