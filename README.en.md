@@ -75,7 +75,7 @@ Each component is developed and released in its own repository. This repository 
 |---|---|
 | Windows 10 / 11 x64 | [Released](https://github.com/ModAVD/ModAVD/releases/latest) |
 | macOS (Apple Silicon) | In progress, contributions welcome. No package yet; see the [packaging guide](ports/macos/README.md) (in Chinese) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
-| Linux x64 | In progress, contributions welcome. No package yet; see the [manager's Linux guide](https://github.com/ModAVD/ModAVDManager/blob/main/docs/en/linux.md) and [#27](https://github.com/ModAVD/ModAVD/issues/27) |
+| Linux x64 | Experimental. Packages from 0.61.0 on, in [Releases](https://github.com/ModAVD/ModAVD/releases); you prepare the engine and the system image yourself, following `README.en.md` in the package. Contributions welcome, see [#27](https://github.com/ModAVD/ModAVD/issues/27) |
 
 ## Licenses and source code
 

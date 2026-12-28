@@ -151,7 +151,7 @@ python -I tools/build/package-window.py --source <精简根> --install <精简�
 
 - 生效的清单和同步过的项目与锁完全一致，每个项目都没有本地改动，HEAD 是锁定的提交；
 - 窗口 EXE 直接导入的 DLL 都在，安装目录和 `window-runtime-files.txt` 一个不多、一个不少，包括 Qt WebEngine 的两处资源；
-- 许可目录里有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，Qt 的 `LGPL-3.0.txt`、`GPL-3.0.txt` 全文，`GPL-2.0.txt`（和锁定 QEMU 检出里的 `external/qemu/COPYING` 相同），以及适用的第三方许可文本。`NOTICE.csv` 的「Binaries using the license」列要逐个列出 Qt DLL 和 `lib64/qt/` 下的文件。
+- 许可目录里有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，Qt 的 `LGPL-3.0.txt`、`GPL-3.0.txt` 全文，`GPL-2.0.txt`（和锁定 QEMU 检出里的 `external/qemu/COPYING` 相同），以及适用的第三方许可文本。`NOTICE.csv` 的「Binaries using the license」列要逐个列出 Qt DLL 和 `lib64/qt/` 下的文件。依赖没变时，用 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 里上一版窗口 ZIP 的 `LICENSES` 目录，去掉里面的 `window-source-lock.json`，再把 `NOTICE.txt`、`NOTICE.csv` 里 ModAVDQemu 的提交和窗口版本改成本版的，不管原来写的是哪一版（提交看 `window-source-lock.json` 的 `external/qemu`）。打包脚本不核这两处，漏改了源码链接就是旧的。
 
 有一项不对就停。产出是 ZIP 和一份清单 JSON，清单记着 ZIP 和逐个文件的大小、SHA-256；ZIP 里带一份源码锁。
 

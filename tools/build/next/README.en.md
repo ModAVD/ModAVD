@@ -20,7 +20,8 @@ On Windows, check that `core.autocrlf=false`, `core.symlinks=true` and `core.lon
 There is no need to change global settings.
 
 In PowerShell 7.2 or later, set `$next` to the absolute path of this tools directory. Start in a **new, empty directory**.
-The local manifest adds four links that upstream lacks and pins the revisions of two protocol projects; see
+The local manifest adds four links that upstream lacks and pins every project of a Windows checkout to the revision the patches
+are made for: the upstream branches keep moving, and the patches only apply to this set. See
 [why a local manifest is needed](#why-a-local-manifest-is-needed). Once upstream has fixed these, stop copying it as is.
 In an existing checkout, inspect the destinations
 first so that repo sync cannot replace local files.
@@ -64,7 +65,7 @@ variables in its own process; it does not change system settings.
 | Parameter | Meaning |
 | --- | --- |
 | `-SourceRoot` | Root of the `emu-main-next` checkout (the directory `repo` creates) |
-| `-Bazel` | Bazel executable matching `.bazelversion` |
+| `-Bazel` | Bazel executable of the version in `.bazelversion`, from the [Bazel releases](https://github.com/bazelbuild/bazel/releases); the script stops on any other version. The one under `prebuilts` in the checkout may differ |
 | `-OutputRoot` | Output root for Bazel's user root, output base, temporary directory, logs and artifacts. Keep it short |
 | `-Dism` | Optional directory of the DISM override repository; without it the `dism_adk` override is not added (ADK in its upstream default location) |
 | `-BashPath` | Optional Git's own `bash.exe`; without it the script derives it from `git.exe` instead of using a WSL bash from PATH |
@@ -264,7 +265,9 @@ from build 17124834, the same build as goldfish.
 The [netsim client](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/netsim/grpc_transport/startup_chip.cc#54)
 uses `Chip.cellular_properties`, which is missing from [the prebuilt startup.proto](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/9a1433b8f1217e4f50f0c8c423dbbc3b167fd230/netsim/proto/netsim/startup.proto).
 The local manifest pins `tools/netsim` to [80f683d](https://android.googlesource.com/platform/tools/netsim/+/80f683d1787dc543c0a43483fd5e650fea2cd172/proto/netsim/startup.proto)
-for a protocol definition that retains the existing field numbers. Only these two projects change revisions.
+for a protocol definition that retains the existing field numbers. Only these two projects
+are on another branch than the upstream manifest says. The others are pinned to commits of their own branches from around build 17124834.
+When the upstream base changes, change the revisions here together with the patches.
 If upstream changes the original branches, `base-rev` makes repo stop. Recheck the revisions and links before proceeding.
 
 For the early same-host comparison with the classic engine, see [RESULTS.en.md](RESULTS.en.md).

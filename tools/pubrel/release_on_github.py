@@ -1,12 +1,17 @@
-"""The steps of .github/workflows/release.yml around release-chain.ps1 -Unattended: a version that keeps the engine and the
-window of the previous one, released on GitHub from the first step to the last.
+"""The steps of .github/workflows/release.yml around release-chain.ps1 -Unattended: a version that keeps the engine of the previous
+one, released on GitHub from the first step to the last. With a window that was built again it takes two runs, each with its own
+approval: the first ends with an open release PR and its package, somebody tests that package and writes the result into the PR, and
+the second goes on from there with the same package.
 
   start       which version, and how far an earlier run of it got.
-  inputs      (release-chain.ps1 calls it) engine, window and patches are those of the previous release, and something else is not.
+  inputs      (release-chain.ps1 calls it) engine and patches are those of the previous release, the window as well or built for this
+              one, and something is new.
   show        what would be released, for the person who approves it; prints one line of JSON with what was shown.
   agree       after the approval: it is still the same.
+  tested      the same for a release PR that was tested: takes its head and its packaging run instead of making them.
   push        put the commit with the collected notes on release-prep/<version>.
   package     the run of package-windows.yml that assembled this commit; starts one when there is none.
+  hand-over   end of the first run with a new window: what to test, and how to write the result down.
   merge       wait for the checks of the release PR and merge it.
   draft       have release-draft.yml make the draft, unless it is there.
   publish     hold the draft against the records on the release branch, make the tag, publish, look again.
@@ -29,7 +34,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -48,11 +55,18 @@ ACTIONS_PAGE = f"https://github.com/{REPO}/actions"
 CHECKS = ".github/workflows/check.yml"
 FOLLOW = ("close-released-issues.yml", "mirrorchyan_release.yml", "mirrorchyan_release_note.yml")
 # A release that keeps the engine and the window has all of these as the previous one left them.
-SAME = ("patches", "manifests", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt")
+LOCK = "tools/build/window-source-lock.json"
+SAME = ("patches", "manifests", LOCK, "tools/build/window-runtime-files.txt")
+# Of these a new window changes the first four; of the last two only what is about the window.
+WINDOW = ("patches/window/", "manifests/window.xml", LOCK, "tools/build/window-runtime-files.txt")
+SERIES, BASE = "patches/series.json", "patches/BASE.md"
 # Tools that make no difference to a package or its records may change while a release is made.
 TOOLS = ("scripts", "tools/pubrel", "tools/local.ps1", package.WORKFLOW, ":(exclude,glob)**/test[_-]*", ":(exclude)tools/pubrel/fixtures",
          ":(exclude)tools/pubrel/README*.md")
 PACKAGE_RUN = re.compile(r"^Package-Run: ([1-9][0-9]*)[ \t]*$", re.M)
+# The result of the test, in the text of the release PR. It counts for one head and one attempt of one packaging run.
+REGRESSION = re.compile(r"^Regression:[ \t]*(.*?)[ \t]*$", re.M)
+RESULT = re.compile(r"(pending|https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=([1-9][0-9]*)")
 AGAIN = "处理完以后用同一个版本号再点一次 Run workflow"
 LOCAL = "这样的版本在维护者的电脑上发，见 RELEASING.md"
 
@@ -166,12 +180,54 @@ def files_left(gh, version, number):
     return all(any(a["name"] == Path(name).stem and not a["expired"] for a in listed) for name in names)
 
 
-def own_records(gh, version, head, commit):
+def own_records(gh, version, head, before):
     """Whether the pull request itself brought the records of the package. Only the app and the admins push release-prep/*, so then they
-    are the workflow's. Records that were in the release branch before can be anybody's."""
+    are the workflow's. Records that were in the release branch `before` can be anybody's."""
     path = f"release/{version}.{draft.SUMS}"
-    before = gh.get(f"repos/{REPO}/git/commits/{commit}")["parents"][0]["sha"]
     return gh.file_bytes(REPO, path, head) not in (None, gh.file_bytes(REPO, path, before))
+
+
+def new_window(gh, version, commit):
+    """Whether `commit` has a window that was built for this version, so that somebody has to test it. The source lock says so, which is
+    in the protected branch; what the pull request says about it does not count."""
+    raw = gh.file_bytes(REPO, LOCK, commit)
+    if raw is None:
+        raise ValueError(f"{commit[:12]} 上没有 {LOCK}，看不出窗口是哪一版编的")
+    return json.loads(raw)["release_version"] == version
+
+
+def result_line(head, number, attempt, link="<回归结果的链接>"):
+    return f"Regression: {link} head={head} run={number} attempt={attempt}"
+
+
+class PackageRerun(ValueError):
+    """Do not suggest a replacement result until the packaging attempt is clear."""
+
+
+def tested_plan(pull, number, attempt=None):
+    """The result that goes with this PR head and packaging run. After merge keep the recorded attempt."""
+    head = pull["head"]["sha"]
+    how = (f"到发版 PR #{pull['number']} 的正文里，把 Regression 那一行写成 `{result_line(head, number, attempt or 1)}`（只留一行，"
+           "链接要在 https://github.com/ModAVD/ 下面，比如这个 PR 里写结果的那条评论）")
+    found = REGRESSION.findall((pull["body"] or "").replace("\r\n", "\n"))
+    made = RESULT.fullmatch(found[0]) if len(found) == 1 else None
+    if attempt and int(attempt) > 1:
+        # The first successful package can itself be a retry. Distinguish its pending line from an earlier attempt.
+        if found and (not made or made.groups()[1:3] != (head, str(number))):
+            raise PackageRerun(f"拼包运行 {number} 重跑过，先核对发版 PR #{pull['number']} 的 Regression 行和原来的拼包记录，不要改运行次数")
+        if not made or int(made[4]) < int(attempt):
+            raise PackageRerun(f"有人在拼包的运行 {number} 上点了 Re-run，现在是第 {attempt} 次。关掉发版 PR #{pull['number']}、删掉它的分支，会重新做，要重新回归")
+    if len(found) != 1:
+        raise ValueError(f"发版 PR #{pull['number']} 的正文里应该正好有一行回归结果，有 {len(found)} 行。{how}")
+    if not made or made[1] == "pending":
+        raise ValueError(f"这一版换了窗口，还没有回归结果。先回归拼好的包，过了再{how}")
+    link, *of = made.groups()
+    if of[0] != head:
+        raise ValueError(f"发版 PR #{pull['number']} 里的回归结果是 {of[0][:12]} 的，现在的头是 {head[:12]}：按现在的包重新回归，过了再{how}")
+    if of[1] != str(number) or (attempt and of[2] != str(attempt)):
+        raise ValueError(f"发版 PR #{pull['number']} 里的回归结果是拼包运行 {of[1]} 第 {of[2]} 次的，这一版用的是 {number}"
+                         f"{f' 第 {attempt} 次' if attempt else ''}：按现在的包重新回归，过了再{how}")
+    return {"head": head, "run": of[1], "attempt": of[2], "regression": link}
 
 
 def merged_pull(gh, version):
@@ -193,7 +249,7 @@ def merged_pull(gh, version):
 
     if not contains(gh, commit, line_of(version)):
         raise ValueError(f"{where} 的合并提交 {commit} 不在 {line_of(version)} 上")
-    if not tagged and not own_records(gh, version, head, commit):
+    if not tagged and not own_records(gh, version, head, gh.get(f"repos/{REPO}/git/commits/{commit}")["parents"][0]["sha"]):
         return void("它没有带进发版记录，不是这个工作流做完的")
     if pull["head"]["repo"]["full_name"] != REPO or ci.reviewed_heads(pull["body"]) != [head]:
         raise ValueError(f"{where} 正文里的 Reviewed-Head 不是合进去的头 {head}。核过它的 CI 和内容没问题，就把那一行改对。{AGAIN}")
@@ -209,8 +265,34 @@ def merged_pull(gh, version):
         if bad or not finished:
             raise ValueError(f"{where} 已经合了，它的 CI {'没过：' + '、'.join(bad) if bad else '还没跑完'}。等它全绿（偶发的点 Re-run failed jobs）。{AGAIN}。"
                              f"真修不好的，先在 {line_of(version)} 上修，再把拼包的运行 {number} 整个删掉，再点一次会重新做")
+        if new_window(gh, version, commit):
+            try:
+                tested_plan(pull, number)
+            except ValueError as exc:
+                raise ValueError(f"{where} 没等回归就合了。{exc}。{AGAIN}。回归不过的，先在 {line_of(version)} 上修，再把拼包的运行 {number} 整个删掉") from None
     records(gh, version, commit)
     return pull, ""
+
+
+def made_pull(gh, version):
+    """(release PR, packaging run, attempt) of a version with a new window that is made and waits for its test or for the second
+    approval; None when it still has to be made. Nothing is made again after that, so it does not matter what main has become."""
+    pull = open_pull(gh, prep_of(version), line_of(version))
+    if not pull:
+        return None
+    head, base, where = pull["head"]["sha"], gh.ref_commit(REPO, f"heads/{line_of(version)}"), f"发版 PR #{pull['number']}"
+    if not new_window(gh, version, head) or not own_records(gh, version, head, base) or ci.reviewed_heads(pull["body"]) != [head]:
+        return None   # it stopped before the pull request was finished
+    number, anew = package_run(pull), f"关掉 {where}、删掉 {prep_of(version)}。{AGAIN}，会重新做，要重新回归"
+    on_top(gh, version, head)
+    if not files_left(gh, version, number):
+        raise ValueError(f"拼包的运行 {number} 里已经没有那几个文件（只留 30 天）：{anew}")
+    run = gh.get(f"{ACTIONS}/runs/{int(number)}")
+    package.check_origin(run)
+    made = re.fullmatch(rf"Package for Windows {re.escape(version)} ([0-9a-f]{{40}})", run["display_title"])
+    if not made or not contains(gh, made[1], head):
+        raise ValueError(f"{where} 写的 Package-Run {number} 不是拼这一版的：有人改过正文。改回原来的运行号，或者{anew}")
+    return pull, number, str(run["run_attempt"])
 
 
 def start_command(args, gh, _):
@@ -218,7 +300,7 @@ def start_command(args, gh, _):
     args.version = version   # what goes wrong from here on names it
     with open(args.output, "a", encoding="utf-8", newline="\n") as stream:
         stream.write(f"version={version}\nprevious={previous}\n")
-    out = {"commit": "", "min-updater": "", "build": ""}
+    out = {"commit": "", "min-updater": "", "build": "", "gate": ""}
     pull, _ = merged_pull(gh, version)
     if pull:
         out["commit"] = pull["merge_commit_sha"]
@@ -235,6 +317,19 @@ def start_command(args, gh, _):
             raise ValueError(f"{previous} 的更新内容里没有最低更新器版本，这里接不上；{LOCAL}")
         out |= {"min-updater": entry["min_updater"], "build": json.loads(inputs.PINS.read_text(encoding="utf-8"))["build"]}
         print(f"这一版是 {version}，上一版 {previous}")
+        if made := made_pull(gh, version):
+            pull, number, attempt = made
+            try:
+                print(f"发版 PR #{pull['number']} 回归过了：{tested_plan(pull, number, attempt)['regression']}")
+            except PackageRerun as exc:
+                raise ValueError(f"{exc}。{AGAIN}") from None
+            except ValueError as exc:
+                summary("\n".join(hand_over_lines(gh, version, *made)) + "\n")
+                raise ValueError(f"{exc}。{AGAIN}") from None
+            out["gate"] = "ready"
+        elif (base := gh.ref_commit(REPO, f"heads/{line_of(version)}")) and new_window(gh, version, base):
+            out["gate"] = "make"
+            print("窗口是为这一版编的：这次只做到发版 PR，回归以后再点一次")
     with open(args.output, "a", encoding="utf-8", newline="\n") as stream:
         stream.writelines(f"{key}={value}\n" for key, value in out.items())
 
@@ -274,25 +369,41 @@ def changed_components(before, now):
             if (before.get(name) or {}).get("commit") != record["commit"]]
 
 
+def beyond_window(repo, tag, base, moved):
+    """What of the changed files `moved` is not explained by a new window: the engine's patches, the shared ones, its registration"""
+    left = [path for path in moved if not path.startswith(WINDOW) and path not in (SERIES, BASE)]
+    groups = lambda at: [g for g in json.loads(shown(repo, at, SERIES)) if not g["dir"].startswith("window/")]
+    if SERIES in moved and groups(tag) != groups(base):
+        left.append(SERIES)
+    if BASE in moved and release.next_engine_rows(shown(repo, tag, BASE)) != release.next_engine_rows(shown(repo, base, BASE)):
+        left.append(BASE)
+    return left
+
+
 def inputs_command(args, gh, _):
     repo, tag = args.repository, args.previous
-    if moved := git(repo, "diff", "--name-only", tag, args.base, "--", *SAME).stdout.splitlines():
-        raise ValueError(f"{line_of(args.version)} 上的补丁或窗口登记在 {tag} 以后变了（{'、'.join(moved[:5])}）。{LOCAL}")
     engine, window = shipped_engine(gh, repo, *windows_tag(gh, repo, tag))
+    got = release.window_archive_version(args.window_manifest)
+    # Built for this version, and locked for it: `start` only looks at the lock, and what it takes for an old window is not tested.
+    rebuilt = got == args.version != window and json.loads(shown(repo, args.base, LOCK))["release_version"] == got
+    moved = git(repo, "diff", "--name-only", tag, args.base, "--", *SAME).stdout.splitlines()
+    if moved := beyond_window(repo, tag, args.base, moved) if rebuilt else moved:
+        raise ValueError(f"{line_of(args.version)} 上的补丁或窗口登记在 {tag} 以后变了（{'、'.join(moved[:5])}）。{LOCAL}")
     built = release.load(args.engine_manifest)["artifact"]["sha256"]
     if built != engine:
         raise ValueError(f"登记的新引擎（{built[:12]}）不是 {tag} 带的那份（{engine[:12]}）。换引擎的版本要上机回归，{LOCAL}")
-    if (got := release.window_archive_version(args.window_manifest)) != window:
-        raise ValueError(f"登记的窗口是 {got} 的，{tag} 带的是 {window} 的。换窗口的版本要上机回归，{LOCAL}")
+    if got != window and not rebuilt:
+        raise ValueError(f"登记的窗口是 {got} 的，{tag} 带的是 {window} 的。换窗口的版本，窗口和 {line_of(args.version)} 上的窗口源码锁都要是为 {args.version} 编的")
     release.HISTORY = Path(args.history)
     now = pins.component_resolution(SimpleNamespace(resolved_components=args.components), args.version)["components"]
     components = changed_components(release.previous_component_records(repo, tag), now)   # a version without Windows copies the table
     files = git(repo, "diff", "--name-only", tag, args.base, "--", "package").stdout.splitlines()
     platforms = [p for p in args.platforms.split(",") if p]
-    if not (components or files or platforms):
+    if not (components or files or platforms or rebuilt):
         raise ValueError(f"和 {tag} 比没有任何变化：组件都是上一版的，随包文件没改，也没有新登记的 Linux、macOS 包。没有可发的")
-    print(f"引擎、窗口（{window}）、补丁和 {tag} 相同")
-    release.save(args.output, {"components": components, "files": files, "platforms": platforms, "engine": engine, "window": window})
+    print(f"引擎和它的补丁和 {tag} 相同，窗口从 {window} 换到 {got}" if rebuilt else f"引擎、窗口（{window}）、补丁和 {tag} 相同")
+    release.save(args.output, {"components": components, "files": files, "platforms": platforms, "engine": engine, "window": got,
+                               **({"window_before": window} if rebuilt else {})})
 
 
 # ---------------------------------------------------------------- show, agree
@@ -336,13 +447,13 @@ def issues_settled(checkout, version, head, base):
             and shown(checkout, head, f"release/{version}.issues.json") is not None)
 
 
-def progress(gh, version, pull, void):
+def progress(gh, version, pull, void, public):
     """How far this version got, and what is left."""
     rest = ["推更新内容和组件表", "拼包", "开发版 PR", "等 CI、合并", "建草稿", "建 tag、公开", "并回 main", "等关 issue 和 Mirror 酱"]
-    made, tag = gh.release_by_tag(REPO, f"v{version}"), gh.ref_commit(REPO, f"tags/v{version}")
-    if made and tag and contains(gh, tag, "main"):
+    tag = gh.ref_commit(REPO, f"tags/v{version}")
+    if public and tag and contains(gh, tag, "main"):
         return "已经公开，也并回了 main", rest[7:]
-    if made:
+    if public:
         return "已经公开，还没并回 main", rest[6:]
     if tag:
         return "tag 建了，还没公开：尽快接着做完，这时有 Write 的人能在网页上把草稿公开", rest[5:]
@@ -399,27 +510,45 @@ def issue_lines(entries, state=lambda _: ""):
     return lines or ["- 没有"]
 
 
+def window_before(gh, tag):
+    return json.loads(gh.file_bytes(REPO, LOCK, gh.ref_commit(REPO, f"tags/{tag}")))["release_version"]
+
+
+def is_public(gh, version):
+    published = gh.release_by_tag(REPO, f"v{version}")
+    return bool(published and not published["draft"])
+
+
 def show_command(args, gh, _):
     version, tag, work = args.version, args.previous, Path(args.work)
     pull, void = merged_pull(gh, version)
-    settled = False   # the list of issues
-    if not pull:
+    made, waits = None if pull else made_pull(gh, version), False
+    settled = bool(made)   # the list of issues
+    if not pull and not made:
         content = git(work / "ModAVD", "rev-parse", "HEAD").stdout.strip()
         head = check_fits(gh, args.repository, work / "ModAVD", version, content)
         settled = bool(head) and issues_settled(work / "ModAVD", version, head, base_of(work / "ModAVD", version))
-    where, rest = progress(gh, version, pull, void)
+    public = is_public(gh, version)
+    where, rest = progress(gh, version, pull, void, public)
     lines = [f"## 要发的版本：{version}", ""]
     if where:
         lines += [f"**这一版做到一半：{where}。** 下面是它要发的内容。", ""]
-    if pull:
-        commit = pull["merge_commit_sha"]
-        notes, _, components, issues = records(gh, version, commit)
-        plan = {"version": version, "commit": commit}
+    if pull or made:
+        commit = pull["merge_commit_sha"] if pull else made[0]["head"]["sha"]
+        notes, wanted, components, issues = records(gh, version, commit)
+        plan = {"version": version, **({"commit": commit} if pull else tested_plan(*made))}
         changed = changed_components(previous_components(gh, tag), components)
-        lines += [f"发版提交 `{commit}`，上一版 {tag}，[之间的改动]({compare_link(tag, commit)})。", "", "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in changed] or ["- 没换"]),
+        window = []
+        if not public and new_window(gh, version, commit):
+            if pull:
+                plan.update(tested_plan(pull, package_run(pull)))
+            number = plan["run"]
+            window = ["", f"**窗口从 {window_before(gh, tag)} 换到 {version}。** 回归结果：{plan['regression']}", "",
+                      f"批准的是拼包运行 {number} 的这几个文件：", "", *(f"- `{name}`：`{digest}`" for name, (_, digest) in wanted.items())]
+        lines += [f"{'发版提交' if pull else '发版 PR 的头'} `{commit}`，上一版 {tag}，[之间的改动]({compare_link(tag, commit)})。", *window, "", "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in changed] or ["- 没换"]),
                   "", "### issue", "", *issue_lines(issues), "", "### 发布说明", "", notes.split("\n", 1)[1].replace("<!-- modavd:github-only -->\n", "").replace("<", "&lt;")]
         if args.dry_run:
-            lines += ["", "**试跑：发版 PR 已经合了，没有可验的。** 要接着发，去掉「试跑」再点一次。"]
+            lines += ["", f"**试跑：发版 PR {'已经合了' if pull else '已经做好了'}，没有可验的。** 要接着发，去掉「试跑」再点一次。"]
     else:
         checkout, about = work / "ModAVD", release.load(work / "inputs.json")
         base = base_of(checkout, version)
@@ -431,7 +560,9 @@ def show_command(args, gh, _):
         commits = [f"- `{sha}` {ci.md(subject)}（{ci.md(author)}）" for sha, subject, author in (
             zip(*[iter(git(checkout, "log", "-z", "--format=%h%x00%s%x00%an", f"{tag}..{base}").stdout.split("\0"))] * 3))]
         issues = [{key.lower(): value for key, value in e.items()} for e in release.load(work / "issues.planned.json")]
-        lines += [f"上一版 {tag}。引擎沿用 `{about['engine'][:12]}`，窗口沿用 {about['window']} 的，补丁不变，所以不上机回归。", "",
+        waits = "window_before" in about
+        lines += [f"上一版 {tag}。引擎沿用 `{about['engine'][:12]}`，**窗口从 {about['window_before']} 换到 {about['window']}，要上机回归**。" if waits else
+                  f"上一版 {tag}。引擎沿用 `{about['engine'][:12]}`，窗口沿用 {about['window']} 的，补丁不变，所以不上机回归。", "",
                   "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in about["components"]] or ["- 没换"]),
                   *(f"- {r['repo']} 钉在 {r['tag']}，最新是 {r['latest']}" for r in table.values() if r.get("latest", r["tag"]) != r["tag"])]
         if (work / "components.pushed.json").is_file():
@@ -449,7 +580,10 @@ def show_command(args, gh, _):
                   "只和别的平台有关的组件说明、没写进说明的手动操作，工作流看不出来：上面读一遍，不对就先别批准。"]
     if not args.dry_run:
         tools = os.environ.get("GITHUB_SHA", "")
+        if waits:
+            rest = [*rest[:rest.index("等 CI、合并")], "等 CI", "停下，等回归"]
         lines += ["", "### 批准以后", "", "依次：" + " → ".join(rest) + "。",
+                  *(["", "这次批准只做到发版 PR，不合并、不发布。回归过了，在发版 PR 里写上结果，用同一个版本号再点一次、再批准一次，才接着发。"] if waits else []),
                   "", f"批准也等于放行这次运行的发版代码：main 的 `{tools}`，[和 {tag} 比改了什么]({compare_link(tag, tools)})。",
                   "", "组件、发版分支或更新内容在批准前又变了，会停下，要重新点一次。"
                   + ("" if pull or settled else "issue 名单在开发版 PR 时再定一次，可能和上面的不同。")]
@@ -459,12 +593,45 @@ def show_command(args, gh, _):
         stream.write(f"plan={json.dumps(plan)}\n")
 
 
-def agree_command(args, *_):
+def approval(args, plan):
+    """Only this job's tested and merge steps share the runner's temporary work folder."""
+    return {"workflow": os.environ["GITHUB_RUN_ID"], "workflow_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+            "version": args.version, **plan}
+
+
+def tested_command(args, gh, _):
+    """Instead of `agree` when the release PR is there already: it is the one that was approved, with the same package and the same
+    result. Leaves a checkout of its head, which is what the later steps go by."""
+    plan, made = json.loads(os.environ["PLAN"]), made_pull(gh, args.version)
+    if "head" not in plan or "commit" in plan or not made:
+        raise ValueError(f"批准的时候发版 PR {'等着合' if 'head' in plan else '还没做好'}，现在{'做好了' if made else '不是了'}。看一眼它。{AGAIN}，看过新的内容再批准")
+    if plan.get("version") != args.version:
+        raise ValueError(f"批准的版本不是 {args.version}。{AGAIN}")
+    now = tested_plan(*made)
+    if wrong := [f"{text}从 {plan[key]} 变成 {now[key]}" for key, text in (("head", "头"), ("run", "拼包的运行"), ("attempt", "运行的次数"), ("regression", "回归结果"))
+                 if plan[key] != now[key]]:
+        raise ValueError(f"发版 PR 和批准时看到的不一样了：{'；'.join(wrong)}。{AGAIN}，看过新的内容再批准")
+    git(args.repository, "fetch", "-q", "upstream", now["head"])
+    git(args.repository, "worktree", "add", "-q", "--detach", str(Path(args.checkout).absolute()), now["head"])
+    with (Path(args.checkout).parent / "tested.json").open("x", encoding="utf-8") as receipt:
+        json.dump(approval(args, now), receipt)
+    with open(args.output, "a", encoding="utf-8", newline="\n") as stream:
+        stream.write(f"run={now['run']}\nattempt={now['attempt']}\n")
+    print(f"和批准时看到的一样：{now['head']}，回归结果 {now['regression']}")
+
+
+def agree_command(args, gh, _):
     """The approval was for what `show` showed. Everything was made again since, so compare."""
     plan = json.loads(os.environ["PLAN"])
+    if "head" in plan and not args.commit:
+        raise ValueError(f"批准的时候发版 PR 等着合，现在要重新做。看一眼它。{AGAIN}")
     if args.commit or "commit" in plan:
         if args.commit != plan.get("commit"):
             raise ValueError(f"批准的时候发版 PR {'合在 ' + plan['commit'] if 'commit' in plan else '还没合'}，现在{'合在 ' + args.commit if args.commit else '要重新做'}。看一眼它。{AGAIN}")
+        if not is_public(gh, args.version) and new_window(gh, args.version, args.commit):
+            pull, _ = merged_pull(gh, args.version)
+            if not pull or plan != {"version": args.version, "commit": pull["merge_commit_sha"], **tested_plan(pull, package_run(pull))}:
+                raise ValueError(f"已合并的发版 PR、拼包运行或回归结果和批准时不同。{AGAIN}，看过新的内容再批准")
         return
     checkout = Path(args.work) / "ModAVD"
     table = pins.component_resolution(SimpleNamespace(resolved_components=Path(args.work) / "components.resolved.json"), args.version)["components"]
@@ -603,12 +770,14 @@ def conflict(pull):
             f"开 PR 到 main，由管理员用合并提交合（不是 squash，不走合并队列）。{AGAIN}")
 
 
-def merge_pull(read, write, number, head, last_look=lambda: None):
+def merge_pull(read, write, number, head, last_look=lambda: None, *, require_open=False):
     """Merge with a merge commit, only at `head`. Returns the commit."""
     def known():
         pull = read.pull(REPO, number)
         return pull if pull["merged_at"] or pull["mergeable"] is not None else None
     pull = wait(known, 5, f"PR #{number} 能不能合", pause=5)
+    if require_open and pull["merged_at"]:
+        raise ValueError(f"等的时候发版 PR #{number} 已经合了。{AGAIN}，核对合并后的内容和回归结果再批准")
     if not pull["merged_at"]:
         if pull["mergeable"] is False:
             raise ValueError(conflict(pull))
@@ -635,8 +804,46 @@ def on_top(gh, version, head):
         raise ValueError(f"{line_of(version)} 在做这一版的时候进了提交：关掉发版 PR、删掉 {prep_of(version)}。{AGAIN}，会重新做")
 
 
-def check_before_merge(gh, version, pull, number, attempt):
-    """Everything that publishing needs. Later there is no way back to change it."""
+def check_window_package(version, run, listed, wanted):
+    """Compare the packaging run's own records with the approved commit, independently of both lines in the PR."""
+    artifact = package.check_run(run, listed, package.records_name(version))
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "records.zip"
+        package.download(artifact, path)
+        try:
+            with package.artifact_files(path) as files, files[draft.SUMS]() as stream:
+                sums = release.parse_sums(stream.read().decode("utf-8"), draft.SUMS)
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"读不了拼包运行 {run['id']} 的记录：{exc}") from None
+    windows = release.release_records.release_packages(version)
+    for name in release.release_records.release_files(version, windows):
+        if sums.get(name) != wanted[name][1]:
+            raise ValueError(f"拼包运行 {run['id']} 的 {name} 和发版 PR 里的 SHA-256 不同。核对 Package-Run 和 Regression，改回原来的运行。{AGAIN}")
+
+
+def check_platforms(gh, version, wanted):
+    """The draft will take only the other platforms in this release, using the then-current registration on main."""
+    records = release.release_records
+    raw = None
+    for platform in records.EXTENSIONS:
+        if platform == records.WINDOWS:
+            continue
+        item = records.platform_package(version, platform)
+        if item["file"] not in wanted:
+            continue
+        if raw is None:
+            raw = gh.file_bytes(REPO, "tools/pubrel/config/package-inputs.json", "main")
+            if raw is None:
+                raise ValueError("main 上没有 tools/pubrel/config/package-inputs.json")
+        _, parts = inputs.load_pins(raw.decode("utf-8"), version, platform)
+        files = parts.get("package", {}).get("files", {})
+        for name in records.release_files(version, [item]):
+            if files.get(name) != wanted[name][1]:
+                raise ValueError(f"main 上 package-inputs.json 登记的 {name} 和发版 PR 里的 SHA-256 不同。核对并恢复原登记。{AGAIN}")
+
+
+def check_before_merge(gh, version, pull, number, attempt, tested=True):
+    """Check the release inputs and return a tested window's files for the last check against main."""
     head = pull["head"]["sha"]
     _, wanted, components, _ = records(gh, version, head)
     check_components(gh, components)
@@ -650,6 +857,10 @@ def check_before_merge(gh, version, pull, number, attempt):
     for name in wanted:
         if name != draft.SUMS and name in release.release_records.release_files(version, release.release_records.release_packages(version)):
             package.check_run(run, listed, Path(name).stem)
+    if tested and new_window(gh, version, head):
+        tested_plan(pull, number, attempt)
+        check_window_package(version, run, listed, wanted)
+        return wanted
 
 
 def checks_command(args, gh, _):
@@ -660,11 +871,52 @@ def checks_command(args, gh, _):
     print(f"PR #{pull['number']} 的 CI 全绿")
 
 
+CHECKLIST = ("安卓 17 新建实例、开机、正常关机", "独立窗口：缩放、全屏、转屏、最小化再恢复，这一版窗口改动涉及的地方", "按键映射、宿主输入法", "登录后的游戏主流程",
+             "从上一版用更新器升上来", "full 包另外解压，两款社区界面都能打开")
+
+
+def hand_over_lines(gh, version, pull, number, attempt):
+    """For the person who tests"""
+    head = pull["head"]["sha"]
+    _, wanted, _, _ = records(gh, version, head)
+    standard, full, _ = release.release_records.release_files(version, release.release_records.release_packages(version))
+    get = lambda name: f"gh run download {number} --repo {REPO} --name {Path(name).stem} --dir modavd-{version}"
+    return ["", f"### {version} 换了窗口，等回归", "", f"发版 PR [#{pull['number']}]({pull['html_url']})，头 `{head}`；包在[拼包运行 {number}]({ACTIONS_PAGE}/runs/{number})里，只留 30 天。",
+            "", "1. 下载标准包，核对 SHA-256：", "", "```powershell", get(standard), f"(Get-FileHash modavd-{version}/{standard}).Hash", "```", "",
+            f"   - `{standard}`：`{wanted[standard][1]}`", f"   - `{full}`：`{wanted[full][1]}`（下载时把名字换成 `{Path(full).stem}`）", "",
+            "2. 上机回归这个包，至少核：", "", *(f"   - {item}" for item in CHECKLIST), "",
+            "3. 过了，把结果写成发版 PR 里的一条评论，再把 PR 正文里 `Regression:` 那一行的 `pending` 换成这条评论的链接，后面的不动：", "",
+            "```text", result_line(head, number, attempt), "```", "",
+            f"4. 重新点 Run workflow，版本号填 {version}，再批准一次。用的就是这个包，不重新拼。", "",
+            f"没过：关掉发版 PR、删掉 `{prep_of(version)}`，换好窗口再从头发。PR 不要自己合。"]
+
+
+def hand_over_command(args, gh, _):
+    pull = checked_pull(gh, args.version, git(args.checkout, "rev-parse", "HEAD").stdout.strip())
+    check_before_merge(gh, args.version, pull, args.run, args.attempt, tested=False)
+    summary("\n".join(hand_over_lines(gh, args.version, pull, args.run, args.attempt)) + "\n")
+    print(f"发版 PR #{pull['number']} 做好了，等回归")
+
+
 def merge_command(args, gh, write):
     head = git(args.checkout, "rev-parse", "HEAD").stdout.strip()
     pull = checked_pull(gh, args.version, head)
-    check_before_merge(gh, args.version, pull, args.run, args.attempt)
-    commit = merge_pull(gh, write, pull["number"], head, lambda: on_top(gh, args.version, head))
+    window_files = check_before_merge(gh, args.version, pull, args.run, args.attempt)
+
+    def last_look():
+        if not window_files:
+            return on_top(gh, args.version, head)
+        # The PR body and the registrations on main can still change while waiting for GitHub to decide mergeability.
+        check_platforms(gh, args.version, window_files)
+        run = gh.get(f"{ACTIONS}/runs/{int(args.run)}")
+        latest = checked_pull(gh, args.version, head)
+        now = tested_plan(latest, args.run, str(run["run_attempt"]))
+        receipt = Path(args.checkout).parent / "tested.json"
+        if (latest["number"] != pull["number"] or package_run(latest) != str(args.run)
+                or not receipt.is_file() or release.load(receipt) != approval(args, now)):
+            raise ValueError(f"找不到本次运行的批准记录，或发版 PR 的头、拼包运行、回归结果和批准时不同。{AGAIN}，看过新的内容再批准")
+
+    commit = merge_pull(gh, write, pull["number"], head, last_look, require_open=bool(window_files))
     if gh.commit_tree(REPO, commit) != gh.commit_tree(REPO, head):
         raise ValueError(f"合并的那一刻 {line_of(args.version)} 进了别的提交，这次合并不算。{AGAIN}，会按现在的内容重新做")
     print(f"PR #{pull['number']} 合进了 {line_of(args.version)}：{commit}")
@@ -690,7 +942,8 @@ def draft_command(args, gh, write):
         wait_run(gh, number, 70, "建草稿")
     except ValueError as exc:
         first = f"先找管理员删掉 v{version} 这个还没公开的 tag，再" if gh.ref_commit(REPO, f"tags/v{version}") else ""
-        raise ValueError(f"{exc}\n留下了建了一半的草稿就把它删掉。日志里说找不到哈希对得上的文件的，{first}把拼包的运行 {package_run(pull)} 整个删掉："
+        raise ValueError(f"{exc}\n留下了建了一半的草稿就把它删掉。Linux 或 macOS 包和源码的哈希对不上，先核对 main 的 package-inputs.json，恢复原登记后重试，不要删拼包运行。"
+                         f"只有确认 Windows 的包或源码在原运行里找不到了，才{first}把拼包的运行 {package_run(pull)} 整个删掉："
                          f"会重新拼、再开一个发版 PR。{AGAIN}") from None
 
 
@@ -834,10 +1087,12 @@ NEXT = {
     "show": "看上面的报错。",
     "rehearse": "看这一步日志的最后几行。",
     "agree": "什么都还没推。",
+    "tested": "发版 PR 还没合。",
     "push": "看 release-prep/<版本> 上是谁的提交。",
     "package": "看那次拼包运行的日志。不要在它上面点 Re-run：重拼出来的 ZIP 哈希不一样。" + FROZEN,
     "pull-request": "看这一步日志里「停在」那一行。",
     "checks": "CI 没过就看是哪一项，偶发的在那次运行里点 Re-run failed jobs。绿了也不要自己合并，回来点这个工作流。为它改过发版分支或 main 上的发版工具的，先关掉发版 PR、删掉 release-prep/<版本>。",
+    "hand-over": "看上面的报错。发版 PR 还没合。",
     "merge": "先看发版 PR 合了没有。没合的，照上面的报错做，或者关掉它、删掉 release-prep/<版本> 重来；已经合了的，直接再点一次。",
     "draft": "看建草稿那次运行的日志；留下了建了一半的草稿就删掉。",
     "publish": "先看 Release 页面是不是已经公开。公开了的附件不要改、Release 不要删。没公开的，草稿有问题就删掉草稿；tag 建了却没公开时，尽快接着点完：这时有 Write 的人能把草稿公开。",
@@ -863,6 +1118,9 @@ def released_lines(args, gh):
 
 def report_command(args, gh, _):
     steps = [s.split("=", 1) for s in args.steps]
+    steps = [(name, result) for name, result in steps if name not in ("tested", "hand-over") or result != "skipped"]   # only with a new window
+    if ("hand-over", "success") in steps:
+        steps = [(name, result) for name, result in steps if result != "skipped"]   # the rest is for the next run
     failed = [name for name, result in steps if result in ("failure", "cancelled")]   # after publishing one does not stop the other
     marks = {"success": "做了", "failure": "**停在这里**", "cancelled": "**停在这里**"}
     lines = ["", "| 步骤 | 结果 |", "| --- | --- |"] + [f"| {name} | {marks.get(result, '没做')} |" for name, result in steps]
@@ -899,9 +1157,11 @@ def main(argv=None, connect=GitHub):
         "inputs": (inputs_command, "version repository base previous history engine-manifest window-manifest components platforms output"),
         "show": (show_command, "version previous repository work output"),
         "agree": (agree_command, "version commit work"),
+        "tested": (tested_command, "version repository checkout output"),
         "push": (push_command, "version checkout output"),
         "package": (package_command, "version repository content output"),
         "checks": (checks_command, "version checkout"),
+        "hand-over": (hand_over_command, "version checkout run attempt"),
         "merge": (merge_command, "version checkout run attempt output"),
         "draft": (draft_command, "version commit"),
         "publish": (publish_command, "version commit output"),

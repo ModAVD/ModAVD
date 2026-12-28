@@ -1,0 +1,17 @@
+{
+  "version": "0.61.1",
+  "manager": "1.8.1",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.61.0-flutterui.1",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.5",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.8.1"
+  },
+  "issues": []
+}

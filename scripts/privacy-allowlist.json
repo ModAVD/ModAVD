@@ -1,6 +1,27 @@
 {
   "exceptions": [
     {
+      "path": "qtwebengine-everywhere-src-6.5.3/src/3rdparty/chromium/third_party/google-closure-library/scripts/ci/ie_setup.bat",
+      "file_sha256": "c0ea1879ecd6601b83e613475b0d3eea159b9fc51b0fe2112ad41512bfb81d83",
+      "rule": "own-home",
+      "string_sha256": "2ca2df0b1908c2857567229c88968ccd31c794385db18cb9ed7b0451f51ada7e",
+      "reason": "Upstream text of the frozen Qt sources that names the built-in Administrator; exact path, file and string SHA-256."
+    },
+    {
+      "path": "qtwebengine-everywhere-src-6.5.3/src/3rdparty/chromium/third_party/google-closure-library/scripts/ci/ie_setup.bat",
+      "file_sha256": "c0ea1879ecd6601b83e613475b0d3eea159b9fc51b0fe2112ad41512bfb81d83",
+      "rule": "own-home",
+      "string_sha256": "8a30413910aea11335008f3d276a84e7d84e53802496740c021f7a239274efec",
+      "reason": "Upstream text of the frozen Qt sources that names the built-in Administrator; exact path, file and string SHA-256."
+    },
+    {
+      "path": "qtwebengine-everywhere-src-6.5.3/src/3rdparty/chromium/third_party/maldoca/src/maldoca/ole/ole_to_proto_test.cc",
+      "file_sha256": "f701e83f0937cb77bdfa90b32d590f26efa90443ef61aea3fb296bf833b71133",
+      "rule": "own-home",
+      "string_sha256": "dc980e95e151dc72277d184e2f5a25c03dd1f547ceab028400dfd421cb63872a",
+      "reason": "Upstream text of the frozen Qt sources that names the built-in Administrator; exact path, file and string SHA-256."
+    },
+    {
       "file_sha256": "f67124dad5009016dd1fce379d79b20ea93a46cefb5759002f3fa149d50b018f",
       "rule": "local-path",
       "string_sha256": "bf80e5f820813abd807d9cd5d71d1d0d02cd888ec41c2112230081bbc01e21cb",

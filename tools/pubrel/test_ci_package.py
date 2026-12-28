@@ -348,7 +348,8 @@ class Artifact(unittest.TestCase):
         output = self.dir / "output"
         release.save(output / "logs/built-from.json", {"content": CONTENT})
         expected = {"version": VERSION, "build": BUILD, "content commit": CONTENT, "Next-only": True, "minimum updater": "0.54.0",
-                    "new engine": "1" * 64, "window": "2" * 64, "component table": "3" * 64}
+                    "new engine": "1" * 64, "window": "2" * 64, "component table": "3" * 64,
+                    "minor reason": "", "major reason": ""}
         for minimum in ("0.54.0", "v0.54.0"):
             release.save(output / "snapshot.json", snapshot(min_updater=minimum))
             ci.check_inputs(output, expected)
@@ -358,6 +359,14 @@ class Artifact(unittest.TestCase):
         release.save(output / "snapshot.json", {"version": VERSION})
         with self.assertRaisesRegex(ValueError, "new engine: the package has None"):
             ci.check_inputs(output, expected)
+
+    def test_the_reasons_given_here_are_compared(self):
+        args = SimpleNamespace(build="0.53", version=VERSION, path="a.zip", output="out", content=CONTENT, min_updater="v0.54.0", next_engine="e",
+                               window_archive="w", resolved_components="c", repository="r", minor_reason=" why now ", major_reason="")
+        with mock.patch.object(ci, "restore"), mock.patch.object(ci, "check_inputs") as check, mock.patch.object(ci, "check_components"), \
+                mock.patch.object(ci.release, "sha"), mock.patch.object(ci.release, "sync_manifests"), mock.patch("builtins.print"):
+            ci.import_command(args)
+        self.assertEqual([check.call_args.args[1][f"{which} reason"] for which in ("minor", "major")], ["why now", ""])
 
     def test_components_are_worked_out_again_here(self):
         def own(root, commit=CONTENT, version="1.5.0", archive="a.tar.gz"):

@@ -2,6 +2,7 @@
   "schema": 1,
   "version": "0.61.0",
   "build": "0.53",
+  "content": "5aa64d553a969720ff60a8f64e00c8a7ae7cc381",
   "keep_incoming": ["window/linux-next-fishtank"],
   "win-x64": {
     "engine": {
@@ -40,6 +41,26 @@
       "tag": "v0.59.0",
       "files": {
         "ModAVD-0.59.0-sources.zip": "c9df0d8e0eeb20bc4eafd70242011844118d1f2d56ed14704f2d77cbd2d8bd24"
+      }
+    }
+  },
+  "linux-x64": {
+    "version": "0.61.2",
+    "window": {
+      "repo": "ModAVD/ModAVDPrebuilts",
+      "tag": "window-linux-x64-v0.61.2",
+      "files": {
+        "ModAVD-Fishtank-0.1.1-linux-x64.tar.gz": "6f8249e912c740a2672d63a1f8792a1922de01e0a7891237080e405fe7ef60f2",
+        "ModAVD-Fishtank-0.1.1-linux-x64-sources.tar.gz": "bd185d772faf89dfeaee629c0a14b3709511d8362786dac472b36a9b5b61f8ca",
+        "window-runtime-manifest.json": "ace2abd7a2211d4506f2f3a0136740d1207a84e6f5073481374686bf2d32bae6"
+      }
+    },
+    "package": {
+      "repo": "ModAVD/ModAVD-FlutterUI",
+      "tag": "package-linux-x64-v0.61.2",
+      "files": {
+        "ModAVD-0.61.2-linux-x64.tar.gz": "849e3ce4edfb35c9abe88d701bd3d98aa2d2170a4c6b5d3bfb359b3ac42e6572",
+        "ModAVD-0.61.2-linux-x64-sources.tar.gz": "b03cc20a80d3b76b984586483522c5bcf8d1329270a4644ecdf3a523daa3fdc1"
       }
     }
   }

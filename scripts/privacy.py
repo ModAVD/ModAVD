@@ -26,6 +26,7 @@ PUBLIC_RULES = {
     "user-path": (r"[a-z]:[\\/]+Users[\\/]+[^\\/\s\"'<>|]+", ["Users"]),
 }
 PRIVATE_RULES_ENV = "MODAVD_PRIVATE_RULES"
+OWN_HOME = "own-home"
 
 
 def load_rule_specs(private_file):
@@ -41,10 +42,30 @@ def load_rule_specs(private_file):
     return specs, True
 
 
-def use_rules(private_file):
-    """Build the matchers from the public rules plus `private_file` (None: public rules only)."""
+def own_home_rule(home=None):
+    """A rule for the home folder of whoever runs this, for a computer that must not have the private rules. `user-path`
+    finds C:\\Users\\<anybody> already, but reviewed upstream files are excused from it, and it wants a drive letter. This one
+    is a rule of its own, so that no exception for another one covers it, and takes any spelling: /c/Users/<name>, doubled
+    backslashes, %5C and %2F, the 8.3 name. Its own exceptions have to pin the file (allowed_exception). A home folder that
+    cannot be told from other text is an error, not a rule that finds nothing."""
+    home = Path(home or os.path.expanduser("~"))
+    parts = home.parts[1:]
+    if not home.is_absolute() or len(parts) < 2 or not all(part.isascii() for part in parts):
+        raise ValueError(f"Cannot scan for this home folder: {home}")
+    *above, name = parts
+    short = re.sub(r"[ .]", "", name)[:6]
+    # Only the one slash in front of the first folder: a leading + takes forever on a long row of slashes.
+    slash = r"(?:[\\/]|%5C|%2F)"
+    pattern = slash + (slash + "+").join(re.escape(part) for part in above) + slash + "+(?:" + re.escape(name) + "|" + re.escape(short) + "~[0-9])"
+    return pattern + r"(?![a-z0-9_-])", [above[-1]]
+
+
+def use_rules(private_file, own_home=False):
+    """Build the matchers from the public rules plus `private_file` (None: public rules only) and own_home_rule()."""
     global RULE_SPECS, PRIVATE_RULES_LOADED, PRIVATE_RULES_FILE, RULES, ANY_RULE, ASCII_CANDIDATE, U16_CANDIDATE, UTF8_PREFIX, NEEDLES
     RULE_SPECS, PRIVATE_RULES_LOADED = load_rule_specs(private_file)
+    if own_home:
+        RULE_SPECS[OWN_HOME] = own_home_rule()
     PRIVATE_RULES_FILE = Path(private_file) if private_file is not None else None
     RULES = {name: re.compile(pattern, re.I) for name, (pattern, _) in RULE_SPECS.items()}
     ANY_RULE = re.compile("|".join(rx.pattern for rx in RULES.values()), re.I)
@@ -188,7 +209,8 @@ def allowed_exception(entry, rules, archive_name=None):
     # A combined entry may never grant either of its weaker matches on its own.
     return ((entry["path"], entry["file_sha256"], rule, string) in by_path_and_file or
             (entry["file_sha256"], rule, string) in by_file or
-            (entry["path"], rule, string) in by_path or
+            # Upstream files can name the home folder of a common account, but then in these very bytes only.
+            (rule != OWN_HOME and (entry["path"], rule, string) in by_path) or
             (archive_name, entry.get("archive_sha256"), entry.get("archive_member"), entry["file_sha256"], rule) in by_archive)
 
 

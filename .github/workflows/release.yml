@@ -1,5 +1,9 @@
-# Releases a version that keeps the engine and the window of the previous one: from choosing the components to the public
-# release, without anybody's computer (ModAVD/ModAVD#958). How to use it: RELEASING.md.
+# Releases a version that keeps the engine of the previous one: from choosing the components to the public release, without
+# anybody's computer (ModAVD/ModAVD#958). How to use it: RELEASING.md.
+#
+# A window that was built again has to be tested on a device first (output `gate` of the step `start`). Then it takes two runs, each with
+# its own approval: with `make` this one ends when the release PR and its package are there; with `ready` somebody tested that
+# package and wrote the result into the PR, and it goes on from there without making anything again. Otherwise `gate` is empty.
 #
 # `plan` shows what would be released, and in a dry run assembles it as well. It can only read. `release` is approved by the
 # maintainers, makes the same again and stops when it is not what was shown. It is one job, because every job that names the
@@ -69,7 +73,7 @@ jobs:
         run: python -B -I -X utf8 $env:TOOL start "--version=$env:VERSION" --repository . --history (Join-Path $env:RUNNER_TEMP 'history') --output $env:GITHUB_OUTPUT
       - name: Choose the components, collect the notes
         id: prepare
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.start.outputs.version }}
@@ -91,7 +95,7 @@ jobs:
 
       - name: 'Dry run: assemble it and go on as far as the release PR'
         id: rehearse
-        if: ${{ steps.start.outputs.commit == '' && inputs.dry_run }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' && inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.start.outputs.version }}
@@ -183,7 +187,7 @@ jobs:
       # Until the release PR is merged
       - name: Choose the components, collect the notes
         id: prepare
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.start.outputs.version }}
@@ -195,16 +199,25 @@ jobs:
 
       - name: Stop when it is not what was approved
         id: agree
+        if: ${{ steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.start.outputs.version }}
           COMMIT: ${{ steps.start.outputs.commit }}
           PLAN: ${{ needs.plan.outputs.plan }}
         run: python -B -I -X utf8 $env:TOOL agree --version $env:VERSION "--commit=$env:COMMIT" --work $env:WORK
+      - name: Take the release PR that was tested, stop when it is not the one that was approved
+        id: tested
+        if: ${{ steps.start.outputs.gate == 'ready' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          PLAN: ${{ needs.plan.outputs.plan }}
+        run: python -B -I -X utf8 $env:TOOL tested --version $env:VERSION --repository . --checkout (Join-Path $env:WORK 'ModAVD') --output $env:GITHUB_OUTPUT
 
       - name: Token to push release-prep
         id: push-token
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         uses: $/.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -213,7 +226,7 @@ jobs:
           workflows: write # the release branch may have other workflows than main
       - name: Push the notes and the component table
         id: push
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TOKEN: ${{ steps.push-token.outputs.token }}
@@ -222,7 +235,7 @@ jobs:
 
       - name: Have the package assembled
         id: package
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.start.outputs.version }}
@@ -231,7 +244,7 @@ jobs:
 
       - name: Token to open the release PR
         id: pull-token
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         uses: $/.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -242,7 +255,7 @@ jobs:
       # The chain has the app's token under another name and only uses it to push and to open the pull request.
       - name: Take in the records, commit them, open the release PR
         id: pull-request
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'ready' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TOKEN: ${{ steps.pull-token.outputs.token }}
@@ -262,9 +275,21 @@ jobs:
           VERSION: ${{ steps.start.outputs.version }}
         run: python -B -I -X utf8 $env:TOOL checks --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD')
 
+      # The end of the first run with a new window
+      - name: Say what has to be tested
+        id: hand-over
+        if: ${{ steps.start.outputs.gate == 'make' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          RUN: ${{ steps.package.outputs.run }}
+          ATTEMPT: ${{ steps.package.outputs.attempt }}
+        run: python -B -I -X utf8 $env:TOOL hand-over --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD') --run $env:RUN --attempt $env:ATTEMPT
+
       # From here on also for a version whose PR an earlier run merged
       - name: Token to merge, and to see drafts
         id: merge-token
+        if: ${{ steps.start.outputs.gate != 'make' }}
         uses: $/.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -274,17 +299,18 @@ jobs:
           workflows: write
       - name: Merge the release PR
         id: merge
-        if: ${{ steps.start.outputs.commit == '' }}
+        if: ${{ steps.start.outputs.commit == '' && steps.start.outputs.gate != 'make' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TOKEN: ${{ steps.merge-token.outputs.token }}
           VERSION: ${{ steps.start.outputs.version }}
-          RUN: ${{ steps.package.outputs.run }}
-          ATTEMPT: ${{ steps.package.outputs.attempt }}
+          RUN: ${{ steps.package.outputs.run || steps.tested.outputs.run }}
+          ATTEMPT: ${{ steps.package.outputs.attempt || steps.tested.outputs.attempt }}
         run: python -B -I -X utf8 $env:TOOL merge --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD') --run $env:RUN --attempt $env:ATTEMPT --output $env:GITHUB_OUTPUT
 
       - name: Have the draft made
         id: draft
+        if: ${{ steps.start.outputs.gate != 'make' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TOKEN: ${{ steps.merge-token.outputs.token }}
@@ -294,6 +320,7 @@ jobs:
 
       - name: Token to tag and publish
         id: publish-token
+        if: ${{ steps.start.outputs.gate != 'make' }}
         uses: $/.github/actions/release-token
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
@@ -302,6 +329,7 @@ jobs:
           workflows: write # GitHub asks for it when the tagged commit has other workflows than main
       - name: Check the draft, tag, publish
         id: publish
+        if: ${{ steps.start.outputs.gate != 'make' }}
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TOKEN: ${{ steps.publish-token.outputs.token }}
@@ -347,8 +375,9 @@ jobs:
           JOB: ${{ job.status }}
           STEPS: >-
             identity=${{ steps.identity.outcome }} start=${{ steps.start.outcome }} prepare=${{ steps.prepare.outcome }} agree=${{ steps.agree.outcome }}
-            push=${{ steps.push.outcome }} package=${{ steps.package.outcome }}
-            pull-request=${{ steps.pull-request.outcome }} checks=${{ steps.checks.outcome }} merge=${{ steps.merge.outcome }}
+            tested=${{ steps.tested.outcome }} push=${{ steps.push.outcome }} package=${{ steps.package.outcome }}
+            pull-request=${{ steps.pull-request.outcome }} checks=${{ steps.checks.outcome }}
+            hand-over=${{ steps.hand-over.outcome }} merge=${{ steps.merge.outcome }}
             draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }}
             merge-back=${{ steps.merge-back.outcome }} follow=${{ steps.follow.outcome }}
         run: |

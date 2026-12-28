@@ -41,7 +41,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 
 ## 只用已发布的成品拼包
 
-引擎和窗口在本机编好后，传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。没重编的不用重新登记，后面的版本接着用旧 tag。之后拼 Windows 整包不需要本机源码树，发版链也按这份登记表取引擎、窗口和共享文件，不用给路径：
+引擎和窗口编好后，用 [`publish-prebuilt.ps1`](#在哪台电脑上编怎么上传) 传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。没重编的不用重新登记，后面的版本接着用旧 tag。之后拼 Windows 整包不需要本机源码树，发版链也按这份登记表取引擎、窗口和共享文件，不用给路径：
 
 - **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；标准包、full 包、源码包和记录各是一个 artifact，留 30 天。发版链用 `-PackageRun` [接收记录](#接着用-github-上拼好的包)。
 - **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。重拼已发布的版本来比对时加 `-Rebuild`，工作流里是勾选 `compare`。
@@ -56,7 +56,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 | 源码基线 | 从已发布的两个源码包里取，逐个对 `mas30.SHA256SUMS.txt` 和 `next-source-lock.json` 里的哈希；标着 `git-archive` 的从登记的公开提交生成 |
 | 窗口源码的核对 | 按 `window-source-lock.json` 只拉锁定的提交，约 1 MB，不检出源码。窗口清单里的版本比这一版早，就是沿用，再取那一版发布的整包来比 |
 
-隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，也不用在本机补扫：包是用已经公开的 Release 和提交拼的，更新说明合 PR 时扫过。只有手写的 `-Note`、`-NoteEn` 是新的，发版链在提交之前用私有规则扫。
+隐私扫描只用公开规则，`logs/privacy.json` 里记着 `"rules": "public"`。私有规则不进 GitHub，也不用在本机补扫：包是用已经公开的 Release 和提交拼的，更新说明合 PR 时扫过。只有手写的 `-Note`、`-NoteEn` 和 `-MinorReason`、`-MajorReason` 是新的，发版链在提交之前用私有规则扫。
 
 `release-chain.ps1` 的 `-NextEngine`、`-WindowArchive` 这些路径参数留给离线测试和试包。正式发版时给了路径，文件的哈希必须和登记的一致。
 
@@ -64,11 +64,41 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 
 只有走发版 PR 的版本能这样拼。发版记录挂在 Release 附件上的版本没有一个提交带着汇总好的更新内容和组件表，`content` 没有可填的：不登记它，登记表留着上一个能重拼的版本。
 
+## 在哪台电脑上编、怎么上传
+
+引擎和窗口在哪台 Windows 电脑上编都行。除了两份编译说明里要装的工具，那台电脑只要主仓的公开检出、PowerShell 7.3、Python 3.12 和 `gh`，不用本机配置，也不用私有规则；要在那里拼整包试，再装 7-Zip。
+
+1. 登记补丁、窗口锁的 PR 先合进 main，那台电脑检出这个公开提交，照[编新引擎](../build/next/README.md)、[编窗口程序](../build/README.md)编。编新引擎要带 `-Version <这一版的版本号>`，不带就是 `dev`，传不上去。
+2. 成品的两个文件放进一个目录，上传。先加 `-CheckOnly` 看一遍，再去掉它：
+
+   ```powershell
+   pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <版本> -Artifacts <目录> -PublicRulesOnly -CheckOnly
+   ```
+
+   脚本把 ZIP 和清单复制到临时目录，记下 SHA-256，用同一份副本核对补丁组、窗口锁、许可证说明和公开的源码提交，扫描后上传。`-Kind window` 传窗口。没有源码基线时它自己从已发布的源码包取，要多下约 1.8 GB。脚本结束前别在原目录重编，文件有变动就会停。
+
+   上传中断后先核对 ModAVDPrebuilts 上这个 tag 的草稿。重跑时，只有草稿的标题、说明和三个附件都与本次相符才会接着发布。确认草稿不完整或不符，手动删除这份草稿后重跑。已经发布的版本不可更改，传错只能换版本号重发。
+3. 登记：同一条命令把核过的哈希写进那份检出的 `package-inputs.json`。那台电脑的令牌只能写 ModAVDPrebuilts、开不了主仓的 PR 时，在平时开 PR 的电脑上只写登记表：
+
+   ```powershell
+   pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <版本> -FromRelease
+   ```
+
+   `-FromRelease` 要求版本已发布且不可变。它只下载清单和 `SHA256SUMS.txt`，用 GitHub 给的大小和摘要核对，再核清单里的版本、ZIP 的大小和哈希，以及校验文件里的两条记录。加 `-CheckOnly` 可只核对、不写登记表。
+
+4. 整包照旧[在 GitHub 上拼](#接着用-github-上拼好的包)。要在那台电脑上拼一份试，用 `package-from-releases.ps1`，加 `-CheckHome`。
+
+令牌用只给 ModAVDPrebuilts 一个仓库 Contents 读写权限的细粒度令牌，放在 `GH_TOKEN` 里；读别的公开仓库不用另外给权限。
+
+**用哪种规则扫**：默认一定要有私有规则，没有就停。`-PublicRulesOnly` 给没有私有规则的电脑用，要明确给；配了私有规则的电脑不收它。它用公开规则扫，再加一条：这台电脑自己的用户目录，不管斜杠怎么写、有没有盘符、是不是 8.3 短名都算。给别的规则登记的例外对它不算数，要按文件哈希单独登记；现在只有 Qt 源码包里本来就写着 Administrator 的两个上游文件。`package-from-releases.ps1` 的 `-CheckHome` 查的是同一条，`logs/privacy.json` 里记着 `"own_home": true`。
+
+引擎不在本机编时，发版链找不到编译用的提交，回放源码只核提交数和最后的树，都要和登记的一致；在本机编的照旧逐个提交比。
+
 ## 接着用 GitHub 上拼好的包
 
 发版链可以不在本机打包，接着 `package-windows.yml` 拼好的往下走。只下载记录（不到 1 MB），整包留在 GitHub 上。一版跑一次工作流：
 
-1. 跑发版链，加 `-Until changelog`。它把汇总好的更新内容和选定的组件表提交到发版分支上，再打印两条命令。给了 `-Note`、`-NoteEn` 时，先用私有规则扫这两段。
+1. 跑发版链，加 `-Until changelog`。它把汇总好的更新内容和选定的组件表提交到发版分支上，再打印两条命令。给了 `-Note`、`-NoteEn` 或版本理由时，先用私有规则扫这几段。
 2. 跑这两条命令：把提交推到自己的 fork，再触发工作流。GitHub 从主仓的地址取得到 fork 上的提交，不用先开 PR。
 3. 工作流跑完，用第 1 步的命令去掉 `-Until changelog`，加 `-PackageRun <运行号>` 接着往下。续跑不用再给；要改回本机打包，就换一个 `-WorkRoot`。
 
@@ -93,11 +123,13 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 **拼包的运行不要点 Re-run**：每拼一次，ZIP 的哈希都不一样。已经接收过的，按记录的哈希还找得到第一次的文件，直到它过期；还没接收的，接收到的会是新的那份。artifact 过期了（30 天）或被删了，就用同一个内容提交重新触发一次工作流，换成新的运行号用 `-PackageRun` 重新接收，再重新提交发版记录。
 
-进包内容没变、发版记录挂附件的版本，和给了 `-MinorReason`、`-MajorReason`、`-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。
+进包内容没变、发版记录挂附件的版本，和给了 `-KernelsuNextDir`、`-NoNextBridge` 的版本，GitHub 上拼不了，在本机打包。前一种加 `-RequireReleasePr` 走发版 PR 就可以。`-MinorReason`、`-MajorReason` 照发版链打印的命令一起交给工作流（会公开，打印之前先用私有规则扫），接收时核对两边写的相同。
 
 ### 从头到尾都在 GitHub 上
 
-没重编引擎和窗口的版本由 [`release.yml`](../../.github/workflows/release.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#在-github-上发没重编引擎和窗口的版本)。它跑的是同一个 `release-chain.ps1`，加 `-Unattended`：不读本机配置，源码基准从已发布的源码包取，一律走发版 PR，发版 PR 的头直接写成 `Reviewed-Head`；引擎、窗口、补丁和上一版不同，或者什么都没变，就停。工作流分两个任务：`plan` 只能读，把要发的内容写进摘要，试跑也在里面；`release` 要批准，重新做一遍，做出来的提交和摘要里的不同就停。其余步骤（推送、触发拼包、等 CI、合并、核草稿、公开、并回）在 `release_on_github.py`，每个子命令对应工作流里的一步。
+没重编引擎的版本由 [`release.yml`](../../.github/workflows/release.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#在-github-上发没重编引擎的版本)。它跑的是同一个 `release-chain.ps1`，加 `-Unattended`：不读本机配置，源码基准从已发布的源码包取，一律走发版 PR，发版 PR 的头直接写成 `Reviewed-Head`；引擎、引擎的补丁和上一版不同，或者什么都没变，就停。工作流分两个任务：`plan` 只能读，把要发的内容写进摘要，试跑也在里面；`release` 要批准，重新做一遍，做出来的提交和摘要里的不同就停。其余步骤（推送、触发拼包、等 CI、合并、核草稿、公开、并回）在 `release_on_github.py`，每个子命令对应工作流里的一步。
+
+换了窗口的版本要跑两次。`start` 看发版分支上的窗口源码锁，输出 `gate`：`make` 是这次只做到发版 PR，`hand-over` 写出要回归的包就结束；`ready` 是发版 PR 已经做好、正文里的 `Regression` 那一行对得上它的头和拼包运行，由 `tested` 核对它和批准时看到的一样，直接往下合并，不再跑发版链。那一行由发版链写成 `pending`，重写正文时对得上的留下，对不上的作废。
 
 它不存状态，每一步先看 GitHub 上这一版已经有什么。发版提交用固定的作者和时间，同样的输入做出同一个提交号，所以续跑时推上去还是那条分支，混进了别的提交就推不上。组件表和 issue 名单以推上去的为准，不重选；推上去的接不上这次做的，在批准前就停。
 
@@ -105,7 +137,7 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 ### 在 GitHub 上建草稿
 
-发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发没重编引擎和窗口的版本) 和维护者的发布脚本会替你触发、等它跑完。
+发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发没重编引擎的版本) 和维护者的发布脚本会替你触发、等它跑完。
 
 - 放哪些文件、每个多大、哈希和发布说明，都以发版提交上的 `release/<版本>.*` 为准；取来的文件有一个对不上就不建。这个提交必须在受保护的发版分支的历史里。
 - 版本已经有草稿或 Release 就停，不改已有的。建到一半失败的，把草稿删掉再跑。

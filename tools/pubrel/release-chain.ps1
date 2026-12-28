@@ -13,7 +13,7 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
 
-  没重编引擎和窗口的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
+  没重编引擎的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
 #>
 [CmdletBinding()]
 param(
@@ -80,7 +80,8 @@ param(
     # a release without Windows packages: the release branch must be as the previous release left it
     [switch]$WithoutWindows,
     # release.yml on GitHub: no local configuration, no source trees, nobody to ask. Only for a version that keeps the
-    # engine and the window of the previous one; it is not tested on a device again, so the head of its PR counts as reviewed
+    # engine of the previous one. With the same window it is not tested on a device again, so the head of its PR counts as
+    # reviewed; with a new one release_on_github.py waits for the Regression line in the PR as well
     [switch]$Unattended
 )
 $ErrorActionPreference = 'Stop'
@@ -222,6 +223,20 @@ function Invoke-WithReleaseToken([scriptblock]$command) {
     if (-not $env:RELEASE_TOKEN) { return & $command }
     $reading = $env:GH_TOKEN
     try { $env:GH_TOKEN = $env:RELEASE_TOKEN; & $command } finally { $env:GH_TOKEN = $reading }
+}
+# 换了窗口的版本，发版 PR 里等着填回归结果的那一行（release_on_github.py 的 RESULT 认它）。正文每次整份重写：已经填好、对的还是这个头和
+# 这次拼包的，原样留下；对别的头或别的包的作废
+function Get-RegressionText([string]$before, [string]$old, [string]$head, $ci) {
+    $mark = "head=$head run=$($ci.run) attempt=$($ci.attempt)"
+    $line = "Regression: pending $mark"; $void = @()
+    $found = @([regex]::Matches($old, '(?m)^Regression:[ \t]*(https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) (head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=[1-9][0-9]*)[ \t]*\r?$'))
+    if ($found.Count -eq 1) {
+        $was = $found[0].Groups
+        if ($was[2].Value -ceq $mark) { $line = "Regression: $($was[1].Value) $mark" }
+        else { $void = @('', "以前的回归结果是 $($was[3].Value.Substring(0, 12))、拼包运行 $($was[4].Value) 的，包变过，作废了：按现在的包重新回归。") }
+    }
+    @("引擎沿用 $prevTag，窗口从 $before 换到 $Version，要上机回归这次拼的包。过了，把下面一行的 pending 换成回归结果的链接（在 https://github.com/ModAVD/ 下面，比如这个 PR 里的一条评论），后面的不动，再点一次 Release 工作流，版本号填 $Version。") +
+        $void + @('', $line)
 }
 # 改 GitHub 的命令都走这里：-DryRun 只打出来
 function Invoke-GhChange {
@@ -568,15 +583,16 @@ if ($PackageRun) {
     if ($PackageRun -notmatch '^[1-9][0-9]*$' -and -not ($DryRun -and (Test-Path -LiteralPath $PackageRun))) {
         Stop-Chain '-PackageRun 要给 package-windows.yml 的运行号；本机的记录说不清来历，只能在 -DryRun 下用'
     }
-    foreach ($name in 'MinorReason', 'MajorReason', 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
+    foreach ($name in 'ComponentsDir', 'KernelsuNextDir', 'NoNextBridge') {
         if (Get-Variable -Name $name -ValueOnly) { Stop-Chain "-PackageRun 不和 -$name 一起用：GitHub 上拼包时没有这一项，改在本机打包" }
     }
 }
 # 在 GitHub 上拼的包本机不用私有规则扫：用的是已经公开的 Release，更新说明合 PR 时扫过。拼之前先跑到 changelog 的也算。
-# 只有手写的 -Note、-NoteEn 是新的，给了才要规则
+# 只有手写的 -Note、-NoteEn 和版本理由（交给工作流就公开了）是新的，给了才要规则
 $OnGitHub = [bool]$PackageRun -or $Until -cin 'plan', 'changelog'
+function Get-ByHand { @(@($Note) + @($NoteEn) + $MinorReason + $MajorReason | Where-Object { $_ }) }
 $PrivateRules = ''
-if (-not $OnGitHub -or $Note.Count -or $NoteEn.Count) {
+if (-not $OnGitHub -or (Get-ByHand)) {
     $PrivateRules = if ($env:MODAVD_PRIVATE_RULES) { $env:MODAVD_PRIVATE_RULES } else { Use-Local PrivateRules $null '-PrivateRules' }
     $PrivateRules = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PrivateRules)
 }
@@ -1039,7 +1055,7 @@ function Import-CiPackage {
     New-Item -ItemType Directory -Force $OutputRoot | Out-Null
     $import = @('import', '--path', $CiPackage.path, '--version', $Version, '--build', $Build, '--content', $CiPackage.content, '--min-updater', $MinUpdater,
         '--output', $Output, '--repository', $Wt, '--component-cache', $ComponentCache, '--resolved-components', $ComponentSelection,
-        '--next-engine', $NextEngine, '--window-archive', $WindowArchive) + $protect
+        '--next-engine', $NextEngine, '--window-archive', $WindowArchive, "--minor-reason=$MinorReason", "--major-reason=$MajorReason") + $protect
     & $Python -B -I -X utf8 (Join-Path $ToolRoot 'ci_package.py') @import | Out-Host
     if ($LASTEXITCODE) { Stop-Chain "运行 $PackageRun 的包和这一版选定的输入对不上（原因见上面）" }
     # 整包的解包核对、校验表和 ZIP 的哈希都在那次运行里做过（release.ps1 第 3、6 步，ci_package.py record）。
@@ -1420,6 +1436,18 @@ function Get-ReusedEngineSource($engine, [string]$Name, [string]$Full, [string]$
     [ordered]@{ Name = $Name; Repo = $Full; Dir = $g.dir; Head = $head; Prev = $head; Tag = $Tag; Reused = $true }
 }
 
+# 编译时每个提交的树，给回放逐个比。引擎在别的电脑上编的，构建清单里的提交不在本机的 NextSrc 里：返回 $null，
+# 只核提交数和最后的树（和 series.json、构建清单一致），回放打的就是登记的那些补丁。提交在本机就一定要比，一个都没有也算
+function Get-BuildTrees([string]$srcTree, [string]$base, [string]$head) {
+    if ($srcTree) {
+        Invoke-Git $srcTree rev-parse --git-dir | Out-Null   # 仓库不在、打不开是错，不是「在别处编的」
+        # 不带 ^{commit}：没有这个提交才返回非 0，提交坏了的让下面的 log 报错停下
+        & $GitExe -C $srcTree cat-file -e $head 2>$null
+        if (-not $LASTEXITCODE) { return , @(Invoke-Git $srcTree log --reverse --format=%T "$base..$head") }
+    }
+    Note "构建时的提交 $($head.Substring(0, 12)) 不在本机$(if ($srcTree) { " $srcTree" })：引擎在别处编的，只核提交数和最后的树"
+}
+
 function Invoke-ReplayNextGoldfish {
     $series = @(Get-Content -LiteralPath (Join-Path $Output 'patches\series.json') -Raw -Encoding utf8 | ConvertFrom-Json)
     $previousEngine = Get-PreviousEngineRegistration
@@ -1430,7 +1458,7 @@ function Invoke-ReplayNextGoldfish {
     $groups = @($series | Where-Object { "$($_.dir)" -cmatch '^(engine|next)/' -and $_.repo -eq 'hardware/generic/goldfish' })
     if (-not $groups.Count) { Stop-Chain "$Output\patches\series.json 里没有 engine/ 组" }
     $r = Join-Path $SrcRoot 'goldfish'
-    $srcTree = Join-Path $NextSrc 'hardware\generic\goldfish'
+    $srcTree = if ($NextSrc) { Join-Path $NextSrc 'hardware\generic\goldfish' }
     # 构建清单里每组的头就是构建时源码树里的提交（series.json 的头是同一次回放的记录，没给清单时用它）
     $builtGroups = @()
     if ($NextEngineManifest -and (Test-Path -LiteralPath $NextEngineManifest -PathType Leaf)) {
@@ -1481,8 +1509,9 @@ function Invoke-ReplayNextGoldfish {
         $built = $builtGroups | Where-Object { (ConvertTo-EngineDir $_.dir) -ceq (ConvertTo-EngineDir $dir) } | Select-Object -First 1
         $origHead = if ($built -and $built.head) { "$($built.head)".Trim() } else { $s.head }
         $ours = @(Invoke-Git $r log --reverse --format=%T "$($s.base)..$ReleaseBranch")
-        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$($s.base)..$origHead")
-        if ($ours.Count -ne [int]$s.count -or ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "goldfish：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($origHead.Substring(0, 12)) 对不上" }
+        $orig = Get-BuildTrees $srcTree $s.base $origHead
+        if ($ours.Count -ne [int]$s.count) { Stop-Chain "goldfish：回放出 $($ours.Count) 个提交，series.json 记的是 $($s.count)" }
+        if ($null -ne $orig -and ($ours -join ',') -ne ($orig -join ',')) { Stop-Chain "goldfish：回放的 $($ours.Count) 个提交的树和 $srcTree 的 $($origHead.Substring(0, 12)) 对不上" }
         $co = @(Invoke-Git $r log --format=%B "$($s.base)..$ReleaseBranch" | Select-String -Pattern '^Co-authored-by:').Count
         if ($co) { Stop-Chain "goldfish：有 $co 行 Co-authored-by" }
         $from = if ($prevHead) { $prevHead } else { $s.base }
@@ -1491,7 +1520,7 @@ function Invoke-ReplayNextGoldfish {
         if ($big) { Stop-Chain "goldfish：有超过 GitHub 上限（100 MB）的文件：$($big -join '、')" }
         $authors = @(Invoke-Git $r log --format='%an' "$($s.base)..$ReleaseBranch" | Sort-Object -Unique)
         $headSha = "$(Invoke-Git $r rev-parse $ReleaseBranch)".Trim()
-        Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；逐提交的树一致；作者 $($authors.Count) 种"
+        Note "goldfish：$ReleaseBranch = $($headSha.Substring(0, 12))，v$Version；$(if ($null -ne $orig) { '逐提交的树' } else { '最后的树' })一致；作者 $($authors.Count) 种"
         $entry = [ordered]@{ Name = 'goldfish'; Repo = 'ModAVD/ModAVDGoldfish'; Dir = $dir; Head = $headSha; Prev = $prevHead }
         if (-not $prevHead) { $entry.New = $true }
         # 沿用引擎的版本不建源码分支：上一版的头在编那个引擎的版本的分支上，不在上一版的
@@ -1585,9 +1614,9 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
             Stop-Chain "${DisplayName}：补丁数量和 $($group.dir) 不匹配"
         }
         # 构建和发布分别回放，提交号可能不同。核对时用构建清单的 head，不用导出补丁时的 head。
-        $srcTree = Join-Path $NextSrc $group.repo
-        Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null
-        $orig = @(Invoke-Git $srcTree log --reverse --format=%T "$commit..$($g.head)")
+        $srcTree = if ($NextSrc) { Join-Path $NextSrc $group.repo }
+        $orig = Get-BuildTrees $srcTree $commit $g.head
+        if ($null -ne $orig) { Invoke-Git $srcTree merge-base --is-ancestor $commit $g.head | Out-Null }
         # 照 goldfish：上一版已经发过同一个补丁目录（同一基线）时，从上一版的头接着打新增的补丁，
         # 新头才是上一版头的后代（发布脚本核「上一版远端分支是祖先」）。第一次、换目录或换基线才从基线打整组。
         $start = $commit; $skip = 0
@@ -1617,7 +1646,7 @@ function Invoke-ReplayNextDependency([bool]$FirstNext, [string]$Project, [string
         }
         $head = "$(Invoke-Git $r rev-parse HEAD)".Trim()
         $ours = @(Invoke-Git $r log --reverse --format=%T "$commit..$head")
-        if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($ours -join ',') -cne ($orig -join ',')) {
+        if ($ours.Count -ne $group.count -or $ours[-1] -cne $group.tree -or ($null -ne $orig -and ($ours -join ',') -cne ($orig -join ','))) {
             Stop-Chain "${DisplayName}：回放的提交数、最终树或逐提交的树与 $($group.dir) 和构建提交 $($g.head) 对不上"
         }
         if ($skip) { Ok "${Name}：$($group.dir) 从上一版的头 $($start.Substring(0, 12)) 接着打 $($patches.Count - $skip) 个补丁" }
@@ -2150,9 +2179,14 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
             $ko = $own.kernelsu_next.files.'kernelsu.ko'
             $engineLine = @($engineLine) + "新引擎随包带 KernelSU $($own.kernelsu_next.version)，模块来自 [$($ko.repo) $($ko.tag)]($($ko.url))。"
         }
-        $tested = if ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
+        $inputs = Join-Path $WorkRoot 'inputs.json'
+        $about = if ($Unattended -and (Test-Path -LiteralPath $inputs)) { Get-Content -Raw -LiteralPath $inputs -Encoding utf8 | ConvertFrom-Json }
+        $tested = if ($about.window_before) {
+            $old = if ($pr) { "$((Get-GhJson pr view $pr.number --repo $full --json body).body)" } else { '' }
+            Get-RegressionText $about.window_before $old $head $CiPackage
+        } elseif ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
         $runLine = if ($CiPackage.run) { @('', "Package-Run: $($CiPackage.run)") } else { @() }
-        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
+        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($about.window_before) { '回归过了由 `.github/workflows/release.yml` 合，不要手动合并' } elseif ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
@@ -2160,7 +2194,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         @($sums.Keys | ForEach-Object { "- ``$_``：SHA-256 ``$($sums[$_])``" }) + $runLine + @('', '## 这一版关的 issue', '',
             "发布时由 ``release/$Version.issues.json`` 核对后关：") + @($issues | ForEach-Object {
                 "- ModAVD/ModAVD#$($_.Issue)（$($_.Kind)）：$(if (@($_.Prs).Count) { (@($_.Prs) | ForEach-Object { "ModAVD/$_" }) -join '、' } else { $_.Note })" }) +
-        @('', '## 回归', '', $tested, '')
+        @('', '## 回归', '') + $tested + @('')
         Write-Lf $body ($text -join "`n")
     }
     $rp = @('-NoProfile', '-File', (Join-Path $ToolRoot 'release-pr.ps1'), '-PlanFile', $PlanPath, '-Repository', $Wt, '-Python', $Python)
@@ -2220,9 +2254,9 @@ try {
         }
     }
     if ($NextEngine -and -not $Unattended) {
+        # 引擎可以是在别的电脑上编的，那时本机没有它的源码树；配了就要在
         if (-not $NextSrc) { $NextSrc = Use-Local NextSrc $null '-NextSrc' -Optional }
-        if (-not $NextSrc) { Stop-Chain '带新引擎时要有 NextSrc（本机配置，见 tools\local.example.psd1）：新引擎的源码树和回放仓库都在它下面' }
-        if (-not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
+        if ($NextSrc -and -not (Test-Path -LiteralPath $NextSrc -PathType Container)) { Stop-Chain "NextSrc 指的目录不存在：$NextSrc" }
     }
     if (-not $NoFetch) { Fetch-Upstream $Repository -WithReleaseBranch }
     Assert-ReleaseTools
@@ -2355,9 +2389,9 @@ try {
         # 在 GitHub 上拼包的只扫手写的说明，其余的合 PR 时扫过
         if (-not $OnGitHub) {
             Test-Privacy @($Changelog, (Join-Path $config 'changelog-held.json'), (Join-Path $Wt $table) | Where-Object { Test-Path -LiteralPath $_ })
-        } elseif ($Note.Count -or $NoteEn.Count) {
+        } elseif (Get-ByHand) {
             $written = Join-Path $WorkRoot 'notes-by-hand.txt'
-            Write-Lf $written ((@($Note) + @($NoteEn)) -join "`n")
+            Write-Lf $written (@(Get-ByHand) -join "`n")
             Test-Privacy @($written)
         }
         $notePaths = 'tools/pubrel/config', $table
@@ -2404,7 +2438,8 @@ try {
             $content = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
             Write-Host "在 GitHub 上拼包：推这个提交（fork 就行），触发工作流，跑完用同一条命令加 -PackageRun <运行号>、去掉 -Until 接着往下"
             Write-Host "  git -C `"$Wt`" push origin HEAD:refs/heads/$RelBranch"
-            Write-Host "  gh workflow run package-windows.yml --repo $Org/ModAVD --ref main -f version=$Version -f content=$content"
+            $reasons = "$(if ($MinorReason) { " -f $(Q "minor_reason=$MinorReason")" })$(if ($MajorReason) { " -f $(Q "major_reason=$MajorReason")" })"
+            Write-Host "  gh workflow run package-windows.yml --repo $Org/ModAVD --ref main -f version=$Version -f content=$content$reasons"
         }
         return
     }

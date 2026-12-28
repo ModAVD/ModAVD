@@ -235,7 +235,8 @@ def check_inputs(output, expected):
     got = {"version": data.get("version"), "build": data.get("build"), "content commit": built.get("content"),
            "Next-only": data.get("next_only"), "minimum updater": str(data.get("min_updater")).removeprefix("v"),
            "new engine": engine.get("sha256"), "window": window.get("sha256"),
-           "component table": data.get("component_resolution_sha256")}
+           "component table": data.get("component_resolution_sha256"),
+           "minor reason": data.get("minor_reason", ""), "major reason": data.get("major_reason", "")}
     if wrong := [f"{key}: the package has {got[key]}, this release {expected[key]}" for key in got if got[key] != expected[key]]:
         raise ValueError("The package from GitHub was made from something else. " + "; ".join(wrong))
 
@@ -331,7 +332,8 @@ def import_command(args):
     check_inputs(args.output, {
         "version": args.version, "build": args.build, "content commit": args.content, "Next-only": True,
         "minimum updater": args.min_updater.removeprefix("v"), "new engine": release.sha(args.next_engine),
-        "window": release.sha(args.window_archive), "component table": release.sha(args.resolved_components)})
+        "window": release.sha(args.window_archive), "component table": release.sha(args.resolved_components),
+        "minor reason": args.minor_reason.strip(), "major reason": args.major_reason.strip()})
     check_components(args.output, args)
     release.sync_manifests(Path(args.output) / "source", Path(args.repository))
     print(f"Package of {args.version} taken in from {Path(args.path).name}: same content, engine, window and components")
@@ -353,6 +355,8 @@ def main():
     for name in ("path", "build", "content", "min-updater", "output", "repository", "component-cache",
                  "resolved-components", "next-engine", "window-archive"):
         q.add_argument("--" + name, required=True)
+    for name in ("minor-reason", "major-reason"):
+        q.add_argument("--" + name, default="")
     q.add_argument("--protect", action="append", default=[])
     q.set_defaults(action=import_command)
     r = sub.add_parser("record")

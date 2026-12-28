@@ -19,7 +19,7 @@ Windows 整包里的新引擎由这里编出。`build-next.ps1` 从 `emu-main-ne
 `core.autocrlf=false`、`core.symlinks=true`、`core.longpaths=true`。不需要改全局配置。
 
 在 PowerShell 7.2 以上，先把 `$next` 设成这个工具目录的绝对路径。在**全新的空目录**里初始化。
-本地清单补上上游缺的四个链接，并钉住两个协议项目的版本，原因见[为什么需要本地清单](#为什么需要本地清单)；上游补齐以后就不要再原样复制。已有的源码树要先核对链接目标，避免 repo 同步时替换自己的文件。
+本地清单补上上游缺的四个链接，并把 Windows 检出的全部项目钉到补丁对应的版本：上游的分支一直在往前走，补丁只套得上这一组。原因见[为什么需要本地清单](#为什么需要本地清单)；上游补齐以后就不要再原样复制。已有的源码树要先核对链接目标，避免 repo 同步时替换自己的文件。
 
 ```powershell
 repo init -u https://android.googlesource.com/platform/manifest -b emu-main-next --platform=windows
@@ -57,7 +57,7 @@ $commonRepo = & (Join-Path $next 'stage-netsim.ps1') -SourceRoot $PWD.Path -Temp
 | 参数 | 说明 |
 | --- | --- |
 | `-SourceRoot` | `emu-main-next` 源码树的根（`repo` 检出的目录） |
-| `-Bazel` | `.bazelversion` 对应的 Bazel 可执行文件 |
+| `-Bazel` | `.bazelversion` 对应的 Bazel 可执行文件，从 [Bazel 的 Release](https://github.com/bazelbuild/bazel/releases) 下载；版本不同脚本会停。源码树 `prebuilts` 里自带的可能是别的版本 |
 | `-OutputRoot` | 输出根：Bazel 的用户根、输出、临时目录、日志、成品都在它下面。路径要短 |
 | `-Dism` | 可选。DISM 开发文件所在的覆盖仓库目录；不给就不加 `dism_adk` 覆盖（ADK 装在上游默认位置时） |
 | `-BashPath` | 可选。Git 自带的 `bash.exe`；不给就从 `git.exe` 的位置推，不用 PATH 里可能是 WSL 的 bash |
@@ -232,6 +232,6 @@ $tests = @(
 [启动器的 netsim 客户端](https://android.googlesource.com/platform/hardware/generic/goldfish/+/e5796de409e8e612fa969f313ceabb4a9ea61d93/emulator/plugin/netsim/grpc_transport/startup_chip.cc#54)
 要用 `Chip.cellular_properties`，[随预编译文件提供的 startup.proto](https://android.googlesource.com/platform/prebuilts/android-emulator-build/common/+/9a1433b8f1217e4f50f0c8c423dbbc3b167fd230/netsim/proto/netsim/startup.proto) 没有这个字段。
 本地清单把 `tools/netsim` 钉到 [80f683d](https://android.googlesource.com/platform/tools/netsim/+/80f683d1787dc543c0a43483fd5e650fea2cd172/proto/netsim/startup.proto)，
-取其保留旧字段编号的协议文件。只有这两个项目变更版本。`base-rev` 让 repo 在上游改了原分支时停下来，届时重新核对版本和链接。
+取其保留旧字段编号的协议文件。只有这两个项目换成了和上游清单不同的分支，其余项目钉的是构建 17124834 前后各自分支上的提交。换上游基线时，清单里的提交和补丁一起换。`base-rev` 让 repo 在上游改了原分支时停下来，届时重新核对版本和链接。
 
 早期和经典引擎同机对比的数据见[同机对照](RESULTS.md)。

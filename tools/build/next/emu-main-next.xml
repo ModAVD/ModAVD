@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <manifest>
   <!-- Local manifest for the AOSP checkout described in README.md. -->
-  <extend-project name="platform/build/bazel" path="build/bazel">
+  <extend-project name="platform/build/bazel" path="build/bazel"
+                  upstream="emu-main-next" revision="3085c55124eb9bcf544c56032d154a1c7b3bdbf6">
     <linkfile src="toplevel.BUILD.bazel" dest="BUILD.bazel" />
     <linkfile src="toplevel.REPO.bazel" dest="REPO.bazel" />
     <linkfile src="bzlmod" dest="build/bzlmod" />
@@ -15,4 +16,77 @@
   <extend-project name="platform/tools/netsim" path="tools/netsim"
                   base-rev="main" upstream="emu-main-dev"
                   revision="80f683d1787dc543c0a43483fd5e650fea2cd172" />
+  <!-- Every other project of a Windows checkout, as goldfish build 17124834 was built with: the patches only fit these. -->
+  <extend-project name="platform/build" path="build/make"
+                  upstream="emu-main-next" revision="0984226dbac1a947ad34490e0647cf7e5c5e6d14" />
+  <extend-project name="platform/hardware/generic/goldfish" path="hardware/generic/goldfish"
+                  upstream="emu-main-next" revision="e5796de409e8e612fa969f313ceabb4a9ea61d93" />
+  <extend-project name="platform/hardware/google/aemu" path="hardware/google/aemu"
+                  upstream="emu-main-next" revision="27a4a3332899ccdacf3f0bfa4d2d618572cb5c6b" />
+  <extend-project name="platform/hardware/google/gfxstream" path="hardware/google/gfxstream"
+                  upstream="emu-main-next" revision="5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942" />
+  <extend-project name="platform/prebuilts/android-emulator-build/system-images" path="prebuilts/android"
+                  upstream="emu-main-next" revision="dd25eab93484499cd925d7ee50f1cadb218e0568" />
+  <extend-project name="platform/prebuilts/android-emulator-build/common" path="prebuilts/android-emulator-build/common"
+                  upstream="emu-main-dev" revision="9a1433b8f1217e4f50f0c8c423dbbc3b167fd230" />
+  <extend-project name="platform/prebuilts/android-emulator-build/qemu-android-deps" path="prebuilts/android-emulator-build/qemu-android-deps"
+                  upstream="emu-main-next" revision="b06aee625002d0738c5576bbf437b9378229bef0" />
+  <extend-project name="platform/prebuilts/android-emulator-build/qt" path="prebuilts/android-emulator-build/qt"
+                  upstream="emu-main-dev" revision="f2d41b8d15c2a628e95c2e755ed92186d03b763c" />
+  <extend-project name="platform/prebuilts/bazel/windows-x86_64" path="prebuilts/bazel/windows-x86_64"
+                  upstream="emu-main-next" revision="955aa8b07f94dbd5e9f693f82d6a941c0c6c5730" />
+  <extend-project name="platform/prebuilts/clang/host/windows-x86" path="prebuilts/clang/host/windows-x86"
+                  upstream="emu-main-next" revision="2421aa32de102cdb500454348df3c69bf91ea640" />
+  <extend-project name="platform/prebuilts/cmake/windows-x86" path="prebuilts/cmake/windows-x86"
+                  upstream="emu-main-next" revision="050d3148f1f2420653cc69f93fb0861d68874803" />
+  <extend-project name="platform/prebuilts/python/windows-x86" path="prebuilts/python/windows-x86"
+                  upstream="emu-main-next" revision="1045660913fbd23c203e811135905f2c06368078" />
+  <extend-project name="platform/prebuilts/studio/jdk" path="prebuilts/studio/jdk"
+                  upstream="emu-main-dev" revision="ab98332f5597d8e2eecbe4c4b35a3d1272bc4783" />
+  <extend-project name="platform/external/crashpad" path="third_party/crashpad"
+                  upstream="emu-main-next" revision="a39a0a69be80fb6a2b62e150c0a05b0448f53106" />
+  <extend-project name="platform/external/dtc" path="third_party/dtc"
+                  upstream="emu-main-next" revision="48cbdb3ed895e75bb7990fe165bbdfd0a678fe6e" />
+  <extend-project name="platform/external/ffmpeg" path="third_party/ffmpeg"
+                  upstream="emu-main-next" revision="f01277b7d77e104c56c2586380007fe839eed888" />
+  <extend-project name="platform/external/google-breakpad" path="third_party/google-breakpad"
+                  upstream="emu-main-dev" revision="2b263693a209d3304b1eb662456bcf713b13d961" />
+  <extend-project name="trusty/external/qemu-keycodemapdb" path="third_party/keycodemapdb"
+                  upstream="emu-main-next" revision="e749b71f385f1e89af6bdc9019d21975b045b38f" />
+  <extend-project name="platform/external/libdrm" path="third_party/libdrm"
+                  upstream="emu-main-next" revision="0f2013a92308bd86413fa99da2760fa2aee56205" />
+  <extend-project name="platform/external/libpng" path="third_party/libpng"
+                  upstream="emu-main-next" revision="ce158fa5ca40fb7cc8821ae14a0c3af49d54ebab" />
+  <extend-project name="trusty/external/qemu-libslirp" path="third_party/libslirp"
+                  upstream="emu-main-next" revision="aca0267c92fed933999178c601435759e69c027e" />
+  <extend-project name="platform/external/mesa3d" path="third_party/mesa3d"
+                  upstream="emu-main-dev" revision="5a20281dd16ce8e319c2ac5cd7a60877bd538e03" />
+  <extend-project name="trusty/external/qemu-meson" path="third_party/meson"
+                  upstream="emu-main-next" revision="343971f488744aeb3f274490dc833f6eeed0d5c1" />
+  <extend-project name="platform/external/mobly-bundled-snippets" path="third_party/mobly-bundled-snippets"
+                  upstream="main" revision="45a50f7ae34fa384567a3f284b44d6cc95762c75" />
+  <extend-project name="platform/external/pixman" path="third_party/pixman"
+                  upstream="emu-main-next" revision="34376b47d7b76579164ca43fba61dd06163a4aca" />
+  <extend-project name="platform/external/qemu" path="third_party/qemu"
+                  upstream="emu-main-next" revision="e5999e05bcf002fbb49efe65942849d55b71488a" />
+  <extend-project name="platform/external/rust/android-crates-io" path="third_party/rust/android-crates-io"
+                  upstream="emu-main-next" revision="2d58cd7ff2406e12650aad367814019f0087abec" />
+  <extend-project name="platform/external/rust/pica" path="third_party/rust/crates/pica"
+                  upstream="emu-main-next" revision="e916404f71fbd76a82d1a5f456faf4425f3a89a7" />
+  <extend-project name="platform/external/rust/rutabaga_gfx" path="third_party/rust/rutabaga_gfx"
+                  upstream="emu-main-next" revision="de7d7ff699484d473c20f881084479053b0a0525" />
+  <extend-project name="platform/external/vulkan-headers" path="third_party/vulkan-headers"
+                  upstream="main" revision="83d5468462c973d60aa341a26f45f68ec656a207" />
+  <extend-project name="platform/external/wayland" path="third_party/wayland"
+                  upstream="emu-main-next" revision="dc8f1e4760495a325eaa720d2669942023885ab3" />
+  <extend-project name="platform/external/webrtc" path="third_party/webrtc"
+                  upstream="emu-main-next" revision="78275df956851ed6cabb75d37042bea452afc254" />
+  <extend-project name="platform/external/wpa_supplicant_8" path="third_party/wpa_supplicant_8"
+                  upstream="emu-main-dev" revision="db64ab725acee6991a7ee9746d960731cca0b563" />
+  <extend-project name="platform/tools/buildSrc" path="tools/buildSrc"
+                  upstream="emu-main-next" revision="b6af025599a9dd38b399091c1d68778911a1475a" />
+  <extend-project name="platform/tools/repohooks" path="tools/repohooks"
+                  upstream="emu-main-next" revision="e22fc7f6ed4b6d67a8f1ab0c2437ecaf62e9c60b" />
+  <extend-project name="platform/tools/rootcanal" path="tools/rootcanal"
+                  upstream="emu-main-next" revision="4ca5633d98cc64f9af9de509c6c3a59c8f83610c" />
 </manifest>
