@@ -60,7 +60,7 @@ if ($Rebuild) {
     # 重拼时不用再说当初的理由，它不进包：进第一位的，和没重编引擎却进第二位的
     if (-not $MinorReason -and -not $MajorReason) {
         if ($Version -cmatch '^[1-9]\d*\.0\.0$') { $MajorReason = '重拼来比对' }
-        elseif ($Version.EndsWith('.0') -and $pins['win-x64'].engine.tag -cne "engine-win-x64-v$Version") { $MinorReason = '重拼来比对' }
+        elseif ($Version.EndsWith('.0') -and $pins['win-x64'].engine.tag -cnotmatch "^engine-win-x64-v$([regex]::Escape($Version))(-r[0-9]+)?$") { $MinorReason = '重拼来比对' }
     }
     Invoke-Checked "在克隆里去掉 $($later -join '、')" { git -C $checkout tag -d @later | Out-Null }
 }

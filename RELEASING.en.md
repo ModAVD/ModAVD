@@ -53,8 +53,30 @@ Before merging, the workflow compares the file hashes in the release PR with the
 
 `core-contributors` can press Run workflow but cannot approve. Without approval only the first job runs, and it can only read.
 
-### The identity it releases with
+### Previews
 
+Once the package of a version with a new window or engine is assembled, `X.Y.Z-beta.K` can be published for people who want to try it before or during the regression. Only users who choose Preview under Update channel in the manager's Settings get it.
+
+A preview is not assembled on its own. It is the very X.Y.Z that waits for its regression, with another version in its manifest and other file names; the tool compares every file. So when it turns out well, the release that follows is the same package.
+
+1. Have X.Y.Z assembled first. For a new window, follow the previous section until the release PR is made. For a new engine, follow [Prepare the candidate](#prepare-the-candidate) until `package-windows.yml` has finished.
+2. Open the [Preview workflow](https://github.com/ModAVD/ModAVD/actions/workflows/preview.yml), click Run workflow and enter `X.Y.Z-beta.K`, with K starting at 1. Leave the packaging run empty when the workflow opened the release PR; for a new engine it is needed.
+3. When the first job has made the draft, read the summary and the notes in the draft, then approve under Review deployments. The approval is for exactly the files whose hashes the summary lists.
+
+It becomes a pre-release on GitHub and is never marked Latest. MirrorChyan puts it into its beta channel because of the `beta` in the tag. A preview closes no issue, is not merged back to `main`, and leaves the release notes to the release. When it stops halfway, click Re-run failed jobs in that run.
+
+- **The manager in the package has to support update channels**, or it stops. Publishing runs the workflows at the tag, so the line in `close-released-issues.yml` that skips previews has to be on the release branch as well. Without it that run turns red, but closes nothing.
+- For a new engine the commit the package was made from is often only in a fork. The tool then stops and prints the command with which an admin pushes it to this repository as `release-prep/X.Y.Z-beta.K`. The engine's patches have to be in `patches/engine/` at that commit, and its baseline commits in the source repositories.
+- A published preview can be neither changed nor published again. Fix the problem, close the release PR, delete `release-prep/X.Y.Z`, assemble again and publish `beta.K+1`. To upload a window or engine that was built again for the same version, add `-Rebuild 2`; see [Where to build and how to upload](tools/pubrel/README.en.md#where-to-build-and-uploading-the-result).
+
+There are two ways **from a preview to the release**:
+
+- **As it is**: write the regression result into the release PR as usual (`-ReviewedHead` for a new engine) and go on to release X.Y.Z. The files of the packaging run are kept for 30 days only, so release before that. A regression done on the preview counts, since the two differ only in the version in the manifest; say in the result which preview was tested.
+- **With small fixes**: assemble X.Y.Z again, test the new package, then release it. Another preview is not needed.
+
+Updating from a preview to its release downloads only the files that changed.
+
+### The identity it releases with
 The workflow writes with one-hour tokens of the GitHub App `modavd-release`, for this repository only; each step takes its own with just the permissions it needs. The ID and the private key are in the environment `release` (variable `RELEASE_APP_ID`, secret `RELEASE_APP_PRIVATE_KEY`), which allows only `main` and requires approval from `maintainers`. The token is taken in one place, [`release-token`](.github/actions/release-token/action.yml); that is the file to change for another identity.
 
 | Permission of the app | Used for |

@@ -1,0 +1,100 @@
+# Publishes X.Y.Z-beta.K, a preview of a version whose package is assembled and waits for its test (ModAVD/ModAVD#313). How to use
+# it: RELEASING.md. A preview is that very package with another version in its manifest, so the release that follows is what was
+# tried out.
+#
+# `make` takes the package out of its run of package-windows.yml and makes the draft; it never sees the app's token. `publish` is
+# approved by the maintainers and publishes exactly the files that `make` showed. When it stops, run its failed job again: it goes on
+# from what is on GitHub (tools/pubrel/preview_release.py).
+name: Preview
+run-name: Preview ${{ inputs.version }}${{ inputs.dry_run && ' (dry run)' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 预览版的版本号，比如 0.62.0-beta.1 / Version of the preview
+        required: true
+        type: string
+      run:
+        description: 拼 0.62.0 的那次 Package for Windows 运行的编号。留空就用开着的发版 PR 写的那次 / Packaging run, empty for the one of the open release PR
+        required: false
+        type: string
+      dry_run:
+        description: 试跑：只做出文件，不建草稿、不发 / Dry run, nothing is drafted or published
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: preview
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: '1'
+  TOOL: tools/pubrel/preview_release.py
+
+jobs:
+  make:
+    name: Draft of the preview
+    if: ${{ github.repository == 'ModAVD/ModAVD' && github.ref == 'refs/heads/main' }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    permissions:
+      actions: read        # the packaging run
+      contents: write      # the draft
+      pull-requests: read
+    outputs:
+      plan: ${{ steps.make.outputs.plan }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout with release tags, without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Take the package, give it the version of the preview, make the draft
+        id: make
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RUN: ${{ inputs.run }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          $flags = @(if ($env:DRY_RUN -eq 'true') { '--dry-run' })
+          python -B -I -X utf8 $env:TOOL make "--version=$env:VERSION" "--run=$env:RUN" --repository . --folder (Join-Path $env:RUNNER_TEMP 'preview') --output $env:GITHUB_OUTPUT @flags
+
+  publish:
+    name: Publish the preview
+    needs: make
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: release # the maintainers team approves the run here
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Token to tag and publish
+        id: token
+        uses: $/.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          contents: write
+          workflows: write # GitHub asks for it when the tagged commit has other workflows than main
+      - name: Checkout without persistent credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the draft, tag, publish, wait for Mirror 酱
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.token.outputs.token }}
+          PLAN: ${{ needs.make.outputs.plan }}
+        run: python3 -B -I -X utf8 "$TOOL" publish

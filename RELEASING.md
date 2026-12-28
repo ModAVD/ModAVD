@@ -53,6 +53,29 @@
 
 `core-contributors` 点得了 Run workflow，但批准不了，没批准就只有第一个任务，它只能读。
 
+### 预览版
+
+换了窗口或引擎的版本，包拼好以后、回归之前或回归期间，可以先发 `X.Y.Z-beta.K` 给愿意先试的人。用户在管理器「设置」的「更新通道」选「预览版」才收得到。
+
+预览版不另外拼包：它就是等着回归的那份 X.Y.Z，只改了清单里的版本号和文件名，工具逐个文件核过。所以试下来没问题，接着发的正式版就是同一份包。
+
+1. 先有拼好的 X.Y.Z：换窗口的版本，按上一节点到发版 PR 做好为止；换引擎的版本，按[准备候选包](#准备候选包)跑到触发 `package-windows.yml`，等它跑完。
+2. 打开 [Preview 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/preview.yml)点 Run workflow，填 `X.Y.Z-beta.K`，K 从 1 起。拼包运行的编号，发版 PR 是工作流开的就留空，换引擎的要填。
+3. 第一个任务做好草稿后，读摘要和草稿里的说明，再点 Review deployments 批准。批准的就是摘要里那几个哈希的文件。
+
+发出来的是 GitHub 的 pre-release，不标 Latest；Mirror 酱按 tag 里的 `beta` 放进测试通道。预览版不关 issue，不并回 `main`，更新说明留给正式版。停在半路，在那次运行里点 Re-run failed jobs。
+
+- **包里的管理器要支持更新通道**，否则停。发布时跑的是 tag 上的工作流，`close-released-issues.yml` 跳过预览版的那一行也要先在发版分支上，没有的话那次运行会报红，但不会关 issue。
+- 换引擎的版本，拼包用的提交常常只在 fork 上。工具会停下并给出命令，由管理员把它推成主仓的 `release-prep/X.Y.Z-beta.K`。编引擎用的补丁要已经在这个提交的 `patches/engine/` 里，基线提交要在对应的源码仓库里。
+- 发出去的预览版不能改、不能重发。有问题就修好，关掉发版 PR、删掉 `release-prep/X.Y.Z`，重新拼包，发 `beta.K+1`。同一个版本要重编窗口或引擎，上传时加 `-Rebuild 2`，见[在哪台电脑上编、怎么上传](tools/pubrel/README.md#在哪台电脑上编怎么上传)。
+
+**转正**有两种：
+
+- **原样转正**：照常把回归结果写进发版 PR（换引擎的用 `-ReviewedHead`），接着发 X.Y.Z。拼包运行的文件只留 30 天，要在这之前发。在预览版上做的回归算数，两者只差清单里的版本号；结果里写明测的是哪个预览版。
+- **带小修转正**：重新拼 X.Y.Z，按新的包回归，再发。可以不再发一个预览版。
+
+用户从预览版更新到同号的正式版，只下载变了的文件。
+
 ### 发布用的身份
 
 工作流用 GitHub App `modavd-release` 的一小时令牌写仓库，令牌只限本仓库，每一步各取各的、只带那一步要的权限。编号和私钥在环境 `release` 里（变量 `RELEASE_APP_ID`、密钥 `RELEASE_APP_PRIVATE_KEY`），这个环境只许 `main`，要 `maintainers` 组批准。取令牌只在 [`release-token`](.github/actions/release-token/action.yml) 一处，换身份只改它。

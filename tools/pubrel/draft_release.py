@@ -25,6 +25,8 @@ import release_tools as release
 REPO = ci.REPO
 SUMS = ci.SUMS
 NUMBER = r"(?:0|[1-9][0-9]*)"
+# X.Y.Z-beta.K, the version of a preview (preview_release.py). Everywhere else in these tools a version is X.Y.Z.
+PREVIEW = re.compile(rf"({NUMBER}\.{NUMBER}\.{NUMBER})-beta\.([1-9][0-9]*)")
 
 
 def gh(*args, **options):
@@ -107,10 +109,11 @@ def made_draft(version, attempts=4):
 
 
 def differences(made, version, notes, wanted):
-    """What of a release is not as recorded: name, notes, prerelease, files. `wanted` is {name: (bytes, sha256)}; GitHub has digests of its own."""
+    """What of a release is not as recorded: name, notes, prerelease, files. `wanted` is {name: (bytes, sha256)}; GitHub has digests of its own.
+    Only a preview is a pre-release: with one of the two wrong it would reach people who did not ask for it, or nobody."""
     got = {a["name"]: (a["size"], str(a["digest"]).removeprefix("sha256:")) for a in made["assets"]}
     same = {"name": made["name"] == f"ModAVD {version}", "notes": normal(made["body"] or "") == normal(notes),
-            "prerelease": made["prerelease"] is False, "files": got == wanted and len(made["assets"]) == len(wanted)}
+            "prerelease": made["prerelease"] is bool(PREVIEW.fullmatch(version)), "files": got == wanted and len(made["assets"]) == len(wanted)}
     return [part for part, right in same.items() if not right]
 
 
