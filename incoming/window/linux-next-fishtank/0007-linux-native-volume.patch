@@ -1,0 +1,135 @@
+From 6c2f1e0f61e72ff5a34113f20ea346303ed6341d Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 21:23:38 +0800
+Subject: [PATCH] =?UTF-8?q?linux:=20=E5=9C=A8=E5=BC=80=E5=90=AF=E5=A3=B0?=
+ =?UTF-8?q?=E9=9F=B3=E7=9A=84=E5=AE=9E=E4=BE=8B=E6=A0=87=E9=A2=98=E6=A0=8F?=
+ =?UTF-8?q?=E5=8A=A0=E5=85=A5=E5=AE=89=E5=8D=93=E9=9F=B3=E9=87=8F=E6=8E=A7?=
+ =?UTF-8?q?=E5=88=B6?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+以引擎本次开机的声卡状态决定是否显示按钮。点击打开安卓系统音量面板，滚轮沿用窗口的输入通道发送成对的音量键，避免每格都启动 adb 或松开正在按住的按键。
+---
+ .../android-ui/apps/fishtank/linux/attach.cpp |  9 ++-
+ .../apps/fishtank/linux/volume-control.h      | 81 +++++++++++++++++++
+ 2 files changed, 89 insertions(+), 1 deletion(-)
+ create mode 100644 android/android-ui/apps/fishtank/linux/volume-control.h
+
+diff --git a/android/android-ui/apps/fishtank/linux/attach.cpp b/android/android-ui/apps/fishtank/linux/attach.cpp
+index 004a3e47..c5a9e62d 100644
+--- a/android/android-ui/apps/fishtank/linux/attach.cpp
++++ b/android/android-ui/apps/fishtank/linux/attach.cpp
+@@ -4,6 +4,7 @@
+ #include "fps-badge.h"
+ #include "keymap-style.h"
+ #include "input.h"
++#include "volume-control.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+ #include "android/skin/qt/lean-title-bar.h"
+ #include "android/skin/qt/tool-window.h"
+@@ -69,7 +70,13 @@ MappedDisplay::MappedDisplay(EmulatorQtWindow* parent, QString root, QString ins
+     QToolTip::setFont(keymapStyle::font(13));
+     host->setFont(uiFont);
+     setFont(uiFont);
+-    bar = new LeanTitleBar(host, false, true);
++    bar = new LeanTitleBar(host, modavd::linux_ui::hasAudioOutput(root, instance), true);
++    if (auto* button = bar->volumeButton()) {
++        new modavd::linux_ui::VolumeControl(button, bar->homeButton(), mappedKey);
++        connect(button, &QPushButton::clicked, this, [this] {
++            adb(modavd::linux_ui::VolumeControl::panelCommand());
++        });
++    }
+     bar->setGeometry(0,0,host->width(),LeanTitleBar::kHeight);
+     bar->setButtonsEnabled(true);
+     bar->setRotateAvailable(true,{});
+diff --git a/android/android-ui/apps/fishtank/linux/volume-control.h b/android/android-ui/apps/fishtank/linux/volume-control.h
+new file mode 100644
+index 00000000..7f24544b
+--- /dev/null
++++ b/android/android-ui/apps/fishtank/linux/volume-control.h
+@@ -0,0 +1,81 @@
++// Copyright 2026 3265204
++// SPDX-License-Identifier: AGPL-3.0-or-later
++#pragma once
++
++#include <QHBoxLayout>
++#include <QLocale>
++#include <QPushButton>
++#include <QSettings>
++#include <QWheelEvent>
++#include <linux/input-event-codes.h>
++
++namespace modavd::linux_ui {
++
++// Fishtank itself runs with -no-audio. Use the engine's boot snapshot,
++// not config.ini, which can already describe the next boot.
++inline bool hasAudioOutput(const QString& root, const QString& instance) {
++    const auto name = QStringLiteral("mas_") + instance;
++    QSettings hw(root + "/avd/" + name + ".avd/hardware-qemu.ini", QSettings::IniFormat);
++    return hw.value("avd.name").toString() == name &&
++           hw.value("hw.audioOutput").toString() == "true" &&
++           hw.status() == QSettings::NoError;
++}
++
++class VolumeControl final : public QObject {
++public:
++    using Key = void (*)(int, bool);
++
++    VolumeControl(QPushButton* button, QPushButton* home, Key key)
++        : QObject(button), mKey(key) {
++        if (auto* row = qobject_cast<QHBoxLayout*>(button->parentWidget()->layout())) {
++            row->removeWidget(button);
++            row->insertWidget(row->indexOf(home) + 1, button);
++        }
++        const bool zh = QLocale::system().language() == QLocale::Chinese;
++        button->setFocusPolicy(Qt::NoFocus);
++        button->setAccessibleName(zh ? QStringLiteral("音量") : QStringLiteral("Volume"));
++        button->setToolTip(zh ? QStringLiteral("点击打开安卓音量面板，滚轮调节音量")
++                              : QStringLiteral("Click for Android volume, scroll to adjust"));
++        button->installEventFilter(this);
++    }
++
++    // The Play image can silently ignore media_session --adj same.
++    // The system panel needs no root access and leaves every level alone.
++    static QStringList panelCommand() {
++        return {"am", "start", "--activity-single-top", "-a",
++                "android.settings.panel.action.VOLUME", "-p", "com.android.settings"};
++    }
++
++private:
++    bool eventFilter(QObject*, QEvent* event) override {
++        if (event->type() == QEvent::Leave || event->type() == QEvent::Hide) mDelta = 0;
++        if (event->type() != QEvent::Wheel) return false;
++        auto* wheel = static_cast<QWheelEvent*>(event);
++        const bool pixels = wheel->pixelDelta().y() != 0;
++        const int delta = pixels ? wheel->pixelDelta().y() : wheel->angleDelta().y();
++        const int unit = pixels ? 32 : 120;
++        if (wheel->phase() == Qt::ScrollBegin || pixels != mPixels ||
++            (delta < 0 && mDelta > 0) || (delta > 0 && mDelta < 0)) mDelta = 0;
++        mPixels = pixels;
++        if (wheel->phase() != Qt::ScrollMomentum) {
++            // Deliver balanced hardware keys over the existing guest input
++            // stream. Don't run adb or release held game controls per step.
++            mDelta += qBound(-4 * unit, delta, 4 * unit);
++            const int key = mDelta > 0 ? KEY_VOLUMEUP : KEY_VOLUMEDOWN;
++            for (int i = 0; i < qAbs(mDelta) / unit; ++i) {
++                mKey(key, true);
++                mKey(key, false);
++            }
++            mDelta %= unit;
++        }
++        if (wheel->phase() == Qt::ScrollEnd) mDelta = 0;
++        wheel->accept();
++        return true;
++    }
++
++    Key mKey;
++    int mDelta = 0;
++    bool mPixels = false;
++};
++
++}  // namespace modavd::linux_ui
+-- 
+2.56.1
+
