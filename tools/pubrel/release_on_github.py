@@ -34,7 +34,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from types import SimpleNamespace
 
 HERE = Path(__file__).resolve().parent
@@ -64,7 +66,7 @@ TOOLS = ("scripts", "tools/pubrel", "tools/local.ps1", package.WORKFLOW, ":(excl
 PACKAGE_RUN = re.compile(r"^Package-Run: ([1-9][0-9]*)[ \t]*$", re.M)
 # The result of the test, in the text of the release PR. It counts for one head and one attempt of one packaging run.
 REGRESSION = re.compile(r"^Regression:[ \t]*(.*?)[ \t]*$", re.M)
-RESULT = re.compile(r"(https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=([1-9][0-9]*)")
+RESULT = re.compile(r"(pending|https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=([1-9][0-9]*)")
 AGAIN = "处理完以后用同一个版本号再点一次 Run workflow"
 LOCAL = "这样的版本在维护者的电脑上发，见 RELEASING.md"
 
@@ -198,25 +200,34 @@ def result_line(head, number, attempt, link="<回归结果的链接>"):
     return f"Regression: {link} head={head} run={number} attempt={attempt}"
 
 
-def regression(pull, number, attempt=None):
-    """The link to the result of the test, for the head of this pull request and this packaging run."""
+class PackageRerun(ValueError):
+    """Do not suggest a replacement result until the packaging attempt is clear."""
+
+
+def tested_plan(pull, number, attempt=None):
+    """The result that goes with this PR head and packaging run. After merge keep the recorded attempt."""
     head = pull["head"]["sha"]
     how = (f"到发版 PR #{pull['number']} 的正文里，把 Regression 那一行写成 `{result_line(head, number, attempt or 1)}`（只留一行，"
            "链接要在 https://github.com/ModAVD/ 下面，比如这个 PR 里写结果的那条评论）")
     found = REGRESSION.findall((pull["body"] or "").replace("\r\n", "\n"))
+    made = RESULT.fullmatch(found[0]) if len(found) == 1 else None
+    if attempt and int(attempt) > 1:
+        # The first successful package can itself be a retry. Distinguish its pending line from an earlier attempt.
+        if found and (not made or made.groups()[1:3] != (head, str(number))):
+            raise PackageRerun(f"拼包运行 {number} 重跑过，先核对发版 PR #{pull['number']} 的 Regression 行和原来的拼包记录，不要改运行次数")
+        if not made or int(made[4]) < int(attempt):
+            raise PackageRerun(f"有人在拼包的运行 {number} 上点了 Re-run，现在是第 {attempt} 次。关掉发版 PR #{pull['number']}、删掉它的分支，会重新做，要重新回归")
     if len(found) != 1:
         raise ValueError(f"发版 PR #{pull['number']} 的正文里应该正好有一行回归结果，有 {len(found)} 行。{how}")
-    if not (made := RESULT.fullmatch(found[0])):
+    if not made or made[1] == "pending":
         raise ValueError(f"这一版换了窗口，还没有回归结果。先回归拼好的包，过了再{how}")
     link, *of = made.groups()
     if of[0] != head:
         raise ValueError(f"发版 PR #{pull['number']} 里的回归结果是 {of[0][:12]} 的，现在的头是 {head[:12]}：按现在的包重新回归，过了再{how}")
-    if of[1] == str(number) and attempt and int(of[2]) < int(attempt):
-        raise ValueError(f"回归以后有人在拼包的运行 {number} 上点了 Re-run，现在是第 {attempt} 次。关掉发版 PR #{pull['number']}、删掉它的分支，会重新做，要重新回归")
     if of[1] != str(number) or (attempt and of[2] != str(attempt)):
         raise ValueError(f"发版 PR #{pull['number']} 里的回归结果是拼包运行 {of[1]} 第 {of[2]} 次的，这一版用的是 {number}"
                          f"{f' 第 {attempt} 次' if attempt else ''}：按现在的包重新回归，过了再{how}")
-    return link
+    return {"head": head, "run": of[1], "attempt": of[2], "regression": link}
 
 
 def merged_pull(gh, version):
@@ -256,7 +267,7 @@ def merged_pull(gh, version):
                              f"真修不好的，先在 {line_of(version)} 上修，再把拼包的运行 {number} 整个删掉，再点一次会重新做")
         if new_window(gh, version, commit):
             try:
-                regression(pull, number)
+                tested_plan(pull, number)
             except ValueError as exc:
                 raise ValueError(f"{where} 没等回归就合了。{exc}。{AGAIN}。回归不过的，先在 {line_of(version)} 上修，再把拼包的运行 {number} 整个删掉") from None
     records(gh, version, commit)
@@ -309,7 +320,9 @@ def start_command(args, gh, _):
         if made := made_pull(gh, version):
             pull, number, attempt = made
             try:
-                print(f"发版 PR #{pull['number']} 回归过了：{regression(pull, number, attempt)}")
+                print(f"发版 PR #{pull['number']} 回归过了：{tested_plan(pull, number, attempt)['regression']}")
+            except PackageRerun as exc:
+                raise ValueError(f"{exc}。{AGAIN}") from None
             except ValueError as exc:
                 summary("\n".join(hand_over_lines(gh, version, *made)) + "\n")
                 raise ValueError(f"{exc}。{AGAIN}") from None
@@ -434,13 +447,13 @@ def issues_settled(checkout, version, head, base):
             and shown(checkout, head, f"release/{version}.issues.json") is not None)
 
 
-def progress(gh, version, pull, void):
+def progress(gh, version, pull, void, public):
     """How far this version got, and what is left."""
     rest = ["推更新内容和组件表", "拼包", "开发版 PR", "等 CI、合并", "建草稿", "建 tag、公开", "并回 main", "等关 issue 和 Mirror 酱"]
-    made, tag = gh.release_by_tag(REPO, f"v{version}"), gh.ref_commit(REPO, f"tags/v{version}")
-    if made and tag and contains(gh, tag, "main"):
+    tag = gh.ref_commit(REPO, f"tags/v{version}")
+    if public and tag and contains(gh, tag, "main"):
         return "已经公开，也并回了 main", rest[7:]
-    if made:
+    if public:
         return "已经公开，还没并回 main", rest[6:]
     if tag:
         return "tag 建了，还没公开：尽快接着做完，这时有 Write 的人能在网页上把草稿公开", rest[5:]
@@ -501,6 +514,11 @@ def window_before(gh, tag):
     return json.loads(gh.file_bytes(REPO, LOCK, gh.ref_commit(REPO, f"tags/{tag}")))["release_version"]
 
 
+def is_public(gh, version):
+    published = gh.release_by_tag(REPO, f"v{version}")
+    return bool(published and not published["draft"])
+
+
 def show_command(args, gh, _):
     version, tag, work = args.version, args.previous, Path(args.work)
     pull, void = merged_pull(gh, version)
@@ -510,7 +528,8 @@ def show_command(args, gh, _):
         content = git(work / "ModAVD", "rev-parse", "HEAD").stdout.strip()
         head = check_fits(gh, args.repository, work / "ModAVD", version, content)
         settled = bool(head) and issues_settled(work / "ModAVD", version, head, base_of(work / "ModAVD", version))
-    where, rest = progress(gh, version, pull, void)
+    public = is_public(gh, version)
+    where, rest = progress(gh, version, pull, void, public)
     lines = [f"## 要发的版本：{version}", ""]
     if where:
         lines += [f"**这一版做到一半：{where}。** 下面是它要发的内容。", ""]
@@ -520,9 +539,11 @@ def show_command(args, gh, _):
         plan = {"version": version, **({"commit": commit} if pull else tested_plan(*made))}
         changed = changed_components(previous_components(gh, tag), components)
         window = []
-        if new_window(gh, version, commit):
-            number = package_run(pull) if pull else made[1]
-            window = ["", f"**窗口从 {window_before(gh, tag)} 换到 {version}。** 回归结果：{regression(pull or made[0], number)}", "",
+        if not public and new_window(gh, version, commit):
+            if pull:
+                plan.update(tested_plan(pull, package_run(pull)))
+            number = plan["run"]
+            window = ["", f"**窗口从 {window_before(gh, tag)} 换到 {version}。** 回归结果：{plan['regression']}", "",
                       f"批准的是拼包运行 {number} 的这几个文件：", "", *(f"- `{name}`：`{digest}`" for name, (_, digest) in wanted.items())]
         lines += [f"{'发版提交' if pull else '发版 PR 的头'} `{commit}`，上一版 {tag}，[之间的改动]({compare_link(tag, commit)})。", *window, "", "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in changed] or ["- 没换"]),
                   "", "### issue", "", *issue_lines(issues), "", "### 发布说明", "", notes.split("\n", 1)[1].replace("<!-- modavd:github-only -->\n", "").replace("<", "&lt;")]
@@ -572,29 +593,34 @@ def show_command(args, gh, _):
         stream.write(f"plan={json.dumps(plan)}\n")
 
 
-def tested_plan(pull, number, attempt):
-    """What the second approval is for"""
-    return {"head": pull["head"]["sha"], "run": number, "attempt": attempt, "regression": regression(pull, number, attempt)}
+def approval(args, plan):
+    """Only this job's tested and merge steps share the runner's temporary work folder."""
+    return {"workflow": os.environ["GITHUB_RUN_ID"], "workflow_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+            "version": args.version, **plan}
 
 
 def tested_command(args, gh, _):
     """Instead of `agree` when the release PR is there already: it is the one that was approved, with the same package and the same
     result. Leaves a checkout of its head, which is what the later steps go by."""
     plan, made = json.loads(os.environ["PLAN"]), made_pull(gh, args.version)
-    if "head" not in plan or not made:
+    if "head" not in plan or "commit" in plan or not made:
         raise ValueError(f"批准的时候发版 PR {'等着合' if 'head' in plan else '还没做好'}，现在{'做好了' if made else '不是了'}。看一眼它。{AGAIN}，看过新的内容再批准")
+    if plan.get("version") != args.version:
+        raise ValueError(f"批准的版本不是 {args.version}。{AGAIN}")
     now = tested_plan(*made)
     if wrong := [f"{text}从 {plan[key]} 变成 {now[key]}" for key, text in (("head", "头"), ("run", "拼包的运行"), ("attempt", "运行的次数"), ("regression", "回归结果"))
                  if plan[key] != now[key]]:
         raise ValueError(f"发版 PR 和批准时看到的不一样了：{'；'.join(wrong)}。{AGAIN}，看过新的内容再批准")
     git(args.repository, "fetch", "-q", "upstream", now["head"])
     git(args.repository, "worktree", "add", "-q", "--detach", str(Path(args.checkout).absolute()), now["head"])
+    with (Path(args.checkout).parent / "tested.json").open("x", encoding="utf-8") as receipt:
+        json.dump(approval(args, now), receipt)
     with open(args.output, "a", encoding="utf-8", newline="\n") as stream:
         stream.write(f"run={now['run']}\nattempt={now['attempt']}\n")
     print(f"和批准时看到的一样：{now['head']}，回归结果 {now['regression']}")
 
 
-def agree_command(args, *_):
+def agree_command(args, gh, _):
     """The approval was for what `show` showed. Everything was made again since, so compare."""
     plan = json.loads(os.environ["PLAN"])
     if "head" in plan and not args.commit:
@@ -602,6 +628,10 @@ def agree_command(args, *_):
     if args.commit or "commit" in plan:
         if args.commit != plan.get("commit"):
             raise ValueError(f"批准的时候发版 PR {'合在 ' + plan['commit'] if 'commit' in plan else '还没合'}，现在{'合在 ' + args.commit if args.commit else '要重新做'}。看一眼它。{AGAIN}")
+        if not is_public(gh, args.version) and new_window(gh, args.version, args.commit):
+            pull, _ = merged_pull(gh, args.version)
+            if not pull or plan != {"version": args.version, "commit": pull["merge_commit_sha"], **tested_plan(pull, package_run(pull))}:
+                raise ValueError(f"已合并的发版 PR、拼包运行或回归结果和批准时不同。{AGAIN}，看过新的内容再批准")
         return
     checkout = Path(args.work) / "ModAVD"
     table = pins.component_resolution(SimpleNamespace(resolved_components=Path(args.work) / "components.resolved.json"), args.version)["components"]
@@ -740,12 +770,14 @@ def conflict(pull):
             f"开 PR 到 main，由管理员用合并提交合（不是 squash，不走合并队列）。{AGAIN}")
 
 
-def merge_pull(read, write, number, head, last_look=lambda: None):
+def merge_pull(read, write, number, head, last_look=lambda: None, *, require_open=False):
     """Merge with a merge commit, only at `head`. Returns the commit."""
     def known():
         pull = read.pull(REPO, number)
         return pull if pull["merged_at"] or pull["mergeable"] is not None else None
     pull = wait(known, 5, f"PR #{number} 能不能合", pause=5)
+    if require_open and pull["merged_at"]:
+        raise ValueError(f"等的时候发版 PR #{number} 已经合了。{AGAIN}，核对合并后的内容和回归结果再批准")
     if not pull["merged_at"]:
         if pull["mergeable"] is False:
             raise ValueError(conflict(pull))
@@ -772,8 +804,46 @@ def on_top(gh, version, head):
         raise ValueError(f"{line_of(version)} 在做这一版的时候进了提交：关掉发版 PR、删掉 {prep_of(version)}。{AGAIN}，会重新做")
 
 
+def check_window_package(version, run, listed, wanted):
+    """Compare the packaging run's own records with the approved commit, independently of both lines in the PR."""
+    artifact = package.check_run(run, listed, package.records_name(version))
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "records.zip"
+        package.download(artifact, path)
+        try:
+            with package.artifact_files(path) as files, files[draft.SUMS]() as stream:
+                sums = release.parse_sums(stream.read().decode("utf-8"), draft.SUMS)
+        except zipfile.BadZipFile as exc:
+            raise ValueError(f"读不了拼包运行 {run['id']} 的记录：{exc}") from None
+    windows = release.release_records.release_packages(version)
+    for name in release.release_records.release_files(version, windows):
+        if sums.get(name) != wanted[name][1]:
+            raise ValueError(f"拼包运行 {run['id']} 的 {name} 和发版 PR 里的 SHA-256 不同。核对 Package-Run 和 Regression，改回原来的运行。{AGAIN}")
+
+
+def check_platforms(gh, version, wanted):
+    """The draft will take only the other platforms in this release, using the then-current registration on main."""
+    records = release.release_records
+    raw = None
+    for platform in records.EXTENSIONS:
+        if platform == records.WINDOWS:
+            continue
+        item = records.platform_package(version, platform)
+        if item["file"] not in wanted:
+            continue
+        if raw is None:
+            raw = gh.file_bytes(REPO, "tools/pubrel/config/package-inputs.json", "main")
+            if raw is None:
+                raise ValueError("main 上没有 tools/pubrel/config/package-inputs.json")
+        _, parts = inputs.load_pins(raw.decode("utf-8"), version, platform)
+        files = parts.get("package", {}).get("files", {})
+        for name in records.release_files(version, [item]):
+            if files.get(name) != wanted[name][1]:
+                raise ValueError(f"main 上 package-inputs.json 登记的 {name} 和发版 PR 里的 SHA-256 不同。核对并恢复原登记。{AGAIN}")
+
+
 def check_before_merge(gh, version, pull, number, attempt, tested=True):
-    """Everything that publishing needs. Later there is no way back to change it."""
+    """Check the release inputs and return a tested window's files for the last check against main."""
     head = pull["head"]["sha"]
     _, wanted, components, _ = records(gh, version, head)
     check_components(gh, components)
@@ -788,7 +858,9 @@ def check_before_merge(gh, version, pull, number, attempt, tested=True):
         if name != draft.SUMS and name in release.release_records.release_files(version, release.release_records.release_packages(version)):
             package.check_run(run, listed, Path(name).stem)
     if tested and new_window(gh, version, head):
-        regression(pull, number, attempt)
+        tested_plan(pull, number, attempt)
+        check_window_package(version, run, listed, wanted)
+        return wanted
 
 
 def checks_command(args, gh, _):
@@ -829,8 +901,22 @@ def hand_over_command(args, gh, _):
 def merge_command(args, gh, write):
     head = git(args.checkout, "rev-parse", "HEAD").stdout.strip()
     pull = checked_pull(gh, args.version, head)
-    check_before_merge(gh, args.version, pull, args.run, args.attempt)
-    commit = merge_pull(gh, write, pull["number"], head, lambda: on_top(gh, args.version, head))
+    window_files = check_before_merge(gh, args.version, pull, args.run, args.attempt)
+
+    def last_look():
+        if not window_files:
+            return on_top(gh, args.version, head)
+        # The PR body and the registrations on main can still change while waiting for GitHub to decide mergeability.
+        check_platforms(gh, args.version, window_files)
+        run = gh.get(f"{ACTIONS}/runs/{int(args.run)}")
+        latest = checked_pull(gh, args.version, head)
+        now = tested_plan(latest, args.run, str(run["run_attempt"]))
+        receipt = Path(args.checkout).parent / "tested.json"
+        if (latest["number"] != pull["number"] or package_run(latest) != str(args.run)
+                or not receipt.is_file() or release.load(receipt) != approval(args, now)):
+            raise ValueError(f"找不到本次运行的批准记录，或发版 PR 的头、拼包运行、回归结果和批准时不同。{AGAIN}，看过新的内容再批准")
+
+    commit = merge_pull(gh, write, pull["number"], head, last_look, require_open=bool(window_files))
     if gh.commit_tree(REPO, commit) != gh.commit_tree(REPO, head):
         raise ValueError(f"合并的那一刻 {line_of(args.version)} 进了别的提交，这次合并不算。{AGAIN}，会按现在的内容重新做")
     print(f"PR #{pull['number']} 合进了 {line_of(args.version)}：{commit}")
@@ -856,7 +942,8 @@ def draft_command(args, gh, write):
         wait_run(gh, number, 70, "建草稿")
     except ValueError as exc:
         first = f"先找管理员删掉 v{version} 这个还没公开的 tag，再" if gh.ref_commit(REPO, f"tags/v{version}") else ""
-        raise ValueError(f"{exc}\n留下了建了一半的草稿就把它删掉。日志里说找不到哈希对得上的文件的，{first}把拼包的运行 {package_run(pull)} 整个删掉："
+        raise ValueError(f"{exc}\n留下了建了一半的草稿就把它删掉。Linux 或 macOS 包和源码的哈希对不上，先核对 main 的 package-inputs.json，恢复原登记后重试，不要删拼包运行。"
+                         f"只有确认 Windows 的包或源码在原运行里找不到了，才{first}把拼包的运行 {package_run(pull)} 整个删掉："
                          f"会重新拼、再开一个发版 PR。{AGAIN}") from None
 
 

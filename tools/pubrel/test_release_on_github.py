@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 import urllib.error
+import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -154,7 +155,7 @@ class Client(flow.GitHub):
                 raise ci.NotFound(path)
             version = run["display_title"].split()[3]
             names = [Path(n).stem for n in release_records.release_files(version, release_records.release_packages(version))]
-            return {"artifacts": [{"name": n, "created_at": "2027-01-01T10:09:00Z", "expired": run.get("expired", False),
+            return {"artifacts": [{"name": n, "id": run["id"], "created_at": "2027-01-01T10:09:00Z", "expired": run.get("expired", False),
                                    "digest": "sha256:" + "0" * 64} for n in (*names, f"ModAVD-{version}-records")]}
         if path == "releases/9" and self.token == "app":
             return hub.releases[-1]
@@ -248,9 +249,11 @@ class Release(unittest.TestCase):
         clock = itertools.count(0, 60)   # a minute passes each time somebody looks
         for patcher in (mock.patch.object(Client, "hub", self.hub), mock.patch.object(flow, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(clock))),
                         mock.patch.object(flow.release, "prepare_history", self.history),
+                        mock.patch.object(flow.package, "download", self.download),
                         mock.patch.object(flow.pins, "published_assets", lambda repo, tag, with_digests: {
                             f"{repo.split('/')[1]}-{tag[1:]}-win-x64.zip": self.hub.community, "x": None}),
-                        mock.patch.dict(os.environ, {"GITHUB_SHA": "5" * 40, "GH_TOKEN": "actions", "RELEASE_TOKEN": "app", "GITHUB_STEP_SUMMARY": str(self.root / "summary.md")})):
+                        mock.patch.dict(os.environ, {"GITHUB_RUN_ID": "77", "GITHUB_RUN_ATTEMPT": "1",
+                                                       "GITHUB_SHA": "5" * 40, "GH_TOKEN": "actions", "RELEASE_TOKEN": "app", "GITHUB_STEP_SUMMARY": str(self.root / "summary.md")})):
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -265,8 +268,14 @@ class Release(unittest.TestCase):
         path.unlink(missing_ok=True)
         return text
 
-    def record_files(self, version, run="1"):
-        packages = release_records.release_packages(version)
+    def download(self, artifact, target):
+        self.assertEqual(artifact["name"], flow.package.records_name("1.2.1"))
+        records = self.record_files("1.2.1", str(artifact["id"]))
+        with zipfile.ZipFile(target, "w") as archive:
+            archive.writestr(flow.package.SUMS, records["release/1.2.1.SHA256SUMS.txt"])
+
+    def record_files(self, version, run="1", platforms=()):
+        packages = release_records.release_packages(version) + [release_records.platform_package(version, p) for p in platforms]
         kind = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in packages}
         digest = {n: hashlib.sha256((n + run).encode()).hexdigest() for n in release_records.release_files(version, packages)}
         table = {**COMPONENTS, "version": version}
@@ -965,7 +974,7 @@ class Release(unittest.TestCase):
 
     def test_a_draft_run_that_fails_or_is_still_going(self):
         self.hub.draft_ok = False
-        self.go(draft="建草稿没成功.*把它删掉.*运行 1 整个删掉")
+        self.go(draft="建草稿没成功.*把它删掉.*package-inputs.json.*不要删拼包运行.*运行 1 整个删掉")
         self.hub.draft_ok = True
         self.check_released(self.go())
         self.setUp()
@@ -1099,6 +1108,104 @@ class Release(unittest.TestCase):
         self.assertEqual(self.hub.drafted["run"], "1")
         self.assertEqual(git(self.hub.bare, "rev-parse", f"{done}^2"), head, "what was tested")
 
+    def test_rerun_while_regression_is_pending(self):
+        self.rebuild()
+        self.go()
+        self.summary()
+        self.hub.runs[0]["run_attempt"] = 2
+        self.go("1.2.1", start="点了 Re-run，现在是第 2 次.*要重新回归")
+        self.assertNotIn("attempt=2", self.summary())
+        self.result("https://example.com/x", attempt=2)
+        self.go("1.2.1", start="核对.*Regression")
+        self.assertNotIn("attempt=2", self.summary())
+        self.result("pending", attempt=2)  # the first successful run may already have been a second attempt
+        self.go("1.2.1", start="还没有回归结果")
+        self.assertIn("attempt=2", self.summary())
+        self.nothing_released()
+
+    def test_resume_with_another_packaging_run_in_both_lines(self):
+        self.rebuild()
+        self.go()
+        first = self.hub.runs[0]
+        other = self.hub.run("package-windows.yml", "workflow_dispatch", first["display_title"], first["head_sha"], "main", "success")
+        pull = self.hub.pulls[0]
+        pull["body"] = pull["body"].replace("Package-Run: 1", f"Package-Run: {other['id']}")
+        self.result(run=other["id"])
+        self.go("1.2.1", merge="拼包运行 .*SHA-256")
+        self.nothing_released()
+
+    def test_result_link_changes_after_approval(self):
+        self.rebuild()
+        self.go()
+        self.result()
+        self.go("1.2.1", until="checks")
+        path = self.work / "tested.json"
+        original = path.read_bytes()
+        path.unlink()
+        self.merge(fails="批准记录")
+        for field in ("workflow", "workflow_attempt", "version", "head", "run", "attempt"):
+            with self.subTest(changed=field):
+                release.save(path, {**json.loads(original), field: "other"})
+                self.merge(fails="批准记录")
+        path.write_bytes(original)
+        real = Client.pull
+
+        def changed(client, repo, number):
+            self.result(self.LINK + "8")  # while waiting for the PR to be mergeable
+            return real(client, repo, number)
+
+        with mock.patch.object(Client, "pull", changed):
+            self.merge(fails="回归结果.*批准")
+        self.nothing_released()
+
+        def merged(client, repo, number):
+            self.hub.merge(number, self.hub.ref("heads/release-prep/1.2.1"))
+            return changed(client, repo, number)
+
+        self.result()
+        with mock.patch.object(Client, "pull", merged):
+            self.merge(fails="已经合了.*再批准")
+        self.assertFalse(self.hub.ref("tags/v1.2.1"))
+
+    def test_platform_registration_changes_while_testing(self):
+        self.rebuild()
+        version, platforms = "1.2.1", ("linux-x64", "macos-arm64")
+        records = self.record_files(version, platforms=platforms)
+        assets = json.loads(records[f"release/{version}.assets.json"])
+        path = "tools/pubrel/config/package-inputs.json"
+        pins = {"schema": 1}
+        for platform in platforms:
+            files = release_records.release_files(version, [release_records.platform_package(version, platform)])
+            pins[platform] = {"version": version, "package": {"repo": "ModAVD/Port", "tag": "v1", "files": {
+                name: assets[name]["sha256"] for name in files}}}
+        self.move("main", {path: json.dumps(pins)})
+        with mock.patch.object(self, "record_files", return_value=records):
+            self.go()
+        self.result()
+        self.go("1.2.1", until="checks")
+        for platform in platforms:
+            files = pins[platform]["package"]["files"]
+            for name, digest in list(files.items()):
+                with self.subTest(file=name):
+                    files[name] = "f" * 64
+                    self.move("main", {path: json.dumps(pins)})
+                    self.merge(fails=f"package-inputs.json.*{name}")
+                    self.nothing_released()
+                    files[name] = digest
+        self.move("main", {path: json.dumps(pins)})
+        self.merge()
+
+    def test_published_window_without_regression_can_merge_back(self):
+        self.rebuild()
+        self.go()
+        self.result()
+        self.go("1.2.1", until="publish")
+        pull = self.hub.pulls[0]
+        pull["body"] = re.sub("Regression:.*", "", pull["body"])
+        self.summary()
+        self.check_released(self.go("1.2.1"))
+        self.assertIn("已经公开，还没并回 main", self.summary())
+
     def test_a_result_that_does_not_count(self):
         self.rebuild()
         self.go()
@@ -1216,6 +1323,8 @@ class Release(unittest.TestCase):
         self.summary()
         self.plan("1.2.1")
         self.assertIn("回归结果：" + self.LINK, self.summary())
+        self.go("1.2.1", between=lambda: self.result(self.LINK + "8"), agree="回归结果.*再批准")
+        self.assertEqual(len(self.hub.sent), sent)
         self.check_released(self.go("1.2.1"))
 
     def test_an_old_window_with_a_result_is_not_a_new_one(self):
