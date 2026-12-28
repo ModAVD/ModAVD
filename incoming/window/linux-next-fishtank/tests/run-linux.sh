@@ -9,10 +9,15 @@ ui="$qemu/android/android-ui"
 qt="$ui/modules/aemu-ui-qt/src"
 tests=$(cd -- "$(dirname -- "$0")" && pwd -P)
 work=$(mktemp -d)
-trap 'rm -- "$work/app-switch" 2>/dev/null || true; rmdir "$work"' EXIT
+trap 'rm -f -- "$work/app-switch" "$work/volume"; rmdir "$work"' EXIT
 read -ra flags <<< "$(pkg-config --cflags --libs Qt6Core)"
 "${CXX:-c++}" -std=c++17 -fPIC -I"$ui/apps/fishtank/linux" \
     -I"$qt" -I"$qt/android/skin/qt" -I"$ui/modules/aemu-ui-common/include" \
     "$tests/app-switch.cpp" "$qt/android/skin/qt/modavd-keymap.cpp" \
     "${flags[@]}" -o "$work/app-switch"
 "$work/app-switch" "$tests/example.json"
+
+read -ra flags <<< "$(pkg-config --cflags --libs Qt6Widgets)"
+"${CXX:-c++}" -std=c++17 -fPIC -I"$ui/apps/fishtank/linux" \
+    "$tests/volume.cpp" "${flags[@]}" -o "$work/volume"
+QT_QPA_PLATFORM=offscreen "$work/volume"
