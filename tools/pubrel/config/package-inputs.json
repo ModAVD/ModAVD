@@ -54,6 +54,14 @@
         "ModAVD-Fishtank-0.1.1-linux-x64-sources.tar.gz": "bd185d772faf89dfeaee629c0a14b3709511d8362786dac472b36a9b5b61f8ca",
         "window-runtime-manifest.json": "ace2abd7a2211d4506f2f3a0136740d1207a84e6f5073481374686bf2d32bae6"
       }
+    },
+    "package": {
+      "repo": "ModAVD/ModAVD-FlutterUI",
+      "tag": "package-linux-x64-v0.61.2",
+      "files": {
+        "ModAVD-0.61.2-linux-x64.tar.gz": "849e3ce4edfb35c9abe88d701bd3d98aa2d2170a4c6b5d3bfb359b3ac42e6572",
+        "ModAVD-0.61.2-linux-x64-sources.tar.gz": "b03cc20a80d3b76b984586483522c5bcf8d1329270a4644ecdf3a523daa3fdc1"
+      }
     }
   }
 }
