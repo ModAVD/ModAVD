@@ -43,6 +43,10 @@
         {
           "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0010-windows-gfxstream-idle-hooks-and-producer-retry.patch",
           "sha256": "61a94c5f385c1c1912e7c586ae32f982c314a3f30205cd83d57f75ffcf1b9bbb"
+        },
+        {
+          "file": "incoming/engine/windows-gfxstream-owned-render-metadata/0011-windows-gfxstream-capture-direct-readback.patch",
+          "sha256": "61d171a686eec0df14ed5e2964d0b90a98eb0fab10bfe6ca0184c1b19c8f2104"
         }
       ]
     },
@@ -100,6 +104,10 @@
       {
         "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0009-windows-fishtank-gpu-picture-after-native-failure.patch",
         "sha256": "c9e21277c63e3be7b96a78b50b2980f1374107a18d6f3fae8cee55245ecd4f72"
+      },
+      {
+        "file": "incoming/window/windows-next-upscale-framegen-dlss-input/0010-windows-fishtank-keep-streamline-runtime.patch",
+        "sha256": "4c7ab720d37bd63e89ebc009c82516cca75945b5f75b2c38b719aaf4ba8715b7"
       }
     ],
     "base_tree": "afc9d8024efe3277909be53b11145daf6341ac35"

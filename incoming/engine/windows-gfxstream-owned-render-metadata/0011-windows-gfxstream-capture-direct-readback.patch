@@ -1,0 +1,27 @@
+From 7a51009907bbfb6c7a52404f10893e9a0ecbf4aa Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:14:57 +0100
+Subject: [PATCH] gfxstream: capture frames that are read back directly
+
+ModAVD 0.60.0 reads a whole scanout straight into the caller's memory and no longer passes ReadFromColorBufferToLinear, where Capture-V4 was told about new frames. No depth frame reached the window. Notify it on the direct path too.
+---
+ host/virtio_gpu_resource.cpp | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index 56cfe62..05e752f 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -626,6 +626,9 @@ bool VirtioGpuResource::ReadWholeColorBufferToIov(uint64_t offset, const stream_
+ 
+     FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0, box.w, box.h, *format,
+                                           iovs[0].iov_base, size);
++    if (capture_v4_bridge::isTransportActive() && box.w >= 320 && box.h >= 180) {
++        FrameBuffer::getFB()->notifyCaptureV4Scanout(mCreateArgs->handle);
++    }
+     mLinearMissedRead = true;
+     return true;
+ }
+-- 
+2.54.0.windows.1
+
