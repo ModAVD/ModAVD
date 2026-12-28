@@ -75,12 +75,16 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
    pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <版本> -Artifacts <目录> -PublicRulesOnly -CheckOnly
    ```
 
-   它核对补丁组、窗口锁、许可证说明和公开的源码提交，扫描，建草稿，核附件，再发布。`-Kind window` 传窗口；没有源码基线时它自己从已发布的源码包取，要多下约 1.8 GB。
-3. 登记：同一条命令把哈希写进那份检出的 `package-inputs.json`。那台电脑的令牌只能写 ModAVDPrebuilts、开不了主仓的 PR 时，在平时开 PR 的电脑上只写登记表，哈希照 GitHub 给的：
+   脚本把 ZIP 和清单复制到临时目录，记下 SHA-256，用同一份副本核对补丁组、窗口锁、许可证说明和公开的源码提交，扫描后上传。`-Kind window` 传窗口。没有源码基线时它自己从已发布的源码包取，要多下约 1.8 GB。脚本结束前别在原目录重编，文件有变动就会停。
+
+   上传中断后先核对 ModAVDPrebuilts 上这个 tag 的草稿。重跑时，只有草稿的标题、说明和三个附件都与本次相符才会接着发布。确认草稿不完整或不符，手动删除这份草稿后重跑。已经发布的版本不可更改，传错只能换版本号重发。
+3. 登记：同一条命令把核过的哈希写进那份检出的 `package-inputs.json`。那台电脑的令牌只能写 ModAVDPrebuilts、开不了主仓的 PR 时，在平时开 PR 的电脑上只写登记表：
 
    ```powershell
    pwsh -NoProfile -File tools/pubrel/publish-prebuilt.ps1 -Kind engine -Version <版本> -FromRelease
    ```
+
+   `-FromRelease` 要求版本已发布且不可变。它只下载清单和 `SHA256SUMS.txt`，用 GitHub 给的大小和摘要核对，再核清单里的版本、ZIP 的大小和哈希，以及校验文件里的两条记录。加 `-CheckOnly` 可只核对、不写登记表。
 
 4. 整包照旧[在 GitHub 上拼](#接着用-github-上拼好的包)。要在那台电脑上拼一份试，用 `package-from-releases.ps1`，加 `-CheckHome`。
 
