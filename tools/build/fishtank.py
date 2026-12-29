@@ -27,7 +27,7 @@ SEARCH_DIRS = ((), ("lib64",), ("lib64", "qt", "lib"))
 # other import must be in the engine tree. Names are compared case-insensitively, as the
 # Windows loader does.
 SYSTEM_DLLS = frozenset(name.casefold() for name in (
-    "ADVAPI32.dll", "bcrypt.dll", "CRYPT32.dll", "d3d9.dll", "dxgi.dll",
+    "ADVAPI32.dll", "bcrypt.dll", "CRYPT32.dll", "d3d9.dll", "dxgi.dll", "GDI32.dll",
     "IPHLPAPI.DLL", "KERNEL32.dll", "MFPlat.DLL", "ole32.dll", "RPCRT4.dll",
     "Secur32.dll", "SHELL32.dll", "SHLWAPI.dll", "USER32.dll", "WS2_32.dll",
 ))
