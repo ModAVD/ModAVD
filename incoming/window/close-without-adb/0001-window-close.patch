@@ -1,4 +1,4 @@
-From d707ece132ea1ac267b1836efdd12d8ddddf13d9 Mon Sep 17 00:00:00 2001
+From 8e9fc8b00cee9c008f74d621a1af2ed35fe5630b Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Tue, 29 Dec 2026 18:34:35 +0100
 Subject: [PATCH] =?UTF-8?q?fishtank:=20=E5=85=B3=E7=AA=97=E5=8F=A3?=
@@ -15,11 +15,11 @@ Refs ModAVD/ModAVD#1043
  .../src/android/emulator-safe-shutdown.cpp    |  16 +++
  .../modules/aemu-ui-window/CMakeLists.txt     |   2 +-
  .../include/android/guest-control-request.h   |  29 +++++
- .../include/android/safe-shutdown.h           |  19 +++
+ .../include/android/safe-shutdown.h           |  22 +++-
  .../src/android/guest-control-request.cpp     | 118 ++++++++++++++++++
- .../src/android/safe-shutdown.cpp             |  89 +++++++++++--
- .../test/android/safe-shutdown_unittest.cpp   |  90 +++++++++++++
- 7 files changed, 354 insertions(+), 9 deletions(-)
+ .../src/android/safe-shutdown.cpp             | 105 ++++++++++++++--
+ .../test/android/safe-shutdown_unittest.cpp   | 100 +++++++++++++++
+ 7 files changed, 380 insertions(+), 12 deletions(-)
  create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
  create mode 100644 android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
 
@@ -108,7 +108,7 @@ index 00000000..78e4c996
 +
 +}  // namespace android
 diff --git a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
-index de08fe57..ef94c988 100644
+index de08fe57..6795cf62 100644
 --- a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
 +++ b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
 @@ -44,6 +44,11 @@ public:
@@ -138,7 +138,16 @@ index de08fe57..ef94c988 100644
      };
  
      // |name| starts the log lines. |adb| is asked for the interface when the
-@@ -136,9 +149,15 @@ public:
+@@ -129,16 +142,23 @@ public:
+     // have written more since: sync once more.
+     void syncForSessionEnd();
+     // Waits for the guest syncs that have not completed. Returns whether none
+-    // is left. Their callbacks run on the AdbInterface's thread, so waiting
++    // is left, and the last one, if it was asked for without adb, has not
++    // failed. Their callbacks run on the AdbInterface's thread, so waiting
+     // on the owner's thread does not hold them up.
+     bool waitForSyncs(std::chrono::milliseconds timeout);
+ 
  private:
      struct Shared;
  
@@ -279,10 +288,33 @@ index 00000000..9cec100a
 +
 +}  // namespace android
 diff --git a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
-index a7231309..d645e5e1 100644
+index a7231309..d6a05a81 100644
 --- a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
 +++ b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
-@@ -160,6 +160,46 @@ void SafeShutdown::start() {
+@@ -33,17 +33,21 @@ struct SafeShutdown::Shared {
+     std::mutex mutex;
+     std::condition_variable syncsDone;
+     int syncsInFlight = 0;
++    // The last sync asked for without adb came back and had failed.
++    bool syncFailed = false;
+     SafeShutdown* owner = nullptr;
+ 
+     void syncStarted() {
+         std::lock_guard<std::mutex> lock(mutex);
+         ++syncsInFlight;
++        syncFailed = false;
+     }
+ 
+-    void syncFinished() {
++    void syncFinished(bool failed = false) {
+         {
+             std::lock_guard<std::mutex> lock(mutex);
+             --syncsInFlight;
++            syncFailed = failed;
+         }
+         syncsDone.notify_all();
+     }
+@@ -160,6 +164,46 @@ void SafeShutdown::start() {
      if (mActions.resumePausedVm()) {
          dinfo("%s: the VM is paused; resuming it first", mName.c_str());
      }
@@ -329,7 +361,7 @@ index a7231309..d645e5e1 100644
      auto* adb = mAdb();
      if (!adb) {
          dwarning("%s has no ADB interface; syncing guest", mName.c_str());
-@@ -177,14 +217,11 @@ void SafeShutdown::start() {
+@@ -177,14 +221,11 @@ void SafeShutdown::start() {
      // through its framework after this, so the settings it writes have time
      // to reach the disk.
      std::vector<std::string> guestWords;
@@ -349,7 +381,7 @@ index a7231309..d645e5e1 100644
      }
      guestWords.insert(guestWords.end(),
                        {"sync", "&&", "getprop", "sys.boot_completed", "0"});
-@@ -330,6 +367,29 @@ void SafeShutdown::startSync() {
+@@ -330,6 +371,29 @@ void SafeShutdown::startSync() {
  
      mState = State::Syncing;
      mHost->stopPowerOffTimer();
@@ -379,7 +411,7 @@ index a7231309..d645e5e1 100644
      auto* adb = mAdb();
      if (!adb) {
          dwarning("%s could not run guest sync", mName.c_str());
-@@ -411,6 +471,19 @@ void SafeShutdown::syncForSessionEnd() {
+@@ -411,6 +475,25 @@ void SafeShutdown::syncForSessionEnd() {
              return;
          }
      }
@@ -391,16 +423,33 @@ index a7231309..d645e5e1 100644
 +          mName.c_str());
 +    const auto shared = mShared;
 +    shared->syncStarted();
-+    mActions.guestRequest("SYNC", kGuestSyncMs,
-+                          [shared](bool) { shared->syncFinished(); });
++    const std::string name = mName;
++    mActions.guestRequest("SYNC", kGuestSyncMs, [shared, name](bool synced) {
++        // Before the owner stops waiting: the process goes right after that.
++        if (!synced) {
++            dwarning("%s: the last guest sync failed", name.c_str());
++        }
++        shared->syncFinished(!synced);
++    });
 +}
 +
 +void SafeShutdown::syncForSessionEndWithAdb() {
      auto* adb = mAdb();
      if (!adb) {
          return;
+@@ -441,7 +524,9 @@ void SafeShutdown::syncForSessionEnd() {
+ bool SafeShutdown::waitForSyncs(std::chrono::milliseconds timeout) {
+     std::unique_lock<std::mutex> lock(mShared->mutex);
+     return mShared->syncsDone.wait_for(
+-            lock, timeout, [this] { return mShared->syncsInFlight == 0; });
++                   lock, timeout,
++                   [this] { return mShared->syncsInFlight == 0; }) &&
++           !mShared->syncFailed;
+ }
+ 
+ }  // namespace android
 diff --git a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
-index b9f83cd6..f0af8d7c 100644
+index b9f83cd6..66c23405 100644
 --- a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
 +++ b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
 @@ -145,6 +145,12 @@ protected:
@@ -429,7 +478,7 @@ index b9f83cd6..f0af8d7c 100644
  };
  
  }  // namespace
-@@ -209,6 +221,84 @@ TEST_F(SafeShutdownTest, SyncsThenAsksAndroidToPowerOff) {
+@@ -209,6 +221,94 @@ TEST_F(SafeShutdownTest, SyncsThenAsksAndroidToPowerOff) {
      EXPECT_EQ(host.quits, 0);
  }
  
@@ -499,6 +548,16 @@ index b9f83cd6..f0af8d7c 100644
 +    EXPECT_EQ(requests[2].verb, "SYNC");
 +    EXPECT_FALSE(shutdown->waitForSyncs(kNoWait));
 +    requests[2].done(true);
++    EXPECT_TRUE(shutdown->waitForSyncs(kNoWait));
++
++    // One that fails is not taken for a saved guest.
++    shutdown->syncForSessionEnd();
++    ASSERT_EQ(requests.size(), 4u);
++    requests[3].done(false);
++    EXPECT_FALSE(shutdown->waitForSyncs(kNoWait));
++    shutdown->syncForSessionEnd();
++    ASSERT_EQ(requests.size(), 5u);
++    requests[4].done(true);
 +    EXPECT_TRUE(shutdown->waitForSyncs(kNoWait));
 +}
 +
