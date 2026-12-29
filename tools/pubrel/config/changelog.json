@@ -1,5 +1,63 @@
 [
   {
+    "version": "v0.62.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "设置中可以选择更新通道，提前更新到预览版，正式版发布后可直接更新 (ModAVD/ModAVD#313)",
+        "新引擎可开启补帧和超分辨率（测试），支持 FSR、XeSS、DLSS，仅改变窗口画面 (ModAVD/ModAVDManager#775)",
+        "Windows 上可在实例设置的「性能」中单独选择物理显卡，默认「自动」；已保存的显卡不可用时下次启动自动选择并提示 (ModAVD/ModAVDManager#766)",
+        "Next 实例内存上限提升至 8 GB，默认仍为 6 GB (ModAVD/ModAVDManager#776)"
+      ],
+      "修复": [
+        "修复实例信息的序列号、英文分辨率及导入游戏、设置页的小显示问题 (ModAVD/ModAVDManager#772)",
+        "返回列表或小卡片后释放不再显示的放大预览画面，减少内存占用 (ModAVD/ModAVD#389)",
+        "Windows 新引擎开机完成但 adb 设备消失时，管理器会补登记一次 (ModAVD/ModAVDManager#765)",
+        "关闭或切换导入游戏的来源时，页面断开连接不再中断已受理的临时源实例清理 (ModAVD/ModAVDManager#773)",
+        "GitHub 按区间更新中断后，大文件下载按已收到的部分继续，不再从该区间开头下载 (ModAVD/ModAVDManager#762)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Choose the update channel in Settings to get previews early, then update to the release when it is out (ModAVD/ModAVD#313)",
+        "Test: frame generation and super resolution in the window with FSR, XeSS or DLSS (new engine) (ModAVD/ModAVDManager#775)",
+        "On Windows, choose a physical GPU per instance under Performance. Defaults to Auto; unavailable cards fall back (ModAVD/ModAVDManager#766)",
+        "Raise the Next instance memory limit to 8 GB; the default remains 6 GB (ModAVD/ModAVDManager#776)"
+      ],
+      "Fixed": [
+        "Fix serial casing, English resolution punctuation, import spacing and the GitHub token hint in the manager (ModAVD/ModAVDManager#772)",
+        "Release hidden enlarged previews when returning to the list or small cards to reduce memory use (ModAVD/ModAVD#389)",
+        "On Windows Next, retry device registration once if it disappears after the engine reports boot complete (ModAVD/ModAVDManager#765)",
+        "Accepted temporary-source cleanup continues if the page disconnects while closing or switching a game import source (ModAVD/ModAVDManager#773)",
+        "Resume large GitHub update ranges from their saved download progress after an interruption (ModAVD/ModAVDManager#762)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.9.0",
+        "to": "v1.10.0",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "新增": [
+            0,
+            1,
+            2,
+            3
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.61.2",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
