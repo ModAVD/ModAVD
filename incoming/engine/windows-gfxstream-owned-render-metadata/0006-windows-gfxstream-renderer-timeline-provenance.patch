@@ -1,0 +1,59 @@
+From 5bb57ddffa71e7a79414814dd2180975abce4891 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 00:28:28 +0900
+Subject: [PATCH] fix(gfxstream): reject guest signals on the renderer
+ retirement timeline
+
+---
+ host/vulkan/vk_decoder_global_state.cpp   | 8 ++++++--
+ host/vulkan/vk_decoder_internal_structs.h | 1 +
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 25b8f7d..e60c69e 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -9638,7 +9638,7 @@ class VkDecoderGlobalState::Impl {
+            rs->device!=device||ts->device!=device||!rs->isTimelineSemaphore||!ts->isTimelineSemaphore||
+            rs->renderTimelineImported||ts->renderTimelineImported||
+            rs->renderProducerQueue!=queue||rs->renderProducerValue!=o.readyValue||
+-           ts->renderProducerQueue!=VK_NULL_HANDLE)
++           ts->renderProducerQueue!=VK_NULL_HANDLE||ts->renderGuestSignalSeen)
+             return VK_ERROR_VALIDATION_FAILED_EXT;
+         auto pin=std::make_shared<RenderInputSourcePin>();
+         pin->owner=d->renderInputOwner;pin->ready=ready;pin->retired=retired;
+@@ -10368,7 +10368,7 @@ class VkDecoderGlobalState::Impl {
+ #ifdef _WIN32
+     static bool renderInputSignalScope(const VkSubmitInfo& s,uint32_t i) {
+         const auto* timeline=vk_find_struct<VkTimelineSemaphoreSubmitInfo>(&s);
+-        return timeline&&i<timeline->signalSemaphoreValueCount;
++        return timeline&&timeline->pSignalSemaphoreValues&&i<timeline->signalSemaphoreValueCount;
+     }
+     static bool renderInputSignalScope(const VkSubmitInfo2& s,uint32_t i) {
+         return (s.pSignalSemaphoreInfos[i].stageMask&VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT)!=0;
+@@ -10644,6 +10644,10 @@ class VkDecoderGlobalState::Impl {
+                     if (semaphoreInfo) {
+                         semaphoreInfo->latestUse = queueCompletedWaitable;
+ #ifdef _WIN32
++                        // The retire timeline must be host-signal-only, even if a
++                        // guest signal lacks usable ready-queue provenance.
++                        if(semaphoreInfo->isTimelineSemaphore)
++                            semaphoreInfo->renderGuestSignalSeen=true;
+                         if(semaphoreInfo->isTimelineSemaphore && !sharedQueue && canDispatch &&
+                            renderInputDevice && renderInputDevice->renderInputOwner &&
+                            !semaphoreInfo->renderTimelineImported &&
+diff --git a/host/vulkan/vk_decoder_internal_structs.h b/host/vulkan/vk_decoder_internal_structs.h
+index 1beafe1..2bb73b3 100644
+--- a/host/vulkan/vk_decoder_internal_structs.h
++++ b/host/vulkan/vk_decoder_internal_structs.h
+@@ -631,6 +631,7 @@ struct SemaphoreInfo {
+     VkQueue renderProducerQueue{};
+     uint64_t renderProducerValue=0;
+     bool renderTimelineImported=false;
++    bool renderGuestSignalSeen=false;
+ #endif
+     VkDevice device;
+     Boxed<VkSemaphore> boxed;
+-- 
+2.56.1
+

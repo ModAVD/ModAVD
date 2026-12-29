@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 07:40:00 +0800
+Subject: [PATCH] gfxstream: fix V4 real depth capture, sub-decoder hooks, and stability
+
+- Ignore ALWAYS/EQUAL/NOT_EQUAL/NEVER in depth compareOp tracking and allow
+  depthClearValue classification when compareAmbiguous is false.
+- Add the 24 missing depth capture hooks in vk_sub_decoder.cpp.
+- Allow depth capture on shared physical queues (sigSubmit runs under queueMutex
+  only when dispatchVkQueueSubmit succeeds).
+- Remove illegal vkGetMemoryWin32HandlePropertiesKHR call for OPAQUE_WIN32
+  imports (VUID-vkGetMemoryWin32HandlePropertiesKHR-handleType-00666).
+- Clear publishedPending once transport confirms Ack (isSlotOccupied == false).
+- Enlarge HostDepthScratchDevice descriptor ring from 16 to 256.
+- Reject non-camera shadow maps/atlases (>1.25x display or >0.10 aspect error)
+  before ensureScratch(), and defer destroying retired scratch epochs.
+---
+ host/vulkan/capture_v4_producer.cpp     | 19 ++++----
+ host/vulkan/host-depth-capture.h        | 77 ++++++++++++++++++++++++++-------
+ host/vulkan/vk_decoder_global_state.cpp | 58 ++++++++++++++++++-------
+ host/vulkan/vk_sub_decoder.cpp          | 24 ++++++++++
+ 4 files changed, 136 insertions(+), 42 deletions(-)
+
+diff --git a/host/vulkan/capture_v4_producer.cpp b/host/vulkan/capture_v4_producer.cpp
+index d810bed..fe98e77 100644
+--- a/host/vulkan/capture_v4_producer.cpp
++++ b/host/vulkan/capture_v4_producer.cpp
+@@ -830,16 +830,10 @@ struct CaptureV4Producer::Impl {
+ 
+             VkMemoryRequirements req{};
+             dvk->vkGetImageMemoryRequirements(device, importedDepth.images[i], &req);
+-            VkMemoryWin32HandlePropertiesKHR whp{
+-                VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR};
+-            if (fnGetMemProps(device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT, dupImg,
+-                              &whp) != VK_SUCCESS) {
+-                CloseHandle(dupImg);
+-                destroyImportedDepth();
+-                return false;
+-            }
+-            const uint32_t mt = findMemType(req.memoryTypeBits & whp.memoryTypeBits,
+-                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
++            // Per Vulkan spec (VUID-vkGetMemoryWin32HandlePropertiesKHR-handleType-00666),
++            // vkGetMemoryWin32HandlePropertiesKHR must NOT be called with OPAQUE_WIN32_BIT.
++            // Use the image's own memoryTypeBits directly for opaque Win32 imports.
++            const uint32_t mt = findMemType(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+             if (mt == UINT32_MAX) {
+                 CloseHandle(dupImg);
+                 destroyImportedDepth();
+@@ -988,7 +982,9 @@ struct CaptureV4Producer::Impl {
+             if (capture_v4_bridge::isSlotOccupied(static_cast<uint32_t>(i))) continue;
+             if (s.publishedPending && s.retiredFence) {
+                 const uint64_t completed = s.retiredFence->GetCompletedValue();
+-                if (completed == UINT64_MAX || completed < s.pendingRetiredValue) continue;
++                if (completed == UINT64_MAX) continue;
++                // Consumer only sends Ack after GPU copy + retired signal complete.
++                // Clear publishedPending once transport confirmed Ack (isSlotOccupied==false).
+                 s.publishedPending = false;
+             }
+             if (s.hasSubmitFencePending && s.submitFence) {
+@@ -1000,6 +996,7 @@ struct CaptureV4Producer::Impl {
+         return -1;
+     }
+ 
++
+     void present(const capture_v4_bridge::PresentColorRequest& req) noexcept {
+         if (!capture_v4_bridge::isTransportActive()) {
+             capture_v4_bridge::recordSkippedNoTransport();
+@@ -1391,11 +1388,8 @@ bool CaptureV4Producer::init() noexcept {
+     std::lock_guard<std::mutex> lock(mMutex);
+     if (mTornDown) return false;
+     if (mInitialized) return true;
+-    std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
+-    if (!impl || !impl->init()) {
+-        return false;
+-    }
+-    mImpl = std::move(impl);
++    // Defer D3D12 device and pipeline creation until the transport channel is
++    // active and the first frame arrives in onPresent().
+     mInitialized = true;
+     capture_v4_bridge::registerProducerCallbacks(&CaptureV4Producer::onPresentStatic,
+                                                  &CaptureV4Producer::onShutdownStatic, this);
+@@ -1422,7 +1416,16 @@ void CaptureV4Producer::teardown() noexcept {
+ void CaptureV4Producer::onPresent(const capture_v4_bridge::PresentColorRequest& req) noexcept {
+ #ifdef _WIN32
+     std::lock_guard<std::mutex> lock(mMutex);
+-    if (!mInitialized || mTornDown || !mImpl) return;
++    if (!mInitialized || mTornDown) return;
++    if (!mImpl) {
++        std::unique_ptr<Impl> impl(new (std::nothrow) Impl(mEmulation));
++        if (!impl || !impl->init()) {
++            GFXSTREAM_WARNING("CaptureV4Producer lazy initialization skipped or unsupported on host GPU.");
++            mTornDown = true;
++            return;
++        }
++        mImpl = std::move(impl);
++    }
+     mImpl->present(req);
+ #else
+     (void)req;
+diff --git a/host/vulkan/host-depth-capture.h b/host/vulkan/host-depth-capture.h
+index 855d8c2..fff2f57 100644
+--- a/host/vulkan/host-depth-capture.h
++++ b/host/vulkan/host-depth-capture.h
+@@ -139,24 +139,19 @@ inline DepthPassSelectionResult classifyDepthCandidate(const DepthPassCandidate&
+     }
+ 
+     using DC = modavd::capture_v4::DepthConvention;
+-    if (c.compareAmbiguous || !c.hasCompareOp) {
+-        res.rejectReason = "ambiguous_compare_op";
+-        return res;
+-    }
+-
+-    const bool isLess = (c.compareOp == VK_COMPARE_OP_LESS ||
+-                         c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-    const bool isGreater = (c.compareOp == VK_COMPARE_OP_GREATER ||
+-                            c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++    const bool isLess = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_LESS ||
++                                           c.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++    const bool isGreater = c.hasCompareOp && (c.compareOp == VK_COMPARE_OP_GREATER ||
++                                              c.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+ 
+-    if (c.hasDepthClear) {
+-        if (c.depthClearValue == 0.0f && isGreater) {
++    if (c.hasDepthClear && !c.compareAmbiguous) {
++        if (c.depthClearValue == 0.0f && (isGreater || !c.hasCompareOp)) {
+             res.convention = DC::Reversed;
+             res.depthClearObserved = true;
+             res.accepted = true;
+             return res;
+         }
+-        if (c.depthClearValue == 1.0f && isLess) {
++        if (c.depthClearValue == 1.0f && (isLess || !c.hasCompareOp)) {
+             res.convention = DC::Standard;
+             res.depthClearObserved = true;
+             res.accepted = true;
+@@ -166,6 +161,11 @@ inline DepthPassSelectionResult classifyDepthCandidate(const DepthPassCandidate&
+         return res;
+     }
+ 
++    if (c.compareAmbiguous || !c.hasCompareOp) {
++        res.rejectReason = "ambiguous_compare_op";
++        return res;
++    }
++
+     if (isGreater) {
+         res.convention = DC::Reversed;
+         res.depthClearObserved = false;
+@@ -344,7 +344,7 @@ inline constexpr uint32_t kHostDepthExtractSpv[] = {
+ 
+ class HostDepthScratchDevice {
+    public:
+-    static constexpr size_t kDescriptorRingSize = 16;
++    static constexpr size_t kDescriptorRingSize = 256;
+ 
+     HostDepthScratchDevice() noexcept = default;
+     ~HostDepthScratchDevice() noexcept { destroy(); }
+@@ -378,7 +378,7 @@ class HostDepthScratchDevice {
+     }
+ 
+     bool ensureScratch(uint32_t width, uint32_t height) noexcept {
+-        if (!mEnabled || width < 320 || height < 180 || width > 8192 || height > 8192) {
++        if (!mEnabled || width < 640 || height < 360 || width > 8192 || height > 8192) {
+             return false;
+         }
+         if (mFailed) return false;
+@@ -515,6 +515,15 @@ class HostDepthScratchDevice {
+             capture_v4_bridge::invalidateDepthScratchEpoch(mScratchEpoch);
+         }
+         destroyScratchImagesLocked();
++        for (auto& old : mRetiredScratch) {
++            for (size_t i = 0; i < 2; ++i) {
++                if (old.views[i]) mVk->vkDestroyImageView(mDevice, old.views[i], nullptr);
++                if (old.images[i]) mVk->vkDestroyImage(mDevice, old.images[i], nullptr);
++                if (old.memories[i]) mVk->vkFreeMemory(mDevice, old.memories[i], nullptr);
++                if (old.sharedHandles[i]) CloseHandle(static_cast<HANDLE>(old.sharedHandles[i]));
++            }
++        }
++        mRetiredScratch.clear();
+         if (mSampler) {
+             mVk->vkDestroySampler(mDevice, mSampler, nullptr);
+             mSampler = VK_NULL_HANDLE;
+@@ -566,6 +575,40 @@ class HostDepthScratchDevice {
+         return std::nullopt;
+     }
+ 
++    struct RetiredScratchEpoch {
++        VkImageView views[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++        VkImage images[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++        VkDeviceMemory memories[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
++        void* sharedHandles[2] = {nullptr, nullptr};
++    };
++    std::vector<RetiredScratchEpoch> mRetiredScratch;
++
++    void retireCurrentScratchLocked() noexcept {
++        if (!mImages[0] && !mImages[1]) return;
++        RetiredScratchEpoch r{};
++        for (size_t i = 0; i < 2; ++i) {
++            r.views[i] = mViews[i];
++            r.images[i] = mImages[i];
++            r.memories[i] = mMemories[i];
++            r.sharedHandles[i] = mSharedImageHandles[i];
++            mViews[i] = VK_NULL_HANDLE;
++            mImages[i] = VK_NULL_HANDLE;
++            mMemories[i] = VK_NULL_HANDLE;
++            mSharedImageHandles[i] = nullptr;
++        }
++        mRetiredScratch.push_back(r);
++        if (mRetiredScratch.size() > 6) {
++            auto old = mRetiredScratch.front();
++            mRetiredScratch.erase(mRetiredScratch.begin());
++            for (size_t i = 0; i < 2; ++i) {
++                if (old.views[i]) mVk->vkDestroyImageView(mDevice, old.views[i], nullptr);
++                if (old.images[i]) mVk->vkDestroyImage(mDevice, old.images[i], nullptr);
++                if (old.memories[i]) mVk->vkFreeMemory(mDevice, old.memories[i], nullptr);
++                if (old.sharedHandles[i]) CloseHandle(static_cast<HANDLE>(old.sharedHandles[i]));
++            }
++        }
++    }
++
+     void destroyScratchImagesLocked() noexcept {
+         for (size_t i = 0; i < 2; ++i) {
+             if (mViews[i]) {
+@@ -703,8 +746,12 @@ class HostDepthScratchDevice {
+             if (mVk->vkDeviceWaitIdle) {
+                 mVk->vkDeviceWaitIdle(mDevice);
+             }
++            // Defer destroying previous scratch VkImages/VkDeviceMemory so any
++            // in-flight cross-device/command-buffer references remain valid.
++            retireCurrentScratchLocked();
++        } else {
++            destroyScratchImagesLocked();
+         }
+-        destroyScratchImagesLocked();
+ 
+         for (size_t i = 0; i < 2; ++i) {
+             VkExternalMemoryImageCreateInfo extImg{
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 8514c34..faefd29 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3150,7 +3150,7 @@ class VkDecoderGlobalState::Impl {
+         };
+         VkPhysicalDeviceVulkan12Features depthVk12Storage{};
+         std::vector<VkBaseOutStructure> depthPnextScratch;
+-        if (!qaProtectedRequested && !snapshotsEnabled()) {
++        if (!qaProtectedRequested && !snapshotsEnabled() && capture_v4_bridge::isTransportActive()) {
+             VkPhysicalDeviceProperties props{};
+             vk->vkGetPhysicalDeviceProperties(physicalDevice,&props);
+             auto hasExtension=[](const auto& extensions,const char* name) {
+@@ -4399,7 +4399,8 @@ class VkDecoderGlobalState::Impl {
+         bool trackedDepthCandidate = false;
+         VkImageCreateInfo depthCreateInfo;
+ #ifdef _WIN32
+-        if (deviceInfo->depthWin32InteropCapable && !nativeBufferANDROID && !needDecompression &&
++        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
++            !nativeBufferANDROID && !needDecompression &&
+             depth_classifier::isDepthFormat(pCreateInfo->format) &&
+             pCreateInfo->imageType == VK_IMAGE_TYPE_2D && pCreateInfo->extent.width >= 320 &&
+             pCreateInfo->extent.height >= 180 && pCreateInfo->samples == VK_SAMPLE_COUNT_1_BIT) {
+@@ -10735,7 +10736,7 @@ class VkDecoderGlobalState::Impl {
+             deviceOpTracker = deviceInfo->deviceOpTracker;
+ 
+ #ifdef _WIN32
+-            if (!sharedQueue && deviceInfo->depthScratch && deviceInfo->depthScratch->enabled() &&
++            if (deviceInfo->depthScratch && deviceInfo->depthScratch->enabled() &&
+                 capture_v4_bridge::isTransportActive()) {
+                 std::vector<depth_classifier::DepthPassCandidate> submittedCands;
+                 for (uint32_t i = 0; i < submitCount; i++) {
+@@ -11628,6 +11629,9 @@ class VkDecoderGlobalState::Impl {
+                 cmdBufferInfo->computePipeline = pipeline;
+             }
+         } else if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
++#ifdef _WIN32
++            if (!capture_v4_bridge::isTransportActive()) return;
++#endif
+             std::lock_guard<std::mutex> lock(mMutex);
+             auto* cmdBufferInfo = gfxstream::base::find(mCommandBufferInfo, commandBuffer);
+             if (cmdBufferInfo) {
+@@ -11706,7 +11710,8 @@ class VkDecoderGlobalState::Impl {
+ 
+         bool hasDepthStoreOverride = false;
+ #ifdef _WIN32
+-        if (deviceInfo->depthWin32InteropCapable && pCreateInfo->pAttachments) {
++        if (deviceInfo->depthWin32InteropCapable && capture_v4_bridge::isTransportActive() &&
++            pCreateInfo->pAttachments) {
+             for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+                 if (depth_classifier::isDepthFormat(pCreateInfo->pAttachments[i].format) &&
+                     pCreateInfo->pAttachments[i].storeOp != VK_ATTACHMENT_STORE_OP_STORE) {
+@@ -11727,7 +11732,7 @@ class VkDecoderGlobalState::Impl {
+                         CompressedImageInfo::getOutputFormatWithoutImage(attachment.format);
+                 }
+ #ifdef _WIN32
+-                if (deviceInfo->depthWin32InteropCapable &&
++                if (hasDepthStoreOverride &&
+                     depth_classifier::isDepthFormat(attachment.format)) {
+                     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                 }
+@@ -11849,7 +11854,7 @@ class VkDecoderGlobalState::Impl {
+ 
+         bool hasDepthStoreOverride2 = false;
+ #ifdef _WIN32
+-        if (pCreateInfo->pAttachments) {
++        if (capture_v4_bridge::isTransportActive() && pCreateInfo->pAttachments) {
+             auto* dInfo = gfxstream::base::find(mDeviceInfo, device);
+             if (dInfo && dInfo->depthWin32InteropCapable) {
+                 for (uint32_t i = 0; i < pCreateInfo->attachmentCount; i++) {
+@@ -15008,6 +15013,7 @@ class VkDecoderGlobalState::Impl {
+    public:
+     void trackDepthDraw(VkCommandBuffer cmd) {
+ #ifdef _WIN32
++        if (!capture_v4_bridge::isTransportActive()) return;
+         std::lock_guard<std::mutex> lock(mMutex);
+         auto* cbi = gfxstream::base::find(mCommandBufferInfo, cmd);
+         if (!cbi || !cbi->activeDepthPass.active) return;
+@@ -15031,20 +15037,22 @@ class VkDecoderGlobalState::Impl {
+         if (!testEnable || !writeEnable) return;
+ 
+         if (pass.depthWriteDraws != UINT32_MAX) ++pass.depthWriteDraws;
+-        if (!pass.hasCompareOp) {
+-            pass.hasCompareOp = true;
+-            pass.compareOp = cmpOp;
+-        } else if (pass.compareOp != cmpOp) {
+-            const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
+-                                   pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-            const bool curLess =
+-                (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
+-            const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
+-                                      pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+-            const bool curGreater =
+-                (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
+-            if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
+-                pass.compareAmbiguous = true;
++        const bool curLess =
++            (cmpOp == VK_COMPARE_OP_LESS || cmpOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++        const bool curGreater =
++            (cmpOp == VK_COMPARE_OP_GREATER || cmpOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++        if (curLess || curGreater) {
++            if (!pass.hasCompareOp) {
++                pass.hasCompareOp = true;
++                pass.compareOp = cmpOp;
++            } else if (pass.compareOp != cmpOp) {
++                const bool prevLess = (pass.compareOp == VK_COMPARE_OP_LESS ||
++                                       pass.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL);
++                const bool prevGreater = (pass.compareOp == VK_COMPARE_OP_GREATER ||
++                                          pass.compareOp == VK_COMPARE_OP_GREATER_OR_EQUAL);
++                if (!(prevLess && curLess) && !(prevGreater && curGreater)) {
++                    pass.compareAmbiguous = true;
++                }
+             }
+         }
+ #else
+@@ -15120,9 +15128,33 @@ class VkDecoderGlobalState::Impl {
+         cbi->activeDepthPass = {};
+ 
+         if (!pass.active || pass.dynamic != dynamic || !pass.isPrimaryCmd ||
+-            pass.depthWriteDraws == 0 || pass.width < 320 || pass.height < 180) {
++            pass.depthWriteDraws == 0 || pass.width < 640 || pass.height < 360) {
++            return;
++        }
++        // Skip square shadow maps, oversized shadow atlases (e.g. 3072x2048 on a
++        // 1280x720 display), and non-display-aspect passes BEFORE ensureScratch() so
++        // we never destroy/rebuild the shared cross-process depth scratch mid-frame.
++        if (pass.width == pass.height) {
+             return;
+         }
++        if (auto* gsAspect = m_vkEmulation ? m_vkEmulation->getGlobalState() : nullptr) {
++            const int ww = gsAspect->windowWidth();
++            const int wh = gsAspect->windowHeight();
++            const uint32_t zr = static_cast<uint32_t>((gsAspect->getZrot() % 360 + 360) % 360);
++            if (ww > 0 && wh > 0) {
++                const bool rotSwap = (zr == 90 || zr == 270);
++                const uint32_t effW = rotSwap ? pass.height : pass.width;
++                const uint32_t effH = rotSwap ? pass.width : pass.height;
++                if (effW > uint32_t(ww) + (uint32_t(ww) >> 2) ||
++                    effH > uint32_t(wh) + (uint32_t(wh) >> 2)) {
++                    return;
++                }
++                if (depth_classifier::postRotationAspectMismatch(pass.width, pass.height,
++                                                                 uint32_t(ww), uint32_t(wh), zr) > 0.10f) {
++                    return;
++                }
++            }
++        }
+         if (pass.width == pass.height && pass.width < 2048) {
+             return;
+         }
+diff --git a/host/vulkan/vk_sub_decoder.cpp b/host/vulkan/vk_sub_decoder.cpp
+index fccf1d9..0738ecf 100644
+--- a/host/vulkan/vk_sub_decoder.cpp
++++ b/host/vulkan/vk_sub_decoder.cpp
+@@ -1156,6 +1156,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdDraw((VkCommandBuffer)dispatchHandle, vertexCount, instanceCount,
+                                   firstVertex, firstInstance);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDraw(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1181,6 +1182,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdDrawIndexed((VkCommandBuffer)dispatchHandle, indexCount, instanceCount,
+                                          firstIndex, vertexOffset, firstInstance);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndexed(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1205,6 +1207,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdDrawIndirect((VkCommandBuffer)dispatchHandle, buffer, offset,
+                                           drawCount, stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndirect(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1228,6 +1231,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdDrawIndexedIndirect((VkCommandBuffer)dispatchHandle, buffer, offset,
+                                                  drawCount, stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndexedIndirect(
+@@ -1352,6 +1356,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdClearAttachments((VkCommandBuffer)dispatchHandle, attachmentCount,
+                                               pAttachments, rectCount, pRects);
++                    this->trackDepthClear((VkCommandBuffer)dispatchHandle, attachmentCount, pAttachments);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdClearAttachments(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1436,6 +1441,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 readStreamBytes(readStreamPtrPtr, &contents, sizeof(VkSubpassContents));
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdNextSubpass((VkCommandBuffer)dispatchHandle, contents);
++                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdNextSubpass(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1449,6 +1455,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                                       "VkSubDecoder vkCmdEndRenderPass");
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdEndRenderPass((VkCommandBuffer)dispatchHandle);
++                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdEndRenderPass(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1525,6 +1532,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                     vk->vkCmdDrawIndirectCount((VkCommandBuffer)dispatchHandle, buffer, offset,
+                                                countBuffer, countBufferOffset, maxDrawCount,
+                                                stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndirectCount(
+@@ -1555,6 +1563,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                     vk->vkCmdDrawIndexedIndirectCount((VkCommandBuffer)dispatchHandle, buffer,
+                                                       offset, countBuffer, countBufferOffset,
+                                                       maxDrawCount, stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndexedIndirectCount(
+@@ -1626,6 +1635,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdNextSubpass2((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
+                                           pSubpassEndInfo);
++                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdNextSubpass2(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1649,6 +1659,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdEndRenderPass2((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
++                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdEndRenderPass2(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1975,6 +1986,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                                       "VkSubDecoder vkCmdEndRendering");
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdEndRendering((VkCommandBuffer)dispatchHandle);
++                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, true);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdEndRendering(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -2164,6 +2176,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 readStreamBytes(readStreamPtrPtr, &depthTestEnable, sizeof(VkBool32));
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthTestEnable((VkCommandBuffer)dispatchHandle, depthTestEnable);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 0, uint32_t(depthTestEnable));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthTestEnable(
+@@ -2179,6 +2192,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 readStreamBytes(readStreamPtrPtr, &depthWriteEnable, sizeof(VkBool32));
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthWriteEnable((VkCommandBuffer)dispatchHandle, depthWriteEnable);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 1, uint32_t(depthWriteEnable));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthWriteEnable(
+@@ -2194,6 +2208,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 readStreamBytes(readStreamPtrPtr, &depthCompareOp, sizeof(VkCompareOp));
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthCompareOp((VkCommandBuffer)dispatchHandle, depthCompareOp);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 2, uint32_t(depthCompareOp));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthCompareOp(
+@@ -2609,6 +2624,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                                       "VkSubDecoder vkCmdEndRenderingKHR");
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdEndRenderingKHR((VkCommandBuffer)dispatchHandle);
++                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, true);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdEndRenderingKHR(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -2804,6 +2820,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdNextSubpass2KHR((VkCommandBuffer)dispatchHandle, pSubpassBeginInfo,
+                                              pSubpassEndInfo);
++                    this->trackDepthNextSubpass((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdNextSubpass2KHR(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -2827,6 +2844,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 }
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdEndRenderPass2KHR((VkCommandBuffer)dispatchHandle, pSubpassEndInfo);
++                    this->finishDepthCapture((VkCommandBuffer)dispatchHandle, false);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdEndRenderPass2KHR(
+@@ -2858,6 +2876,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                     vk->vkCmdDrawIndirectCountKHR((VkCommandBuffer)dispatchHandle, buffer, offset,
+                                                   countBuffer, countBufferOffset, maxDrawCount,
+                                                   stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndirectCountKHR(
+@@ -2888,6 +2907,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                     vk->vkCmdDrawIndexedIndirectCountKHR((VkCommandBuffer)dispatchHandle, buffer,
+                                                          offset, countBuffer, countBufferOffset,
+                                                          maxDrawCount, stride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndexedIndirectCountKHR(
+@@ -3667,6 +3687,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                     vk->vkCmdDrawIndirectByteCountEXT(
+                         (VkCommandBuffer)dispatchHandle, instanceCount, firstInstance,
+                         counterBuffer, counterBufferOffset, counterOffset, vertexStride);
++                    this->trackDepthDraw((VkCommandBuffer)dispatchHandle);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdDrawIndirectByteCountEXT(
+@@ -3944,6 +3965,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthTestEnableEXT((VkCommandBuffer)dispatchHandle,
+                                                    depthTestEnable);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 0, uint32_t(depthTestEnable));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthTestEnableEXT(
+@@ -3960,6 +3982,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthWriteEnableEXT((VkCommandBuffer)dispatchHandle,
+                                                     depthWriteEnable);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 1, uint32_t(depthWriteEnable));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthWriteEnableEXT(
+@@ -3975,6 +3998,7 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 readStreamBytes(readStreamPtrPtr, &depthCompareOp, sizeof(VkCompareOp));
+                 if (CC_LIKELY(vk)) {
+                     vk->vkCmdSetDepthCompareOpEXT((VkCommandBuffer)dispatchHandle, depthCompareOp);
++                    this->trackDepthDynamic((VkCommandBuffer)dispatchHandle, 2, uint32_t(depthCompareOp));
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdSetDepthCompareOpEXT(
+
+-- 
+2.47.0
