@@ -138,10 +138,11 @@ function Assert-Assets($release) {
         }
     }
 }
-function Assert-Originals {
+function Assert-Originals([switch]$Published) {
     foreach ($name in $ZipName, $ManifestName) {
         $path = Join-Path $Artifacts $name
         if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Sha $path) -cne $sha[$name]) {
+            if ($Published) { Fail "$name 已变，已发布的成品请用 -FromRelease 登记" }
             Fail "$name 已变，先确认编译完成，再从头核对"
         }
     }
@@ -375,7 +376,7 @@ try {
         Ok "已发布、不可变：$($release.html_url)"
     }
 
-    Assert-Originals
+    Assert-Originals -Published:($release -and -not $release.draft)
     Write-Registration $sha[$ZipName] $sha[$ManifestName]
 } finally {
     foreach ($stream in $locks) { $stream.Dispose() }

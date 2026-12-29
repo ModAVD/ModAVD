@@ -43,6 +43,10 @@ BUNDLES = ("sources", "next-sources")   # what the baseline is taken out of
 MODAVD = "https://github.com/ModAVD/ModAVD"
 
 
+class PlatformVersionMismatch(ValueError):
+    """The platform files were registered for a different release."""
+
+
 def load_pins(raw, version, platform):
     """The registered groups of `platform`. For Windows the registered version may be an earlier one: what is not built
     again is not registered again. Another platform names in its section the one version it is for."""
@@ -62,8 +66,8 @@ def load_pins(raw, version, platform):
             raise ValueError(f"package-inputs.json has no {platform} section")
         parts = dict(parts)
         if (registered := parts.pop("version", None)) != version:
-            raise ValueError(f"package-inputs.json: {platform} is for {registered!r}, not {version}; "
-                             "register this version's files first")
+            raise PlatformVersionMismatch(
+                f"package-inputs.json: {platform} is for {registered!r}, not {version}; register this version's files first")
         if not parts or not all(re.fullmatch(r"[a-z][a-z0-9-]*", name) for name in parts):
             raise ValueError(f"package-inputs.json: {platform} needs groups named in lowercase letters, digits and hyphens")
         if "package" in parts:

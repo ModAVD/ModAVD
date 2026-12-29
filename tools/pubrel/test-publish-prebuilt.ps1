@@ -179,10 +179,10 @@ try {
         Copy-Item -LiteralPath (Join-Path $window $name) -Destination $changing -Force
     }
     Set-GitHub 'window' $changing '' $false @((Rule $createRe $null @{ rebuild = 'window-win-x64.zip' }))
-    Check-Stop (Run 'window' $changing) 'window-win-x64.zip 已变' '建草稿时重编' 1
+    Check-Stop (Run 'window' $changing) 'window-win-x64.zip 已变，先确认编译完成，再从头核对' '建草稿时重编' 1
     Copy-Item -LiteralPath (Join-Path $window 'window-win-x64.zip') -Destination $changing -Force
     Set-GitHub 'window' $changing '' $false @((Rule $publishRe $null @{ rebuild = 'window-runtime-manifest.json' }))
-    Check-Stop (Run 'window' $changing) 'window-runtime-manifest.json 已变' '发布时重编' 2
+    Check-Stop (Run 'window' $changing) 'window-runtime-manifest.json 已变，已发布的成品请用 -FromRelease 登记' '发布时重编' 2
     Remove-Item -LiteralPath $toolLog
 
     # ======== -CheckOnly：全核一遍，一条改动命令都不到 GitHub，登记表不动 ========
