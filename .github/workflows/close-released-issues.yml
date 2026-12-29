@@ -25,8 +25,9 @@ concurrency:
 
 jobs:
   close:
-    # A finished package may be released here under a tag of its own (package-linux-x64-v1.2.3); that closes nothing.
-    if: ${{ github.repository_owner == 'ModAVD' && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v')) }}
+    # A finished package may be released here under a tag of its own (package-linux-x64-v1.2.3); that closes nothing. Nor does a
+    # preview (v1.2.3-beta.1): its issues are closed by the release.
+    if: ${{ github.repository_owner == 'ModAVD' && (github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') && !github.event.release.prerelease) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

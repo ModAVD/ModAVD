@@ -888,6 +888,7 @@ def hand_over_lines(gh, version, pull, number, attempt):
             "3. 过了，把结果写成发版 PR 里的一条评论，再把 PR 正文里 `Regression:` 那一行的 `pending` 换成这条评论的链接，后面的不动：", "",
             "```text", result_line(head, number, attempt), "```", "",
             f"4. 重新点 Run workflow，版本号填 {version}，再批准一次。用的就是这个包，不重新拼。", "",
+            f"想先给别人试，可以拿这个包[发一个预览版](https://github.com/{REPO}/blob/main/RELEASING.md#预览版)，版本号填 {version}-beta.1。", "",
             f"没过：关掉发版 PR、删掉 `{prep_of(version)}`，换好窗口再从头发。PR 不要自己合。"]
 
 
@@ -1038,14 +1039,15 @@ def check_public(gh, args, made, notes, wanted):
 
 # ---------------------------------------------------------------- after publishing
 
-def follow_command(args, gh, _):
-    tag, problems = f"v{args.version}", []
+def started(gh, tag, names):
+    """Wait for the workflows that publishing `tag` started. Returns what went wrong."""
+    problems = []
 
     def last_run(name):
         run = max((r for r in runs_of(gh, name, "release") if r["head_branch"] == tag), key=lambda r: r["id"], default=None)
         return run if run and run["status"] == "completed" else None
 
-    for name in FOLLOW:
+    for name in names:
         try:
             run = wait(lambda: last_run(name), 45, f"{name} ")
             if run["conclusion"] == "success":
@@ -1054,7 +1056,11 @@ def follow_command(args, gh, _):
                 problems.append(f"{name} 没成功（{run['conclusion']}）：{run['html_url']}，在那里点 Re-run failed jobs")
         except ValueError as exc:
             problems.append(str(exc))
-    if problems:
+    return problems
+
+
+def follow_command(args, gh, _):
+    if problems := started(gh, f"v{args.version}", FOLLOW):
         raise ValueError("版本已经公开，发布以后的事没做完：" + "；".join(problems))
 
 

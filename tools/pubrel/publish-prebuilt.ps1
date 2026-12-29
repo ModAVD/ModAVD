@@ -25,7 +25,9 @@
   6. 发布（不标 Latest），读回来核附件摘要和不可变。
   7. 写登记表。
 
-ModAVDPrebuilts 开了不可变 Release：发出去就改不了，传错只能换版本号重发。单测 test-publish-prebuilt.ps1。
+  -Rebuild     同一个版本第几次编，从 2 起。这一版已经传过一份、上机没过又重编了才用：tag 后面多 -r2，成品里的版本不变，登记表改用新的这份
+
+ModAVDPrebuilts 开了不可变 Release：发出去就改不了，传错或重编了就用 -Rebuild 另传一份。单测 test-publish-prebuilt.ps1。
 #>
 #requires -Version 7.3
 [CmdletBinding(DefaultParameterSetName = 'Upload')]
@@ -35,6 +37,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Upload')][string]$Artifacts,
     [Parameter(Mandatory, ParameterSetName = 'Register')][switch]$FromRelease,
     [string]$Repository,
+    [ValidateRange(2, 99)][int]$Rebuild,
     [switch]$CheckOnly,
     # 私有规则：不给就取环境变量 MODAVD_PRIVATE_RULES、本机配置 PrivateRules
     [Parameter(ParameterSetName = 'Upload')][string]$PrivateRules,
@@ -72,7 +75,7 @@ $GhPrefix = @()
 # 只给单测用：gh 换成假 GitHub
 if ($env:MODAVD_PUBLISH_TEST_GH) { $GhExe = $Python; $GhPrefix = @('-I', '-B', '-X', 'utf8', $env:MODAVD_PUBLISH_TEST_GH) }
 $Main = 'ModAVD/ModAVD'; $Repo = 'ModAVD/ModAVDPrebuilts'
-$Tag = "$Kind-win-x64-v$Version"
+$Tag = "$Kind-win-x64-v$Version" + $(if ($Rebuild) { "-r$Rebuild" })
 $Utf8 = [Text.UTF8Encoding]::new($false)
 
 function Step([string]$m) { Write-Host "== $m" -ForegroundColor Cyan }

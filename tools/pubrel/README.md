@@ -77,7 +77,7 @@ PR 改了这几个脚本或登记表时，工作流会把登记的版本重拼�
 
    脚本把 ZIP 和清单复制到临时目录，记下 SHA-256，用同一份副本核对补丁组、窗口锁、许可证说明和公开的源码提交，扫描后上传。`-Kind window` 传窗口。没有源码基线时它自己从已发布的源码包取，要多下约 1.8 GB。脚本结束前别在原目录重编，文件有变动就会停。
 
-   上传中断后先核对 ModAVDPrebuilts 上这个 tag 的草稿。重跑时，只有草稿的标题、说明和三个附件都与本次相符才会接着发布。确认草稿不完整或不符，手动删除这份草稿后重跑。已经发布的版本不可更改，传错只能换版本号重发。
+   上传中断后先核对 ModAVDPrebuilts 上这个 tag 的草稿。重跑时，只有草稿的标题、说明和三个附件都与本次相符才会接着发布。确认草稿不完整或不符，手动删除这份草稿后重跑。已经发布的不可更改。传错了，或者上机没过、同一个版本重编了，加 `-Rebuild 2`（再有下一次就是 3）另传一份：tag 多 `-r2`，成品里的版本不变，登记表改用新的这份。
 3. 登记：同一条命令把核过的哈希写进那份检出的 `package-inputs.json`。那台电脑的令牌只能写 ModAVDPrebuilts、开不了主仓的 PR 时，在平时开 PR 的电脑上只写登记表：
 
    ```powershell
@@ -128,6 +128,8 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 ### 从头到尾都在 GitHub 上
 
 没重编引擎的版本由 [`release.yml`](../../.github/workflows/release.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#在-github-上发没重编引擎的版本)。它跑的是同一个 `release-chain.ps1`，加 `-Unattended`：不读本机配置，源码基准从已发布的源码包取，一律走发版 PR，发版 PR 的头直接写成 `Reviewed-Head`；引擎、引擎的补丁和上一版不同，或者什么都没变，就停。工作流分两个任务：`plan` 只能读，把要发的内容写进摘要，试跑也在里面；`release` 要批准，重新做一遍，做出来的提交和摘要里的不同就停。其余步骤（推送、触发拼包、等 CI、合并、核草稿、公开、并回）在 `release_on_github.py`，每个子命令对应工作流里的一步。
+
+预览版（`X.Y.Z-beta.K`）由 [`preview.yml`](../../.github/workflows/preview.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#预览版)。`preview_release.py` 不拼包：它取一次跑完的 `package-windows.yml` 的包，把 `modavd-manifest.json` 里的版本号换成预览版的，别的文件有一个不同就停。这里别的工具都不收带后缀的版本号，预览版的 tag 也不算一版。
 
 换了窗口的版本要跑两次。`start` 看发版分支上的窗口源码锁，输出 `gate`：`make` 是这次只做到发版 PR，`hand-over` 写出要回归的包就结束；`ready` 是发版 PR 已经做好、正文里的 `Regression` 那一行对得上它的头和拼包运行，由 `tested` 核对它和批准时看到的一样，直接往下合并，不再跑发版链。那一行由发版链写成 `pending`，重写正文时对得上的留下，对不上的作废。
 

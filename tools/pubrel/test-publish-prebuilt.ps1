@@ -196,6 +196,15 @@ try {
     Check ($tools.Count -eq 1 -and $tools[0] -match '^release_tools\.py next-engine-series .*--version 0\.60\.0 .*--require-rebuilt-engine') "引擎用主仓的工具核：$($tools -join ' / ')"
     Check (-not (Get-ChildItem -LiteralPath $WorkDir -Directory -Filter 'publish-prebuilt-*')) '解包的目录要删掉'
 
+    # ======== 同一个版本又编了一次：只有 tag 不同，登记表写新的 tag ========
+    $again = @((Rule 'api repos/ModAVD/ModAVDPrebuilts/git/ref/tags/engine-win-x64-v0\.60\.0-r2 --jq \.object\.sha' $null $none))
+    Set-GitHub 'engine' $engine '' $false $again
+    $r = Run 'engine' $engine @('-Rebuild', '2')
+    $now = [IO.File]::ReadAllText($table) | ConvertFrom-Json -AsHashtable
+    Check ($r.Code -eq 0 -and $r.Changes[0] -match '^release create engine-win-x64-v0\.60\.0-r2 .*--title Windows 新引擎 0\.60\.0 / ' -and $now['win-x64'].engine.tag -ceq 'engine-win-x64-v0.60.0-r2' -and
+        $now.version -ceq $Ver) "-Rebuild 2：$($r.Code)`n$($r.Text)"
+    Reset-Table; Remove-Item -LiteralPath $toolLog -ErrorAction SilentlyContinue
+
     # ======== 引擎：建草稿 → 核 → 发布 → 读回 → 登记 ========
     # 说明在建草稿的那一刻另存一份看
     $r = Run 'engine' $engine
