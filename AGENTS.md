@@ -16,6 +16,7 @@
 - 先开 issue 商量再改的：引擎和窗口程序的补丁，发版和编译工具 `tools/`，CI 检查 `scripts/`。
   - 补丁放 `incoming/`：引擎的放 `incoming/engine/<主题>/`，窗口程序的放 `incoming/window/<主题>/`。只收新引擎和窗口程序的补丁，经典引擎固定在 0.53.0 不再改。补丁就是要收的样子，测试脚本不放进补丁本身（见 [incoming/README.md](incoming/README.md)）。
 - 给用户用的开关一律写进实例的 `modavd.toml`，不让用户设环境变量。引擎和窗口补丁里可以用环境变量接收开关，但要在 ModAVDManager 里同时加上对应的 `modavd.toml` 开关，由管理器读出来再传（做法见它的 [AGENTS.md](https://github.com/ModAVD/ModAVDManager/blob/main/AGENTS.md#做事)）；文档、报错和 issue 回复只写 `modavd.toml` 的写法。只给开发排查用的（打印统计之类）可以只留环境变量，不写进给用户看的文档。
+- 默认关、用户又没地方打开的修复和优化不合，也不进发版。验证过、没风险的直接默认开；有风险要先默认关的，要能在 `modavd.toml` 里打开，并在文档里写清什么时候开。补丁和 ModAVDManager 的开关分成两个 PR 的，互相写上编号，进同一个版本。
 - 改 macOS 打包先读 [ports/macos/README.md](ports/macos/README.md)。测试放 `tests/macos/`，HVF 来宾源码放 `tests/macos/testdata/`。改动冒烟入口时同步更新 [macOS 打包工作流](.github/workflows/macos-p0-smoke.yml)。
 - Linux 的打包工具放 `ports/linux/`，测试放 `tests/linux/`。发版工具按这两个目录判断一条更新说明是不是只和 Linux 有关。要交什么、怎么自查见 [tools/pubrel/README.md](tools/pubrel/README.md#linux-和-macos-整包)。
 - macOS 的窗口 NextDisplay 直接改 `ports/macos/next-display/` 下的源码。改它和管理器之间的通信，先看[窗口协议和回放样例](tests/contracts/window/v1/README.md)，协议、样例和两边的实现一起改。
