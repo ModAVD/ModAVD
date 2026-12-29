@@ -1,0 +1,250 @@
+From e602785614f881cfe8c43f88d0b31c1f44b30563 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:25:41 +0100
+Subject: [PATCH 1/2] windows-next: keep the picture for a virtual display
+ while the monitors are off
+
+The window stops its picture when nobody can see it, for example while the
+display is off. Windows says "off" for all displays together, after ten minutes
+without input. A remote control program that shows the desktop on a virtual
+display of its own then got a window that is frozen, or gray if it was opened
+after that.
+
+A display that is off no longer counts while the desktop is also on a virtual
+display: one of an adapter that is not on the PCI, ACPI or USB bus, or a
+wireless one. It is looked up again when the displays change.
+
+Monitors alone work as before, and so do a locked session and a hidden window.
+---
+ .../android/skin/qt/windows-seen-watch.cpp    | 52 +++++++++++++++++++
+ .../src/android/skin/qt/windows-seen-watch.h  |  3 +-
+ .../include/android/window-seen.h             | 33 +++++++++++-
+ .../test/android/window-seen_unittest.cpp     | 34 ++++++++++++
+ 4 files changed, 120 insertions(+), 2 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+index 60e0ba3737..42e9a38f55 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include <cstring>
+ #include <utility>
++#include <vector>
+ 
+ using android::WindowSeen;
+ 
+@@ -99,6 +100,50 @@ WindowSeen::Session askSession() {
+     return session;
+ }
+ 
++// Whether the desktop is on a virtual display. Not known counts as yes.
++bool onVirtualDisplay() {
++    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
++    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
++    LONG result = ERROR_INSUFFICIENT_BUFFER;
++    // The displays can change between the two calls.
++    for (int i = 0; i < 3 && result == ERROR_INSUFFICIENT_BUFFER; ++i) {
++        UINT32 pathCount = 0;
++        UINT32 modeCount = 0;
++        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount,
++                                        &modeCount) != ERROR_SUCCESS) {
++            return true;
++        }
++        paths.resize(pathCount);
++        modes.resize(modeCount);
++        result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount,
++                                    paths.data(), &modeCount, modes.data(),
++                                    nullptr);
++        paths.resize(result == ERROR_SUCCESS ? pathCount : 0);
++    }
++    if (result != ERROR_SUCCESS) {
++        return true;
++    }
++    for (const auto& path : paths) {
++        const auto technology = path.targetInfo.outputTechnology;
++        if (technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST ||
++            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED ||
++            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL) {
++            return true;
++        }
++        // The driver of a virtual display chooses the technology and may well
++        // say HDMI. The bus of its adapter tells.
++        DISPLAYCONFIG_ADAPTER_NAME adapter = {};
++        adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
++        adapter.header.size = sizeof(adapter);
++        adapter.header.adapterId = path.targetInfo.adapterId;
++        if (DisplayConfigGetDeviceInfo(&adapter.header) != ERROR_SUCCESS ||
++            WindowSeen::isVirtualAdapter(adapter.adapterDevicePath)) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool inputSince(DWORD tick) {
+     LASTINPUTINFO info = {sizeof(info)};
+     // Not known counts as somebody being there.
+@@ -164,6 +209,7 @@ void WindowsSeenWatch::attach() {
+         // Registered first, so that no change gets lost in between.
+         notifySession(mHwnd, true);
+         mSeen.newWindow(askSession());
++        mSeen.virtualDisplay(onVirtualDisplay());
+         mNobodyTick = GetTickCount();
+         // Windows answers with the present status at once.
+         mDisplayNotify = RegisterPowerSettingNotification(
+@@ -192,6 +238,7 @@ void WindowsSeenWatch::askAgain() {
+     if (mHwnd) {
+         readWindow();
+     }
++    mSeen.virtualDisplay(onVirtualDisplay());
+     mSeen.askedAgain(
+             mSeen.sessionAway() ? askSession() : WindowSeen::Session(),
+             mSeen.displayOff() && inputSince(mNobodyTick));
+@@ -280,10 +327,15 @@ bool WindowsSeenWatch::nativeEventFilter(const QByteArray& type, void* message,
+             std::memcpy(&status, setting->Data, sizeof(status));
+             mSeen.displayChanged(status);
+             if (mSeen.displayOff()) {
++                mSeen.virtualDisplay(onVirtualDisplay());
+                 mNobodyTick = GetTickCount();
+             }
+             break;
+         }
++        case WM_DISPLAYCHANGE:
++            // A virtual display came or went.
++            mSeen.virtualDisplay(onVirtualDisplay());
++            break;
+         case WM_DESTROY:
+             detach();
+             return false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+index 8e8e48f701..a301e48967 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+@@ -28,7 +28,8 @@ class QWidget;
+ // Notices when nobody can see a top-level window although Qt takes it for a
+ // visible one: another program hid it (the manager does, for its boss key and
+ // for silent automation), it is on another virtual desktop, the session is
+-// locked or disconnected, or the display is off. WindowSeen has the rule.
++// locked or disconnected, or the display is off and no virtual display is in
++// use. WindowSeen has the rule.
+ //
+ // Windows reports all of it, so nothing runs while the window can be seen.
+ // One per program, on the UI thread.
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+index 12190f05cb..8b898b56cb 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ #pragma once
+ 
++#include <cstddef>
++
+ namespace android {
+ 
+ // Whether anybody can see the window, from what Windows says about the window,
+@@ -72,6 +74,28 @@ public:
+     // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed.
+     void displayChanged(unsigned long status) { mDisplayOff = status == 0; }
+ 
++    // Windows shows the desktop on a virtual display, such as one that a
++    // remote control program added. It says "off" for all displays together,
++    // so somebody may look at that one while the monitors are off.
++    void virtualDisplay(bool active) { mVirtualDisplay = active; }
++
++    // Whether the display adapter with this device path is something else than
++    // hardware that monitors are plugged into.
++    static bool isVirtualAdapter(const wchar_t* devicePath) {
++        const wchar_t* const hardware[] = {L"\\\\?\\PCI#", L"\\\\?\\ACPI#",
++                                           L"\\\\?\\USB#"};
++        for (const wchar_t* bus : hardware) {
++            size_t i = 0;
++            while (bus[i] && upper(devicePath[i]) == bus[i]) {
++                ++i;
++            }
++            if (!bus[i]) {
++                return false;
++            }
++        }
++        return true;
++    }
++
+     // Somebody uses the window, whatever Windows said about the session and
+     // the display. That holds until Windows reports the next change.
+     void used() { mLocked = mDisconnected = mDisplayOff = false; }
+@@ -104,18 +128,25 @@ public:
+     bool sessionAway() const { return mLocked || mDisconnected; }
+     bool displayOff() const { return mDisplayOff; }
+     // Nobody is there, so that used() would change something.
+-    bool nobodyThere() const { return sessionAway() || mDisplayOff; }
++    bool nobodyThere() const {
++        return sessionAway() || (mDisplayOff && !mVirtualDisplay);
++    }
+     bool seen() const {
+         return !mHidden && !mCloaked && !nobodyThere();
+     }
+ 
+ private:
++    static wchar_t upper(wchar_t c) {
++        return c >= L'a' && c <= L'z' ? c - L'a' + L'A' : c;
++    }
++
+     bool mShown = false;
+     bool mHidden = false;
+     bool mCloaked = false;
+     bool mLocked = false;
+     bool mDisconnected = false;
+     bool mDisplayOff = false;
++    bool mVirtualDisplay = false;
+ };
+ 
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+index ae5cac2a56..bac09e79c4 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+@@ -123,6 +123,40 @@ TEST(WindowSeen, OnlyADisplayThatIsOffCounts) {
+     EXPECT_TRUE(w.seen());
+ }
+ 
++TEST(WindowSeen, SomebodyMayLookAtAVirtualDisplayWhileTheMonitorsAreOff) {
++    WindowSeen w = shownWindow();
++    w.virtualDisplay(true);
++    w.displayChanged(kOff);
++    EXPECT_TRUE(w.seen());
++    EXPECT_FALSE(w.nobodyThere());
++    // It goes away, and comes back.
++    w.virtualDisplay(false);
++    EXPECT_FALSE(w.seen());
++    w.virtualDisplay(true);
++    EXPECT_TRUE(w.seen());
++
++    // Everything else still counts.
++    w.sessionChanged(kLock);
++    EXPECT_FALSE(w.seen());
++    w.sessionChanged(kUnlock);
++    w.windowIs(false, false);
++    EXPECT_FALSE(w.seen());
++}
++
++TEST(WindowSeen, VirtualAdapters) {
++    // Remote control programs, remote desktop, a virtual machine.
++    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\ROOT#DISPLAY#0002#{5b}"));
++    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\SWD#RemoteDisplayEnum#"));
++    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\VMBUS#{da0a7802}"));
++    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\PC"));
++    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L""));
++    // Graphics cards, those of ARM PCs, and USB docks.
++    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\PCI#VEN_10DE&DEV_2783"));
++    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\pci#ven_1002&dev_164e"));
++    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\ACPI#QCOM0C36#0"));
++    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\USB#VID_17E9&PID_6000"));
++}
++
+ TEST(WindowSeen, FirstStateOfTheSession) {
+     WindowSeen w;
+     w.newWindow(kLocked);
+-- 
+2.54.0.windows.1
+

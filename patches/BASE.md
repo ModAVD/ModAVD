@@ -23,6 +23,7 @@
 | `qemu/0.53.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 194 | windows / all | `46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff` | 按所改文件，见下文：100 个 GPL-2.0，48 个 Apache-2.0，46 个两者都有；0055、0120 里的图片另见下文 |
 | `gfxstream/0.53.0` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 117 | windows / all | `0b2a56cca37d7f0d5c397dfe774491e2b9bcd3e7` | Apache-2.0（0107、0112 重新生成的 `Etc2RGB8_2D.inl`、`Etc2RGBA8_2D.inl` 和几个着色器源文件没有文件头，按仓库 `LICENSE` 属 Apache-2.0） |
 | `crashpad/module-version22` | `platform/external/crashpad` | `dd7db6790d73210abaef36a04f2a2bd52cf22b89` | 1 | windows | `377d2d398368c38d43f4ecbca084c89a68c10530` | Apache-2.0 |
+| `window/qemu/0.62.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 262 | windows / all | `930c75fd44b0c228dd9573ef6df05025dd26b01f` | 0.60.0 的 251 份补丁，加补帧和超分辨率共 11 份；保留原作者和许可证，新增文件是 Apache-2.0，`fsr-swapchain.cpp`、`fsr-split-presenter.cpp` 是 MIT |
 | `window/qemu/0.60.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 251 | windows / all | `f8066786cc3cba1207144af07eea7ac14f465fb1` | 0.59.0 的 247 份补丁，加宏编辑、用显卡显示画面和熄屏照常出画面共 4 份；保留原作者和许可证 |
 | `window/qemu/0.59.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 247 | windows / all | `0aba71b44b8d15a803e894630f6d98ebcaded65f` | 0.58.0 的 222 份补丁，加拖放、快捷设置、转屏、滚轮、第二批性能、输入法核对、F11 全屏和关窗收尾共 25 份；保留原作者和许可证 |
 | `window/qemu/0.58.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 222 | windows / all | `4afb2ca186ca0a5f4e83e121dc2f8941133ffa3b` | 0.56.0 的 209 份补丁，加按键映射修复 6 份、新标题栏 3 份、窗口性能 4 份；保留原作者和许可证 |
@@ -211,7 +212,7 @@ QEMU 用的 libslirp 也有补丁，放在 `engine/libslirp/<目录>/`，源码�
 
 0025–0037 改的源文件都是 Apache-2.0 文件头，着色器源文件和重新生成的 `.inl` 没有文件头，按仓库 `LICENSE` 属 Apache-2.0。
 
-0038–0047（Windows，ModAVD/ModAVD#806）：给窗口的 DLSS 补帧提供真实输入。窗口请求时，从游戏的 3D 渲染里取深度，和合成好的画面一起经共享纹理、围栏交给窗口；没有 3D 深度时不送。0038–0043 是呈现记录和校验过的传输，0044 是现在用的 Capture-V4，0045 修正深度的取法，0046 在功能关着时跳过深度钩子、采集器初始化失败后最多重试 3 次，0047 在画面直接读回的路径上也采集。没有跳过的编号：`incoming/` 里缺的 0007 是合入前删掉的。`v4_wire_test` 等独立测试在主题的 `tests/` 里，不在补丁里。新增的源文件都标 `SPDX-License-Identifier: Apache-2.0`，改的源文件是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel` 和 `renderControl.in`。
+0038–0047（Windows，ModAVD/ModAVD#806）：给窗口的 DLSS 补帧提供真实输入。窗口请求时，从游戏的 3D 渲染里取深度，和合成好的画面一起经共享纹理、围栏交给窗口；没有 3D 深度时不送。0038–0043 是呈现记录和校验过的传输，0044 是现在用的 Capture-V4，0045 修正深度的取法，0046 在功能关着时跳过深度钩子、采集器初始化失败后最多重试 3 次，0047 在画面直接读回的路径上也采集。`v4_wire_test` 等独立测试在主题的 `tests/` 里，不在补丁里。新增的源文件都标 `SPDX-License-Identifier: Apache-2.0`，改的源文件是 Apache-2.0 文件头，另改没有文件头的 `BUILD.bazel` 和 `renderControl.in`。
 
 `engine/libslirp/17124834`（ModAVD/ModAVD#821）：非阻塞连接失败时把结果告诉客体，不再等到超时（0001，Windows）；不能用原始 ICMP 时改走 UDP 的 ping 最多留 64 个、10 秒没回就关（0002）；客体发起的 TCP 连接空闲 3 秒后开始探测、每秒一次、5 次没回就断开（宿主转发进来的不动），`ANDROID_EMU_SLIRP_TCP_KEEPALIVE=空闲,间隔,次数` 可以改，`0` 关闭（0003，Windows）；客体的接收缓冲满时遇到连接错误不再去读，直接重置客体的连接，免得主循环空转、断掉的下载看起来像正常结束（0004）；0005 是 Windows 上的套接字测试 `winsocktest`；客体经网关地址连本机回环时，拒绝名单里的端口和管理器正在用的端口，应用代理和用户自己的服务照常能连（0006，平台 `all`，ModAVD/ModAVD#835）。改的源文件是 BSD-3-Clause，`src/slirp.c` 是 MIT，`BUILD.bazel` 是 Apache-2.0。
 
@@ -257,3 +258,7 @@ git am --keep-cr ../patches/engine/libslirp/17124834/*.patch
 ## Windows 0.60.0 独立窗口
 
 窗口源码按 `window/qemu/0.60.0` 回放，共 251 份补丁：0248 在画面上编辑和预演宏（ModAVD/ModAVD#887），0249 用显卡缩放和显示安卓画面，窗口自己少占 CPU，`MODAVD_WINDOW_GPU=0` 用回原来的画法（ModAVD/ModAVD#936），0250、0251 显示器关着时照常出画面，从虚拟屏或远程控制软件上看不会停住（ModAVD/ModAVD#948；0250 只认虚拟屏，被 0251 取代）。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。
+
+## Windows 0.62.0 独立窗口
+
+窗口源码按 `window/qemu/0.62.0` 回放，共 262 份补丁：0252 加原生出画窗口，可选 FSR、XeSS、DLSS 补帧和 FSR1 超分辨率，0253–0262 加 DLSS 超分辨率、引擎送来的真实深度和光流，并修正后端失败、最小化再恢复时的处理（都是 ModAVD/ModAVD#806）。默认全部关闭，关着时画面照旧由显卡显示。编译要带三家的 SDK，见[编窗口程序](../tools/build/README.md#编译)；运行库不随窗口发。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。

@@ -1,0 +1,1168 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:10:04 +0100
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E6=BB=9A=E8=BD=AE=E6=BB=9A?=
+ =?UTF-8?q?=E5=8A=A8=E7=9A=84=E8=B7=9D=E7=A6=BB=E5=9B=BA=E5=AE=9A=E3=80=81?=
+ =?UTF-8?q?=E8=BF=87=E7=A8=8B=E5=B9=B3=E7=A8=B3=EF=BC=8C=E6=8B=96=E5=8A=A8?=
+ =?UTF-8?q?=E6=97=B6=E6=BB=9A=E4=B8=80=E4=B8=8B=E4=B9=9F=E4=B8=8D=E6=96=AD?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+安卓里没有滚轮，窗口用一根手指的滑动代替。原来的做法有几个毛病：每滚一格
+要滑过大半个屏幕，手指碰到画面边缘就停，所以滚多远取决于鼠标在哪、往哪边滚；
+连着滚时每格都抬手再按下，页面忽快忽慢；触摸板的细小滚动也这样算，轻轻一扫
+就飞出很远；滚完马上点击或拖动，会和还没抬起的手指混在一起；按住左键拖动时
+滚一下，左键那根手指就被抬起。
+
+改成：每格固定滚屏幕短边的五分之一，触摸板按同样的比例；连着滚时手指不抬起，
+到边缘才换到鼠标的位置重新按下，补上安卓忽略的起始几个像素；停稳了再抬起，
+页面不会继续滑。左键按着时不理会滚轮。
+
+按下左键时先收起这根手指。还在滑的先停稳，点击最多等约 0.1 秒，免得安卓把它
+当成「停住滑动」。
+
+电脑很忙时，应用会晚几十毫秒才注意到手指，前面的移动不算数，剩下太短就成了
+点击。所以路程明显够长才按下手指，短的开头走慢些，也不会刚按下就走到边缘抬起。
+
+Refs ModAVD/ModAVD#862
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 262 ++++++------
+ .../src/android/skin/qt/emulator-qt-window.h  |  27 +-
+ .../modules/aemu-ui-window/CMakeLists.txt     |   1 +
+ .../include/android/wheel-finger.h            | 277 +++++++++++++
+ .../test/android/wheel-finger_unittest.cpp    | 386 ++++++++++++++++++
+ 5 files changed, 824 insertions(+), 129 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/wheel-finger.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/test/android/wheel-finger_unittest.cpp
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 908fa0df..32cb12c0 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1105,9 +1105,26 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+ 
+     setFrameAlways(mFrameAlways);
+ 
+-    mWheelScrollTimer.setInterval(15);
+-    connect(&mWheelScrollTimer, SIGNAL(timeout()), this,
+-            SLOT(wheelScrollTimeout()));
++    mWheelFingerTimer.setTimerType(Qt::PreciseTimer);
++    mWheelFingerTimer.setInterval(android::WheelFinger::kStepMs);
++    connect(&mWheelFingerTimer, &QTimer::timeout, this, [this] {
++        moveWheelFinger(mWheelFinger.step(mWheelClock.nsecsElapsed() / 1e6));
++    });
++    mHeldMouseTimer.setTimerType(Qt::PreciseTimer);
++    mHeldMouseTimer.setSingleShot(true);
++    connect(&mHeldMouseTimer, &QTimer::timeout, this, [this] {
++        if (mWheelFinger.inUse()) {
++            // If the window was busy the finger may not have moved or rested yet.
++            const double now = mWheelClock.nsecsElapsed() / 1e6;
++            moveWheelFinger(mWheelFinger.step(now));
++            const double rest = mWheelFinger.halt(now);
++            if (rest > android::WheelFinger::kStepMs) {
++                mHeldMouseTimer.start(int(std::ceil(rest)));
++                return;
++            }
++        }
++        releaseHeldMouse(false);
++    });
+ 
+     mTrackpadAggregateTimer.setInterval(15);
+     connect(&mTrackpadAggregateTimer, SIGNAL(timeout()), this,
+@@ -1832,9 +1849,10 @@ void EmulatorQtWindow::releaseMouse() {
+ #endif  // __APPLE__
+ 
+ void EmulatorQtWindow::mouseMoveEvent(QMouseEvent* event) {
+-    // The motion event will interfere with the swipe gesture being synthesized.
+-    if (mWheelScrollTimer.isActive())
++    // Without a button this would lift the finger that scrolls for the wheel.
++    if (mWheelFinger.inUse() && !mHeldMouseTimer.isActive()) {
+         return;
++    }
+ 
+     if (android::featurecontrol::isEnabled(
+                 android::featurecontrol::VirtioMouse) &&
+@@ -1882,8 +1900,8 @@ void EmulatorQtWindow::mouseMoveEvent(QMouseEvent* event) {
+         if (event->source() == Qt::MouseEventNotSynthesized) {
+             SkinEventType eventType = translateMouseEventType(
+                     kEventMouseMotion, event->button(), event->buttons());
+-            handleMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
+-                             event->globalPos());
++            sendMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
++                           event->globalPos());
+         }
+     }
+ }
+@@ -1997,10 +2015,18 @@ void EmulatorQtWindow::mousePressEvent(QMouseEvent* event) {
+     // Pen long press generates synthesized mouse events,
+     // which need to be filtered out
+     if (event->source() == Qt::MouseEventNotSynthesized) {
++        if (mWheelFinger.inUse() && !mHeldMouseTimer.isActive()) {
++            const double rest = mWheelFinger.halt(mWheelClock.nsecsElapsed() / 1e6);
++            if (rest > 0) {
++                mHeldMouseTimer.start(int(std::ceil(rest)));
++            } else {
++                liftWheelFinger();
++            }
++        }
+         SkinEventType eventType = translateMouseEventType(
+                 kEventMouseButtonDown, event->button(), event->buttons());
+-        handleMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
+-                         event->globalPos());
++        sendMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
++                       event->globalPos());
+     }
+ }
+ 
+@@ -2017,10 +2043,46 @@ void EmulatorQtWindow::mouseReleaseEvent(QMouseEvent* event) {
+         mContainer.setCursor(getCursorShape(/*mouseGrabbed*/ false));
+     }
+     if (event->source() == Qt::MouseEventNotSynthesized) {
++        if (mWheelFinger.inUse() && !mHeldMouseTimer.isActive() &&
++            event->button() != Qt::RightButton) {
++            // Of a press that was not for the guest. The finger is not the mouse's.
++            // The right button has none, it stands for the Back key.
++            mMouseTouchState = TouchState::NOT_TOUCHING;
++            return;
++        }
+         SkinEventType eventType = translateMouseEventType(
+                 kEventMouseButtonUp, event->button(), event->buttons());
+-        handleMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
+-                         event->globalPos());
++        sendMouseEvent(eventType, getSkinMouseButton(event), event->pos(),
++                       event->globalPos());
++    }
++}
++
++// A click right after the wheel waits for the wheel's finger, and what the mouse
++// does after that waits behind it.
++void EmulatorQtWindow::sendMouseEvent(SkinEventType type,
++                                      SkinMouseButtonType button,
++                                      const QPointF& pos,
++                                      const QPointF& globalPos) {
++    if (mHeldMouseTimer.isActive()) {
++        mHeldMouse.push_back({type, button, pos, globalPos});
++    } else {
++        handleMouseEvent(type, button, pos, globalPos);
++    }
++}
++
++void EmulatorQtWindow::releaseHeldMouse(bool all) {
++    liftWheelFinger();
++    mHeldMouseTimer.stop();
++    while (!mHeldMouse.empty()) {
++        const HeldMouse held = mHeldMouse.front();
++        mHeldMouse.erase(mHeldMouse.begin());
++        handleMouseEvent(held.type, held.button, held.pos, held.globalPos);
++        if (!all && held.type == kEventMouseButtonDown) {
++            // What follows a moment later: a click has to last, and a drag has to
++            // begin where it was pressed.
++            mHeldMouseTimer.start(2 * android::WheelFinger::kStepMs);
++            break;
++        }
+     }
+ }
+ 
+@@ -2043,6 +2105,7 @@ void EmulatorQtWindow::tabletEvent(QTabletEvent* event) {
+ 
+     switch (event->type()) {
+         case QEvent::TabletPress: {
++            liftWheelFinger();
+             button_pressed =
+                     ((event->buttons() & Qt::RightButton) == Qt::RightButton);
+             eventType = translatePenEventType(kEventPenPress, event->button(),
+@@ -2740,6 +2803,8 @@ void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
+         auto phase = ModavdKeymap::Touch::Move;
+         switch (elem.state()) {
+             case QEventPoint::Pressed:
++                // Together with the wheel's finger it would be a pinch.
++                liftWheelFinger();
+                 type = kEventTouchBegin;
+                 phase = ModavdKeymap::Touch::Down;
+                 break;
+@@ -2986,6 +3051,8 @@ void EmulatorQtWindow::slot_clearInstance() {
+     mClearedForQuit = true;
+     mDecoupledExitPolicy->markClosed();
+     mEngineExitTimer.stop();
++    mWheelFingerTimer.stop();
++    mHeldMouseTimer.stop();
+     if (mEngineExitCleanup) {
+         auto cleanup = std::move(mEngineExitCleanup);
+         cleanup();
+@@ -5551,80 +5618,6 @@ bool EmulatorQtWindow::mouseInside() {
+            widget_cursor_coords.y() >= 0 && widget_cursor_coords.y() < height();
+ }
+ 
+-template <typename N>
+-struct QuadraticMotion {
+-    int length;
+-    N a;
+-    N b;
+-    N c;
+-
+-    N get(int x) const { return (a * x * x + b * x + c) / (length * length); }
+-
+-    // Fits f(x) = ax^2 + bx + c, so that it satisfies the following boundary
+-    // conditions.
+-    // f(0) = y0
+-    // f(length) = y1
+-    // df/dx(length) = 2x + b = 0
+-    static QuadraticMotion smoothEnd(int length, N y0, N y1) {
+-        return {
+-                length,
+-                y0 - y1,
+-                -2 * length * y0 + 2 * length * y1,
+-                length * length * y0,
+-        };
+-    }
+-};
+-
+-class SwipeGesture {
+-    constexpr static int kWheelCount = 20;
+-    typedef QPointF P;
+-    typedef decltype(P().y()) N;
+-
+-    QuadraticMotion<N> mMotion;
+-    P mTouchDownPoint;
+-    int mTick{0};
+-
+-public:
+-    SwipeGesture(const P& touchDownPoint, int delta) {
+-        mTouchDownPoint = touchDownPoint;
+-        mMotion = QuadraticMotion<N>::smoothEnd(kWheelCount, 0, delta);
+-    }
+-
+-    void tick() {
+-        if (!atEnd()) {
+-            mTick++;
+-        }
+-    }
+-
+-    // Starts the motion from the current touch point to the previous
+-    // destination point shifted by delta.
+-    void moveMore(int delta) {
+-        auto newStartPoint = mMotion.get(mTick);
+-        mTick = 0;
+-        mMotion = QuadraticMotion<N>::smoothEnd(
+-                kWheelCount, newStartPoint,
+-                mMotion.get(mMotion.length) + delta);
+-    }
+-
+-    // Starts the motion from the new touch down point with restoring the
+-    // previous remaining delta + adding new delta.
+-    void reposition(const P& touchDownPoint, int delta) {
+-        auto newDelta =
+-                mMotion.get(mMotion.length) - mMotion.get(mTick) + delta;
+-        mTick = 0;
+-        mTouchDownPoint = touchDownPoint;
+-        mMotion = QuadraticMotion<N>::smoothEnd(kWheelCount, 0, newDelta);
+-    }
+-
+-    P point() const {
+-        return {mTouchDownPoint.x(), mTouchDownPoint.y() + swiped()};
+-    }
+-
+-    bool atEnd() const { return mTick == mMotion.length; }
+-
+-    N swiped() const { return mMotion.get(mTick); }
+-};
+-
+ #ifdef _WIN32
+ void EmulatorQtWindow::releaseNativeTouch(int id, QPointF position) {
+     auto event = createSkinEvent(kEventTouchEnd);
+@@ -5663,11 +5656,9 @@ void EmulatorQtWindow::invalidateFishtankInput() {
+         cancelUnmappedTouches({});
+         if (mFishtankView->unmapped.pen(ModavdNativeContacts::Touch::Up, false)) releaseNativePen();
+     }
+-    if (mSwipeGesture) {
+-        mWheelScrollTimer.stop();
+-        auto gesture = std::move(mSwipeGesture);
+-        handleMouseEvent(kEventMouseButtonUp, kMouseButtonLeft, gesture->point(), {});
+-    }
++    liftWheelFinger();
++    mHeldMouseTimer.stop();
++    mHeldMouse.clear();
+     mPenTouchState = TouchState::NOT_TOUCHING;
+     mMouseTouchState = TouchState::NOT_TOUCHING;
+     for (auto button : {kMouseButtonLeft, kMouseButtonMiddle, kMouseButtonRight}) {
+@@ -5698,7 +5689,8 @@ bool EmulatorQtWindow::filterFishtankInput(QEvent* event) {
+         case QEvent::MouseMove: {
+             const auto* e = static_cast<QMouseEvent*>(event);
+             if (!outside(e->position())) return false;
+-            if (view.ready() && (view.mouseButtons || mMouseGrabbed) &&
++            if (view.ready() &&
++                (view.mouseButtons || mMouseGrabbed || mHeldMouseTimer.isActive()) &&
+                 (event->type() == QEvent::MouseMove || event->type() == QEvent::MouseButtonRelease)) {
+                 return false;
+             }
+@@ -5812,47 +5804,66 @@ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
+         SkinEvent skin_event = createSkinEvent(kEventRotaryInput);
+         skin_event.u.rotary_input.delta = event->angleDelta().y() / 8;
+         queueSkinEvent(std::move(skin_event));
+-    } else {
+-        // For most mice, 1 wheel click = 15 degrees
+-        const int delta = event->angleDelta().y() * 120 / 15;
+-        const auto pos = event->position();
+-        // Scroll 1/9 of window height per a wheel click.
+-        const int scaledDelta = mBackingSurface->h * delta / 120 / 9;
+-
+-        if (!mSwipeGesture) {
+-            // Start the gesture if it's not yet.
+-            mSwipeGesture = std::make_unique<SwipeGesture>(pos, scaledDelta);
+-            mWheelScrollTimer.start();
+-            handleMouseEvent(kEventMouseButtonDown, kMouseButtonLeft,
+-                             mSwipeGesture->point(), {0, 0});
+-        } else if (abs(mSwipeGesture->swiped()) >= mBackingSurface->h / 16) {
+-            // Reposition the gesture to avoid the fake touch point from going
+-            // outside of the window.
+-            auto lastGesturePoint = mSwipeGesture->point();
+-            mSwipeGesture->reposition(pos, scaledDelta);
+-            handleMouseEvent(kEventMouseButtonUp, kMouseButtonLeft,
+-                             lastGesturePoint, {0, 0});
+-            handleMouseEvent(kEventMouseButtonDown, kMouseButtonLeft,
+-                             mSwipeGesture->point(), {0, 0});
+-        } else {
+-            mSwipeGesture->moveMore(scaledDelta);
++    } else if (mMouseTouchState == TouchState::NOT_TOUCHING ||
++               event->buttons() == Qt::NoButton) {
++        // With a button held the mouse is a finger already.
++        if (!mHeldMouseTimer.isActive()) {
++            turnWheelFinger(*event);
+         }
+     }
+ }
+ 
+-void EmulatorQtWindow::wheelScrollTimeout() {
+-    mSwipeGesture->tick();
+-
+-    handleMouseEvent(kEventMouseMotion, kMouseButtonLeft,
+-                     mSwipeGesture->point(), {0, 0});
+-    if (!mSwipeGesture->atEnd()) {
++void EmulatorQtWindow::turnWheelFinger(const QWheelEvent& event) {
++    const QRect picture = keymapContentRect();
++    const QSize guest = keymapGuestSize();
++    if (picture.isEmpty() || guest.isEmpty()) {
+         return;
+     }
++    // A click of the wheel is 120. A fifth of the screen's short side is about
++    // as far as browsers on a computer scroll for it.
++    const double click = std::min(picture.width(), picture.height()) / 5.0;
++    const int density = getConsoleAgents()->settings->hw()->hw_lcd_density;
++    const double dot = double(picture.height()) / guest.height();
++    // Android ignores 8 dp. The finger goes by whole pixels, here and there.
++    const double slop = 9 * (density > 0 ? density : 160) / 160.0 * dot + dot + 1;
++    if (mWheelPicture != picture) {
++        liftWheelFinger();
++        mWheelPicture = picture;
++    }
++    if (!mWheelFinger.inUse()) {
++        mWheelClock.start();
++    }
++    mWheelPointerX = std::clamp<double>(event.position().x(), picture.left(),
++                                        picture.right());
++    mWheelFinger.turn(event.angleDelta().y() / 120.0 * click, event.position().y(),
++                      {double(picture.top()), double(picture.bottom()), slop},
++                      mWheelClock.nsecsElapsed() / 1e6);
++    if (mWheelFinger.inUse() && !mWheelFingerTimer.isActive()) {
++        mWheelFingerTimer.start();
++        moveWheelFinger(mWheelFinger.step(mWheelClock.nsecsElapsed() / 1e6));
++    }
++}
++
++void EmulatorQtWindow::liftWheelFinger() {
++    if (mWheelFinger.inUse()) {
++        moveWheelFinger(mWheelFinger.lift(mWheelClock.nsecsElapsed() / 1e6));
++    }
++}
+ 
+-    mWheelScrollTimer.stop();
+-    std::unique_ptr<SwipeGesture> gesture(std::move(mSwipeGesture));
+-    handleMouseEvent(kEventMouseButtonUp, kMouseButtonLeft, gesture->point(),
+-                     {0, 0});
++void EmulatorQtWindow::moveWheelFinger(const android::WheelFinger::Events& events) {
++    using Do = android::WheelFinger::Do;
++    for (const auto& event : events) {
++        if (event.what == Do::Down) {
++            mWheelFingerX = mWheelPointerX;  // Straight up and down from here.
++        }
++        handleMouseEvent(event.what == Do::Down ? kEventMouseButtonDown
++                         : event.what == Do::Up ? kEventMouseButtonUp
++                                                : kEventMouseMotion,
++                         kMouseButtonLeft, QPointF(mWheelFingerX, event.y), {0, 0});
++    }
++    if (!mWheelFinger.inUse()) {
++        mWheelFingerTimer.stop();
++    }
+ }
+ 
+ void EmulatorQtWindow::trackpadAggregateTimeout() {
+@@ -6290,6 +6301,7 @@ void EmulatorQtWindow::rotateSkin(SkinRotation rot) {
+ }
+ 
+ void EmulatorQtWindow::applySkinRotation(SkinRotation rot) {
++    releaseHeldMouse(true);
+     // The Windows lean frame already fits the guest to its actual area.
+     // A half turn or a maximized turn need not resize the container at all.
+     // Suppressing its next resize would swallow the user's next resize.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 3127d2d9..d2e7776a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -20,6 +20,7 @@
+ #include "android/emulation/control/FilePusher.h"
+ #include "android/emulation/control/ScreenCapturer.h"
+ #include "android/lean-window-frame.h"
++#include "android/wheel-finger.h"
+ #include "android/metrics/PeriodicReporter.h"
+ #include "android/settings-agent.h"
+ #include "android/skin/event.h"
+@@ -39,6 +40,7 @@
+ 
+ #include <QDragEnterEvent>
+ #include <QDropEvent>
++#include <QElapsedTimer>
+ #include <QFrame>
+ #include <QGuiApplication>
+ #include <QImage>
+@@ -69,7 +71,6 @@ class EmulatorWindow;
+ 
+ typedef struct SkinSurface SkinSurface;
+ class SkinSurfaceBitmap;
+-class SwipeGesture;
+ class HostImeTransport;
+ 
+ class CarClusterWindow;
+@@ -332,6 +333,13 @@ public:
+                         const QTabletEvent* event,
+                         bool skipSync = false);
+     void handleMouseWheelEvent(int delta, Qt::Orientation orientation);
++    // For a guest without a wheel: scrolls with a finger instead.
++    void turnWheelFinger(const QWheelEvent& event);
++    void moveWheelFinger(const android::WheelFinger::Events& events);
++    void liftWheelFinger();
++    void sendMouseEvent(SkinEventType type, SkinMouseButtonType button,
++                        const QPointF& pos, const QPointF& globalPos);
++    void releaseHeldMouse(bool all);
+     void handleKeyEvent(SkinEventType type, const QKeyEvent& event);
+ 
+     void setHostImeTransport(std::unique_ptr<HostImeTransport> transport);
+@@ -555,7 +563,6 @@ public slots:
+     void showMinimized();
+     // To be called whenever the window may have become visible or invisible.
+     void updateStreamPaused();
+-    void wheelScrollTimeout();
+     void trackpadAggregateTimeout();
+ 
+     void onScreenConfigChanged();
+@@ -884,9 +891,21 @@ private:
+     bool mIgnoreWheelEvent = false;
+     bool mDisablePinchToZoom = true;
+     bool mPauseAvdWhenMinimized = false;
+-    QTimer mWheelScrollTimer;
++    android::WheelFinger mWheelFinger;
++    QRect mWheelPicture;
++    double mWheelPointerX = 0;
++    double mWheelFingerX = 0;
++    QElapsedTimer mWheelClock;
++    QTimer mWheelFingerTimer;
++    struct HeldMouse {
++        SkinEventType type;
++        SkinMouseButtonType button;
++        QPointF pos;
++        QPointF globalPos;
++    };
++    std::vector<HeldMouse> mHeldMouse;
++    QTimer mHeldMouseTimer;
+     QTimer mTrackpadAggregateTimer;
+-    std::unique_ptr<SwipeGesture> mSwipeGesture;
+     bool mStartedAdbStopProcess;
+ 
+     // The safe shutdown (android/safe-shutdown.h) and what it needs from the
+diff --git a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+index 3318529f..96b952a7 100644
+--- a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+@@ -16,6 +16,7 @@ android_add_test(
+       android/instance-window-title_unittest.cpp
+       android/lean-title-bar-logic_unittest.cpp
+       android/lean-window-frame_unittest.cpp
++      android/wheel-finger_unittest.cpp
+   DEPS aemu-ui-lean-window gmock_main)
+ 
+ # ModAVD#64: the safe shutdown, without a windowing system either: the lean
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/wheel-finger.h b/android/android-ui/modules/aemu-ui-window/include/android/wheel-finger.h
+new file mode 100644
+index 00000000..03cc69f4
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/wheel-finger.h
+@@ -0,0 +1,277 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace android {
++
++// Scrolls Android with one finger as the mouse wheel or a touchpad asks for it;
++// the guest has no wheel of its own (ModAVD#862).
++//
++//  - A turn scrolls the same distance wherever the pointer is and whichever way
++//    it goes. A finger that comes to the edge of the picture is put down again
++//    at the pointer.
++//  - As long as the wheel turns, the finger stays down and follows evenly. It
++//    rests before it is lifted, or Android would let the page fly on.
++//  - Android ignores the first few pixels of a drag, so every drag begins with
++//    those pixels.
++//  - A drag that is shorter than that is a click. On a busy computer an app may
++//    notice the finger late, and where it is by then. So the finger only comes
++//    down for a way that is well above it.
++//
++// Lengths are in window pixels, times in milliseconds. Downwards is positive.
++class WheelFinger {
++public:
++    enum class Do { Down, Move, Up };
++    struct Event {
++        Do what;
++        double y;
++        bool operator==(const Event& other) const {
++            return what == other.what && y == other.y;
++        }
++    };
++    using Events = std::vector<Event>;
++
++    // step() wants to be called about this often while the finger is in use.
++    static constexpr int kStepMs = 8;
++
++    // The picture's upper and lower edge, and the pixels that Android ignores.
++    // It has to stay the same as long as the finger is in use.
++    struct Screen {
++        double top;
++        double bottom;
++        double slop;
++    };
++
++    // The wheel asks to move the page by |distance|; the pointer is at |y|.
++    void turn(double distance, double y, const Screen& screen, double now) {
++        if (distance == 0 || screen.bottom - screen.top < 20 * screen.slop) {
++            return;
++        }
++        mPointer = y;
++        mTurnedAt = now;
++        if (!mInUse) {
++            mInUse = true;
++            mScreen = screen;
++            mLast = now - kStepMs;
++        }
++        // Turned back: at once, not after the rest of the way. Touchpads tremble
++        // a little, that is something else.
++        const bool back = mLeft * distance < 0 && std::abs(distance) > screen.slop;
++        mLeft = back ? distance : mLeft + distance;
++        mHalted = false;
++    }
++
++    // What the finger does now.
++    Events step(double now) {
++        Events events;
++        if (!mInUse || (mFresh && now - mDownAt < stillMs())) {
++            return events;
++        }
++        if (!mDown) {
++            if (std::abs(mLeft) >= kWorth * mScreen.slop) {
++                putDown(events, now);
++            } else if (now - mTurnedAt >= kForgetMs) {
++                return lift(now);  // Too little to be anything but a click.
++            }
++            return events;
++        }
++        const double height = mScreen.bottom - mScreen.top;
++        const double passed = std::max(0.0, now - mLast);
++        mLast = now;
++        if (mFresh && !mHalted && std::abs(mLeft) < kWorth * mScreen.slop) {
++            // Turned back in the meantime: still not a click.
++            mLeft = std::copysign(kWorth * mScreen.slop, mLeft);
++        }
++        const double way = mLeft == 0 ? mWay : std::copysign(1.0, mLeft);
++        const double margin = height * kMargin;
++        const double end = way > 0 ? mScreen.bottom - margin : mScreen.top + margin;
++        const double edge = way > 0 ? mScreen.bottom : mScreen.top;
++        const double room = std::max(0.0, (end - mY) * way);
++        double most = (edge - mY) * way - 1 - littleMove();
++        if (most < 0.01) {
++            most = 0;  // It is there, up to rounding.
++        }
++        const double worth = kWorth * mScreen.slop;
++        if (!mFresh && (mLeft == 0 || (most == 0 && std::abs(mLeft) < worth))) {
++            if (now - mMovedAt < kRestMs) {
++                return events;
++            }
++            if (!looksLikeAClick()) {
++                // A rest that is not worth another finger waits for more.
++                const double left = mLeft;
++                events = lift(now);
++                mInUse = left != 0;
++                mLeft = left;
++                return events;
++            }
++            halt(now);
++            return events;
++        }
++        // Most of the way at once, the rest ever slower, but not for ever.
++        const double follow =
++                mShort && now - mDownAt < kVeryLateMs ? 2 * kFollowMs : kFollowMs;
++        double go = std::max(std::abs(mLeft) * -std::expm1(-passed / follow),
++                             height * passed / kSlowestMs);
++        if (mHalted || go > std::abs(mLeft) - height / 10000) {
++            go = std::abs(mLeft);
++        }
++        double after = std::abs(mLeft) - go;
++        if (mFresh) {
++            go += mScreen.slop;
++        }
++        if (!mHalted && now - mDownAt < kVeryLateMs) {
++            // Not all the way to the edge yet, for the same reason as mShort.
++            const double free = std::max(0.0, room - 2 * mScreen.slop);
++            if (free == 0) {
++                return events;
++            }
++            after += std::max(0.0, go - free);
++            go = std::min(go, free);
++        }
++        mFresh = false;
++        mWay = way;
++        mMovedAt = now;
++        if (go > room && go - room + after >= worth) {
++            mLeft = way * (go - room + after);
++            if (room > 0) {
++                mY += way * room;
++                events.push_back({Do::Move, mY});
++            }
++            events.push_back({Do::Up, mY});
++            putDown(events, now);
++            return events;
++        }
++        // The last bit may go into the margin.
++        after += std::max(0.0, go - most);
++        mLeft = way * after;
++        mY += way * std::min(go, most);
++        mFarthest = std::max(mFarthest, std::abs(mY - mDownY));
++        events.push_back({Do::Move, mY});
++        return events;
++    }
++
++    // The finger is wanted for a click: it goes no further. Returns how long it
++    // has to rest before lift(), with step() going on meanwhile. Lifted while it
++    // moves, Android would let the page fly on and take the click for stopping it;
++    // lifted before it has really moved, it would be a click itself.
++    double halt(double now) {
++        mLeft = 0;
++        mHalted = true;
++        if (mDown && looksLikeAClick()) {
++            mFresh = true;
++            mLeft = std::copysign(mScreen.slop, middle() - mY);
++            return stillMs() + kStepMs + kStoppedMs;
++        }
++        return mDown ? std::max(0.0, kStoppedMs - (now - mMovedAt)) : 0;
++    }
++
++    // The finger goes, and at once.
++    Events lift(double now) {
++        Events events;
++        if (mDown) {
++            if (looksLikeAClick()) {
++                // Without halt(). Better a little too far than a click.
++                mY += std::copysign(2 * mScreen.slop, middle() - mY);
++                events.push_back({Do::Move, mY});
++            } else if (now - mMovedAt >= kLooksBackMs) {
++                // Chrome goes by the speed before the finger stopped, unless it
++                // moves once more after that.
++                mY += std::copysign(littleMove(), mWay);
++                events.push_back({Do::Move, mY});
++            }
++            events.push_back({Do::Up, mY});
++        }
++        mDown = mFresh = mInUse = mHalted = false;
++        mLeft = 0;
++        return events;
++    }
++
++    bool inUse() const { return mInUse; }
++
++private:
++    double middle() const { return (mScreen.top + mScreen.bottom) / 2; }
++    bool looksLikeAClick() const { return mFarthest < 1.5 * mScreen.slop; }
++    double stillMs() const { return mShort ? kLateMs : kStillMs; }
++    double littleMove() const { return std::max(1.0, mScreen.slop / 8); }
++
++    // Where the pointer is, with room for a good part of the picture in this
++    // direction.
++    void putDown(Events& events, double now) {
++        const double height = mScreen.bottom - mScreen.top;
++        const double margin = height * kMargin;
++        const double room = height * kRoom;
++        mY = mLeft > 0 ? std::clamp(mPointer, mScreen.top + 2 * margin,
++                                    mScreen.bottom - margin - room)
++                       : std::clamp(mPointer, mScreen.top + margin + room,
++                                    mScreen.bottom - 2 * margin);
++        // An app that notices the finger late misses what it did until then. Of a
++        // short way too little would be left for a drag, so that begins slowly.
++        mShort = std::abs(mLeft) < 2.5 * kWorth * mScreen.slop;
++        mDown = mFresh = true;
++        mLast = mDownAt = now;
++        mDownY = mY;
++        mFarthest = 0;
++        events.push_back({Do::Down, mY});
++    }
++
++    // The way that is worth a finger, as a multiple of what Android ignores.
++    static constexpr double kWorth = 3;
++    // The finger lies still that long before it moves. Android takes a move that
++    // comes together with it for the place it was put down at.
++    static constexpr double kStillMs = 15;
++    // How late a busy computer lets an app notice it, mostly and at worst.
++    static constexpr double kLateMs = 39;
++    static constexpr double kVeryLateMs = 110;
++    // How closely the page follows the wheel: after this time a third of the
++    // way is left.
++    static constexpr double kFollowMs = 45;
++    // The slowest the finger goes: the height of the picture in this time.
++    static constexpr double kSlowestMs = 3000;
++    // Without a move for this time a finger has stopped for Android; and the
++    // same with some more for the way there.
++    static constexpr double kLooksBackMs = 40;
++    static constexpr double kStoppedMs = 48;
++    // How long the finger waits for the wheel to turn on.
++    static constexpr double kRestMs = 120;
++    // And how long a way that is not worth a finger waits for more. Some wheels
++    // turn in small steps, and slowly.
++    static constexpr double kForgetMs = 1000;
++    // Kept free at the edges, where a finger means something to Android itself,
++    // and the least room a new drag gets; both as part of the height.
++    static constexpr double kMargin = 0.05;
++    static constexpr double kRoom = 0.35;
++
++    Screen mScreen = {};
++    double mPointer = 0;
++    double mLeft = 0;  // The way still to go.
++    double mY = 0;
++    double mDownY = 0;
++    double mFarthest = 0;  // From there.
++    double mWay = 1;  // The direction it went last.
++    double mLast = 0;
++    double mDownAt = 0;
++    double mMovedAt = 0;
++    double mTurnedAt = 0;
++    bool mInUse = false;
++    bool mDown = false;
++    bool mFresh = false;  // Down, but not moved yet.
++    bool mHalted = false;
++    bool mShort = false;
++};
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/wheel-finger_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/wheel-finger_unittest.cpp
+new file mode 100644
+index 00000000..641454ef
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/test/android/wheel-finger_unittest.cpp
+@@ -0,0 +1,386 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/wheel-finger.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <cmath>
++#include <random>
++#include <vector>
++
++using android::WheelFinger;
++using Do = WheelFinger::Do;
++
++namespace {
++
++constexpr double kSlop = 18;
++// The last little move before the finger is lifted.
++constexpr double kNear = 2.5;
++constexpr WheelFinger::Screen kScreen = {50, 770, kSlop};
++
++// An app that follows the finger as Android's do: not for the first pixels of a
++// drag, with a click if there were no more than those, and on by itself if the
++// finger was moving when it was lifted. On a busy computer it notices the finger
++// |late| ms after it came down, and where it is by then.
++struct Page {
++    WheelFinger finger;
++    WheelFinger::Screen screen = kScreen;
++    double now = 1000;
++    double late = 0;
++    double scrolled = 0;
++    double y = 0;
++    double ignored = 0;
++    double lastMove = 0;
++    double downAt = 0;
++    double from = 0;
++    double farthest = 0;
++    bool stopped = false;  // Before the last move.
++    double fastest = 0;    // In one step.
++    bool down = false;
++    int drags = 0;
++    int moves = 0;  // Of the last one.
++    int lost = 0;
++    int clicks = 0;
++    int flights = 0;
++    std::vector<double> starts;
++
++    void take(const WheelFinger::Events& events) {
++        double moved = 0;
++        for (const auto& event : events) {
++            EXPECT_GE(event.y, screen.top);
++            EXPECT_LE(event.y, screen.bottom);
++            switch (event.what) {
++                case Do::Down:
++                    EXPECT_FALSE(down);
++                    down = true;
++                    y = from = event.y;
++                    downAt = now;
++                    ignored = farthest = 0;
++                    moves = 0;
++                    ++drags;
++                    starts.push_back(y);
++                    break;
++                case Do::Move: {
++                    EXPECT_TRUE(down);
++                    // Android would lose this one. Only lift() without halt().
++                    lost += now <= downAt;
++                    stopped = now - lastMove >= 40;
++                    lastMove = now;
++                    ++moves;
++                    double by = event.y - y;
++                    y = event.y;
++                    if (now - downAt < late) {
++                        from = y;
++                        break;
++                    }
++                    farthest = std::max(farthest, std::abs(y - from));
++                    const double eaten = std::copysign(
++                            std::min(std::abs(by), screen.slop - ignored), by);
++                    ignored += std::abs(eaten);
++                    scrolled += by - eaten;
++                    moved += by - eaten;
++                    break;
++                }
++                case Do::Up:
++                    EXPECT_TRUE(down);
++                    down = false;
++                    clicks += farthest <= screen.slop && moves > 0;
++                    flights += !stopped;
++                    break;
++            }
++        }
++        fastest = std::max(fastest, std::abs(moved));
++    }
++    void turn(double distance, double at = 400) {
++        finger.turn(distance, at, screen, now);
++        take(finger.step(now));
++    }
++    void run(double ms, double every = 8) {
++        for (const double end = now + ms; now < end;) {
++            now += every;
++            take(finger.step(now));
++        }
++    }
++    void finish() {
++        run(3000);
++        EXPECT_FALSE(finger.inUse());
++        EXPECT_FALSE(down);
++        EXPECT_EQ(lost, 0);
++    }
++};
++
++TEST(WheelFinger, OneClickScrollsItsDistanceEverywhereAndBothWays) {
++    for (double way : {-1.0, 1.0}) {
++        for (double at = 50; at <= 770; at += 40) {
++            Page page;
++            page.turn(way * 144, at);
++            EXPECT_TRUE(page.down);
++            page.finish();
++            EXPECT_NEAR(page.scrolled, way * 144, kNear) << at;
++            EXPECT_EQ(page.drags, 1) << at;
++            EXPECT_EQ(page.clicks + page.flights, 0) << at;
++        }
++    }
++}
++
++TEST(WheelFinger, StartsAtThePointerIfThereIsRoom) {
++    for (double way : {-1.0, 1.0}) {
++        Page page;
++        page.turn(way * 100, 410);
++        EXPECT_DOUBLE_EQ(page.starts.at(0), 410);
++    }
++    Page low;
++    low.turn(-100, 769);  // Not from the edge itself, that is Android's.
++    EXPECT_LT(low.starts.at(0), 710);
++    EXPECT_GT(low.starts.at(0), 690);
++}
++
++TEST(WheelFinger, GoesToThePointerWhenItIsPutDownAgain) {
++    Page page;
++    for (int i = 0; i < 12; ++i) {
++        page.turn(-144, i < 3 ? 650 : 450);
++        page.run(48);
++    }
++    ASSERT_GT(page.starts.size(), 2u);
++    EXPECT_DOUBLE_EQ(page.starts.front(), 650);
++    EXPECT_DOUBLE_EQ(page.starts.back(), 450);
++}
++
++TEST(WheelFinger, KeepsTheFingerDownWhileTheWheelTurns) {
++    Page page;
++    for (int i = 0; i < 3; ++i) {
++        page.turn(-90, 700);
++        page.run(90);
++    }
++    EXPECT_EQ(page.drags, 1);
++    page.finish();
++    EXPECT_NEAR(page.scrolled, -270, kNear);
++    EXPECT_EQ(page.flights, 0);
++}
++
++TEST(WheelFinger, FollowsSoonAndEvenly) {
++    Page page;
++    page.turn(-144);
++    page.run(48);
++    EXPECT_LT(page.scrolled, -144 * 0.5);
++    page.run(200);
++    EXPECT_NEAR(page.scrolled, -144, 1);
++    EXPECT_LT(page.fastest, 144 * 0.33);
++}
++
++TEST(WheelFinger, LongWaysTakeSeveralDragsAndLoseNothing) {
++    for (double way : {-1.0, 1.0}) {
++        Page page;
++        for (int i = 0; i < 15; ++i) {
++            page.turn(way * 144);
++            page.run(24);
++        }
++        page.finish();
++        EXPECT_NEAR(page.scrolled, way * 144 * 15, kNear);
++        EXPECT_GT(page.drags, 3);
++        EXPECT_LT(page.drags, 10);
++        EXPECT_EQ(page.clicks, 0);
++    }
++}
++
++TEST(WheelFinger, TouchpadsScrollByTheSameMeasure) {
++    Page page;
++    for (int i = 0; i < 60; ++i) {
++        page.turn(-7.2);
++        page.run(8);
++    }
++    page.finish();
++    EXPECT_NEAR(page.scrolled, -7.2 * 60, kNear);
++    EXPECT_LE(page.drags, 2);
++}
++
++TEST(WheelFinger, TooLittleForADragIsNothingAtAll) {
++    Page page;
++    for (int i = 0; i < 5; ++i) {
++        page.turn(-10);
++        page.run(16);
++    }
++    page.finish();
++    EXPECT_EQ(page.drags, 0);
++    EXPECT_EQ(page.scrolled, 0);
++}
++
++// The finger itself does not click what is under the pointer, neither if the app
++// notices it late, up to three frames, nor hardly ever if it is far later still.
++TEST(WheelFinger, DoesNotClickIfTheAppIsLate) {
++    int clicks = 0, drags = 0;
++    std::mt19937 random(11);
++    for (int round = 0; round < 6000; ++round) {
++        Page page;
++        page.late = random() % 101;
++        const double size = random() % 3 ? 144 : 1 + random() % 200;
++        const double way = random() % 2 ? 1 : -1;
++        const double at = 50 + random() % 720;
++        double from = way;
++        for (int i = 1 + random() % 8; i > 0; --i) {
++            const double to = random() % 9 ? way : -way;
++            page.run(to == from ? random() % 200 : 100, 8 + random() % 3);
++            page.turn(to * size, at);
++            from = to;
++        }
++        page.finish();
++        drags += page.drags;
++        clicks += page.clicks;
++        if (page.late <= 50) {
++            ASSERT_EQ(page.clicks, 0) << round;
++        }
++    }
++    EXPECT_LT(clicks, drags / 500);
++}
++
++TEST(WheelFinger, TurnsBackAtOnce) {
++    Page page;
++    for (int i = 0; i < 4; ++i) {
++        page.turn(-144);
++    }
++    page.run(40);
++    const double before = page.scrolled;
++    page.turn(144);
++    page.run(16);
++    EXPECT_GT(page.scrolled, before);
++    page.finish();
++    EXPECT_NEAR(page.scrolled, before + 144, kSlop + 1);
++}
++
++TEST(WheelFinger, LetsGoForAPress) {
++    Page page;
++    page.turn(-144);
++    page.run(24);
++    page.take(page.finger.lift(page.now));
++    EXPECT_FALSE(page.down);
++    EXPECT_FALSE(page.finger.inUse());
++    EXPECT_TRUE(page.finger.lift(page.now).empty());
++    EXPECT_TRUE(page.finger.step(page.now + 8).empty());
++    page.turn(-144);
++    page.finish();
++    EXPECT_EQ(page.drags, 2);
++}
++
++TEST(WheelFinger, RestsBeforeAClickWhateverItWasDoing) {
++    for (int turns = 1; turns < 9; ++turns) {
++        for (int ms = 0; ms < 420; ms += 7) {
++            Page page;
++            for (int i = 0; i < turns; ++i) {
++                page.turn(i % 5 == 3 ? 144 : -144);
++                page.run(16);
++            }
++            page.run(ms, 7);
++            // What goes on when the finger changes its place while it scrolls.
++            page.flights = 0;
++            const double rest = page.finger.halt(page.now);
++            EXPECT_LE(rest, 100);
++            const double before = page.scrolled;
++            page.run(rest, 7.9);
++            // The timer may be a little early.
++            page.now -= 1;
++            page.take(page.finger.lift(page.now));
++            EXPECT_EQ(page.clicks + page.flights, 0) << turns << " " << ms;
++            EXPECT_NEAR(page.scrolled, before, 2 * kSlop);
++            EXPECT_FALSE(page.down);
++        }
++    }
++    WheelFinger idle;
++    EXPECT_EQ(idle.halt(5), 0);
++}
++
++TEST(WheelFinger, WaitsForMoreBeforeItLifts) {
++    Page page;
++    page.turn(-60);
++    page.run(140);
++    EXPECT_TRUE(page.down);
++    page.turn(-60);
++    page.run(140);
++    EXPECT_EQ(page.drags, 1);
++    page.finish();
++    EXPECT_NEAR(page.scrolled, -120, kNear);
++}
++
++TEST(WheelFinger, SmallOrEmptyScreensAndNothingToDo) {
++    WheelFinger finger;
++    finger.turn(100, 10, {0, 100, 18}, 0);
++    EXPECT_FALSE(finger.inUse());
++    finger.turn(0, 400, kScreen, 0);
++    EXPECT_FALSE(finger.inUse());
++    EXPECT_TRUE(finger.step(10).empty());
++}
++
++TEST(WheelFinger, SurvivesAnything) {
++    std::mt19937 random(7);
++    for (int round = 0; round < 400; ++round) {
++        Page page;
++        for (int i = 0; i < 60; ++i) {
++            switch (random() % 6) {
++                case 0:
++                    page.run(page.finger.halt(page.now));
++                    page.take(page.finger.lift(page.now));
++                    break;
++                case 1:
++                    page.run(random() % 400, 1 + random() % 60);
++                    break;
++                case 2:
++                    page.now += random() % 3000;  // the window was busy
++                    break;
++                default:
++                    page.turn((int(random() % 4001) - 2000) / 3.0, random() % 820);
++            }
++        }
++        page.finish();
++        ASSERT_EQ(page.clicks, 0);
++    }
++}
++
++// Sizes as they are in windows, where nothing comes out even.
++TEST(WheelFinger, AlwaysComesToAnEnd) {
++    Page known;
++    known.screen = {0, 366, 10.684722222222222};
++    known.turn(73.4, 220.2);
++    known.run(40);
++    known.turn(73.4, 220.2);
++    known.finish();
++    std::mt19937 random(23);
++    for (int round = 0; round < 4000; ++round) {
++        Page page;
++        const double height = 240 + random() % 1700;
++        const double slop = height / (22 + random() % 40 + 0.37);
++        page.screen = {double(random() % 60), 0, slop};
++        page.screen.bottom = page.screen.top + height;
++        page.late = random() % 40;
++        const double size = random() % 2 ? height / 5 : height / (6 + random() % 60);
++        const double at = page.screen.top + random() % int(height);
++        for (int i = 1 + random() % 9; i > 0; --i) {
++            page.turn(random() % 7 ? size : -size, at);
++            page.run(110 + random() % 90, 8);
++        }
++        page.finish();
++        ASSERT_EQ(page.clicks, 0) << round;
++    }
++}
++
++TEST(WheelFinger, SlowSmallStepsAddUp) {
++    Page page;
++    for (int i = 0; i < 40; ++i) {
++        page.turn(-36);
++        page.run(200);
++    }
++    page.finish();
++    EXPECT_NEAR(page.scrolled, -36 * 40, 60);
++}
++
++}  // namespace

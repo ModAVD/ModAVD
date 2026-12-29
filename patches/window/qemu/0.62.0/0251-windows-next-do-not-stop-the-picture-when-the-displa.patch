@@ -1,0 +1,483 @@
+From f8066786cc3cba1207144af07eea7ac14f465fb1 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 18:28:53 +0100
+Subject: [PATCH 2/2] windows-next: do not stop the picture when the display is
+ off
+
+The window stopped its picture while Windows said that the display is off. But
+Windows says so for all displays together after ten minutes without input, also
+while somebody looks at the desktop on a virtual display or through a remote
+control program. They got a window that is frozen, or gray if it was opened
+after that.
+
+The display no longer counts. The window still stops its picture while it is
+hidden, minimized or on another virtual desktop, and while the session is locked
+or disconnected.
+
+This also removes the check for virtual displays that the commit before this one
+added: nothing needs it any more.
+---
+ .../android/skin/qt/windows-seen-watch.cpp    | 88 +------------------
+ .../src/android/skin/qt/windows-seen-watch.h  |  6 +-
+ .../include/android/window-seen.h             | 73 ++++-----------
+ .../test/android/window-seen_unittest.cpp     | 87 +++---------------
+ 4 files changed, 33 insertions(+), 221 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+index 42e9a38f55..c4c705b699 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.cpp
+@@ -19,9 +19,7 @@
+ #include <QEvent>
+ #include <QWidget>
+ 
+-#include <cstring>
+ #include <utility>
+-#include <vector>
+ 
+ using android::WindowSeen;
+ 
+@@ -31,11 +29,6 @@ namespace {
+ // notification got lost.
+ constexpr int kAskAgainMs = 2000;
+ 
+-// GUID_SESSION_DISPLAY_STATUS, which is only declared in winnt.h.
+-constexpr GUID kDisplayStatus = {
+-        0x2b84c20e, 0xad23, 0x4ddf,
+-        {0x93, 0xdb, 0x05, 0xff, 0xbd, 0x7e, 0xfc, 0xa5}};
+-
+ WindowsSeenWatch* sWatch = nullptr;
+ 
+ template <typename Fn>
+@@ -100,50 +93,6 @@ WindowSeen::Session askSession() {
+     return session;
+ }
+ 
+-// Whether the desktop is on a virtual display. Not known counts as yes.
+-bool onVirtualDisplay() {
+-    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+-    std::vector<DISPLAYCONFIG_MODE_INFO> modes;
+-    LONG result = ERROR_INSUFFICIENT_BUFFER;
+-    // The displays can change between the two calls.
+-    for (int i = 0; i < 3 && result == ERROR_INSUFFICIENT_BUFFER; ++i) {
+-        UINT32 pathCount = 0;
+-        UINT32 modeCount = 0;
+-        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount,
+-                                        &modeCount) != ERROR_SUCCESS) {
+-            return true;
+-        }
+-        paths.resize(pathCount);
+-        modes.resize(modeCount);
+-        result = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount,
+-                                    paths.data(), &modeCount, modes.data(),
+-                                    nullptr);
+-        paths.resize(result == ERROR_SUCCESS ? pathCount : 0);
+-    }
+-    if (result != ERROR_SUCCESS) {
+-        return true;
+-    }
+-    for (const auto& path : paths) {
+-        const auto technology = path.targetInfo.outputTechnology;
+-        if (technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST ||
+-            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED ||
+-            technology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL) {
+-            return true;
+-        }
+-        // The driver of a virtual display chooses the technology and may well
+-        // say HDMI. The bus of its adapter tells.
+-        DISPLAYCONFIG_ADAPTER_NAME adapter = {};
+-        adapter.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
+-        adapter.header.size = sizeof(adapter);
+-        adapter.header.adapterId = path.targetInfo.adapterId;
+-        if (DisplayConfigGetDeviceInfo(&adapter.header) != ERROR_SUCCESS ||
+-            WindowSeen::isVirtualAdapter(adapter.adapterDevicePath)) {
+-            return true;
+-        }
+-    }
+-    return false;
+-}
+-
+ bool inputSince(DWORD tick) {
+     LASTINPUTINFO info = {sizeof(info)};
+     // Not known counts as somebody being there.
+@@ -209,21 +158,13 @@ void WindowsSeenWatch::attach() {
+         // Registered first, so that no change gets lost in between.
+         notifySession(mHwnd, true);
+         mSeen.newWindow(askSession());
+-        mSeen.virtualDisplay(onVirtualDisplay());
+         mNobodyTick = GetTickCount();
+-        // Windows answers with the present status at once.
+-        mDisplayNotify = RegisterPowerSettingNotification(
+-                mHwnd, &kDisplayStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
+         readWindow();
+     }
+     report();
+ }
+ 
+ void WindowsSeenWatch::detach() {
+-    if (mDisplayNotify) {
+-        UnregisterPowerSettingNotification(mDisplayNotify);
+-        mDisplayNotify = nullptr;
+-    }
+     if (mHwnd) {
+         notifySession(mHwnd, false);
+         mHwnd = nullptr;
+@@ -238,10 +179,8 @@ void WindowsSeenWatch::askAgain() {
+     if (mHwnd) {
+         readWindow();
+     }
+-    mSeen.virtualDisplay(onVirtualDisplay());
+-    mSeen.askedAgain(
+-            mSeen.sessionAway() ? askSession() : WindowSeen::Session(),
+-            mSeen.displayOff() && inputSince(mNobodyTick));
++    mSeen.askedAgain(mSeen.sessionAway() ? askSession()
++                                         : WindowSeen::Session());
+     report();
+ }
+ 
+@@ -296,7 +235,7 @@ bool WindowsSeenWatch::nativeEventFilter(const QByteArray& type, void* message,
+         return false;
+     }
+     const auto& msg = *static_cast<const MSG*>(message);
+-    if (mSeen.nobodyThere()) {
++    if (mSeen.sessionAway()) {
+         lookForUse(msg);
+         report();
+     }
+@@ -315,27 +254,6 @@ bool WindowsSeenWatch::nativeEventFilter(const QByteArray& type, void* message,
+                 mNobodyTick = GetTickCount();
+             }
+             break;
+-        case WM_POWERBROADCAST: {
+-            const auto* setting =
+-                    reinterpret_cast<const POWERBROADCAST_SETTING*>(msg.lParam);
+-            if (msg.wParam != PBT_POWERSETTINGCHANGE || !setting ||
+-                !IsEqualGUID(setting->PowerSetting, kDisplayStatus) ||
+-                setting->DataLength < sizeof(DWORD)) {
+-                return false;
+-            }
+-            DWORD status;
+-            std::memcpy(&status, setting->Data, sizeof(status));
+-            mSeen.displayChanged(status);
+-            if (mSeen.displayOff()) {
+-                mSeen.virtualDisplay(onVirtualDisplay());
+-                mNobodyTick = GetTickCount();
+-            }
+-            break;
+-        }
+-        case WM_DISPLAYCHANGE:
+-            // A virtual display came or went.
+-            mSeen.virtualDisplay(onVirtualDisplay());
+-            break;
+         case WM_DESTROY:
+             detach();
+             return false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+index a301e48967..62aa7a053c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/windows-seen-watch.h
+@@ -27,9 +27,8 @@ class QWidget;
+ 
+ // Notices when nobody can see a top-level window although Qt takes it for a
+ // visible one: another program hid it (the manager does, for its boss key and
+-// for silent automation), it is on another virtual desktop, the session is
+-// locked or disconnected, or the display is off and no virtual display is in
+-// use. WindowSeen has the rule.
++// for silent automation), it is on another virtual desktop, or the session is
++// locked or disconnected. WindowSeen has the rule.
+ //
+ // Windows reports all of it, so nothing runs while the window can be seen.
+ // One per program, on the UI thread.
+@@ -66,7 +65,6 @@ private:
+     android::WindowSeen mSeen;
+     bool mReported = true;
+     HWND mHwnd = nullptr;
+-    HPOWERNOTIFY mDisplayNotify = nullptr;
+     HWINEVENTHOOK mCloakHook = nullptr;
+     // When Windows last said that nobody is there.
+     DWORD mNobodyTick = 0;
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+index 8b898b56cb..64070452ef 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/window-seen.h
+@@ -13,16 +13,17 @@
+ // limitations under the License.
+ #pragma once
+ 
+-#include <cstddef>
+-
+ namespace android {
+ 
+-// Whether anybody can see the window, from what Windows says about the window,
+-// the session and the display. Without any windowing system, so that it can be
+-// tested on its own; WindowsSeenWatch feeds it.
++// Whether anybody can see the window, from what Windows says about the window
++// and the session. Without any windowing system, so that it can be tested on
++// its own; WindowsSeenWatch feeds it.
+ //
+ // A wrong "seen" only costs some work, a wrong "not seen" freezes a picture
+-// that somebody looks at. So whatever is not known counts as seen.
++// that somebody looks at. So whatever is not known counts as seen. A display that
++// is off does not count for that reason: Windows says so for all displays
++// together, also while somebody looks at the desktop on a virtual display or
++// through a remote control program.
+ class WindowSeen {
+ public:
+     enum class Answer { Unknown, No, Yes };
+@@ -71,40 +72,14 @@ public:
+         }
+     }
+ 
+-    // GUID_SESSION_DISPLAY_STATUS: 0 off, 1 on, 2 dimmed.
+-    void displayChanged(unsigned long status) { mDisplayOff = status == 0; }
+-
+-    // Windows shows the desktop on a virtual display, such as one that a
+-    // remote control program added. It says "off" for all displays together,
+-    // so somebody may look at that one while the monitors are off.
+-    void virtualDisplay(bool active) { mVirtualDisplay = active; }
+-
+-    // Whether the display adapter with this device path is something else than
+-    // hardware that monitors are plugged into.
+-    static bool isVirtualAdapter(const wchar_t* devicePath) {
+-        const wchar_t* const hardware[] = {L"\\\\?\\PCI#", L"\\\\?\\ACPI#",
+-                                           L"\\\\?\\USB#"};
+-        for (const wchar_t* bus : hardware) {
+-            size_t i = 0;
+-            while (bus[i] && upper(devicePath[i]) == bus[i]) {
+-                ++i;
+-            }
+-            if (!bus[i]) {
+-                return false;
+-            }
+-        }
+-        return true;
+-    }
+-
+-    // Somebody uses the window, whatever Windows said about the session and
+-    // the display. That holds until Windows reports the next change.
+-    void used() { mLocked = mDisconnected = mDisplayOff = false; }
++    // Somebody uses the window, whatever Windows said about the session. That
++    // holds until Windows reports the next change.
++    void used() { mLocked = mDisconnected = false; }
+ 
+     // The window was activated, or got a mouse move. Windows also does both by
+-    // itself when it shows, hides or closes a window: with the display off, and
+-    // on a locked PC, where an active window is not in the foreground. So it
+-    // only counts as use if the computer got input since Windows last said
+-    // that nobody is there.
++    // itself when it shows, hides or closes a window, also on a locked PC, where
++    // an active window is not in the foreground. So it only counts as use if
++    // the computer got input since Windows last said that nobody is there.
+     void activated(bool inForeground, bool inputSince) {
+         if (inForeground && inputSince) {
+             used();
+@@ -117,36 +92,22 @@ public:
+     }
+ 
+     // Asked again, in case a notification got lost. This only ends a state,
+-    // as used() may have ended it for a good reason. Input turns the display
+-    // on.
+-    void askedAgain(const Session& session, bool inputSince) {
++    // as used() may have ended it for a good reason.
++    void askedAgain(const Session& session) {
+         mLocked = mLocked && session.locked != Answer::No;
+         mDisconnected = mDisconnected && session.disconnected != Answer::No;
+-        mDisplayOff = mDisplayOff && !inputSince;
+     }
+ 
+-    bool sessionAway() const { return mLocked || mDisconnected; }
+-    bool displayOff() const { return mDisplayOff; }
+     // Nobody is there, so that used() would change something.
+-    bool nobodyThere() const {
+-        return sessionAway() || (mDisplayOff && !mVirtualDisplay);
+-    }
+-    bool seen() const {
+-        return !mHidden && !mCloaked && !nobodyThere();
+-    }
++    bool sessionAway() const { return mLocked || mDisconnected; }
++    bool seen() const { return !mHidden && !mCloaked && !sessionAway(); }
+ 
+ private:
+-    static wchar_t upper(wchar_t c) {
+-        return c >= L'a' && c <= L'z' ? c - L'a' + L'A' : c;
+-    }
+-
+     bool mShown = false;
+     bool mHidden = false;
+     bool mCloaked = false;
+     bool mLocked = false;
+     bool mDisconnected = false;
+-    bool mDisplayOff = false;
+-    bool mVirtualDisplay = false;
+ };
+ 
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+index bac09e79c4..4332030ebc 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/window-seen_unittest.cpp
+@@ -28,10 +28,6 @@ constexpr unsigned long kLogon = 5;
+ constexpr unsigned long kLock = 7;
+ constexpr unsigned long kUnlock = 8;
+ 
+-constexpr unsigned long kOff = 0;
+-constexpr unsigned long kOn = 1;
+-constexpr unsigned long kDimmed = 2;
+-
+ const WindowSeen::Session kUnknown;
+ const WindowSeen::Session kInUse = {Answer::No, Answer::No};
+ const WindowSeen::Session kLocked = {Answer::Yes, Answer::No};
+@@ -109,54 +105,6 @@ TEST(WindowSeen, DisconnectedSession) {
+     EXPECT_TRUE(w.seen());
+ }
+ 
+-TEST(WindowSeen, OnlyADisplayThatIsOffCounts) {
+-    WindowSeen w = shownWindow();
+-    w.displayChanged(kDimmed);
+-    EXPECT_TRUE(w.seen());
+-    w.displayChanged(kOff);
+-    EXPECT_FALSE(w.seen());
+-    EXPECT_TRUE(w.displayOff());
+-    w.displayChanged(kDimmed);
+-    EXPECT_TRUE(w.seen());
+-    w.displayChanged(kOff);
+-    w.displayChanged(kOn);
+-    EXPECT_TRUE(w.seen());
+-}
+-
+-TEST(WindowSeen, SomebodyMayLookAtAVirtualDisplayWhileTheMonitorsAreOff) {
+-    WindowSeen w = shownWindow();
+-    w.virtualDisplay(true);
+-    w.displayChanged(kOff);
+-    EXPECT_TRUE(w.seen());
+-    EXPECT_FALSE(w.nobodyThere());
+-    // It goes away, and comes back.
+-    w.virtualDisplay(false);
+-    EXPECT_FALSE(w.seen());
+-    w.virtualDisplay(true);
+-    EXPECT_TRUE(w.seen());
+-
+-    // Everything else still counts.
+-    w.sessionChanged(kLock);
+-    EXPECT_FALSE(w.seen());
+-    w.sessionChanged(kUnlock);
+-    w.windowIs(false, false);
+-    EXPECT_FALSE(w.seen());
+-}
+-
+-TEST(WindowSeen, VirtualAdapters) {
+-    // Remote control programs, remote desktop, a virtual machine.
+-    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\ROOT#DISPLAY#0002#{5b}"));
+-    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\SWD#RemoteDisplayEnum#"));
+-    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\VMBUS#{da0a7802}"));
+-    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L"\\\\?\\PC"));
+-    EXPECT_TRUE(WindowSeen::isVirtualAdapter(L""));
+-    // Graphics cards, those of ARM PCs, and USB docks.
+-    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\PCI#VEN_10DE&DEV_2783"));
+-    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\pci#ven_1002&dev_164e"));
+-    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\ACPI#QCOM0C36#0"));
+-    EXPECT_FALSE(WindowSeen::isVirtualAdapter(L"\\\\?\\USB#VID_17E9&PID_6000"));
+-}
+-
+ TEST(WindowSeen, FirstStateOfTheSession) {
+     WindowSeen w;
+     w.newWindow(kLocked);
+@@ -176,15 +124,11 @@ TEST(WindowSeen, UseEndsWhatWindowsSaidUntilItSaysMore) {
+     WindowSeen w = shownWindow();
+     w.sessionChanged(kLock);
+     w.sessionChanged(kRemoteDisconnect);
+-    w.displayChanged(kOff);
+     w.used();
+     EXPECT_TRUE(w.seen());
+     // Asking again must not take the picture away from who uses the window.
+-    w.askedAgain({Answer::Yes, Answer::Yes}, false);
++    w.askedAgain({Answer::Yes, Answer::Yes});
+     EXPECT_TRUE(w.seen());
+-    w.displayChanged(kOff);
+-    EXPECT_FALSE(w.seen());
+-    w.used();
+     w.sessionChanged(kLock);
+     EXPECT_FALSE(w.seen());
+ }
+@@ -199,7 +143,7 @@ TEST(WindowSeen, WindowsActivatesItOnALockedPc) {
+     EXPECT_FALSE(w.seen());
+     w.activated(false, true);
+     EXPECT_FALSE(w.seen());
+-    w.askedAgain(kLocked, true);
++    w.askedAgain(kLocked);
+     EXPECT_FALSE(w.seen());
+     w.sessionChanged(kUnlock);
+     EXPECT_TRUE(w.seen());
+@@ -216,10 +160,10 @@ TEST(WindowSeen, WindowsActivatesItOnALockedPc) {
+     EXPECT_TRUE(w.seen());
+ }
+ 
+-TEST(WindowSeen, NothingButInputIsUseWhileTheDisplayIsOff) {
+-    // Started or activated by a script at night, under a mouse that lies still.
++TEST(WindowSeen, NothingButInputIsUseOnALockedPc) {
++    // Started or activated by a script, under a mouse that lies still.
+     WindowSeen w = shownWindow();
+-    w.displayChanged(kOff);
++    w.sessionChanged(kLock);
+     w.activated(true, false);
+     EXPECT_FALSE(w.seen());
+     w.mouseMoved(false);
+@@ -227,7 +171,7 @@ TEST(WindowSeen, NothingButInputIsUseWhileTheDisplayIsOff) {
+     w.mouseMoved(true);
+     EXPECT_TRUE(w.seen());
+ 
+-    w.displayChanged(kOff);
++    w.sessionChanged(kLock);
+     w.activated(true, true);
+     EXPECT_TRUE(w.seen());
+ }
+@@ -235,33 +179,24 @@ TEST(WindowSeen, NothingButInputIsUseWhileTheDisplayIsOff) {
+ TEST(WindowSeen, AskingAgainEndsWhatIsOver) {
+     WindowSeen w = shownWindow();
+     w.sessionChanged(kLock);
+-    w.askedAgain(kLocked, true);
++    w.askedAgain(kLocked);
+     EXPECT_FALSE(w.seen());
+-    w.askedAgain(kUnknown, true);
++    w.askedAgain(kUnknown);
+     EXPECT_FALSE(w.seen());
+-    w.askedAgain(kInUse, false);
++    w.askedAgain(kInUse);
+     EXPECT_TRUE(w.seen());
+ 
+     w.sessionChanged(kConsoleDisconnect);
+-    w.askedAgain({Answer::Unknown, Answer::No}, false);
+-    EXPECT_TRUE(w.seen());
+-
+-    w.displayChanged(kOff);
+-    w.askedAgain(kInUse, false);
+-    EXPECT_FALSE(w.seen());
+-    w.askedAgain(kUnknown, true);
++    w.askedAgain({Answer::Unknown, Answer::No});
+     EXPECT_TRUE(w.seen());
+ }
+ 
+ TEST(WindowSeen, EveryReasonCountsOnItsOwn) {
+     WindowSeen w = shownWindow();
+     w.sessionChanged(kLock);
+-    w.displayChanged(kOff);
+     w.windowIs(false, true);
+     w.sessionChanged(kUnlock);
+     EXPECT_FALSE(w.seen());
+-    w.displayChanged(kOn);
+-    EXPECT_FALSE(w.seen());
+     w.windowIs(true, true);
+     EXPECT_FALSE(w.seen());
+     w.windowIs(true, false);
+@@ -271,7 +206,7 @@ TEST(WindowSeen, EveryReasonCountsOnItsOwn) {
+ TEST(WindowSeen, ANewNativeWindowStartsOver) {
+     WindowSeen w = shownWindow();
+     w.windowIs(false, true);
+-    w.displayChanged(kOff);
++    w.sessionChanged(kLock);
+     EXPECT_FALSE(w.seen());
+     w.newWindow(kInUse);
+     EXPECT_TRUE(w.seen());
+-- 
+2.54.0.windows.1
+
