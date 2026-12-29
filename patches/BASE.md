@@ -23,6 +23,7 @@
 | `qemu/0.53.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 194 | windows / all | `46d6199d5a37e570ccf12e0ff0f68d35b20ff8ff` | 按所改文件，见下文：100 个 GPL-2.0，48 个 Apache-2.0，46 个两者都有；0055、0120 里的图片另见下文 |
 | `gfxstream/0.53.0` | `platform/hardware/google/gfxstream` | `04d0287b04f72d908c621a919fa2ea5c563b1a66` | 117 | windows / all | `0b2a56cca37d7f0d5c397dfe774491e2b9bcd3e7` | Apache-2.0（0107、0112 重新生成的 `Etc2RGB8_2D.inl`、`Etc2RGBA8_2D.inl` 和几个着色器源文件没有文件头，按仓库 `LICENSE` 属 Apache-2.0） |
 | `crashpad/module-version22` | `platform/external/crashpad` | `dd7db6790d73210abaef36a04f2a2bd52cf22b89` | 1 | windows | `377d2d398368c38d43f4ecbca084c89a68c10530` | Apache-2.0 |
+| `window/qemu/0.63.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 265 | windows / all | `ac418f5606faae138b7eda7c2e9ebfb05ce86561` | 0.62.0 的 262 份补丁，加关窗口不经 adb、按键映射滑到鼠标位置和触摸屏点按共 3 份；保留原作者和许可证 |
 | `window/qemu/0.62.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 262 | windows / all | `930c75fd44b0c228dd9573ef6df05025dd26b01f` | 0.60.0 的 251 份补丁，加补帧和超分辨率共 11 份；保留原作者和许可证，新增文件是 Apache-2.0，`fsr-swapchain.cpp`、`fsr-split-presenter.cpp` 是 MIT |
 | `window/qemu/0.60.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 251 | windows / all | `f8066786cc3cba1207144af07eea7ac14f465fb1` | 0.59.0 的 247 份补丁，加宏编辑、用显卡显示画面和熄屏照常出画面共 4 份；保留原作者和许可证 |
 | `window/qemu/0.59.0` | `platform/external/qemu` | `f0c183f1cc7456ecd6f3607f2f47893768ae4334` | 247 | windows / all | `0aba71b44b8d15a803e894630f6d98ebcaded65f` | 0.58.0 的 222 份补丁，加拖放、快捷设置、转屏、滚轮、第二批性能、输入法核对、F11 全屏和关窗收尾共 25 份；保留原作者和许可证 |
@@ -266,3 +267,7 @@ git am --keep-cr ../patches/engine/libslirp/17124834/*.patch
 ## Windows 0.62.0 独立窗口
 
 窗口源码按 `window/qemu/0.62.0` 回放，共 262 份补丁：0252 加原生出画窗口，可选 FSR、XeSS、DLSS 补帧和 FSR1 超分辨率，0253–0262 加 DLSS 超分辨率、引擎送来的真实深度和光流，并修正后端失败、最小化再恢复时的处理（都是 ModAVD/ModAVD#806）。默认全部关闭，关着时画面照旧由显卡显示。编译要带三家的 SDK，见[编窗口程序](../tools/build/README.md#编译)；运行库不随窗口发。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。
+
+## Windows 0.63.0 独立窗口
+
+窗口源码按 `window/qemu/0.63.0` 回放，共 265 份补丁：0263 让窗口的安全关机和最后一次保存先经管理器的套接字，没有应答再走 adb（ModAVD/ModAVD#1043）；0264 让按键映射从指定起点滑到按下时的鼠标位置（ModAVD/ModAVD#402）；0265 让触摸屏能直接在窗口里点按（ModAVD/ModAVD#1022）。0263 改的和新增的源文件是 Apache-2.0 文件头，另改没有文件头的 `CMakeLists.txt`；0264、0265 改的 `emulator-qt-window.cpp` 是 GPL-2.0 文件头，其余是 Apache-2.0。独立测试在主题的 `tests/` 里，不在补丁里。gfxstream 和 Crashpad 没有新补丁，仍用 0.53.0 和 0.51.0 的锁定树。Linux 独立窗口不在 Windows 组内。

@@ -1,0 +1,89 @@
+From d4dc96d8a04cf7e10cc31117e4f8599cdeafaec8 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 18:34:24 +0100
+Subject: [PATCH] fishtank: return to the graphics card's picture after the
+ native backend fails
+
+Without a runtime library or a supported card the native backend gives up, but the window kept painting with the CPU. Let the 0.60.0 graphics card path take over again.
+---
+ .../aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp   | 6 +++---
+ .../src/android/skin/qt/host-native-frame-window.cpp        | 4 ++++
+ .../src/android/skin/qt/host-native-frame-window.h          | 2 ++
+ 3 files changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index b59faf69..f92bdfca 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2499,7 +2499,7 @@ void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     if (dpr <= 0.0) dpr = 1.0;
+ #ifdef _WIN32
+     if (mFishtankView) {
+-        mGpuFits = !mHostNative && !guestPixels.isEmpty() && fitsGpuPicture();
++        mGpuFits = !guestPixels.isEmpty() && fitsGpuPicture();
+         if (mGpuShown && mGpuFits) {
+             const QRect room(mapFrom(parentWidget(), QPoint()), parentWidget()->size());
+             mGpuPicture->place(window()->internalWinId(), guestPixels, turns,
+@@ -2773,7 +2773,7 @@ void EmulatorQtWindow::updateFishtankFrame() {
+                                  : view.attached;
+     const int turns = target < 0 ? 0 : fishtank::correction(target, view.current.rotation);
+     presentFishtankFrame(turns);
+-    if (mHostNative && turns == 0 && !mGuestScreen.isNull()) {
++    if (mHostNative && !mHostNative->failed() && turns == 0 && !mGuestScreen.isNull()) {
+         mHostNative->enqueueOwnedFrame(mGuestScreen.scaledTo(mGuestScreen.frameSize(), 1.0));
+     }
+ }
+@@ -2829,7 +2829,7 @@ bool EmulatorQtWindow::takeFishtankFrame() {
+ // Qt paints there.
+ bool EmulatorQtWindow::fitsGpuPicture() const {
+     static const bool wanted = WindowsGpuPicture::wanted();
+-    if (!wanted || mHostNative || mGpuFailed || mInZoomMode ||
++    if (!wanted || (mHostNative && !mHostNative->failed()) || mGpuFailed || mInZoomMode ||
+         !ToolWindow::inWindowNav() || !mRotatedScreenMaskPixmap.isNull() ||
+         (!mGpuShown && !mFishtankView->fresh)) {
+         return false;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+index d64b1184..8ef3e9dd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.cpp
+@@ -565,6 +565,8 @@ struct HostNativeFrameWindow::Impl {
+              if(epoch!=e)return;
+              failed=true;ready=false;active=false;nativeShown=false;++epoch;clearQueuedLocked();
+             }
++            // Any child window keeps the graphics card's picture on its slower path.
++            if(hwnd)SetParent(hwnd,HWND_MESSAGE);
+             exposeOriginal();cv.notify_one();
+             qWarning()<<label(kind)<<"host display fallback:"<<QString::fromStdString(reason);
+         },Qt::QueuedConnection);
+@@ -889,6 +891,7 @@ void HostNativeFrameWindow::setViewport(const QRect& r,const QSize& size,bool vi
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage& frame){m->enqueue(frame,NativeClock::now());}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage& frame){const auto arrival=NativeClock::now();m->enqueue(frame.copy(),arrival);}
+ void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame> frame){m->enqueueRenderer(std::move(frame),NativeClock::now());}
++bool HostNativeFrameWindow::failed() const noexcept {return !m||m->failed;}
+ bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept {
+ #ifdef MODAVD_HOST_FRAMEGEN_DLSS
+     if(!m||m->kind!=Backend::Dlss||!modavd::rendererMetadataConsumerBuilt())return false;
+@@ -916,6 +919,7 @@ bool HostNativeFrameWindow::eventFilter(QObject*,QEvent*){return false;}
+ void HostNativeFrameWindow::enqueueOwnedFrame(const QImage&){}
+ void HostNativeFrameWindow::enqueueBorrowedFrame(const QImage&){}
+ void HostNativeFrameWindow::enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>){}
++bool HostNativeFrameWindow::failed() const noexcept{return true;}
+ bool HostNativeFrameWindow::canReceiveExplicitRendererFrame() const noexcept{return false;}
+ void HostNativeFrameWindow::notifyDisplay(uint32_t){}
+ bool HostNativeFrameWindow::presenting() const noexcept{return false;}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+index 4cf1c0f4..ed6b092d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/host-native-frame-window.h
+@@ -24,6 +24,8 @@ public:
+     void enqueueBorrowedFrame(const QImage& frame);
+     void notifyDisplay(uint32_t display);
+     bool presenting() const noexcept;
++    // GUI thread only. The backend gave up for good: the window shows the picture itself.
++    bool failed() const noexcept;
+     bool canReceiveExplicitRendererFrame() const noexcept;
+     void enqueueExplicitRendererFrame(std::shared_ptr<modavd::frame_inputs::PendingRendererFrame>);
+ protected:
+-- 
+2.54.0.windows.1
+

@@ -1,0 +1,578 @@
+From 8e9fc8b00cee9c008f74d621a1af2ed35fe5630b Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 18:34:35 +0100
+Subject: [PATCH] =?UTF-8?q?fishtank:=20=E5=85=B3=E7=AA=97=E5=8F=A3?=
+ =?UTF-8?q?=E6=97=B6=E5=85=88=E4=B8=8D=E7=BB=8F=20adb=20=E4=BF=9D=E5=AD=98?=
+ =?UTF-8?q?=E6=95=B0=E6=8D=AE=E5=92=8C=E5=85=B3=E6=9C=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窗口的安全关机先向 MODAVD_CONTROL_SOCKET 指的套接字请求 SYNC 和 SHUTDOWN，由客体里的小程序应答；没有应答再走原来的 adb 流程。最后一次同步、Windows 结束会话时的同步也一样。没有这个变量或套接字不存在时行为不变。
+
+Refs ModAVD/ModAVD#1043
+---
+ .../src/android/emulator-safe-shutdown.cpp    |  16 +++
+ .../modules/aemu-ui-window/CMakeLists.txt     |   2 +-
+ .../include/android/guest-control-request.h   |  29 +++++
+ .../include/android/safe-shutdown.h           |  22 +++-
+ .../src/android/guest-control-request.cpp     | 118 ++++++++++++++++++
+ .../src/android/safe-shutdown.cpp             | 105 ++++++++++++++--
+ .../test/android/safe-shutdown_unittest.cpp   | 100 +++++++++++++++
+ 7 files changed, 380 insertions(+), 12 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
+
+diff --git a/android/android-ui/modules/aemu-ui-headless/src/android/emulator-safe-shutdown.cpp b/android/android-ui/modules/aemu-ui-headless/src/android/emulator-safe-shutdown.cpp
+index 3014beba..c35d1ab4 100644
+--- a/android/android-ui/modules/aemu-ui-headless/src/android/emulator-safe-shutdown.cpp
++++ b/android/android-ui/modules/aemu-ui-headless/src/android/emulator-safe-shutdown.cpp
+@@ -18,8 +18,13 @@
+ #include "android/base/system/System.h"
+ #include "android/console.h"
+ #include "android/emulation/AdbHostServer.h"
++#include "android/guest-control-request.h"
+ #include "host-common/vm_operations.h"
+ 
++#include <functional>
++#include <string>
++#include <utility>
++
+ namespace android {
+ 
+ using base::System;
+@@ -69,6 +74,17 @@ SafeShutdown::Actions emulatorSafeShutdownActions() {
+     };
+     actions.resumePausedVm = &resumePausedVm;
+     actions.registerWithAdbServer = &registerWithAdbServer;
++    const std::string socket = System::get()->envGet("MODAVD_CONTROL_SOCKET");
++    // There is no such file yet if the window opens before QEMU listens, and
++    // none at all for an instance without the port: then asking fails at once.
++    if (!socket.empty()) {
++        actions.guestRequest = [socket](const std::string& verb, int timeoutMs,
++                                        std::function<void(bool)> done) {
++            base::async([socket, verb, timeoutMs, done = std::move(done)] {
++                done(requestFromGuest(socket, verb, timeoutMs));
++            });
++        };
++    }
+     return actions;
+ }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+index ff690f4b..18b345fc 100644
+--- a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+@@ -27,7 +27,7 @@ android_add_library(
+   LICENSE Apache-2.0
+   SOURCE_DIR src
+   INCLUDES include
+-  SRC android/safe-shutdown.cpp
++  SRC android/guest-control-request.cpp android/safe-shutdown.cpp
+   DEPS android-emu-adb-interface android-emu-base android-emu-base-headers
+        android-emu-utils)
+ 
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h b/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
+new file mode 100644
+index 00000000..78e4c996
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
+@@ -0,0 +1,29 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <string>
++
++namespace android {
++
++// Sends |verb| ("SYNC", "SHUTDOWN") to the ModAVD program in the guest, which
++// answers without adb, and returns whether it did what was asked within
++// |timeoutMs| (ModAVD#1043). The manager gives QEMU a virtio-serial port whose
++// other end is the Unix socket at |socketPath| (UTF-8). Always false but on
++// Windows.
++bool requestFromGuest(const std::string& socketPath,
++                      const std::string& verb,
++                      int timeoutMs);
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
+index de08fe57..6795cf62 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/safe-shutdown.h
+@@ -44,6 +44,11 @@ public:
+     // process if even that does not finish.
+     static constexpr int kPowerOffMs = 25000;
+     static constexpr int kGuardSec = 35;
++    // How long the program in the guest may take without adb: it answers a
++    // sync within a fraction of a second unless there is a lot to write, and a
++    // shutdown once Android, or else init, has begun it.
++    static constexpr int kGuestSyncMs = 3000;
++    static constexpr int kGuestShutdownMs = 11000;
+ 
+     enum class State {
+         Idle,
+@@ -91,6 +96,14 @@ public:
+         // shell (ModAVD#225: putting the display rotation back); none when
+         // empty or not set.
+         std::function<std::vector<std::string>()> beforeSync;
++        // Sends "SYNC" or "SHUTDOWN" to the program in the guest that answers
++        // without adb, and calls |done| on some other thread with whether it
++        // did so within |timeoutMs|. Not set when there is no such way
++        // (ModAVD#1043).
++        std::function<void(const std::string& verb,
++                           int timeoutMs,
++                           std::function<void(bool)> done)>
++                guestRequest;
+     };
+ 
+     // |name| starts the log lines. |adb| is asked for the interface when the
+@@ -129,16 +142,23 @@ public:
+     // have written more since: sync once more.
+     void syncForSessionEnd();
+     // Waits for the guest syncs that have not completed. Returns whether none
+-    // is left. Their callbacks run on the AdbInterface's thread, so waiting
++    // is left, and the last one, if it was asked for without adb, has not
++    // failed. Their callbacks run on the AdbInterface's thread, so waiting
+     // on the owner's thread does not hold them up.
+     bool waitForSyncs(std::chrono::milliseconds timeout);
+ 
+ private:
+     struct Shared;
+ 
++    // The first sync and Android's shutdown without adb, then with it if the
++    // guest does not answer.
++    void shutDownWithoutAdb();
++    void shutDownWithAdb(const std::vector<std::string>& beforeSync);
+     void requestGuestPowerOff();
+     void requestInitPowerOff();
+     void startSync();
++    void startSyncWithAdb();
++    void syncForSessionEndWithAdb();
+     // Adds -P <port> to an adb command. Returns false when this is a
+     // decoupled client without a port: the command must not run, or adb
+     // would fall back to 5037.
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp b/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
+new file mode 100644
+index 00000000..9cec100a
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
+@@ -0,0 +1,118 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/guest-control-request.h"
++
++#ifdef _WIN32
++// clang-format off
++#include <winsock2.h>
++#include <afunix.h>
++// clang-format on
++
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#include <random>
++#endif
++
++namespace android {
++
++#ifdef _WIN32
++
++namespace {
++
++bool talk(SOCKET s, const std::string& verb, int timeoutMs) {
++    using Clock = std::chrono::steady_clock;
++    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++    std::random_device random;
++    char id[17];
++    snprintf(id, sizeof(id), "%08x%08x", random(), random());
++    // The line break in front ends what a client that went away may have left
++    // half written.
++    const std::string request = "\n" + verb + " " + id + "\n";
++    if (send(s, request.data(), static_cast<int>(request.size()), 0) !=
++        static_cast<int>(request.size())) {
++        return false;
++    }
++    const std::string accepted = std::string("OK ") + id;
++    const std::string refused = std::string("ERR ") + id;
++    std::string pending;
++    while (true) {
++        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
++                                  deadline - Clock::now())
++                                  .count();
++        if (left <= 0) {
++            return false;
++        }
++        const DWORD limit = static_cast<DWORD>(left);
++        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
++                   reinterpret_cast<const char*>(&limit), sizeof(limit));
++        char buffer[256];
++        const int received = recv(s, buffer, sizeof(buffer), 0);
++        if (received <= 0) {
++            return false;
++        }
++        pending.append(buffer, received);
++        // Other lines are answers to someone else.
++        for (size_t end; (end = pending.find('\n')) != std::string::npos;) {
++            const std::string line = pending.substr(0, end);
++            pending.erase(0, end + 1);
++            if (line.compare(0, accepted.size(), accepted) == 0) {
++                return true;
++            }
++            if (line.compare(0, refused.size(), refused) == 0) {
++                return false;
++            }
++        }
++        if (pending.size() > 1024) {
++            pending.clear();
++        }
++    }
++}
++
++}  // namespace
++
++bool requestFromGuest(const std::string& socketPath,
++                      const std::string& verb,
++                      int timeoutMs) {
++    sockaddr_un address = {};
++    address.sun_family = AF_UNIX;
++    if (socketPath.empty() || socketPath.size() >= sizeof(address.sun_path)) {
++        return false;
++    }
++    memcpy(address.sun_path, socketPath.data(), socketPath.size());
++    WSADATA data;
++    if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
++        return false;
++    }
++    bool done = false;
++    const SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (s != INVALID_SOCKET) {
++        done = connect(s, reinterpret_cast<const sockaddr*>(&address),
++                       sizeof(address)) == 0 &&
++               talk(s, verb, timeoutMs);
++        closesocket(s);
++    }
++    WSACleanup();
++    return done;
++}
++
++#else
++
++bool requestFromGuest(const std::string&, const std::string&, int) {
++    return false;
++}
++
++#endif
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
+index a7231309..d6a05a81 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/safe-shutdown.cpp
+@@ -33,17 +33,21 @@ struct SafeShutdown::Shared {
+     std::mutex mutex;
+     std::condition_variable syncsDone;
+     int syncsInFlight = 0;
++    // The last sync asked for without adb came back and had failed.
++    bool syncFailed = false;
+     SafeShutdown* owner = nullptr;
+ 
+     void syncStarted() {
+         std::lock_guard<std::mutex> lock(mutex);
+         ++syncsInFlight;
++        syncFailed = false;
+     }
+ 
+-    void syncFinished() {
++    void syncFinished(bool failed = false) {
+         {
+             std::lock_guard<std::mutex> lock(mutex);
+             --syncsInFlight;
++            syncFailed = failed;
+         }
+         syncsDone.notify_all();
+     }
+@@ -160,6 +164,46 @@ void SafeShutdown::start() {
+     if (mActions.resumePausedVm()) {
+         dinfo("%s: the VM is paused; resuming it first", mName.c_str());
+     }
++    const std::vector<std::string> before =
++            mActions.beforeSync ? mActions.beforeSync()
++                                : std::vector<std::string>();
++    // The guest takes no words of its own without adb.
++    if (mActions.guestRequest && before.empty()) {
++        shutDownWithoutAdb();
++        return;
++    }
++    shutDownWithAdb(before);
++}
++
++void SafeShutdown::shutDownWithoutAdb() {
++    const auto shared = mShared;
++    const auto request = mActions.guestRequest;
++    const auto finish = [shared](bool accepted) {
++        Shared::post(shared, [accepted](SafeShutdown& self) {
++            if (self.mState != State::StoppingGuest) {
++                return;
++            }
++            if (accepted) {
++                dinfo("Guest shutdown command accepted without adb; waiting for Android to power off");
++                return;
++            }
++            dwarning("%s: the guest did not answer without adb; using adb",
++                     self.mName.c_str());
++            self.shutDownWithAdb({});
++        });
++    };
++    shared->syncStarted();
++    request("SYNC", kGuestSyncMs, [shared, request, finish](bool synced) {
++        shared->syncFinished();
++        if (!synced) {
++            finish(false);
++            return;
++        }
++        request("SHUTDOWN", kGuestShutdownMs, finish);
++    });
++}
++
++void SafeShutdown::shutDownWithAdb(const std::vector<std::string>& before) {
+     auto* adb = mAdb();
+     if (!adb) {
+         dwarning("%s has no ADB interface; syncing guest", mName.c_str());
+@@ -177,14 +221,11 @@ void SafeShutdown::start() {
+     // through its framework after this, so the settings it writes have time
+     // to reach the disk.
+     std::vector<std::string> guestWords;
+-    if (mActions.beforeSync) {
+-        const std::vector<std::string> before = mActions.beforeSync();
+-        if (!before.empty()) {
+-            dinfo("%s: running '%s ...' in the guest first", mName.c_str(),
+-                  before.front().c_str());
+-            guestWords.insert(guestWords.end(), before.begin(), before.end());
+-            guestWords.push_back(";");
+-        }
++    if (!before.empty()) {
++        dinfo("%s: running '%s ...' in the guest first", mName.c_str(),
++              before.front().c_str());
++        guestWords.insert(guestWords.end(), before.begin(), before.end());
++        guestWords.push_back(";");
+     }
+     guestWords.insert(guestWords.end(),
+                       {"sync", "&&", "getprop", "sys.boot_completed", "0"});
+@@ -330,6 +371,29 @@ void SafeShutdown::startSync() {
+ 
+     mState = State::Syncing;
+     mHost->stopPowerOffTimer();
++    if (!mActions.guestRequest) {
++        startSyncWithAdb();
++        return;
++    }
++    const auto shared = mShared;
++    shared->syncStarted();
++    mActions.guestRequest("SYNC", kGuestSyncMs, [shared](bool synced) {
++        shared->syncFinished();
++        Shared::post(shared, [synced](SafeShutdown& self) {
++            if (self.mState != State::Syncing) {
++                return;
++            }
++            if (!synced) {
++                self.startSyncWithAdb();
++                return;
++            }
++            dinfo("%s: guest synced; quitting", self.mName.c_str());
++            self.forceQuit();
++        });
++    });
++}
++
++void SafeShutdown::startSyncWithAdb() {
+     auto* adb = mAdb();
+     if (!adb) {
+         dwarning("%s could not run guest sync", mName.c_str());
+@@ -411,6 +475,25 @@ void SafeShutdown::syncForSessionEnd() {
+             return;
+         }
+     }
++    if (!mActions.guestRequest) {
++        syncForSessionEndWithAdb();
++        return;
++    }
++    dinfo("%s: syncing the guest once more as Windows ends the session",
++          mName.c_str());
++    const auto shared = mShared;
++    shared->syncStarted();
++    const std::string name = mName;
++    mActions.guestRequest("SYNC", kGuestSyncMs, [shared, name](bool synced) {
++        // Before the owner stops waiting: the process goes right after that.
++        if (!synced) {
++            dwarning("%s: the last guest sync failed", name.c_str());
++        }
++        shared->syncFinished(!synced);
++    });
++}
++
++void SafeShutdown::syncForSessionEndWithAdb() {
+     auto* adb = mAdb();
+     if (!adb) {
+         return;
+@@ -441,7 +524,9 @@ void SafeShutdown::syncForSessionEnd() {
+ bool SafeShutdown::waitForSyncs(std::chrono::milliseconds timeout) {
+     std::unique_lock<std::mutex> lock(mShared->mutex);
+     return mShared->syncsDone.wait_for(
+-            lock, timeout, [this] { return mShared->syncsInFlight == 0; });
++                   lock, timeout,
++                   [this] { return mShared->syncsInFlight == 0; }) &&
++           !mShared->syncFailed;
+ }
+ 
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
+index b9f83cd6..66c23405 100644
+--- a/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
++++ b/android/android-ui/modules/aemu-ui-window/test/android/safe-shutdown_unittest.cpp
+@@ -145,6 +145,12 @@ protected:
+         };
+         actions.registerWithAdbServer = [this] { ++registrations; };
+         actions.beforeSync = [this] { return beforeSync; };
++        if (withGuestRequest) {
++            actions.guestRequest = [this](const std::string& verb, int,
++                                          std::function<void(bool)> done) {
++                requests.push_back({verb, std::move(done)});
++            };
++        }
+         if (adbServerPort) {
+             actions.adbServerPort = [this] { return *adbServerPort; };
+         }
+@@ -164,6 +170,12 @@ protected:
+     bool vmPaused = false;
+     std::vector<std::string> beforeSync;
+     std::optional<int> adbServerPort;
++    struct Request {
++        std::string verb;
++        std::function<void(bool)> done;
++    };
++    bool withGuestRequest = false;
++    std::vector<Request> requests;
+ };
+ 
+ }  // namespace
+@@ -209,6 +221,94 @@ TEST_F(SafeShutdownTest, SyncsThenAsksAndroidToPowerOff) {
+     EXPECT_EQ(host.quits, 0);
+ }
+ 
++TEST_F(SafeShutdownTest, NeedsNoAdbWhenTheGuestAnswersWithoutIt) {
++    withGuestRequest = true;
++    adbServerPort = -1;
++    auto shutdown = make();
++    shutdown->start();
++    ASSERT_EQ(requests.size(), 1u);
++    EXPECT_EQ(requests[0].verb, "SYNC");
++    EXPECT_FALSE(shutdown->waitForSyncs(kNoWait));
++    requests[0].done(true);
++    EXPECT_TRUE(shutdown->waitForSyncs(kNoWait));
++    ASSERT_EQ(requests.size(), 2u);
++    EXPECT_EQ(requests[1].verb, "SHUTDOWN");
++    requests[1].done(true);
++    host.runTasks();
++    EXPECT_EQ(shutdown->state(), State::StoppingGuest);
++    EXPECT_EQ(host.timerMs, SafeShutdown::kPowerOffMs);
++    EXPECT_FALSE(shutdown->skippedGuestShutdown());
++
++    // Android did not make it in time: one more sync, then the quit.
++    shutdown->powerOffTimedOut();
++    ASSERT_EQ(requests.size(), 3u);
++    EXPECT_EQ(requests[2].verb, "SYNC");
++    EXPECT_EQ(host.quits, 0);
++    requests[2].done(true);
++    host.runTasks();
++    EXPECT_EQ(host.quits, 1);
++    EXPECT_TRUE(adb.commands.empty());
++    EXPECT_EQ(registrations, 0);
++}
++
++TEST_F(SafeShutdownTest, TurnsToAdbWhenTheGuestDoesNotAnswer) {
++    withGuestRequest = true;
++    for (const bool synced : {false, true}) {
++        requests.clear();
++        adb.commands.clear();
++        auto shutdown = make();
++        shutdown->start();
++        requests.at(0).done(synced);
++        if (synced) {
++            requests.at(1).done(false);
++        }
++        EXPECT_TRUE(adb.commands.empty());
++        host.runTasks();
++        ASSERT_EQ(adb.commands.size(), 1u);
++        EXPECT_EQ(adb.line(0), kFirstSync);
++
++        shutdown->powerOffTimedOut();
++        requests.back().done(false);
++        host.runTasks();
++        ASSERT_EQ(adb.commands.size(), 2u);
++        EXPECT_EQ(adb.line(1), kSync);
++    }
++}
++
++TEST_F(SafeShutdownTest, SessionEndSyncsWithoutAdb) {
++    withGuestRequest = true;
++    auto shutdown = make();
++    shutdown->start();
++    shutdown->syncForSessionEnd();
++    EXPECT_EQ(requests.size(), 1u);  // the first sync is still under way
++    requests[0].done(true);
++    shutdown->syncForSessionEnd();
++    ASSERT_EQ(requests.size(), 3u);
++    EXPECT_EQ(requests[2].verb, "SYNC");
++    EXPECT_FALSE(shutdown->waitForSyncs(kNoWait));
++    requests[2].done(true);
++    EXPECT_TRUE(shutdown->waitForSyncs(kNoWait));
++
++    // One that fails is not taken for a saved guest.
++    shutdown->syncForSessionEnd();
++    ASSERT_EQ(requests.size(), 4u);
++    requests[3].done(false);
++    EXPECT_FALSE(shutdown->waitForSyncs(kNoWait));
++    shutdown->syncForSessionEnd();
++    ASSERT_EQ(requests.size(), 5u);
++    requests[4].done(true);
++    EXPECT_TRUE(shutdown->waitForSyncs(kNoWait));
++}
++
++TEST_F(SafeShutdownTest, WordsForTheGuestNeedAdb) {
++    withGuestRequest = true;
++    beforeSync = {"true"};
++    auto shutdown = make();
++    shutdown->start();
++    EXPECT_TRUE(requests.empty());
++    EXPECT_EQ(adb.commands.size(), 1u);
++}
++
+ TEST_F(SafeShutdownTest, StartIsOnce) {
+     auto shutdown = make();
+     shutdown->start();
+-- 
+2.56.1.windows.2
+
