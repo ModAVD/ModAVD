@@ -10,11 +10,12 @@
 | --- | --- |
 | `window-sparse.ps1` | 精简检出：Qt、common、clang 三个预编译项目只检出 Windows 要的部分 |
 | `fishtank.py` | `build` 子命令只编、只装 `fishtank` 一个目标；`install` 子命令把 `fishtank.exe` 放进一份 SDK 并检查它导入的 DLL |
+| `framegen.py`、`framegen-sdk.json` | 补帧和超分用的三家 SDK：下载、核对、只取头文件；编完检查三个后端都在 |
 | `package-window.py` | 把编好的窗口打成独立归档，核对源码锁、文件清单和许可证 |
 | `window-source-lock.json` | 这一版窗口用的全部源码仓库和提交 |
 | `window-runtime-files.txt` | 归档里必须有的文件 |
 | `build-sdk.ps1` | 经典引擎的旧构建脚本，[已停用](#经典引擎已停用) |
-| `test_fishtank.py`、`test_package_window.py` | 离线测试（CI 跑） |
+| `test_fishtank.py`、`test_framegen.py`、`test_package_window.py` | 离线测试（CI 跑） |
 
 发版时怎么用归档见 [tools/pubrel/README.md](../pubrel/README.md)「组装和核验」。整包版本号怎么定见 [RELEASING.md](../../RELEASING.md)「整包版本号」。
 
@@ -131,11 +132,24 @@ if ($LASTEXITCODE -ne 0) { throw 'Window checkout failed; stop before configurin
 ```powershell
 $objs = Join-Path $src 'objs'
 Set-Location -LiteralPath (Join-Path $src 'external/qemu')
-python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
+$framegen = @(python "$modavd/tools/build/framegen.py" prepare --out (Join-Path (Split-Path $src) 'framegen-sdk') --gfxstream '<引擎的 gfxstream 仓库>')
+if ($LASTEXITCODE -ne 0) { throw 'Frame generation SDKs are not ready' }
+$framegen = @($framegen | ForEach-Object { '--cmake_option'; $_ })
+python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest @framegen
 if ($LASTEXITCODE -ne 0) { throw 'Fishtank configure failed' }
 python "$modavd/tools/build/fishtank.py" build --aosp $src --objs $objs
 if ($LASTEXITCODE -ne 0) { throw 'Fishtank build failed' }
+python "$modavd/tools/build/framegen.py" check --install (Join-Path $objs 'distribution-fishtank/fishtank')
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank lacks a frame generation backend' }
 ```
+
+`framegen.py prepare` 取补帧和超分要用的三家 SDK（FSR、XeSS、DLSS），版本和 SHA-256 钉在 `framegen-sdk.json`，再从引擎的 gfxstream 里取出两边共用的 `capture-v4-wire.h`，然后打印四个 CMake 参数。下载的东西留在 `--out` 下的 `dl\`，删了会重新下。取不到或核对不过就停。
+
+- `--gfxstream` 是有本版引擎 gfxstream 提交的 Git 仓库：编引擎的 `hardware/google/gfxstream`，或 [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream) 的克隆。默认用 `patches/series.json` 里 `engine/gfxstream` 登记的提交；引擎补丁还没登记时，用 `--gfxstream-commit` 指定。
+- 配置前把 Windows SDK 的 `bin\10.0.26100.0\x64` 加进 PATH，编着色器要里面的 `dxc.exe`。
+- 少了 SDK，CMake 不报错，只是不编那个后端，所以编完要跑 `framegen.py check`。它在 `fishtank.exe` 里找每个后端加载运行库的代码；`.mdpr` 段只说明有 DLSS 的 SDK，不能当依据。
+- 三家的运行库不随窗口发，由管理器从官方下载。`check` 看到安装目录里有就停。
+- 窗口源码是 0.60.0 或更早的没有这些后端，跳过这几步。自己改别的地方时也可以不带 SDK 编，但这样的窗口打不了包。
 
 组件装到 `$objs\distribution-fishtank\fishtank\`。自己改着试时，可以在装好的 `sdk\emulator` 的**副本**上运行 `fishtank.py install --objs $objs --engine <副本路径> --require-same-dlls`，它检查 DLL 并覆盖目标的 `fishtank.exe`。不要对正在用的 SDK 跑。
 
@@ -151,7 +165,8 @@ python -I tools/build/package-window.py --source <精简根> --install <精简�
 
 - 生效的清单和同步过的项目与锁完全一致，每个项目都没有本地改动，HEAD 是锁定的提交；
 - 窗口 EXE 直接导入的 DLL 都在，安装目录和 `window-runtime-files.txt` 一个不多、一个不少，包括 Qt WebEngine 的两处资源；
-- 许可目录里有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，Qt 的 `LGPL-3.0.txt`、`GPL-3.0.txt` 全文，`GPL-2.0.txt`（和锁定 QEMU 检出里的 `external/qemu/COPYING` 相同），以及适用的第三方许可文本。`NOTICE.csv` 的「Binaries using the license」列要逐个列出 Qt DLL 和 `lib64/qt/` 下的文件。依赖没变时，用 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 里上一版窗口 ZIP 的 `LICENSES` 目录，去掉里面的 `window-source-lock.json`，再把 `NOTICE.txt`、`NOTICE.csv` 里 ModAVDQemu 的提交和窗口版本改成本版的，不管原来写的是哪一版（提交看 `window-source-lock.json` 的 `external/qemu`）。打包脚本不核这两处，漏改了源码链接就是旧的。
+- 窗口源码里有补帧后端时，三个后端都编进去了，目录里没有厂商的运行库（和 `framegen.py check` 相同）；
+- 许可目录里有窗口专用的 `NOTICE.txt`、`NOTICE.csv`，Qt 的 `LGPL-3.0.txt`、`GPL-3.0.txt` 全文，`GPL-2.0.txt`（和锁定 QEMU 检出里的 `external/qemu/COPYING` 相同），以及适用的第三方许可文本。`NOTICE.csv` 的「Binaries using the license」列要逐个列出 Qt DLL 和 `lib64/qt/` 下的文件。依赖没变时，用 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 里上一版窗口 ZIP 的 `LICENSES` 目录，去掉里面的 `window-source-lock.json`，再把 `NOTICE.txt`、`NOTICE.csv` 里 ModAVDQemu 的提交和窗口版本改成本版的，不管原来写的是哪一版（提交看 `window-source-lock.json` 的 `external/qemu`）。打包脚本不核这两处，漏改了源码链接就是旧的。第一次带补帧后端的版本，还要把 `framegen.py prepare` 取出的 `fsr\Kits\FidelityFX\docs\license.md` 和 `streamline\license.txt` 放进许可目录，并在两份 NOTICE 里加上：这两家有代码编进了 `fishtank.exe`。
 
 有一项不对就停。产出是 ZIP 和一份清单 JSON，清单记着 ZIP 和逐个文件的大小、SHA-256；ZIP 里带一份源码锁。
 

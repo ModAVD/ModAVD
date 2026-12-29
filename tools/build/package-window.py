@@ -19,6 +19,7 @@ ROOT = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(ROOT / "scripts")]
 import checks
 import fishtank
+import framegen
 import window_source
 from window_source import ordinary
 
@@ -84,6 +85,12 @@ def check_qemu_full_license(source, licenses):
     norm = lambda p: p.read_bytes().replace(b"\r\n", b"\n")
     if norm(original) != norm(supplied):
         raise ValueError("GPL-2.0.txt differs from the full COPYING at the locked QEMU commit")
+
+
+def check_framegen(source, install):
+    """A window whose source has the frame generation backends must have been built with all of them."""
+    if framegen.has_framegen(source):
+        framegen.check(install)
 
 
 def package_files(install, licenses):
@@ -183,9 +190,11 @@ def main():
         commit, lock = lock_checkout(args.source, args.version)
         check_qemu_full_license(args.source, args.licenses)
         fishtank.check_dependencies(args.install / fishtank.EXE, args.install)
+        check_framegen(args.source, args.install)
         files = build_archive(args.install, args.licenses, args.output, version=args.version, commit=commit,
                               toolchain=args.toolchain, protocol=args.protocol, source_lock=lock)
-    except (OSError, ValueError, subprocess.SubprocessError, fishtank.FishtankError) as exc:
+    except (OSError, ValueError, subprocess.SubprocessError, fishtank.FishtankError,
+            framegen.FramegenError) as exc:
         parser.exit(1, f"{exc}\n")
     print("\n".join(map(str, files)))
 

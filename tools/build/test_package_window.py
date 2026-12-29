@@ -91,6 +91,17 @@ class WindowProducerTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, f"{count}-entry project lock"):
             read()
 
+    def test_window_source_with_frame_generation_needs_every_backend(self):
+        cmake = self.install.parent / window.framegen.UI_CMAKE
+        cmake.parent.mkdir(parents=True)
+        cmake.write_text("target_sources(aemu-ui-qt)", encoding="utf-8")
+        window.check_framegen(self.install.parent, self.install)
+        cmake.write_text('set(MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT "")', encoding="utf-8")
+        with self.assertRaisesRegex(window.framegen.FramegenError, "built without: FSR, XeSS, DLSS"):
+            window.check_framegen(self.install.parent, self.install)
+        (self.install / "fishtank.exe").write_bytes(b"\0\0".join(window.framegen.MARKERS.values()))
+        window.check_framegen(self.install.parent, self.install)
+
     def test_real_zip_round_trip_and_canonical_required_case(self):
         archive, manifest = self.create()
         info, transport = release_tools.checked_window_archive(archive, manifest, self.version, registration=self.registration)

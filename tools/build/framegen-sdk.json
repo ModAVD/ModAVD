@@ -1,0 +1,29 @@
+{
+  "fsr": {
+    "version": "2.4.0",
+    "option": "MODAVD_HOST_FRAMEGEN_FSR_SDK_ROOT",
+    "url": "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK.git",
+    "commit": "7539ae8b6568ad29ed78a753404351daf3b5cca7",
+    "paths": [
+      "Kits/FidelityFX/api/include",
+      "Kits/FidelityFX/api/internal/gpu",
+      "Kits/FidelityFX/framegeneration/include",
+      "Kits/FidelityFX/upscalers/fsr3/include/gpu/fsr1",
+      "Kits/FidelityFX/docs/license.md"
+    ]
+  },
+  "xess": {
+    "version": "3.0.2",
+    "option": "MODAVD_HOST_FRAMEGEN_XESS_SDK_ROOT",
+    "url": "https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip",
+    "sha256": "88b8a373f30e33f3558a77a93e634f11b8132fc3047ea1a8edeead32b8471990",
+    "paths": ["inc", "LICENSE.txt"]
+  },
+  "streamline": {
+    "version": "2.14.16",
+    "option": "MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT",
+    "url": "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip",
+    "sha256": "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b",
+    "paths": ["include", "license.txt"]
+  }
+}
