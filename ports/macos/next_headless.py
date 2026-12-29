@@ -33,13 +33,11 @@ PINS = json.loads((HERE / "next-headless.json").read_bytes())
 SCOPE = "N2/N3 isolated local packaging and tests only"
 MARKER = ".modavd-next-local.json"
 CONFIG = "mas-avd.json"
+SDK_ROUTE = "/repository2-3.xml"
+PLAY_ROUTE = "/sys-img/google_apis_playstore/sys-img2-3.xml"
 CATALOGS = {
-    "/repository2-3.xml": ("sdk.xml", {
-        "6673061ae88325abbee208c52bcab1e9a5cfd3c73fbbaab9df155639d1c62d2e",  # N0a
-        "352f67bfc17d846b95cd794866e6d13ee234ea20a2f4b37370471b78794f5665",  # 2026-12-27 UTC
-    }),
-    "/sys-img/google_apis_playstore/sys-img2-3.xml":
-        ("play.xml", {"4fec2f65616f6daabf4e0a37bb275924bea37c6948a74b4631dd1c8e56e67e66"}),
+    SDK_ROUTE: ("sdk.xml", "{http://schemas.android.com/sdk/android/repo/repository2/03}sdk-repository"),
+    PLAY_ROUTE: ("play.xml", "{http://schemas.android.com/sdk/android/repo/sys-img2/03}sdk-sys-img"),
 }
 PROGRAMS = {"emulators;17204250": "engine-next", "emulator": "emulator"}
 COMPONENTS = {"platform-tools": "platform-tools",
@@ -98,12 +96,77 @@ def check_consent(path, schema=2):
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def one(node, path):
+    children = node.findall(path)
+    require(len(children) == 1, f"Missing or ambiguous catalog field: {path}")
+    return children[0]
+
+
+def catalog_package(root, pin):
+    # SDK and Preview can publish the same path on different channels.
+    package = pin["package"]
+    channel = "channel-2" if package.startswith("emulators;") else "channel-0"
+    matches = [p for p in root.findall("remotePackage") if p.get("path") == package
+               and one(p, "channelRef").get("ref") == channel]
+    require(len(matches) == 1, f"Missing or ambiguous catalog package: {package}")
+    entry, = matches
+    require(one(entry, "uses-license").get("ref") == pin["license_id"], f"Wrong license: {package}")
+    revision = one(entry, "revision")
+    expected = pin["revision"].split(".")
+    require([e.tag for e in revision] == ["major", "minor", "micro"][:len(expected)]
+            and all(re.fullmatch(r"[0-9]{1,9}", e.text or "") for e in revision), f"Invalid revision: {package}")
+    image = package == COMPONENTS["system-image"]
+    arch = "aarch64" if package in PROGRAMS else None
+    os_name = None if image else "macosx"
+    choices = [a for a in one(entry, "archives").findall("archive")
+               if a.findtext("host-os") == os_name and a.findtext("host-arch") == arch]
+    require(len(choices) == 1, f"Missing or ambiguous archive: {package}")
+    archive, = choices
+    require(len(archive.findall("host-os")) == int(os_name is not None)
+            and len(archive.findall("host-arch")) == int(arch is not None), f"Wrong host: {package}")
+    complete = one(archive, "complete")
+    url = one(complete, "url").text
+    name = pin["url"].rsplit("/", 1)[-1]
+    actual = [e.text for e in revision]
+    if package == "platform-tools" and list(map(int, actual)) > list(map(int, expected)):
+        # Google's moving stable slot no longer lists our offline 37.0.1.
+        # Never substitute the newer ZIP or let it claim the old filename.
+        require(url == f"platform-tools_r{'.'.join(actual)}-darwin.zip" and url != name
+                and re.fullmatch(r"[1-9][0-9]{0,11}", one(complete, "size").text or ""),
+                "Conflicting platform-tools archive")
+        return
+    require(actual == expected and url == name and one(complete, "size").text == str(pin["size"]),
+            f"Catalog package changed: {package}")
+
+
 def catalogs(directory):
+    # Catalogs supply license text, never installation choices. Forward only
+    # the exact, verified texts to the local mirror. No third-party XML is
+    # reparsed by Manager. stage_inputs still checks every ZIP's SHA-256.
     result = {}
-    for route, (name, digests) in CATALOGS.items():
+    for route, (name, tag) in CATALOGS.items():
         data = read_file(directory / name, 16 << 20)
-        require(hashlib.sha256(data).hexdigest() in digests, f"Catalog changed: {name}")
-        result[route] = data
+        require(b"<!DOCTYPE" not in data and b"\0" not in data, f"Invalid catalog: {name}")
+        try:
+            root = ET.fromstring(data.decode("utf-8"))
+        except (ET.ParseError, UnicodeError):
+            raise ValueError(f"Invalid catalog: {name}") from None
+        require(root.tag == tag, f"Wrong catalog: {name}")
+        output = ET.Element(tag)
+        seen = set()
+        for pin in PINS:
+            if (pin["package"] == COMPONENTS["system-image"]) != (route == PLAY_ROUTE):
+                continue
+            catalog_package(root, pin)
+            key = pin["license_id"]
+            if key not in seen:
+                nodes = [el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
+                require(len(nodes) == 1 and nodes[0] in root and nodes[0].text and not len(nodes[0]),
+                        f"Missing or ambiguous license: {key}")
+                ET.SubElement(output, "license", id=key).text = nodes[0].text
+                seen.add(key)
+        result[route] = ET.tostring(output, encoding="utf-8")
+    license_texts(result)
     return result
 
 
@@ -113,7 +176,7 @@ def license_texts(data):
     for row in PINS:
         key = row["license_id"]
         if key not in result:
-            source = "/sys-img/google_apis_playstore/sys-img2-3.xml" if key == "android-sdk-arm-dbt-license" else "/repository2-3.xml"
+            source = PLAY_ROUTE if key == "android-sdk-arm-dbt-license" else SDK_ROUTE
             nodes = [el for el in ET.fromstring(data[source])
                      if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
             require(len(nodes) == 1 and nodes[0].text and not len(nodes[0]), f"Missing or ambiguous license: {key}")

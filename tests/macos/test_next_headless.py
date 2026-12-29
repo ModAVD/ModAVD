@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError
@@ -68,7 +69,7 @@ class NextPackage(unittest.TestCase):
             nextpkg.license_texts({"/repository2-3.xml":
                                    b'<sdk><license id="android-sdk-preview-license">different</license></sdk>'})
         (self.pool / "sdk.xml").write_text("different")
-        with self.assertRaisesRegex(ValueError, "Catalog changed"):
+        with self.assertRaisesRegex(ValueError, "Invalid catalog"):
             nextpkg.catalogs(self.pool)
         pin = dict(nextpkg.PINS[0], size=3)
         (self.pool / pin["url"].rsplit("/", 1)[-1]).write_bytes(b"bad")
@@ -79,17 +80,99 @@ class NextPackage(unittest.TestCase):
                 nextpkg.stage_inputs(temp, temp, self.pool)
             run.assert_not_called()
 
-    def test_catalog_pins_are_per_file(self):
-        sdk, play = self.pool / "sdk.xml", self.pool / "play.xml"
-        play.write_bytes(b"play")
-        pins = {"/sdk": (sdk.name, {hashlib.sha256(data).hexdigest() for data in (b"old", b"new")}),
-                "/play": (play.name, {hashlib.sha256(b"play").hexdigest()})}
-        with mock.patch.object(nextpkg, "CATALOGS", pins):
-            for data in (b"old", b"new"):
-                sdk.write_bytes(data)
-                self.assertEqual(nextpkg.catalogs(self.pool), {"/sdk": data, "/play": b"play"})
-            play.write_bytes(b"new")
-            with self.assertRaisesRegex(ValueError, "Catalog changed: play.xml"):
+    def catalog_inputs(self):
+        docs = {route: ET.Element(tag) for route, (_, tag) in nextpkg.CATALOGS.items()}
+        pins = copy.deepcopy(nextpkg.PINS)
+        for row in pins:
+            image = row["package"] == nextpkg.COMPONENTS["system-image"]
+            root = docs[nextpkg.PLAY_ROUTE if image else nextpkg.SDK_ROUTE]
+            key = row["license_id"]
+            text = f"terms & conditions for {key}\n"
+            row["license_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+            if root.find(f"license[@id='{key}']") is None:
+                ET.SubElement(root, "license", id=key).text = text
+            node = ET.SubElement(root, "remotePackage", path=row["package"])
+            ET.SubElement(node, "uses-license", ref=key)
+            ET.SubElement(node, "channelRef", ref="channel-2" if key == "android-sdk-preview-license" else "channel-0")
+            rev = ET.SubElement(node, "revision")
+            for name, part in zip(("major", "minor", "micro"), row["revision"].split(".")):
+                ET.SubElement(rev, name).text = part
+            archive = ET.SubElement(ET.SubElement(node, "archives"), "archive")
+            if not image:
+                ET.SubElement(archive, "host-os").text = "macosx"
+                if row["package"] != "platform-tools":
+                    ET.SubElement(archive, "host-arch").text = "aarch64"
+            complete = ET.SubElement(archive, "complete")
+            ET.SubElement(complete, "size").text = str(row["size"])
+            ET.SubElement(complete, "url").text = row["url"].rsplit("/", 1)[-1]
+        return pins, docs
+
+    def read_catalogs(self, pins, docs):
+        for route, doc in docs.items():
+            (self.pool / nextpkg.CATALOGS[route][0]).write_bytes(ET.tostring(doc, encoding="utf-8"))
+        with mock.patch.object(nextpkg, "PINS", pins):
+            return nextpkg.catalogs(self.pool)
+
+    def test_catalog_ignores_unrelated_changes_and_only_serves_pinned_licenses(self):
+        pins, docs = self.catalog_inputs()
+        expected = self.read_catalogs(pins, docs)
+        sdk = docs[nextpkg.SDK_ROUTE]
+        ET.SubElement(sdk, "remotePackage", path="unrelated")
+        ET.SubElement(sdk, "license", id="other").text = "another license"
+        self.assertEqual(self.read_catalogs(pins, docs), expected)
+        for data in expected.values():
+            self.assertNotIn(b"remotePackage", data)
+            self.assertNotIn(b"another license", data)
+        platform = sdk.find("remotePackage[@path='platform-tools']")
+        platform.find("revision/micro").text = "3"
+        with self.assertRaises(ValueError):
+            self.read_catalogs(pins, docs)  # newer release claiming the pinned URL
+        platform.find(".//url").text = "platform-tools_r37.0.3-darwin.zip"
+        self.assertEqual(self.read_catalogs(pins, docs), expected)
+        self.assertEqual(pins[-1]["revision"], "37.0.1")
+        platform.find(".//size").text = "0"
+        with self.assertRaises(ValueError):
+            self.read_catalogs(pins, docs)
+
+    def test_catalog_refuses_changed_or_ambiguous_inputs(self):
+        for target in ("license", "duplicate", "nested", "moved", "channel", "host", "version",
+                       "size", "url", "license-ref", "duplicate-package", "duplicate-field", "wrong-route"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                pins, docs = self.catalog_inputs()
+                sdk = docs[nextpkg.SDK_ROUTE]
+                node = sdk.find("remotePackage")
+                if target == "license":
+                    sdk.find("license").text = "changed"
+                elif target == "duplicate":
+                    sdk.append(copy.deepcopy(sdk.find("license")))
+                elif target == "nested":
+                    node.append(copy.deepcopy(sdk.find("license")))
+                elif target == "moved":
+                    sdk.remove(node)
+                elif target == "channel":
+                    node.find("channelRef").set("ref", "channel-0")
+                elif target == "host":
+                    node.find(".//host-arch").text = "x64"
+                elif target == "version":
+                    node.find("revision/micro").text = "12"
+                elif target == "size":
+                    docs[nextpkg.PLAY_ROUTE].find(".//size").text = "1"
+                elif target == "url":
+                    node.find(".//url").text = "../other.zip"
+                elif target == "license-ref":
+                    node.find("uses-license").set("ref", "android-sdk-license")
+                elif target == "duplicate-package":
+                    sdk.append(copy.deepcopy(node))
+                elif target == "duplicate-field":
+                    node.append(copy.deepcopy(node.find("revision")))
+                else:
+                    docs[nextpkg.PLAY_ROUTE] = sdk
+                self.read_catalogs(pins, docs)
+
+    def test_catalog_disallows_dtd_and_non_utf8(self):
+        for data in (b'<!DOCTYPE sdk><sdk/>', b'<sdk>\xff</sdk>', b'<\0s\0d\0k\0/>'):
+            (self.pool / "sdk.xml").write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "Invalid catalog"):
                 nextpkg.catalogs(self.pool)
 
     def test_license_selection_matches_manager_whitespace(self):
