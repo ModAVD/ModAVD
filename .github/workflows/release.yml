@@ -1,7 +1,7 @@
-# Releases a version that keeps the engine of the previous one: from choosing the components to the public release, without
-# anybody's computer (ModAVD/ModAVD#958). How to use it: RELEASING.md.
+# Releases a version, from choosing the components to the public release, without anybody's computer (ModAVD/ModAVD#958). The engine
+# and the window are built and registered before that. How to use it: RELEASING.md.
 #
-# A window that was built again has to be tested on a device first (output `gate` of the step `start`). Then it takes two runs, each with
+# An engine or a window that was built again has to be tested on a device first (output `gate` of the step `start`). Then it takes two runs, each with
 # its own approval: with `make` this one ends when the release PR and its package are there; with `ready` somebody tested that
 # package and wrote the result into the PR, and it goes on from there without making anything again. Otherwise `gate` is empty.
 #
@@ -17,7 +17,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 版本号，比如 0.60.1。留空就是上一版第三位加一；接着做停在半路的版本时要填 / Leave empty for the next one
+        description: 版本号，比如 0.60.1。留空就是下一版，登记了新引擎的第二位加一；接着做停在半路的版本时要填 / Leave empty for the next one
         required: false
         type: string
       dry_run:
@@ -184,6 +184,18 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: python -B -I -X utf8 $env:TOOL start "--version=$env:VERSION" --repository . --history (Join-Path $env:RUNNER_TEMP 'history') --output $env:GITHUB_OUTPUT
 
+      # A new engine is pushed to repositories of its own. Also before anything is pushed: the app may not be installed there.
+      - name: See that the app reaches the repositories of the engine
+        id: engine-identity
+        if: ${{ steps.start.outputs.engine == 'true' }}
+        uses: $/.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ModAVDGoldfish,ModAVDQemu,ModAVDGfxstream,ModAVDLibslirp
+          contents: write
+          workflows: write # these repositories have workflows of their upstream projects
+
       # Until the release PR is merged
       - name: Choose the components, collect the notes
         id: prepare
@@ -275,7 +287,7 @@ jobs:
           VERSION: ${{ steps.start.outputs.version }}
         run: python -B -I -X utf8 $env:TOOL checks --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD')
 
-      # The end of the first run with a new window
+      # The end of the first run with a new engine or window
       - name: Say what has to be tested
         id: hand-over
         if: ${{ steps.start.outputs.gate == 'make' }}
@@ -307,6 +319,28 @@ jobs:
           RUN: ${{ steps.package.outputs.run || steps.tested.outputs.run }}
           ATTEMPT: ${{ steps.package.outputs.attempt || steps.tested.outputs.attempt }}
         run: python -B -I -X utf8 $env:TOOL merge --version $env:VERSION --checkout (Join-Path $env:WORK 'ModAVD') --run $env:RUN --attempt $env:ATTEMPT --output $env:GITHUB_OUTPUT
+
+      - name: Token for the repositories of the engine
+        id: sources-token
+        if: ${{ steps.start.outputs.engine == 'true' && steps.start.outputs.gate != 'make' }}
+        uses: $/.github/actions/release-token
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          repositories: ModAVDGoldfish,ModAVDQemu,ModAVDGfxstream,ModAVDLibslirp
+          contents: write
+          workflows: write # these repositories have workflows of their upstream projects
+      # Made again from the merged commit, with the same result as before the release PR; only creates branches and tags
+      - name: Publish the source of the engine
+        id: sources
+        if: ${{ steps.start.outputs.engine == 'true' && steps.start.outputs.gate != 'make' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TOKEN: ${{ steps.sources-token.outputs.token }}
+          VERSION: ${{ steps.start.outputs.version }}
+          PREVIOUS: ${{ steps.start.outputs.previous }}
+          COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
+        run: python -B -I -X utf8 $env:TOOL sources --version $env:VERSION --previous $env:PREVIOUS --commit $env:COMMIT --repository . --work (Join-Path $env:RUNNER_TEMP 'engine-sources')
 
       - name: Have the draft made
         id: draft
@@ -374,11 +408,12 @@ jobs:
           COMMIT: ${{ steps.merge.outputs.commit || steps.start.outputs.commit }}
           JOB: ${{ job.status }}
           STEPS: >-
-            identity=${{ steps.identity.outcome }} start=${{ steps.start.outcome }} prepare=${{ steps.prepare.outcome }} agree=${{ steps.agree.outcome }}
+            identity=${{ steps.identity.outcome }} start=${{ steps.start.outcome }}
+            engine-identity=${{ steps.engine-identity.outcome }} prepare=${{ steps.prepare.outcome }} agree=${{ steps.agree.outcome }}
             tested=${{ steps.tested.outcome }} push=${{ steps.push.outcome }} package=${{ steps.package.outcome }}
             pull-request=${{ steps.pull-request.outcome }} checks=${{ steps.checks.outcome }}
             hand-over=${{ steps.hand-over.outcome }} merge=${{ steps.merge.outcome }}
-            draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }}
+            sources=${{ steps.sources.outcome }} draft=${{ steps.draft.outcome }} publish=${{ steps.publish.outcome }}
             merge-back=${{ steps.merge-back.outcome }} follow=${{ steps.follow.outcome }}
         run: |
           python -B -I -X utf8 $env:TOOL report "--version=$env:VERSION" "--previous=$env:PREVIOUS" "--commit=$env:COMMIT" "--job=$env:JOB" @(-split $env:STEPS)

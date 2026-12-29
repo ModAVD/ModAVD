@@ -40,7 +40,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
     'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
-    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText')
+    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText', 'Get-EngineSourcesOnGitHub')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -269,7 +269,13 @@ Write-Host '== -Unattended'
         $GhExe = { if ($args[1] -cne 'repos/ModAVD/ModAVD/git/ref/heads/release-prep/0.60.1') { throw "unexpected $args" }; $global:LASTEXITCODE = $answer[0]; $answer[1] }
         $answer = 1, 'gh: Not Found (HTTP 404)'
         $show = { param($sha) @(0, (@{ ref = "refs/heads/$RelBranch"; object = @{ sha = $sha } } | ConvertTo-Json -Compress)) }
-        Check-Throws { Initialize-Unattended } '还没有 release/0.60' 'unattended: the first version of a line is not made here'
+        Check-Throws { Initialize-Unattended } '还没有 release/0.60' 'unattended: without its branch a version cannot continue a line'
+        & {
+            $Version = '0.61.0'; $ReleaseBranch = 'release/0.61'
+            $script:ResolvedComponents = ''
+            Initialize-Unattended
+            Check (-not $script:ResolvedComponents) 'unattended: the first version of a line starts from main, its branch comes later'
+        }
         Invoke-Git $repo update-ref "refs/remotes/upstream/$ReleaseBranch" $base
         $script:ResolvedComponents = ''
         Initialize-Unattended
@@ -2520,8 +2526,42 @@ Write-Host '== Open-ReleasePr: already merged release PR'
             $text.Contains("窗口从 0.52.0 换到 $Version，要上机回归") -and -not $text.Contains('没有上机回归') -and $text.Contains("Reviewed-Head: $head") -and
             $text.Contains("`nPackage-Run: 77`n")) "unattended, new window: $($case[0])"
     }
+    # 重编了引擎：窗口可以一起换，也可以沿用
+    function Get-GhJson { [pscustomobject]@{ body = '' } }
+    foreach ($case in @(@('{ "engine_before": "0.52.0" }', "引擎从 0.52.0 换到 $Version，窗口沿用 v0.52.0，要上机回归"),
+            @('{ "engine_before": "0.52.0", "window_before": "0.51.0" }', "引擎从 0.52.0 换到 $Version，窗口从 0.51.0 换到 $Version，要上机回归"))) {
+        Write-Lf (Join-Path $WorkRoot 'inputs.json') $case[0]
+        Open-ReleasePr @($gold, $patched) @()
+        $text = [IO.File]::ReadAllText((Join-Path $WorkRoot 'pr-release.md'))
+        Check ($text.Contains($case[1]) -and $text.Contains("`nRegression: pending head=$head run=77 attempt=1") -and $text.Contains('回归过了由') -and
+            -not $text.Contains('没有上机回归')) "unattended, new engine: $($case[1])"
+    }
     $GitExe = { if ($args -contains 'push') { $global:LASTEXITCODE = 1; return }; & $realGit @args }
     Check-Throws { Open-ReleasePr @($gold, $patched) @() } '不是这一版现在做出来的提交' 'unattended: a branch with other commits stops'
+    $GitExe = { if ($args -contains "refs/remotes/upstream/$ReleaseBranch") { $global:LASTEXITCODE = 1; return }; & $realGit @args }
+    Check-Throws { Open-ReleasePr @($gold, $patched) @() } '不见了：推更新内容的时候建过它' 'unattended: the release branch is not made again from a later main'
+}
+
+# ================= release.yml 上回放引擎源码：交给 engine_sources.py（它自己的测试在 test_engine_sources.py）
+Write-Host '== engine sources on GitHub'
+& {
+    $Wt = New-Repo (Join-Path $OwnRoot 'engine-sources-wt'); $head = Add-Commit $Wt 'a' 'a' 'release'
+    $WorkRoot = Join-Path $OwnRoot 'engine-sources'; $Version = '0.61.0'; $prevTag = 'v0.60.1'
+    New-Item -ItemType Directory (Join-Path $WorkRoot 'engine-sources/goldfish') | Out-Null   # 上一次停在半路留下的
+    $Utf8 = [Text.UTF8Encoding]::new($false); $code = 0
+    $Python = {
+        $script:asked = @($args); $to = $args[[array]::IndexOf($args, '--output') + 1]
+        $script:clean = -not (Test-Path -LiteralPath $args[[array]::IndexOf($args, '--work') + 1])
+        [IO.File]::WriteAllText($to, '[{"Name": "goldfish", "Dir": "engine/goldfish/1"}, {"Name": "qemu11", "Dir": "engine/qemu/1"}]')
+        $global:LASTEXITCODE = $code
+    }
+    $made = @(Get-EngineSourcesOnGitHub)
+    $said = $script:asked -join ' '
+    Check ($made.Count -eq 2 -and $made[1].Name -ceq 'qemu11' -and $made[0].Dir -ceq 'engine/goldfish/1') 'engine sources: one entry for each repository'
+    Check ($said.Contains("--repository $Wt --commit $head --previous v0.60.1 --version 0.61.0") -and $said -match 'engine_sources\.py replay') 'engine sources: of the commit that is being released'
+    Check $script:clean 'engine sources: every time from the start'
+    $code = 1
+    Check-Throws { Get-EngineSourcesOnGitHub } '引擎源码回放没过' 'engine sources: what does not fit stops the release'
 }
 
 # ================= collect-changelog.ps1 自己也拆逗号（发版链给的是一个逗号连起来的实参）

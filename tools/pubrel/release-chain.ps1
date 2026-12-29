@@ -13,7 +13,7 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
 
-  没重编引擎的版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本。
+  多数版本不用在本机跑：.github/workflows/release.yml 用 -Unattended 跑这同一个脚本，重编了引擎的也行。
 #>
 [CmdletBinding()]
 param(
@@ -224,9 +224,9 @@ function Invoke-WithReleaseToken([scriptblock]$command) {
     $reading = $env:GH_TOKEN
     try { $env:GH_TOKEN = $env:RELEASE_TOKEN; & $command } finally { $env:GH_TOKEN = $reading }
 }
-# 换了窗口的版本，发版 PR 里等着填回归结果的那一行（release_on_github.py 的 RESULT 认它）。正文每次整份重写：已经填好、对的还是这个头和
+# 换了引擎或窗口的版本，发版 PR 里等着填回归结果的那一行（release_on_github.py 的 RESULT 认它）。正文每次整份重写：已经填好、对的还是这个头和
 # 这次拼包的，原样留下；对别的头或别的包的作废
-function Get-RegressionText([string]$before, [string]$old, [string]$head, $ci) {
+function Get-RegressionText([string]$engineBefore, [string]$windowBefore, [string]$old, [string]$head, $ci) {
     $mark = "head=$head run=$($ci.run) attempt=$($ci.attempt)"
     $line = "Regression: pending $mark"; $void = @()
     $found = @([regex]::Matches($old, '(?m)^Regression:[ \t]*(https://github\.com/ModAVD/[A-Za-z0-9._/#?=&-]+) (head=([0-9a-f]{40}) run=([1-9][0-9]*) attempt=[1-9][0-9]*)[ \t]*\r?$'))
@@ -235,7 +235,9 @@ function Get-RegressionText([string]$before, [string]$old, [string]$head, $ci) {
         if ($was[2].Value -ceq $mark) { $line = "Regression: $($was[1].Value) $mark" }
         else { $void = @('', "以前的回归结果是 $($was[3].Value.Substring(0, 12))、拼包运行 $($was[4].Value) 的，包变过，作废了：按现在的包重新回归。") }
     }
-    @("引擎沿用 $prevTag，窗口从 $before 换到 $Version，要上机回归这次拼的包。过了，把下面一行的 pending 换成回归结果的链接（在 https://github.com/ModAVD/ 下面，比如这个 PR 里的一条评论），后面的不动，再点一次 Release 工作流，版本号填 $Version。") +
+    $what = @($(if ($engineBefore) { "引擎从 $engineBefore 换到 $Version" } else { "引擎沿用 $prevTag" }),
+        $(if ($windowBefore) { "窗口从 $windowBefore 换到 $Version" } else { "窗口沿用 $prevTag" })) -join '，'
+    @("$what，要上机回归这次拼的包。过了，把下面一行的 pending 换成回归结果的链接（在 https://github.com/ModAVD/ 下面，比如这个 PR 里的一条评论），后面的不动，再点一次 Release 工作流，版本号填 $Version。") +
         $void + @('', $line)
 }
 # 改 GitHub 的命令都走这里：-DryRun 只打出来
@@ -305,7 +307,10 @@ function Get-PushedHead {
 }
 # 在 GitHub 上没人看着跑的那条路：接着上一次的，和不能走这条路的版本
 function Initialize-Unattended {
-    if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")) { Stop-Chain "还没有 $ReleaseBranch：新发版线的第一版在维护者的电脑上发" }
+    # 重编了引擎的是新发版线的第一版：从 main 开始，分支由 release_on_github.py 的 push 建
+    if ($Version -cnotmatch '\.0$' -and -not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch^{commit}")) {
+        Stop-Chain "还没有 $ReleaseBranch：新发版线的第一版要重编引擎，版本号第三位是 0"
+    }
     # 同样的输入要做出同一个提交：续跑时推上去才是同一条分支，别人的提交混不进来
     $date = "$(Invoke-Git $Repository show -s --format=%cI $Route.Head)".Trim()
     foreach ($who in 'AUTHOR', 'COMMITTER') {
@@ -1530,6 +1535,18 @@ function Invoke-ReplayNextGoldfish {
     $sources
 }
 
+# release.yml 上没有本机的回放仓库：engine_sources.py 从公开的源码仓库取上一版的头，打上新增的补丁，核对树和补丁数。这里只核、不推，
+# 合并以后 release.yml 用同一段代码再做一遍，得到同样的提交，才推
+function Get-EngineSourcesOnGitHub {
+    $commit = "$(Invoke-Git $Wt rev-parse HEAD)".Trim()
+    $folder = Join-Path $WorkRoot 'engine-sources'; $list = Join-Path $WorkRoot 'engine-sources.json'
+    if (Test-Path -LiteralPath $folder) { Remove-Item -LiteralPath $folder -Recurse -Force }
+    & $Python -B -I -X utf8 (Join-Path $ToolRoot 'engine_sources.py') replay --repository $Wt --commit $commit --previous $prevTag `
+        --version $Version --work $folder --output $list | Out-Host
+    if ($LASTEXITCODE) { Stop-Chain '引擎源码回放没过（原因见上面）' }
+    @(Get-Content -Raw -LiteralPath $list -Encoding utf8 | ConvertFrom-Json)
+}
+
 # Next 依赖：先核公开基线，逐提交核对构建树后再更新分支和标签。
 function Invoke-ReplayNextQemu([bool]$FirstNext) {
     Invoke-ReplayNextDependency $FirstNext 'qemu' 'third_party/qemu' 'qemu11' 'ModAVD/ModAVDQemu' 'QEMU 11'
@@ -2113,6 +2130,7 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
     Fetch-ReleaseBranch $Repository
     if (-not $DryRun) { $State.remoteWriteStarted = $true; Save-State }
     if (-not (Try-Git $Repository rev-parse --verify --quiet "refs/remotes/upstream/$ReleaseBranch")) {
+        if ($Unattended -and -not $DryRun) { Stop-Chain "$ReleaseBranch 不见了：推更新内容的时候建过它。看一眼是谁删的，再点一次 Run workflow，版本号填 $Version" }
         $main = "$(Invoke-Git $Repository rev-parse refs/remotes/upstream/main)".Trim()
         Note "在 upstream main 头 $($main.Substring(0, 12)) 上建 $ReleaseBranch"
         Invoke-GhChange api "repos/$full/git/refs" -f "ref=refs/heads/$ReleaseBranch" -f "sha=$main" --jq .ref | Out-Null
@@ -2181,12 +2199,13 @@ function Open-ReleasePr([object[]]$sources, [object[]]$issues) {
         }
         $inputs = Join-Path $WorkRoot 'inputs.json'
         $about = if ($Unattended -and (Test-Path -LiteralPath $inputs)) { Get-Content -Raw -LiteralPath $inputs -Encoding utf8 | ConvertFrom-Json }
-        $tested = if ($about.window_before) {
+        $rebuilt = $about.window_before -or $about.engine_before
+        $tested = if ($rebuilt) {
             $old = if ($pr) { "$((Get-GhJson pr view $pr.number --repo $full --json body).body)" } else { '' }
-            Get-RegressionText $about.window_before $old $head $CiPackage
+            Get-RegressionText $about.engine_before $about.window_before $old $head $CiPackage
         } elseif ($Unattended) { "引擎和窗口沿用 $prevTag，没有上机回归。" } else { '（回归后补；回归过了用 `-ReviewedHead <这个 PR 的头>` 再跑一次发版链，才写 Reviewed-Head）' }
         $runLine = if ($CiPackage.run) { @('', "Package-Run: $($CiPackage.run)") } else { @() }
-        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($about.window_before) { '回归过了由 `.github/workflows/release.yml` 合，不要手动合并' } elseif ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
+        $text = @("ModAVD $Version（构建 $BuildFull）。由 ``tools/pubrel/release-chain.ps1`` 生成；$(if ($rebuilt) { '回归过了由 `.github/workflows/release.yml` 合，不要手动合并' } elseif ($Unattended) { '`.github/workflows/release.yml` 等 CI 全绿以后合，不要手动合并' } else { '回归过了再合' })。", '',
             '## 这个 PR 里有什么', '') + $commits + @('', '## 组件', '',
             "管理器 $($own.manager.version)，截图库 $($own.extras.version)，输入法 $($own.ime.version)$(if ($own.kernelsu_classic) { "，经典引擎 KernelSU 模块 $($own.kernelsu_classic.version)" })。只在 full 包里的社区界面：$($community -join '，')。",
             "应用列表桌面 [$($own.launcher.version)](https://github.com/ModAVD/ModAVDLauncher/tree/$($own.launcher.commit))，SHA-256 ``$($own.launcher.sha256)``。") + $engineLine + @('',
@@ -2510,7 +2529,7 @@ try {
             if (@($packedEngine.series | Where-Object repo -ceq 'third_party/libslirp').Count) {
                 $sources = @($sources) + @(Get-ReusedEngineSource $packedEngine 'libslirp' 'ModAVD/ModAVDLibslirp' 'third_party/libslirp' "next-$tag")
             }
-        } elseif ($Unattended) { Stop-Chain '这个包里的新引擎不是沿用的：重编过引擎的版本在维护者的电脑上发' }
+        } elseif ($Unattended) { $sources = @($sources) + @(Get-EngineSourcesOnGitHub) }
         else {
             $sources = @($sources) + @(Invoke-ReplayNextSources $FirstNext)
         }

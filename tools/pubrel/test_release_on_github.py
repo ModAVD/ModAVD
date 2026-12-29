@@ -26,6 +26,7 @@ import release_ci as ci
 import release_on_github as flow
 import release_records
 import release_tools as release
+from test_engine_sources import base_md
 
 WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
 COMPONENTS = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
@@ -236,7 +237,7 @@ class Release(unittest.TestCase):
         self.repo, bare = self.root / "repo", self.root / "bare"
         self.repo.mkdir()
         git(self.repo, "init", "-q", "-b", "main")
-        self.base = commit(self.repo, {**{path: path for path in FILES}, **lock("1.2.0"), **self.record_files("1.2.0")})
+        self.base = commit(self.repo, {**{path: path for path in FILES}, **lock("1.2.0"), flow.BASE: base_md("1.2.0"), **self.record_files("1.2.0")})
         git(self.repo, "tag", "v1.1.0")
         git(self.repo, "tag", "v1.2.0")
         git(self.repo, "branch", "release/1.2")
@@ -245,7 +246,7 @@ class Release(unittest.TestCase):
         self.hub = Hub(bare)
         self.hub.releases = [{"id": 1, "tag_name": "v1.2.0", "draft": False}]
         self.manager, self.latest, self.files, self.change = COMPONENTS["components"]["manager"]["tag"], None, ["a"], "修好了 (#5)"
-        self.new_window = {}
+        self.version, self.line, self.previous, self.new_window = "1.2.1", "1.2", "v1.2.0", {}
         clock = itertools.count(0, 60)   # a minute passes each time somebody looks
         for patcher in (mock.patch.object(Client, "hub", self.hub), mock.patch.object(flow, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(clock))),
                         mock.patch.object(flow.release, "prepare_history", self.history),
@@ -258,7 +259,7 @@ class Release(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
     def history(self, args):
-        tag = f"v1.2.{int(args.version[-1]) - 1}"
+        tag = self.previous if args.version == self.version else f"v{self.version}"
         release.save(Path(args.output) / tag / "changelog.json", [
             {"version": tag}, {"version": "v1.1.0", "next_only": True, "min_updater": "1.0.0"}])   # the last one was not for Windows
 
@@ -269,10 +270,10 @@ class Release(unittest.TestCase):
         return text
 
     def download(self, artifact, target):
-        self.assertEqual(artifact["name"], flow.package.records_name("1.2.1"))
-        records = self.record_files("1.2.1", str(artifact["id"]))
+        self.assertEqual(artifact["name"], flow.package.records_name(self.version))
+        records = self.record_files(self.version, str(artifact["id"]))
         with zipfile.ZipFile(target, "w") as archive:
-            archive.writestr(flow.package.SUMS, records["release/1.2.1.SHA256SUMS.txt"])
+            archive.writestr(flow.package.SUMS, records[f"release/{self.version}.SHA256SUMS.txt"])
 
     def record_files(self, version, run="1", platforms=()):
         packages = release_records.release_packages(version) + [release_records.platform_package(version, p) for p in platforms]
@@ -320,8 +321,9 @@ class Release(unittest.TestCase):
 
     def prepare(self):
         """What release-chain.ps1 -Until changelog leaves: with its fixed name and date, the same commit every time"""
-        git(self.tools, "worktree", "add", "-q", "--detach", str(self.checkout), "upstream/release/1.2")
-        table = json.loads(json.dumps({**COMPONENTS, "version": "1.2.1"}))
+        line = f"release/{self.line}" if self.hub.ref(f"heads/release/{self.line}") else "main"
+        git(self.tools, "worktree", "add", "-q", "--detach", str(self.checkout), f"upstream/{line}")
+        table = json.loads(json.dumps({**COMPONENTS, "version": self.version}))
         table["components"]["manager"]["tag"] = self.manager
         if self.latest:
             table["components"]["ime"]["latest"] = self.latest
@@ -330,23 +332,23 @@ class Release(unittest.TestCase):
                                                  "engine": "e" * 64, "window": "1.2.0", **self.new_window})
         release.save(self.work / "issues.planned.json", [{"Issue": 7, "Prs": ["ModAVD#5"], "Kind": "close", "Note": ""},
                                                          {"Issue": 8, "Prs": [], "Kind": "hold", "Note": "later"}])
-        entry = {"version": "v1.2.1", "changes": {"修复": [self.change]}, "changes_en": {"Fixed": ["Fixed it (#5)"]}, "component_updates": {}}
+        entry = {"version": f"v{self.version}", "changes": {"修复": [self.change]}, "changes_en": {"Fixed": ["Fixed it (#5)"]}, "component_updates": {}}
         with self.fixed_dates():
-            commit(self.checkout, {"tools/pubrel/config/changelog.json": json.dumps([entry]), "release/1.2.1.components.json": json.dumps(table),
-                                   "tools/pubrel/config/changelog-held.json": json.dumps({"v1.2.1": {"ModAVDManager": ["mac.fix.md"], "_auto_modavd": ["x"]}})})
+            commit(self.checkout, {"tools/pubrel/config/changelog.json": json.dumps([entry]), f"release/{self.version}.components.json": json.dumps(table),
+                                   "tools/pubrel/config/changelog-held.json": json.dumps({f"v{self.version}": {"ModAVDManager": ["mac.fix.md"], "_auto_modavd": ["x"]}})})
 
     def release_pull(self, run):
         """What the rest of the chain does: the records, the push, the pull request"""
         with self.fixed_dates():
-            head = commit(self.checkout, self.record_files("1.2.1", run))
-        git(self.checkout, "push", "-q", "origin", "HEAD:refs/heads/release-prep/1.2.1")
+            head = commit(self.checkout, self.record_files(self.version, run))
+        git(self.checkout, "push", "-q", "origin", f"HEAD:refs/heads/release-prep/{self.version}")
         body = f"text\r\nPackage-Run: {run}\r\n\r\nReviewed-Head: {head}\r\n"
         if self.new_window:
             body += f"Regression: pending head={head} run={run} attempt=1\r\n"
-        if opened := [p for p in self.hub.pulls if p["state"] == "open" and p["base"]["ref"] == "release/1.2"]:
+        if opened := [p for p in self.hub.pulls if p["state"] == "open" and p["base"]["ref"] == f"release/{self.line}"]:
             opened[0]["body"] = body
         else:
-            self.hub.open_pull("release-prep/1.2.1", "release/1.2", body)
+            self.hub.open_pull(f"release-prep/{self.version}", f"release/{self.line}", body)
 
     PLACES = ("push", "package", "pull-request", "checks", "merge", "draft", "publish", "merge-back", "follow")
 
@@ -406,6 +408,8 @@ class Release(unittest.TestCase):
             if stop:
                 return None
             done = got["commit"]
+        if out["engine"] == "true" and do("sources", "--previous", out["previous"], "--commit", done, "--repository", str(self.tools), "--work", str(self.work / "engine"))[1]:
+            return None
         if do("draft", "--commit", done)[1]:
             return None
         published, stop = do("publish", "--commit", done, "--output", "OUT")
@@ -419,7 +423,7 @@ class Release(unittest.TestCase):
         return None if back else done
 
     def merge(self, fails=None):
-        return self.step("merge", "--version", "1.2.1", "--checkout", str(self.checkout), "--run", self.assembled["run"], "--attempt", self.assembled["attempt"],
+        return self.step("merge", "--version", self.version, "--checkout", str(self.checkout), "--run", self.assembled["run"], "--attempt", self.assembled["attempt"],
                          "--output", "OUT", fails=fails)
 
     def move(self, branch="release/1.2", files=None):
@@ -432,16 +436,16 @@ class Release(unittest.TestCase):
 
     def check_released(self, done, pulls=2, packages=1):
         hub = self.hub
-        self.assertEqual(hub.ref("tags/v1.2.1"), done)
-        self.assertEqual([(r["tag_name"], r["draft"]) for r in hub.releases], [("v1.2.0", False), ("v1.2.1", False)])
+        self.assertEqual(hub.ref(f"tags/v{self.version}"), done)
+        self.assertEqual([(r["tag_name"], r["draft"]) for r in hub.releases], [("v1.2.0", False), (f"v{self.version}", False)])
         self.assertEqual([p["state"] for p in hub.pulls], ["closed"] * pulls)
         git(hub.bare, "merge-base", "--is-ancestor", done, "main")
         self.assertEqual(len(git(hub.bare, "log", "-1", "--format=%P", "main").split()), 2, "a merge commit")
         self.assertEqual(sum(r["path"].endswith("package-windows.yml") for r in hub.runs), packages)
-        self.assertEqual({k: hub.drafted[k] for k in ("version", "commit")}, {"version": "1.2.1", "commit": done})
+        self.assertEqual({k: hub.drafted[k] for k in ("version", "commit")}, {"version": self.version, "commit": done})
 
     def report(self, done, *more, **options):
-        self.step("report", "--version", "1.2.1", "--previous", "v1.2.0", f"--commit={done or ''}", *more, **options)
+        self.step("report", "--version", self.version, "--previous", "v1.2.0", f"--commit={done or ''}", *more, **options)
         return self.summary()
 
     # ---- the whole way
@@ -484,7 +488,7 @@ class Release(unittest.TestCase):
         self.check_released(self.go("1.2.1"))
 
     def test_versions_that_are_not_next(self):
-        for version, why in (("1.2.2", "只能发 1.2.1"), ("1.3.0", "只能发 1.2.1.*RELEASING"), ("1.1.9", "只能发"), ("v1.2.1", "X.Y.Z"), ("1.2.1\n", "X.Y.Z"),
+        for version, why in (("1.2.2", "只能发 1.2.1"), ("1.3.0", "登记表里还没有为 1.3.0 编的引擎：先上传、登记.*RELEASING"), ("2.0.0", "只能发 1.2.1.*RELEASING"), ("1.1.9", "只能发"), ("v1.2.1", "X.Y.Z"), ("1.2.1\n", "X.Y.Z"),
                              ("1.1.0", "早就发过了"), ("1.2.0", "没有这个工作流的发版 PR.*先把 release/1.2 用合并提交并回 main")):
             with self.subTest(version=version):
                 self.go(version, start=why)
@@ -1357,10 +1361,144 @@ class Release(unittest.TestCase):
         text = self.report("", "--job", "success", *(f"{n}={'skipped' if n in ('tested', 'merge', 'publish') else 'success'}" for n in names))
         self.assertIn("| hand-over | 做了 |", text)
         self.assertNotIn("没做", text)
-        text = self.report("", "--job", "success", "agree=success", "tested=skipped", "hand-over=skipped", "merge=skipped")
+        text = self.report("", "--job", "success", "engine-identity=skipped", "agree=success", "tested=skipped", "hand-over=skipped", "merge=skipped", "sources=skipped")
         self.assertNotIn("hand-over", text)
+        self.assertNotIn("engine-identity", text)
+        self.assertNotIn("sources", text)
         self.assertNotIn("tested", text)
         self.assertIn("| merge | 没做 |", text)
+
+    # ---- an engine that was built again
+
+    def rebuild_engine(self, window=False):
+        """The engine of 1.3.0 is registered on main; nobody made the branch release/1.3."""
+        self.version, self.line, self.new_window = "1.3.0", "1.3", {"engine_before": "1.2.0", **({"window": "1.3.0", "window_before": "1.2.0"} if window else {})}
+        self.pushed = []
+        made = [{"Name": "goldfish", "Repo": "ModAVD/ModAVDGoldfish", "Branch": "release/1.3", "Tag": "v1.3.0", "Head": "8" * 40}]
+
+        def push(entries, work, token):
+            self.assertEqual((entries, token), (made, "app"))
+            self.assertTrue(self.hub.pulls[0]["merged_at"], "until then the engine may still change")
+            self.pushed.append(len(self.hub.releases))
+        for name, to in (("registered_engine", lambda: "1.3.0"), ("sources", SimpleNamespace(push=push, built_version=flow.sources.built_version, replay=self.replayed(made)))):
+            patcher = mock.patch.object(flow, name, to)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        if window:
+            self.move("main", lock("1.3.0"))
+
+    def replayed(self, made):
+        def replay(repository, commit, previous, version, work):
+            self.assertEqual((git(repository, "cat-file", "-t", commit), previous, version), ("commit", "v1.2.0", "1.3.0"))
+            return made
+        return replay
+
+    def engine_result(self):
+        self.result(head=self.hub.ref("heads/release-prep/1.3.0"))
+
+    def test_a_new_engine_is_the_next_version(self):
+        self.rebuild_engine()
+        out = self.start()
+        self.assertEqual((out["version"], out["previous"], out["gate"], out["engine"]), ("1.3.0", "v1.2.0", "make", "true"))
+        self.go("1.2.1", start="新引擎是为 1.3.0 编的，这里只能发 1.3.0.*RELEASING")
+        self.assertEqual(self.hub.sent, [])
+        with mock.patch.object(flow, "registered_engine", lambda: "1.2.0"):
+            self.assertEqual(self.start()["engine"], "false")
+
+    def test_a_new_engine_takes_two_approvals(self):
+        self.rebuild_engine()
+        base = self.hub.ref("heads/main")
+        _, plan = self.plan()
+        text = self.summary()
+        for part in ("## 要发的版本：1.3.0", "上一版 v1.2.0。窗口沿用 1.2.0 的，**引擎从 1.2.0 换到 1.3.0，要上机回归**", "停下，等回归。", f"现在的头 `{base}`"):
+            self.assertIn(part, text)
+        self.assertEqual(json.loads(plan)["base"], base)
+        self.go()
+        self.assertEqual(self.hub.ref("heads/release/1.3"), base, "the new line starts where main was approved")
+        self.assertEqual((self.pushed, len(self.hub.releases)), ([], 1))
+        text = self.summary()
+        for part in ("### 1.3.0 换了引擎，等回归", "换好引擎再从头发", *flow.CHECKLIST, *flow.ENGINE_CHECKLIST):
+            self.assertIn(part, text)
+        self.go("1.3.0", start="换了引擎或窗口，还没有回归结果")
+        self.engine_result()
+        self.summary()
+        self.plan("1.3.0")
+        text = self.summary()
+        for part in ("**引擎从 1.2.0 换到 1.3.0。** 回归结果：" + self.LINK, "依次：等 CI、合并 → 推引擎源码 → 建草稿"):
+            self.assertIn(part, text)
+        self.assertNotIn("窗口从", text)
+        self.move("main", {"tools/pubrel/x.py": "newer tools"})
+        self.check_released(self.go("1.3.0"))
+        self.assertEqual(self.pushed, [1], "before there was a draft")
+        self.assertIn("ModAVD/ModAVDGoldfish：`release/1.3`、`v1.3.0`，`888888888888`", self.summary())
+        with mock.patch.object(flow, "registered_engine", lambda: "1.3.0"):
+            self.assertEqual({k: v for k, v in self.start().items() if k in ("version", "engine", "gate")}, {"version": "1.3.1", "engine": "false", "gate": ""})
+
+    def test_a_new_engine_and_a_new_window(self):
+        self.rebuild_engine(window=True)
+        self.plan()
+        self.assertIn("上一版 v1.2.0。**引擎从 1.2.0 换到 1.3.0，窗口从 1.2.0 换到 1.3.0，要上机回归**", self.summary())
+        self.go()
+        self.assertIn("### 1.3.0 换了引擎和窗口，等回归", self.summary())
+        self.engine_result()
+        self.check_released(self.go("1.3.0"))
+
+    def test_a_new_engine_goes_on_after_every_step(self):
+        for place in ("push", "package", "pull-request", "checks"):
+            with self.subTest(stopped_after=place):
+                self.setUp()
+                self.rebuild_engine()
+                self.go(until=place)
+                if place in ("push", "package"):
+                    self.go()
+                self.engine_result()
+                self.check_released(self.go("1.3.0"))
+        for place in ("tested", "merge", "sources", "draft", "publish", "merge-back"):
+            with self.subTest(second_run_stopped_after=place):
+                self.setUp()
+                self.rebuild_engine()
+                self.go()
+                self.engine_result()
+                self.go("1.3.0", until=place)
+                self.check_released(self.go("1.3.0"))
+                self.assertLessEqual(self.pushed[0], 1)
+
+    def test_main_moves_on_before_a_new_line_is_approved(self):
+        self.rebuild_engine()
+        self.go(between=lambda: self.move("main", {"package/a.bat": "new"}), agree="release/1.3 从 .* 前进到 .*还什么都没推")
+        self.assertFalse(self.hub.ref("heads/release/1.3"))
+        self.assertEqual(self.hub.sent, [])
+
+    def test_the_sources_cannot_be_pushed(self):
+        self.rebuild_engine()
+        self.go()
+        self.engine_result()
+
+        def refused(*_):
+            raise ValueError("推不上 ModAVD/ModAVDGoldfish：Permission denied")
+        with mock.patch.object(flow.sources, "push", refused):
+            self.go("1.3.0", sources="推不上 ModAVD/ModAVDGoldfish")
+        self.assertEqual(len(self.hub.releases), 1, "no draft")
+        text = self.report(self.hub.pulls[0]["merge_commit_sha"], "--job", "failure", "merge=success", "sources=failure", "draft=skipped")
+        self.assertIn("找管理员把它装上去", text)
+        self.check_released(self.go("1.3.0"))
+
+    def test_sources_only_of_a_new_engine(self):
+        self.step("sources", "--version", "1.2.1", "--previous", "v1.2.0", "--commit", "a" * 40, "--repository", ".", "--work", "x", fails="1.2.1 没有重编引擎")
+
+    def test_a_rebuild_without_notes_of_its_own(self):
+        """0.62.0 came out like that."""
+        warning = "却没有本体的更新内容"
+        self.rebuild_engine()
+        self.plan()
+        self.assertNotIn(warning, self.summary())
+        with mock.patch.object(flow.release, "render_release_changes", lambda entry, english=False: ("", "## 组件更新\n\n- x")):
+            self.plan()
+            self.assertIn(warning, self.summary())
+            self.new_window, self.version, self.line = {}, "1.2.1", "1.2"
+            with mock.patch.object(flow, "registered_engine", lambda: "1.2.0"):
+                self.plan()
+            self.assertNotIn(warning, self.summary())
 
     # ---- runs of other workflows, GitHub itself
 
@@ -1470,13 +1608,17 @@ class Inputs(unittest.TestCase):
                            **lock("1.2.0"), flow.SERIES: json.dumps([{"dir": "engine/x", "count": 1}, {"dir": "window/qemu/1.2.0", "count": 1}]),
                            "release/1.2.0.components.json": json.dumps(self.table)})
         git(self.repo, "tag", "v1.2.0")
-        release.save(self.root / "engine.json", {"artifact": {"sha256": engine}})
+        self.version = "1.2.1"
+        self.engine(engine)
         release.save(self.root / "window.json", {"version": "1.2.0"})
         self.releases = {"v1.2.0": ["ModAVD-1.2.0-win-x64.zip"]}
         self.choose(manager="v9.0.0")
 
+    def engine(self, digest, built="1.2.0"):
+        release.save(self.root / "engine.json", {"artifact": {"sha256": digest, "marker": {"version": built}}})
+
     def choose(self, **tags):
-        table = json.loads(json.dumps({**self.table, "version": "1.2.1"}))
+        table = json.loads(json.dumps({**self.table, "version": self.version}))
         for name, tag in tags.items():
             table["components"][name].update(tag=tag, commit="9" * 40)
         release.save(self.root / "components.json", table)
@@ -1490,11 +1632,11 @@ class Inputs(unittest.TestCase):
     def inputs(self, fails=None, platforms="", says=None):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            code = flow.main(["inputs", "--version", "1.2.1", "--repository", str(self.repo), "--base", "HEAD", "--previous", getattr(self, "previous", "v1.2.0"), "--history", str(self.root),
+            code = flow.main(["inputs", "--version", self.version, "--repository", str(self.repo), "--base", "HEAD", "--previous", getattr(self, "previous", "v1.2.0"), "--history", str(self.root),
                               "--engine-manifest", str(self.root / "engine.json"), "--window-manifest", str(self.root / "window.json"),
                               "--components", str(self.root / "components.json"), "--platforms", platforms, "--output", str(self.root / "about.json")], connect=self.client)
         self.assertEqual(code, 1 if fails else 0, err.getvalue())
-        self.assertRegex(err.getvalue() if fails else out.getvalue(), fails or says or "引擎、窗口（1.2.0）、补丁和 v1.2.[01] 相同")
+        self.assertRegex(err.getvalue() if fails else out.getvalue(), fails or says or "引擎和它的补丁和 v1.2.[01] 相同；窗口还是 1.2.0 的")
         return None if fails else release.load(self.root / "about.json")
 
     def test_a_new_component_is_enough(self):
@@ -1514,9 +1656,9 @@ class Inputs(unittest.TestCase):
         self.assertEqual(self.inputs()["files"], ["package/a.bat"])
 
     def test_another_engine_window_or_patch(self):
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "1" * 64}})
-        self.inputs("登记的新引擎.*不是 v1.2.0 带的那份.*RELEASING")
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "e" * 64}})
+        self.engine("1" * 64)
+        self.inputs("登记的新引擎.*不是 v1.2.0 带的那份.*第二位要加一")
+        self.engine("e" * 64)
         for version in ("1.2.1", "1.1.0"):
             release.save(self.root / "window.json", {"version": version})
             self.inputs(f"登记的窗口是 {version} 的")
@@ -1546,23 +1688,62 @@ class Inputs(unittest.TestCase):
                 commit(self.repo, files)
                 self.inputs(f"变了（{re.escape(named)}）.*RELEASING")
                 git(self.repo, "reset", "-q", "--hard", ready)
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "1" * 64}})
-        self.inputs("登记的新引擎.*换引擎的版本要上机回归.*RELEASING")
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "e" * 64}})
+        self.engine("1" * 64)
+        self.inputs("登记的新引擎.*第二位要加一")
+        self.engine("e" * 64)
         commit(self.repo, lock("1.1.0"))   # `start` would not see that it has to be tested
         self.inputs("补丁或窗口登记在 v1.2.0 以后变了")
+
+    def test_an_engine_built_for_this_version(self):
+        self.version = "1.3.0"
+        self.choose()
+        self.inputs("第二位加一的版本要带为它重编的引擎，登记的是为 1.2.0 编的")
+        self.engine("2" * 64, "1.2.0")
+        self.inputs("登记的是为 1.2.0 编的")
+        self.engine("2" * 64, "1.3.0")
+        window = {"dir": "window/qemu/1.2.0", "count": 1}
+        commit(self.repo, {"patches/engine/x/0002.patch": "new", flow.SERIES: json.dumps([{"dir": "engine/x", "count": 2}, window])})
+        about = self.inputs(says="引擎从 1.2.0 换到 1.3.0；窗口还是 1.2.0 的")
+        self.assertEqual((about["engine"], about["engine_before"], about["window"]), ("2" * 64, "1.2.0", "1.2.0"))
+        self.assertNotIn("window_before", about)
+        ready = git(self.repo, "rev-parse", "HEAD")
+        for files, named in (({"patches/window/qemu/1.2.0/0002.patch": "new"}, "patches/window/qemu/1.2.0/0002.patch"), ({"manifests/window.xml": "new"}, "manifests/window.xml"),
+                             ({"patches/gfxstream/1/0001.patch": "new"}, "patches/gfxstream/1/0001.patch"),
+                             ({flow.SERIES: json.dumps([{"dir": "engine/x", "count": 2}, {**window, "count": 2}])}, flow.SERIES)):
+            with self.subTest(named=named):
+                commit(self.repo, files)
+                self.inputs(f"变了（{re.escape(named)}）.*RELEASING")
+                git(self.repo, "reset", "-q", "--hard", ready)
+        # Both at once
+        commit(self.repo, {**lock("1.3.0"), "patches/window/qemu/1.3.0/0001.patch": "new",
+                           flow.SERIES: json.dumps([{"dir": "engine/x", "count": 2}, {"dir": "window/qemu/1.3.0", "count": 1}])})
+        self.inputs("补丁或窗口登记在 v1.2.0 以后变了")
+        release.save(self.root / "window.json", {"version": "1.3.0"})
+        about = self.inputs(says="引擎从 1.2.0 换到 1.3.0；窗口从 1.2.0 换到 1.3.0")
+        self.assertEqual((about["engine_before"], about["window_before"]), ("1.2.0", "1.2.0"))
+
+    def test_which_engine_is_registered(self):
+        pins = self.root / "pins.json"
+        with mock.patch.object(flow.inputs, "PINS", pins):
+            for tag, version in (("engine-win-x64-v1.3.0", "1.3.0"), ("engine-win-x64-v1.3.0-r2", "1.3.0")):
+                release.save(pins, {"win-x64": {"engine": {"tag": tag}}})
+                self.assertEqual(flow.registered_engine(), version)
+            release.save(pins, {"win-x64": {"engine": {"tag": "something"}}})
+            with self.assertRaisesRegex(ValueError, "认不出"):
+                flow.registered_engine()
+        self.assertRegex(flow.registered_engine(), r"^\d+\.\d+\.\d+$")
 
     def test_the_previous_release_reused_an_older_engine(self):
         commit(self.repo, {"release/1.2.0.engine-sources.json": json.dumps({"artifact_sha256": "1" * 64})})
         git(self.repo, "tag", "-f", "v1.2.0")
         self.inputs("登记的新引擎")
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "1" * 64}})
+        self.engine("1" * 64)
         self.inputs()
 
     def test_the_previous_release_had_no_windows_package(self):
         commit(self.repo, {"release/1.2.0.engine-sources.json": json.dumps({"artifact_sha256": "1" * 64})})
         git(self.repo, "tag", "-f", "v1.2.0")
-        release.save(self.root / "engine.json", {"artifact": {"sha256": "1" * 64}})
+        self.engine("1" * 64)
         git(self.repo, "rm", "-q", "release/1.2.0.engine-sources.json")
         commit(self.repo, {"release/1.2.1.components.json": json.dumps({**self.table, "version": "1.2.1"})})
         git(self.repo, "tag", "v1.2.1")
@@ -1609,16 +1790,18 @@ class Workflow(unittest.TestCase):
         self.assertNotRegex(WORKFLOW, r"run:[^\n]*\$\{\{")
         # Nothing is pushed before the key was tried and what was approved was compared.
         steps = re.findall(r"^        id: ([a-z-]+)", self.release, re.M)
-        self.assertEqual(steps[:7], ["identity", "start", "prepare", "agree", "tested", "push-token", "push"])
+        self.assertEqual(steps[:8], ["identity", "start", "engine-identity", "prepare", "agree", "tested", "push-token", "push"])
 
     def test_every_step_does_what_its_name_says(self):
         gate = "steps.start.outputs.gate"
         unmerged, waits, goes = "steps.start.outputs.commit == ''", f"{gate} == 'make'", f"{gate} != 'make'"
         new, public = f"{unmerged} && {gate} != 'ready'", "!cancelled() && steps.publish.outputs.public == 'true'"
-        wanted = {"identity": (None, None), "start": ("start", None), "prepare": (None, new), "agree": ("agree", f"{gate} != 'ready'"),
+        engine = "steps.start.outputs.engine == 'true'"
+        wanted = {"identity": (None, None), "start": ("start", None), "engine-identity": (None, engine), "prepare": (None, new), "agree": ("agree", f"{gate} != 'ready'"),
                   "tested": ("tested", f"{gate} == 'ready'"), "push-token": (None, new), "push": ("push", new),
                   "package": ("package", new), "pull-token": (None, new), "pull-request": (None, new), "checks": ("checks", unmerged),
-                  "hand-over": ("hand-over", waits), "merge-token": (None, goes), "merge": ("merge", f"{unmerged} && {goes}"), "draft": ("draft", goes),
+                  "hand-over": ("hand-over", waits), "merge-token": (None, goes), "merge": ("merge", f"{unmerged} && {goes}"),
+                  "sources-token": (None, f"{engine} && {goes}"), "sources": ("sources", f"{engine} && {goes}"), "draft": ("draft", goes),
                   "publish-token": (None, goes), "publish": ("publish", goes), "back-token": (None, public),
                   "merge-back": ("merge-back", public), "follow": ("follow", "!cancelled() && steps.publish.outcome == 'success'")}
         found = {}
@@ -1631,9 +1814,21 @@ class Workflow(unittest.TestCase):
 
     def test_the_first_token_asks_for_everything_the_later_ones_do(self):
         asked = [set(re.findall(r"^          (contents|pull-requests|workflows): write", step, re.M))
-                 for step in re.split(r"\n      - ", self.release) if "/release-token" in step]
+                 for step in re.split(r"\n      - ", self.release) if "/release-token" in step and "repositories:" not in step]
         self.assertEqual(asked[0], set().union(*asked[1:]))
         self.assertEqual(asked[0], {"contents", "pull-requests", "workflows"})
+
+    def test_the_tokens_for_the_engine(self):
+        """They are for its repositories and for nothing else, and the first is tried before anything is pushed."""
+        steps = [s for s in re.split(r"\n      - ", self.release) if "repositories:" in s]
+        self.assertEqual([re.search(r"id: (\S+)", s)[1] for s in steps], ["engine-identity", "sources-token"])
+        for step in steps:
+            named = re.search(r"repositories: (\S+)", step)[1].split(",")
+            self.assertEqual({f"ModAVD/{n}" for n in named}, {repo for _, repo, _, _ in flow.sources.ENGINE.values()})
+            self.assertEqual(re.findall(r"^          ([a-z-]+): write", step, re.M), ["contents", "workflows"])
+        self.assertEqual(self.release.count("steps.sources-token.outputs.token"), 1)
+        self.assertNotIn("steps.engine-identity.outputs", self.release)
+        self.assertIn("        repositories: ${{ inputs.repositories }}\n", (ROOT / ".github/actions/release-token/action.yml").read_text(encoding="utf-8"))
 
     def test_a_dry_run_ends_with_what_the_checks_and_main_would_say(self):
         rehearse = self.plan[self.plan.index("        id: rehearse"):]
