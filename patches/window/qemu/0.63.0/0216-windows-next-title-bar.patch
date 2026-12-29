@@ -1,0 +1,4355 @@
+From 317165f768c811bfee718751d6c299755c68a933 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Wed, 23 Dec 2026 19:57:01 +0100
+Subject: [PATCH 1/3] =?UTF-8?q?windows-next:=20=E9=87=8D=E5=81=9A=E6=A0=87?=
+ =?UTF-8?q?=E9=A2=98=E6=A0=8F=EF=BC=8C=E4=B8=8D=E5=B8=B8=E7=94=A8=E7=9A=84?=
+ =?UTF-8?q?=E6=93=8D=E4=BD=9C=E6=94=B6=E8=BF=9B=E4=B8=89=E7=82=B9=E8=8F=9C?=
+ =?UTF-8?q?=E5=8D=95?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新引擎的独立窗口改用自己的标题栏 NextTitleBar。LeanTitleBar 的外观和
+排队中的 Linux 窗口用到的接口不变。
+
+- 栏高 40，按钮不再压窄，放不下的整颗收进三点菜单。按键映射、旋转、
+  截图和帧率显示在菜单里，急停仍在栏上。
+- 标签等宽、一直画到栏底，按住能拖动窗口。竖屏窗口只有一个标签，点开
+  选择或关闭应用。
+- 弹层始终留在屏幕里：下面放不下就放上面，都放不下时贴着屏幕边，比屏幕还高
+  才滚动。
+- 旋转时三点按钮转圈，没转过来会提示。保存方向在后台做，不再挡住下一次
+  点击。
+- 音量条打开就能拖。弹层开着时，点别的按钮一次生效，点画面不会误触游戏，
+  按键也不进安卓。
+- 窗口文字跟随管理器的语言（MODAVD_LANG），没有这个变量时跟随系统。
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |    8 +-
+ .../android/skin/qt/emulator-qt-window.cpp    |   51 +-
+ .../src/android/skin/qt/emulator-qt-window.h  |   13 +-
+ .../src/android/skin/qt/fishtank-game-fps.h   |   26 +-
+ .../src/android/skin/qt/lean-rotate.cpp       |   97 +-
+ .../src/android/skin/qt/lean-rotate.h         |   25 +-
+ .../src/android/skin/qt/lean-title-bar.cpp    |  117 +-
+ .../src/android/skin/qt/lean-title-bar.h      |   87 +-
+ .../src/android/skin/qt/lean-volume.cpp       |  305 +----
+ .../android/skin/qt/modavd-keymap-save.cpp    |    4 +-
+ .../skin/qt/native-event-filter-factory.cpp   |   10 +-
+ .../src/android/skin/qt/next-panel.cpp        |  688 ++++++++++
+ .../src/android/skin/qt/next-panel.h          |  207 +++
+ .../src/android/skin/qt/next-title-bar.cpp    | 1131 +++++++++++++++++
+ .../src/android/skin/qt/next-title-bar.h      |  153 +++
+ .../src/android/skin/qt/next-volume.cpp       |  317 +++++
+ .../src/android/skin/qt/next-volume.h         |  104 ++
+ .../src/android/skin/qt/tool-window.cpp       |   66 +-
+ .../src/android/skin/qt/tool-window.h         |    6 +
+ .../modules/aemu-ui-window/CMakeLists.txt     |    3 +-
+ .../include/android/next-title-bar-logic.h    |   97 ++
+ .../src/android/next-title-bar-logic.cpp      |   78 ++
+ 22 files changed, 3176 insertions(+), 417 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 6aad365e9fba42b0dffb3145a36e8bee26c0c846..62bed97cae66da9cb3445ee276efac4f279ee01d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -131,7 +131,13 @@ endif()
+ 
+ if(WINDOWS_MSVC_X86_64)
+   target_sources(
+-    aemu-ui-qt PRIVATE src/android/skin/qt/windows-boot-cover.cpp
++    aemu-ui-qt PRIVATE src/android/skin/qt/next-panel.cpp
++                       src/android/skin/qt/next-panel.h
++                       src/android/skin/qt/next-title-bar.cpp
++                       src/android/skin/qt/next-title-bar.h
++                       src/android/skin/qt/next-volume.cpp
++                       src/android/skin/qt/next-volume.h
++                       src/android/skin/qt/windows-boot-cover.cpp
+                        src/android/skin/qt/windows-boot-cover.h
+                        src/android/skin/qt/windows-lean-frame.cpp
+                        src/android/skin/qt/windows-lean-frame.h
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index ea1a08f2657c2f6a664f6b1161d3e5d997ff07c3..6e7d64fe4677133e444c372458bcfbdbeffe7455 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -127,7 +127,6 @@
+ #include <QToolTip>
+ #include <QTouchEvent>
+ #include <QContextMenuEvent>
+-#include <QLocale>
+ #include <QWindow>
+ #include <Qt>
+ #include <QtCore>
+@@ -1369,8 +1368,15 @@ void EmulatorQtWindow::focusOutEvent(QFocusEvent* event) {
+         queueSkinEvent(std::move(skin_event));
+     }
+     mHeldModifiers.clear();
+-    // Host IME text mode: releases of held keys may now go elsewhere.
++    // Releases of held keys may now go elsewhere, to a menu of the title bar
++    // for example: the guest must not keep them pressed.
++    const auto heldKeys = std::move(mHostImeHeld);
+     mHostImeHeld.clear();
++    for (const auto& held : heldKeys) {
++        if (held.second.path == HostImePath::Raw) {
++            hostImeReleaseRawKey(held.second);
++        }
++    }
+     QFrame::focusOutEvent(event);
+ }
+ 
+@@ -2328,6 +2334,16 @@ bool EmulatorQtWindow::handleGameFpsMenu(void* message, qintptr* result) {
+ }
+ #endif
+ 
++bool EmulatorQtWindow::gameFpsShown() const {
++    return mGameFps && mGameFps->enabled();
++}
++
++void EmulatorQtWindow::toggleGameFps() {
++    if (mGameFps) {
++        mGameFps->toggle();
++    }
++}
++
+ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                           StreamTransport transport_type) {
+     using android::emulation::control::Image;
+@@ -3535,14 +3551,39 @@ void EmulatorQtWindow::screenshotFailed(const QString& dialogText) {
+         showErrorDialog(dialogText, tr("Screenshot"));
+         return;
+     }
++    showLeanNotice(leanText("The screenshot was not saved", "截图没存上"));
++}
++
++void EmulatorQtWindow::showLeanNotice(const QString& text) {
++    LeanTitleBar* bar = mToolWindow ? mToolWindow->leanTitleBar() : nullptr;
++    if (bar && bar->showNotice(text)) {
++        return;
++    }
+     // The lean window says it in a short note in the message overlay that goes
+     // away by itself (ModAVD#231): no dialog to dismiss.
+     constexpr int kNoticeMs = 4000;
+-    mContainer.messageCenter().addMessage(QString::fromUtf8("截图没存上"),
+-                                          Ui::OverlayMessageType::Error,
++    mContainer.messageCenter().addMessage(text, Ui::OverlayMessageType::Error,
+                                           kNoticeMs);
+ }
+ 
++bool EmulatorQtWindow::titleBarTakesKey(quint32 scancode, bool repeat) {
++    const LeanTitleBar* bar = mToolWindow ? mToolWindow->leanTitleBar() : nullptr;
++    const QWidget* focus = QApplication::focusWidget();
++    if (bar && (QApplication::activePopupWidget() ||
++                (focus && bar->isAncestorOf(focus)))) {
++        mTitleBarKeys.insert(scancode);
++        return true;
++    }
++    if (!repeat) {
++        mTitleBarKeys.erase(scancode);
++    }
++    return false;
++}
++
++bool EmulatorQtWindow::titleBarTookKey(quint32 scancode) const {
++    return mTitleBarKeys.count(scancode) != 0;
++}
++
+ void EmulatorQtWindow::screenshot() {
+     QString savePath = getScreenshotSaveDirectory();
+     if (savePath.isEmpty()) {
+@@ -4654,7 +4695,7 @@ bool EmulatorQtWindow::keymapHintsVisible() const {
+ }
+ 
+ QString EmulatorQtWindow::keymapStatus() const {
+-    const bool zh = QLocale::system().language() == QLocale::Chinese;
++    const bool zh = leanChinese();
+     return mKeymap ? mKeymap->status(zh) :
+            zh ? QStringLiteral("未配置按键映射") : QStringLiteral("Key mapping unavailable");
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index fb9b474a9eede1b1eba83b8bb071d9547083ad18..a1767363310f898ae119a22b9a7b8d5c808ad5b2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -295,6 +295,13 @@ public:
+     bool isInZoomMode() const;
+     bool isWindowMinimized() const { return mWindowIsMinimized; }
+     ToolWindow* toolWindow() const;
++    // Whether a pressed key is for the title bar, not for the guest: a menu is
++    // open, or one of its tabs has the focus. And whether the key was pressed
++    // there: held on after the menu has closed, it still is not the guest's.
++    bool titleBarTakesKey(quint32 scancode, bool repeat);
++    bool titleBarTookKey(quint32 scancode) const;
++    // Says |text| over the top of the guest screen for some seconds.
++    void showLeanNotice(const QString& text);
+     CarClusterWindow* carClusterWindow() const;
+     CarClusterConnector* carClusterConnector() const;
+ 
+@@ -555,6 +562,9 @@ public:
+ #ifdef _WIN32
+     bool handleGameFpsMenu(void* message, qintptr* result);
+ #endif
++    // Whether Android's frame rate is drawn over the picture (Next only).
++    bool gameFpsShown() const;
++    void toggleGameFps();
+     void initializeStreamer(std::string_view shm_handle,
+                             StreamTransport transport = StreamTransport::MMAP);
+ 
+@@ -575,7 +585,7 @@ private:
+     bool mScreenMaskChanged = true;
+     void updateScreenMask();
+     // A screenshot was not saved: the full toolbar shows |dialogText| in a
+-    // dialog, the lean one a short note in Chinese that blocks nothing.
++    // dialog, the lean one a short note that blocks nothing.
+     void screenshotFailed(const QString& dialogText);
+ 
+     static const std::string_view kRemoteDownloadsDir;
+@@ -678,6 +688,7 @@ private:
+     QRect mDeviceGeometry;
+ 
+     std::unordered_set<int> mHeldModifiers;
++    std::unordered_set<quint32> mTitleBarKeys;
+ 
+     // Host IME text mode state, see isHostImeTextMode().
+     std::unique_ptr<HostImeTransport> mHostIme;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+index dd02d3944e3009c04c21096dc098a38cb25fbf3d..5bbf4044a899f587d2fd6bd57d265abefdfc7250 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+@@ -36,6 +36,20 @@ public:
+         if (qgetenv("MODAVD_SHOW_FPS") == "1") toggle();
+     }
+ 
++    bool enabled() const { return mEnabled; }
++
++    void toggle() {
++        mEnabled = !mEnabled;
++        if (mEnabled) {
++            mScreen->installEventFilter(this);
++            if (mScreen->window() != mScreen) mScreen->window()->installEventFilter(this);
++        } else {
++            mScreen->removeEventFilter(this);
++            if (mScreen->window() != mScreen) mScreen->window()->removeEventFilter(this);
++        }
++        reconcile();
++    }
++
+     void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
+         if (!mRunning || mRate == guest_present_fps_wire::kUnknownRate || !p.isActive()) return;
+         if (mBadge.isNull() || mBadge.devicePixelRatio() != dpr) renderBadge(dpr);
+@@ -82,18 +96,6 @@ protected:
+     }
+ 
+ private:
+-    void toggle() {
+-        mEnabled = !mEnabled;
+-        if (mEnabled) {
+-            mScreen->installEventFilter(this);
+-            if (mScreen->window() != mScreen) mScreen->window()->installEventFilter(this);
+-        } else {
+-            mScreen->removeEventFilter(this);
+-            if (mScreen->window() != mScreen) mScreen->window()->removeEventFilter(this);
+-        }
+-        reconcile();
+-    }
+-
+     void reconcile() {
+         setRunning(mEnabled && mScreen->isVisible() && !mScreen->window()->isMinimized());
+     }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+index 7369470d61e61715278e6c3159f29b2cadbd2403..f539829b247fe1c466a2d5fdc5cd093c5c70e524 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+@@ -21,7 +21,6 @@
+ #include <QPushButton>
+ #include <QString>
+ #include <QTimer>
+-#include <QToolTip>
+ 
+ #include <string>
+ #include <utility>
+@@ -40,6 +39,8 @@ using android::emulation::OptionalAdbCommandResult;
+ namespace {
+ 
+ constexpr int kAdbTimeoutMs = 5000;
++// How long the display may take to turn once Android has taken the rotation.
++constexpr int kTurnLimitMs = 3000;
+ // adbd comes up some seconds into the boot, the settings service later, and
+ // then the rest of the boot.
+ constexpr int kBootSyncTimeoutMs = 180000;
+@@ -67,7 +68,8 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+                                      std::string adbServerPort,
+                                      TargetGetter target,
+                                      WindowRotator rotateWindow,
+-                                     InitialRotation initialRotation)
++                                     InitialRotation initialRotation,
++                                     Notice notice)
+     : QObject(titleBar),
+       mTitleBar(titleBar),
+       mAdb(std::move(adb)),
+@@ -76,9 +78,18 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+               nullptr)),
+       mTarget(std::move(target)),
+       mRotateWindow(std::move(rotateWindow)),
+-      mInitialRotation(std::move(initialRotation)) {
++      mInitialRotation(std::move(initialRotation)),
++      mNotice(std::move(notice)) {
+     connect(mTitleBar->rotateButton(), &QPushButton::clicked, this,
+             &LeanRotateControl::rotate);
++    mTurnLimit.setSingleShot(true);
++    connect(&mTurnLimit, &QTimer::timeout, this, [this] {
++        // Android has the rotation, but the app in front decides whether its
++        // picture follows.
++        rotationOver(leanText("The picture did not turn, the app may have only "
++                              "one orientation",
++                              "画面没有转，当前应用可能只有一个方向"));
++    });
+ 
+     limitToStandardHandles(&mSave);
+     connect(&mSave, &QProcess::errorOccurred, this,
+@@ -97,11 +108,11 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+     if (mAdbServerPort.empty()) {
+         mAdbUsable = false;
+         mTitleBar->setRotateAvailable(
+-                false, QString::fromUtf8("旋转屏幕：没有可用的 adb 服务，转不了"));
++                false, leanText("no adb server to use", "没有可用的 adb 服务"));
+         return;
+     }
+     mTitleBar->setRotateAvailable(
+-            false, QString::fromUtf8("旋转屏幕：等安卓开机完成"));
++            false, leanText("Android is starting", "等安卓开机完成"));
+ }
+ 
+ LeanRotateControl::~LeanRotateControl() {
+@@ -113,10 +124,13 @@ LeanRotateControl::~LeanRotateControl() {
+ void LeanRotateControl::waitForSave() {
+     // The CLI waits up to 10 s for config.ini's lock and retries replacing
+     // the file for up to 3 s. Allow it to exit before Qt destroys QProcess.
+-    if (mSave.state() != QProcess::NotRunning &&
+-        (!mSave.waitForFinished(15000) ||
+-         mSave.exitStatus() != QProcess::NormalExit || mSave.exitCode() != 0)) {
+-        dwarning("Rotate button: saving the instance orientation failed at shutdown");
++    // Finishing one may start the next.
++    while (mSave.state() != QProcess::NotRunning) {
++        if (!mSave.waitForFinished(15000) ||
++            mSave.exitStatus() != QProcess::NormalExit || mSave.exitCode() != 0) {
++            dwarning("Rotate button: saving the instance orientation failed at shutdown");
++            return;
++        }
+     }
+ }
+ 
+@@ -128,7 +142,7 @@ void LeanRotateControl::checkAvailable() {
+     if (!adb || adb->adbPath().empty()) {
+         mAdbUsable = false;
+         mTitleBar->setRotateAvailable(
+-                false, QString::fromUtf8("旋转屏幕：没找到 adb，转不了"));
++                false, leanText("adb was not found", "没找到 adb"));
+         return;
+     }
+     startBootSync();
+@@ -204,6 +218,7 @@ void LeanRotateControl::rotate() {
+     }
+     args = tb::withAdbServerPort(mAdbServerPort, std::move(args));
+     mRotating = true;
++    mTitleBar->setRotating(true);
+     QPointer<LeanRotateControl> self(this);
+     auto command = adb->runAdbCommand(
+             args,
+@@ -220,19 +235,49 @@ void LeanRotateControl::rotate() {
+ }
+ 
+ void LeanRotateControl::guestRotated(int to, bool portrait, bool success) {
++    // The display often turns before the command returns: displayTurned() has
++    // dealt with the click then.
+     if (!success) {
+-        mRotating = false;
+         dwarning("Rotate button: the guest did not take the display rotation; "
+                  "the window stays as it is");
++        if (mRotating) {
++            rotationOver(leanText("The screen did not rotate",
++                                  "没有转过来，画面保持原样"));
++        }
+         return;
+     }
++    if (mRotating) {
++        mTurnLimit.start(kTurnLimitMs);
++    }
+     mRotateWindow(to);
+-    const QString cli = qEnvironmentVariable("MODAVD_CLI");
+-    if (cli.isEmpty()) {
+-        // Older launchers support rotation for this boot only.
+-        mRotating = false;
++    // Older launchers support rotation for this boot only.
++    if (!qEnvironmentVariableIsEmpty("MODAVD_CLI")) {
++        save({portrait, tb::guestUserRotation(to)});
++    }
++}
++
++void LeanRotateControl::displayTurned() {
++    if (mRotating) {
++        rotationOver({});
++    }
++}
++
++void LeanRotateControl::rotationOver(const QString& problem) {
++    mTurnLimit.stop();
++    mRotating = false;
++    mTitleBar->setRotating(false);
++    if (!problem.isEmpty() && mNotice) {
++        mNotice(problem);
++    }
++}
++
++// In the background: the next click need not wait for it.
++void LeanRotateControl::save(const Orientation& orientation) {
++    if (mSave.state() != QProcess::NotRunning) {
++        mUnsaved = orientation;
+         return;
+     }
++    const QString cli = qEnvironmentVariable("MODAVD_CLI");
+     const QString root = qEnvironmentVariable("MODAVD_ROOT");
+     const QString index = qEnvironmentVariable("MODAVD_INSTANCE_INDEX");
+     if (!QDir::isAbsolutePath(cli) || !QDir::isAbsolutePath(root) ||
+@@ -240,23 +285,25 @@ void LeanRotateControl::guestRotated(int to, bool portrait, bool success) {
+         saveFinished(false);
+         return;
+     }
+-    mTitleBar->setRotateAvailable(false, QString::fromUtf8("正在保存实例方向"));
+     auto env = QProcessEnvironment::systemEnvironment();
+     env.insert(QStringLiteral("MODAVD_USER_ROTATION"),
+-               QString::number(tb::guestUserRotation(to)));
++               QString::number(orientation.userRotation));
+     mSave.setProcessEnvironment(env);
+     mSave.start(cli, {QStringLiteral("__save-user-orientation"), root, index,
+-                      portrait ? QStringLiteral("portrait")
+-                               : QStringLiteral("landscape")});
++                      orientation.portrait ? QStringLiteral("portrait")
++                                           : QStringLiteral("landscape")});
+ }
+ 
+ void LeanRotateControl::saveFinished(bool success) {
+-    mRotating = false;
+-    mTitleBar->setRotateAvailable(true, QString());
++    if (const auto next = std::exchange(mUnsaved, std::nullopt)) {
++        save(*next);
++        return;
++    }
+     if (!success) {
+         dwarning("Rotate button: could not save the instance orientation");
+-        auto* button = mTitleBar->rotateButton();
+-        QToolTip::showText(button->mapToGlobal(QPoint(0, button->height())),
+-                           QString::fromUtf8("屏幕已旋转，实例方向保存失败"), button);
++        if (mNotice) {
++            mNotice(leanText("Rotated, but the orientation was not saved",
++                             "屏幕已旋转，实例方向保存失败"));
++        }
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+index 79eeab2aef45fcfa6f0912d81b8f1259a778fb6e..edc3c935e3dce1741b0438589fdee4ac930e9dd6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+@@ -15,9 +15,11 @@
+ 
+ #include <QObject>
+ #include <QProcess>
++#include <QTimer>
+ 
+ #include <functional>
+ #include <memory>
++#include <optional>
+ #include <string>
+ 
+ class LeanTitleBar;
+@@ -57,13 +59,16 @@ public:
+     using WindowRotator = std::function<void(int)>;
+     // The SkinRotation the window started at.
+     using InitialRotation = std::function<int()>;
++    // Tells the user what went wrong.
++    using Notice = std::function<void(const QString&)>;
+ 
+     LeanRotateControl(LeanTitleBar* titleBar,
+                       AdbGetter adb,
+                       std::string adbServerPort,
+                       TargetGetter target,
+                       WindowRotator rotateWindow,
+-                      InitialRotation initialRotation);
++                      InitialRotation initialRotation,
++                      Notice notice);
+ 
+     ~LeanRotateControl() override;
+ 
+@@ -73,25 +78,41 @@ public:
+     // start's, which enables the button once Android has booted.
+     void checkAvailable();
+ 
++    // The guest's display has turned, by the button or on its own.
++    void displayTurned();
++
+ private:
+     void startBootSync();
+     void bootSyncDone(bool success);
+     void rotate();
+     void guestRotated(int to, bool portrait, bool success);
++    // The click is dealt with; |problem| is what to tell the user, if any.
++    void rotationOver(const QString& problem);
++
++    // The orientation the instance starts in next time.
++    struct Orientation {
++        bool portrait;
++        int userRotation;
++    };
++    void save(const Orientation& orientation);
+     void waitForSave();
+     void saveFinished(bool success);
+ 
+     QProcess mSave;
++    // Taken on while another one was being saved.
++    std::optional<Orientation> mUnsaved;
+     LeanTitleBar* mTitleBar;
+     AdbGetter mAdb;
+     std::string mAdbServerPort;
+     TargetGetter mTarget;
+     WindowRotator mRotateWindow;
+     InitialRotation mInitialRotation;
++    Notice mNotice;
+     // There is an adb server of the manager's to talk to.
+     bool mAdbUsable = true;
+     // The guest is at the start's display rotation and has booted.
+     bool mReady = false;
+-    // Keep clicks in order through the guest command and the config write.
++    // From a click until the picture has turned.
+     bool mRotating = false;
++    QTimer mTurnLimit;
+ };
+\ No newline at end of file
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+index 6eafdea13bdddf13f61cc6e41f4cb5cea700053b..e9e2248043dddc521f734f298bb530d47fa7e377 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.cpp
+@@ -27,6 +27,7 @@
+ #include <QImage>
+ #include <QKeyEvent>
+ #include <QLabel>
++#include <QLocale>
+ #include <QMenu>
+ #include <QPaintDevice>
+ #include <QPainter>
+@@ -59,9 +60,6 @@ namespace {
+ 
+ namespace tb = android::lean_title_bar;
+ 
+-// The button's icon name in the icon sets, without the set.
+-constexpr char kIconProperty[] = "leanIcon";
+-
+ // The title bar's style sheet in the light or dark palette (ModAVD#386; the
+ // colours are in lean_title_bar::palette(), kept the same as the manager's).
+ // leanHot is the maximize / restore button's highlight while the window, not
+@@ -258,26 +256,6 @@ QString numericTail(const QString& name) {
+     return digitsAtEnd.match(name).captured();
+ }
+ 
+-QString shownInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
+-    if (width >= metrics.horizontalAdvance(name)) {
+-        return name;
+-    }
+-    const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
+-    const auto tail = numericTail(name);
+-    if (tail.isEmpty() || elided.endsWith(tail)) {
+-        return elided;
+-    }
+-    const QString ellipsis = QStringLiteral("…");
+-    const int room = width - metrics.horizontalAdvance(tail);
+-    if (room < metrics.horizontalAdvance(ellipsis)) {
+-        return room >= 0 ? tail : metrics.elidedText(name, Qt::ElideLeft, width);
+-    }
+-    // Qt balances middle elision by pixel width; reserve the entire tail
+-    // before eliding the prefix so similarly named instances remain distinct.
+-    const auto prefix = metrics.elidedText(name.chopped(tail.size()), Qt::ElideRight, room);
+-    const auto shown = (prefix.isEmpty() ? ellipsis : prefix) + tail;
+-    return metrics.horizontalAdvance(shown) <= width ? shown : ellipsis + tail;
+-}
+ constexpr char kAppTabsShortcut[] = "Ctrl+Alt+T";
+ 
+ // Paint the entire strip in one place so the active tab's curved feet can
+@@ -445,8 +423,54 @@ public:
+     }
+ };
+ 
++// The tool tip and accessible name of a button that may be unusable.
++void describeAvailability(QPushButton* button, const QString& name,
++                          const QString& reason) {
++    const QString tip = reason.isEmpty()
++                                ? QString()
++                                : name + leanText(": ", "：") + reason;
++    button->setToolTip(tip);
++    button->setAccessibleName(tip.isEmpty() ? name : tip);
++}
++
+ }  // namespace
+ 
++bool leanChinese() {
++    static const bool isChinese = [] {
++        const QString named = qEnvironmentVariable("MODAVD_LANG").trimmed();
++        if (named.isEmpty() || named == QLatin1String("auto")) {
++            return QLocale::system().language() == QLocale::Chinese;
++        }
++        return named.startsWith(QLatin1String("zh"), Qt::CaseInsensitive);
++    }();
++    return isChinese;
++}
++
++QString leanText(const char* english, const char* chinese) {
++    return QString::fromUtf8(leanChinese() ? chinese : english);
++}
++
++QString leanInstanceName(const QFontMetrics& metrics, const QString& name, int width) {
++    if (width >= metrics.horizontalAdvance(name)) {
++        return name;
++    }
++    const auto elided = metrics.elidedText(name, Qt::ElideMiddle, width);
++    const auto tail = numericTail(name);
++    if (tail.isEmpty() || elided.endsWith(tail)) {
++        return elided;
++    }
++    const QString ellipsis = QStringLiteral("…");
++    const int room = width - metrics.horizontalAdvance(tail);
++    if (room < metrics.horizontalAdvance(ellipsis)) {
++        return room >= 0 ? tail : metrics.elidedText(name, Qt::ElideLeft, width);
++    }
++    // Qt balances middle elision by pixel width; reserve the entire tail
++    // before eliding the prefix so similarly named instances remain distinct.
++    const auto prefix = metrics.elidedText(name.chopped(tail.size()), Qt::ElideRight, room);
++    const auto shown = (prefix.isEmpty() ? ellipsis : prefix) + tail;
++    return metrics.horizontalAdvance(shown) <= width ? shown : ellipsis + tail;
++}
++
+ // static
+ bool LeanTitleBar::darkTheme() {
+     // The manager passes its theme to the emulator it starts (ModAVD#386).
+@@ -457,14 +481,16 @@ bool LeanTitleBar::darkTheme() {
+                            theme == tb::Theme::System ? systemAppsLight() : true);
+ }
+ 
+-LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+-    : QWidget(window), mWindow(window) {
++LeanTitleBar::LeanTitleBar(QWidget* window, OwnButtons)
++    : QWidget(window), mWindow(window), mDark(darkTheme()) {
+     setObjectName(QStringLiteral("leanTitleBar"));
++    setFocusPolicy(Qt::NoFocus);
++}
++
++LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
++    : LeanTitleBar(window, OwnButtons()) {
+     setAttribute(Qt::WA_StyledBackground);
+-    // Before the buttons, which take their icons from the theme.
+-    mDark = darkTheme();
+     setStyleSheet(themeStyleSheet(tb::palette(mDark)));
+-    setFocusPolicy(Qt::NoFocus);
+     setFixedHeight(kHeight);
+ 
+     auto* layout = new QHBoxLayout(this);
+@@ -544,6 +570,10 @@ LeanTitleBar::LeanTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+         }
+     }
+ 
++    watchWindow();
++}
++
++void LeanTitleBar::watchWindow() {
+     mWindow->installEventFilter(this);
+     updateTitle();
+     updateIcon();
+@@ -703,7 +733,8 @@ QPushButton* LeanTitleBar::addAppTabButton(QWidget* parent, bool checkable) {
+ }
+ 
+ void LeanTitleBar::setAppTabs(const QList<AppTab>& tabs,
+-                             const QString& activeId) {
++                             const QString& activeId,
++                             bool) {
+     if (!mTitleArea) {
+         return;
+     }
+@@ -842,7 +873,7 @@ void LeanTitleBar::layoutAppTabs() {
+                                                   devicePixelRatioF(), QIcon::Normal));
+         }
+         const auto metrics = mTitle->fontMetrics();
+-        const QString name = shownInstanceName(metrics, mInstanceTitle, textRoom);
++        const QString name = leanInstanceName(metrics, mInstanceTitle, textRoom);
+         mTitle->setAccessibleName(mInstanceTitle);
+         mTitle->setText(name);
+         mTitle->setGeometry(textLeft, 0,
+@@ -933,7 +964,7 @@ void LeanTitleBar::layoutAppTabs() {
+     if (mDesktopTab->icon().cacheKey() != icon.cacheKey()) {
+         mDesktopTab->setIcon(icon);
+     }
+-    const auto name = shownInstanceName(mDesktopTab->fontMetrics(), mInstanceTitle,
++    const auto name = leanInstanceName(mDesktopTab->fontMetrics(), mInstanceTitle,
+             std::max(0, tabWidth - tabLabelChrome(mDesktopTab)));
+     mDesktopTab->setText(literalMenuText(name));
+     desktopChip->setVisible(tabWidth > 0);
+@@ -1135,34 +1166,38 @@ void LeanTitleBar::setKeymapStopState(bool visible, bool stopped) {
+     mKeymapStop->setVisible(visible);
+ }
+ 
++void LeanTitleBar::setNavigationShown(bool back, bool home) {
++    mBack->setVisible(back);
++    mHome->setVisible(home);
++}
++
+ void LeanTitleBar::setMediaMuted(bool muted) {
+     const auto icon = muted ? QStringLiteral("key_volume_mute")
+                             : QStringLiteral("volume_up");
+     if (mVolume && mVolume->property(kIconProperty).toString() != icon) {
+         mVolume->setProperty(kIconProperty, icon);
+         updateButtonIcon(mVolume);
+-        mVolume->setAccessibleDescription(muted ? tr("媒体已静音") : QString());
++        mVolume->setAccessibleDescription(muted ? leanText("Media is muted", "媒体已静音") : QString());
+     }
+ }
+ 
+ void LeanTitleBar::setVolumeAvailable(bool available, const QString& reason) {
+     mVolumeAvailable = available;
++    mVolumeReason = available ? QString() : reason;
+     if (!mVolume) {
+         return;
+     }
+-    updateGuestButtons();
+     // Only a greyed-out button says why on hover.
+-    mVolume->setToolTip(available ? QString() : reason);
+-    mVolume->setAccessibleName(available ? QString::fromUtf8("音量") : reason);
++    describeAvailability(mVolume, leanText("Volume", "音量"), mVolumeReason);
++    updateGuestButtons();
+ }
+ 
+ void LeanTitleBar::setRotateAvailable(bool available, const QString& reason) {
+     mRotateAvailable = available;
++    mRotateReason = available ? QString() : reason;
++    describeAvailability(mRotate, leanText("Rotate screen", "旋转屏幕"),
++                         mRotateReason);
+     updateGuestButtons();
+-    // As the volume button: only a greyed-out button says why on hover.
+-    mRotate->setToolTip(available ? QString() : reason);
+-    mRotate->setAccessibleName(available ? QString::fromUtf8("旋转屏幕")
+-                                         : reason);
+ }
+ 
+ void LeanTitleBar::setMaximizedQuery(std::function<bool()> query) {
+@@ -1180,8 +1215,8 @@ void LeanTitleBar::updateMaximizeButton() {
+         return;
+     }
+     mShowsRestore = restore;
+-    const QString tip = restore ? QString::fromUtf8("还原")
+-                                : QString::fromUtf8("最大化");
++    const QString tip = restore ? leanText("Restore", "还原")
++                                : leanText("Maximize", "最大化");
+     mMaximize->setProperty(kIconProperty,
+                            restore ? QStringLiteral("window_restore")
+                                    : QStringLiteral("window_maximize"));
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index b9c20a06462c7774d53d83d1c05ffd6d9be9c719..d5e63188c19c4739357d77454978b2cb510ced2d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -23,6 +23,7 @@
+ #include <functional>
+ 
+ class QEvent;
++class QFontMetrics;
+ class QFrame;
+ class QLabel;
+ class QMenu;
+@@ -30,6 +31,15 @@ class QPushButton;
+ class QResizeEvent;
+ class QShortcut;
+ 
++// Whether the window speaks Chinese: the manager's language (MODAVD_LANG) or,
++// when it does not name one, the system's.
++bool leanChinese();
++QString leanText(const char* english, const char* chinese);
++
++// |name| of an instance as it fits into |width|: what is cut is in the middle,
++// so that the number at the end, which tells instances apart, stays.
++QString leanInstanceName(const QFontMetrics& metrics, const QString& name, int width);
++
+ // The title bar the lean window draws itself (ModAVD#58), at the top of the
+ // emulator window: the window icon and title on the left, then volume while
+ // the emulator plays sound (ModAVD#226), rotate (ModAVD#225), back,
+@@ -55,13 +65,13 @@ public:
+     static bool darkTheme();
+ 
+     // Where the buttons start, in logical pixels from the left edge.
+-    int buttonsLeft() const;
++    virtual int buttonsLeft() const;
+     void setButtonsEnabled(bool enabled);
+     void setBootCovered(bool covered);
+ 
+     // Only the Fishtank entry point opts in. Without this, keep the original
+     // instance title and native caption, with no tab controls or shortcuts.
+-    void enableAppTabs();
++    virtual void enableAppTabs();
+ 
+     // Task IDs are opaque and specific to this emulator instance. An empty
+     // active ID selects the fixed Android Home tab; an unmatched ID selects
+@@ -72,11 +82,14 @@ public:
+         QIcon icon;
+         bool closeable = true;
+     };
+-    void setAppTabs(const QList<AppTab>& tabs, const QString& activeId);
+-    void setAppTabsEnabled(bool enabled);
++    // |waiting|: the active tab is the one that was clicked, and Android has
++    // not switched to it yet.
++    virtual void setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
++                            bool waiting = false);
++    virtual void setAppTabsEnabled(bool enabled);
+     // Interactive part of the tab strip, relative to this widget. The empty
+     // area beside it remains native window caption.
+-    QRect appTabClientRect() const;
++    virtual QRect appTabClientRect() const;
+ 
+ signals:
+     void appTabActivated(const QString& id);
+@@ -86,11 +99,11 @@ public:
+ 
+     QPushButton* keymapButton() const { return mKeymap; }
+     QPushButton* keymapStopButton() const { return mKeymapStop; }
+-    void setKeymapStopState(bool visible, bool stopped);
++    virtual void setKeymapStopState(bool visible, bool stopped);
+     // Null without sound.
+     QPushButton* volumeButton() const { return mVolume; }
+     // Whether the volume button can be used: without adb it is disabled
+-    // and its tool tip says |reason| (the only title bar button with one).
++    // and its tool tip says |reason|, after the button's name.
+     void setVolumeAvailable(bool available, const QString& reason);
+     bool volumeAvailable() const { return mVolumeAvailable; }
+     void setMediaMuted(bool muted);
+@@ -99,6 +112,12 @@ public:
+     // turns the guest's picture over adb.
+     void setRotateAvailable(bool available, const QString& reason);
+     bool rotateAvailable() const { return mRotateAvailable; }
++    // The guest was asked to turn, and its picture has not yet.
++    virtual void setRotating(bool) {}
++    // Says |text| for some seconds, if the title bar has a place for that.
++    virtual bool showNotice(const QString& text) { return false; }
++    // Which of back and home the AVD has; some have neither.
++    virtual void setNavigationShown(bool back, bool home);
+     QPushButton* backButton() const { return mBack; }
+     QPushButton* homeButton() const { return mHome; }
+     QPushButton* minimizeButton() const { return mMinimize; }
+@@ -117,18 +136,45 @@ public:
+     void setMaximizeButtonMouse(bool hot, bool down);
+ 
+ protected:
++    // The button's icon name in the icon sets, without the set.
++    static constexpr char kIconProperty[] = "leanIcon";
++
++    // For a title bar that makes the buttons below itself and calls
++    // watchWindow() when it has them.
++    struct OwnButtons {};
++    LeanTitleBar(QWidget* window, OwnButtons);
++    void watchWindow();
++
+     bool eventFilter(QObject* watched, QEvent* event) override;
+     void resizeEvent(QResizeEvent* event) override;
+ 
+-private:
+-    QPushButton* addButton(const char* icon, const QString& tip, int iconSize);
+     // Draws the title bar light or dark, as darkTheme() is now.
+-    void applyTheme();
++    virtual void applyTheme();
+     // The button's icon from the theme's icon set.
+-    void updateButtonIcon(QPushButton* button);
+-    void updateGuestButtons();
+-    void updateTitle();
+-    void updateIcon();
++    virtual void updateButtonIcon(QPushButton* button);
++    virtual void updateGuestButtons();
++    virtual void updateTitle();
++    virtual void updateIcon();
++
++    QWidget* const mWindow;
++    QPushButton* mKeymap = nullptr;
++    QPushButton* mKeymapStop = nullptr;
++    QPushButton* mVolume = nullptr;
++    QPushButton* mRotate = nullptr;
++    QPushButton* mBack = nullptr;
++    QPushButton* mHome = nullptr;
++    QPushButton* mMinimize = nullptr;
++    QPushButton* mMaximize = nullptr;
++    QPushButton* mClose = nullptr;
++    bool mDark;
++    bool mButtonsEnabled = true;
++    bool mBootCovered = false;
++    // Why the volume and rotate buttons cannot be used; empty when they can.
++    QString mVolumeReason;
++    QString mRotateReason;
++
++private:
++    QPushButton* addButton(const char* icon, const QString& tip, int iconSize);
+     QPushButton* addAppTabButton(QWidget* parent, bool checkable);
+     void updateAppTabAvailability();
+     bool showAppTabStrip() const;
+@@ -146,7 +192,6 @@ private:
+         QPushButton* close = nullptr;
+     };
+ 
+-    QWidget* mWindow;
+     QLabel* mIcon = nullptr;
+     QLabel* mTitle = nullptr;
+     QWidget* mTitleArea = nullptr;
+@@ -164,26 +209,14 @@ private:
+     QString mInstanceTitle;
+     QString mActiveAppTabId = QStringLiteral("unavailable");
+     bool mAppTabsEnabled = false;
+-    QPushButton* mKeymap = nullptr;
+-    QPushButton* mVolume = nullptr;
+     bool mVolumeAvailable = true;
+-    QPushButton* mRotate = nullptr;
+     bool mRotateAvailable = true;
+-    bool mButtonsEnabled = true;
+-    bool mBootCovered = false;
+-    QPushButton* mKeymapStop = nullptr;
+     bool mKeymapStopped = false;
+-    QPushButton* mBack = nullptr;
+-    QPushButton* mHome = nullptr;
+     QFrame* mDivider = nullptr;
+-    QPushButton* mMinimize = nullptr;
+-    QPushButton* mMaximize = nullptr;
+-    QPushButton* mClose = nullptr;
+     std::function<bool()> mMaximizedQuery;
+     // Whether the button shows restore.
+     bool mShowsRestore = false;
+     bool mMaximizeHot = false;
+-    bool mDark = true;
+     // The mouse over the close button, which shows a white cross on red then.
+     bool mCloseHot = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+index 96e9220691c407ebbcac3b58ad39e93800d6d8df..129992b6e9c1fc903d74e50d9c39b487e12991bd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-volume.cpp
+@@ -15,23 +15,6 @@
+ 
+ #include <QPushButton>
+ #include <QString>
+-#ifdef _WIN32
+-#include <QFrame>
+-#include <QHBoxLayout>
+-#include <QMouseEvent>
+-#include <QPainter>
+-#include <QProcess>
+-#include <QRegularExpression>
+-#include <QScreen>
+-#include <QSignalBlocker>
+-#include <QSlider>
+-#include <QStyle>
+-#include <QStyleOptionSlider>
+-#include <QTimer>
+-#include <QToolTip>
+-
+-#include "android/skin/qt/lean-display-rotation.h"
+-#endif
+ 
+ #include <string>
+ #include <utility>
+@@ -39,6 +22,10 @@
+ #include "android/emulation/control/adb/AdbInterface.h"
+ #include "android/lean-title-bar-logic.h"
+ #include "android/skin/qt/lean-title-bar.h"
++#ifdef _WIN32
++#include "android/skin/qt/next-title-bar.h"
++#include "android/skin/qt/next-volume.h"
++#endif
+ 
+ namespace tb = android::lean_title_bar;
+ using android::emulation::AdbInterface;
+@@ -48,270 +35,6 @@ namespace {
+ 
+ constexpr int kAdbTimeoutMs = 5000;
+ 
+-#ifdef _WIN32
+-// A click anywhere on the track should land on that step and start a normal
+-// Qt drag. QSlider otherwise pages towards the click.
+-class VolumeSlider final : public QSlider {
+-public:
+-    explicit VolumeSlider(QWidget* parent) : QSlider(Qt::Horizontal, parent) {
+-        setAccessibleName(tr("媒体音量"));
+-        setPageStep(1);
+-    }
+-
+-protected:
+-    void mousePressEvent(QMouseEvent* event) override {
+-        if (event->button() == Qt::LeftButton) {
+-            QStyleOptionSlider opt;
+-            initStyleOption(&opt);
+-            const QRect handle = style()->subControlRect(
+-                    QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
+-            if (!handle.contains(event->pos())) {
+-                setValue(QStyle::sliderValueFromPosition(
+-                        minimum(), maximum(), event->pos().x() - handle.width() / 2,
+-                        width() - handle.width(), opt.upsideDown));
+-            }
+-        }
+-        QSlider::mousePressEvent(event);
+-    }
+-};
+-
+-class MediaVolumePopup final : public QFrame {
+-public:
+-    MediaVolumePopup(LeanTitleBar* bar, const QString& adb, const QString& port,
+-                     const QString& serial, std::function<void()> nativePanel)
+-        : QFrame(bar, Qt::Popup | Qt::FramelessWindowHint),
+-          mBar(bar), mButton(bar->volumeButton()) {
+-        setObjectName("leanVolumePopup");
+-        setAttribute(Qt::WA_TranslucentBackground);
+-        setFixedSize(224, 44);
+-        auto* row = new QHBoxLayout(this);
+-        row->setContentsMargins(5, 5, 14, 5);
+-        row->setSpacing(9);
+-        mSpeaker.setFixedSize(34, 34);
+-        mSpeaker.setIconSize(QSize(20, 20));
+-        mSlider.setFixedHeight(32);
+-        row->addWidget(&mSpeaker);
+-        row->addWidget(&mSlider, 1);
+-        row->addWidget(&mFallback, 1);
+-        mFallback.hide();
+-        connect(&mFallback, &QPushButton::clicked, this, [this, nativePanel] {
+-            close();
+-            nativePanel();
+-        });
+-        connect(&mSpeaker, &QPushButton::clicked, this, [this] {
+-            run(mMuted ? Action::Unmute : Action::Mute);
+-        });
+-        connect(&mSlider, &QSlider::valueChanged, this, [this](int index) {
+-            if (busy()) {
+-                mPending = index;
+-            } else {
+-                run(Action::Set, index);
+-            }
+-        });
+-
+-        // Use the same instance and private server as the rotation watcher.
+-        // No host shell interprets the guest command or the adb path.
+-        limitToStandardHandles(&mAdb);
+-        mAdb.setProgram(adb);
+-        mAdb.setStandardErrorFile(QProcess::nullDevice());
+-        mTarget = {"-P", port, "-s", serial, "shell"};
+-        mTimeout.setSingleShot(true);
+-        connect(&mTimeout, &QTimer::timeout, &mAdb, &QProcess::kill);
+-        connect(&mAdb, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
+-            if (e == QProcess::FailedToStart) {
+-                finish(false);
+-            }
+-        });
+-        connect(&mAdb, &QProcess::finished, this, [this](int code, QProcess::ExitStatus status) {
+-            finish(status == QProcess::NormalExit && code == 0);
+-        });
+-
+-        connect(mButton, &QPushButton::clicked, this, &MediaVolumePopup::toggle);
+-        mButton->installEventFilter(this);
+-        if (mButton->isEnabled()) {
+-            run(Action::Read);
+-        }
+-    }
+-
+-    ~MediaVolumePopup() override {
+-        // The title bar may already be deleting its buttons.
+-        disconnect(&mAdb, nullptr, this, nullptr);
+-        if (busy()) {
+-            mAdb.kill();
+-        }
+-    }
+-
+-protected:
+-    void paintEvent(QPaintEvent*) override {
+-        QStyleOption opt;
+-        opt.initFrom(this);
+-        QPainter painter(this);
+-        style()->drawPrimitive(QStyle::PE_Widget, &opt, &painter, this);
+-    }
+-
+-    bool eventFilter(QObject* watched, QEvent* event) override {
+-        if (watched == mButton) {
+-            if (event->type() == QEvent::EnabledChange && !mButton->isEnabled()) {
+-                close();
+-                mPending.reset();
+-            } else if ((event->type() == QEvent::EnabledChange ||
+-                        event->type() == QEvent::Enter) &&
+-                       mButton->isEnabled() && !isVisible() && !busy()) {
+-                // Refresh changes made in Android, without polling the guest.
+-                run(Action::Read);
+-            }
+-        }
+-        return QFrame::eventFilter(watched, event);
+-    }
+-
+-    void mousePressEvent(QMouseEvent* event) override {
+-        if (!rect().contains(event->pos())) {
+-            // Consume dismissal, including a second click on the anchor.
+-            setAttribute(Qt::WA_NoMouseReplay);
+-            close();
+-            return;
+-        }
+-        QFrame::mousePressEvent(event);
+-    }
+-
+-private:
+-    enum class Action { Read, Mute, Unmute, Set };
+-
+-    void toggle() {
+-        if (isVisible()) {
+-            close();
+-            return;
+-        }
+-        const auto& p = tb::palette(LeanTitleBar::darkTheme());
+-        setStyleSheet(QStringLiteral(
+-                "#leanVolumePopup { background: %1; border: 1px solid %5; border-radius: 8px; }"
+-                "QPushButton { color: %2; background: transparent; border: 0; border-radius: 5px; }"
+-                "QPushButton:hover { background: %3; }"
+-                "QPushButton:pressed { background: %4; }"
+-                "QSlider::groove:horizontal { height: 4px; background: %5; border-radius: 2px; }"
+-                "QSlider::sub-page:horizontal { background: %2; border-radius: 2px; }"
+-                "QSlider::handle:horizontal { background: %2; width: 14px; margin: -5px 0; border-radius: 7px; }"
+-                "QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled { background: %5; }")
+-                .arg(p.background, p.text, p.hover, p.pressed, p.divider));
+-
+-        mSlider.show();
+-        mFallback.hide();
+-        mSpeaker.setIcon(mButton->icon());
+-        mSpeaker.setEnabled(false);
+-        mSlider.setEnabled(false);
+-        setAttribute(Qt::WA_NoMouseReplay, false);
+-        QPoint pos = mButton->mapToGlobal(QPoint(0, mButton->height() + 4));
+-        const auto area = mButton->screen()->availableGeometry();
+-        pos.setX(qBound(area.left(), pos.x(), qMax(area.left(), area.right() - width() + 1)));
+-        if (pos.y() + height() > area.bottom() + 1) {
+-            pos.setY(mButton->mapToGlobal(QPoint(0, -height() - 4)).y());
+-        }
+-        move(pos);
+-        show();
+-        if (!busy()) {
+-            run(Action::Read);
+-        }
+-    }
+-
+-    bool busy() const { return mAdb.state() != QProcess::NotRunning; }
+-
+-    void run(Action action, int index = 0) {
+-        // The left end mutes too. Writing a literal zero would discard the
+-        // guest's last audible step, leaving nothing to restore.
+-        if (action == Action::Set && index == 0) {
+-            action = Action::Mute;
+-        }
+-        mAction = action;
+-        mIndex = index;
+-        mSpeaker.setEnabled(false);
+-        QString command;
+-        switch (action) {
+-            case Action::Read:
+-                break;
+-            case Action::Mute:
+-                command = "cmd audio adj-mute 3";
+-                break;
+-            case Action::Unmute:
+-                command = "cmd audio adj-unmute 3";
+-                break;
+-            case Action::Set:
+-                command = QStringLiteral("cmd audio set-volume 3 %1").arg(index);
+-                break;
+-        }
+-        if (!command.isEmpty()) {
+-            command += " >/dev/null && ";
+-        }
+-        // Read both in the same adb invocation. A muted stream reports zero
+-        // even when its stored level is nonzero. Only Android restores it.
+-        command += "cmd audio is-stream-mute 3 && cmd media_session volume --stream 3 --get";
+-        mTimeout.start(kAdbTimeoutMs);
+-        mAdb.setArguments(mTarget + QStringList{command});
+-        mAdb.start();
+-    }
+-
+-    void finish(bool ok) {
+-        mTimeout.stop();
+-        const auto reply = QString::fromUtf8(mAdb.readAllStandardOutput()).trimmed();
+-        if (!mButton->isEnabled()) {
+-            return;
+-        }
+-        static const QRegularExpression volume(
+-                R"(^(true|false)\r?\n(?:[^\n]*\n)*\[V\] volume is (\d+) in range \[0\.\.(\d+)\]$)");
+-        const auto match = volume.match(reply);
+-        bool validLevel = false;
+-        const int level = match.captured(2).toInt(&validLevel);
+-        const int high = match.captured(3).toInt();
+-        if (!ok || !validLevel || high <= 0 || level > high) {
+-            mPending.reset();
+-            mSlider.hide();
+-            mFallback.show();
+-            return;
+-        }
+-        mMuted = match.captured(1) == "true";
+-        mBar->setMediaMuted(mMuted);
+-        mSpeaker.setIcon(mButton->icon());
+-        const auto name = mMuted ? tr("取消媒体静音") : tr("媒体静音");
+-        mSpeaker.setAccessibleName(name);
+-        mSpeaker.setToolTip(name);
+-
+-        // While dragging, only send the most recent step. Never snap the
+-        // thumb back to the result of an older write.
+-        if (auto next = std::exchange(mPending, std::nullopt)) {
+-            run(Action::Set, *next);
+-            return;
+-        }
+-        const QSignalBlocker block(&mSlider);
+-        mSlider.setRange(0, high);
+-        mSlider.setValue(level);
+-        mSlider.setEnabled(true);
+-        mSpeaker.setEnabled(true);
+-        if (isVisible() &&
+-            ((mAction == Action::Mute && !mMuted) ||
+-             (mAction == Action::Unmute && mMuted) ||
+-             (mAction == Action::Set && (level != mIndex || mMuted)))) {
+-            QToolTip::showText(mapToGlobal(QPoint(0, height())),
+-                               tr("安卓未确认媒体音量变更"), this);
+-        } else if (isVisible() && mAction == Action::Unmute && level == 0) {
+-            QToolTip::showText(mapToGlobal(QPoint(0, height())),
+-                               tr("媒体音量为零，请拖动滑条调高"), this);
+-        }
+-    }
+-
+-    LeanTitleBar* mBar;
+-    QPushButton* mButton;
+-    QPushButton mSpeaker{this};
+-    VolumeSlider mSlider{this};
+-    QPushButton mFallback{tr("打开安卓音量面板"), this};
+-    QProcess mAdb;
+-    QStringList mTarget;
+-    QTimer mTimeout;
+-    Action mAction = Action::Read;
+-    bool mMuted = false;
+-    int mIndex = 0;
+-    std::optional<int> mPending;
+-};
+-#endif  // _WIN32
+-
+ }  // namespace
+ 
+ LeanVolumeControl::LeanVolumeControl(LeanTitleBar* titleBar,
+@@ -325,7 +48,7 @@ LeanVolumeControl::LeanVolumeControl(LeanTitleBar* titleBar,
+               nullptr)) {
+     if (mAdbServerPort.empty()) {
+         mTitleBar->setVolumeAvailable(
+-                false, QString::fromUtf8("音量：没有可用的 adb 服务，调不了"));
++                false, leanText("no adb server to use", "没有可用的 adb 服务"));
+     }
+ }
+ 
+@@ -336,7 +59,7 @@ void LeanVolumeControl::checkAvailable(std::optional<int> nextSerialPort) {
+     AdbInterface* adb = mAdb ? mAdb() : nullptr;
+     if (!adb || adb->adbPath().empty()) {
+         mTitleBar->setVolumeAvailable(
+-                false, QString::fromUtf8("音量：没找到 adb，调不了"));
++                false, leanText("adb was not found", "没找到 adb"));
+         return;
+     }
+ #ifdef _WIN32
+@@ -347,14 +70,18 @@ void LeanVolumeControl::checkAvailable(std::optional<int> nextSerialPort) {
+         }
+         if (*nextSerialPort <= 0 || *nextSerialPort > 65535 ||
+             adb->serialString() != serial) {
+-            mTitleBar->setVolumeAvailable(false, tr("音量：无法确认当前实例"));
++            mTitleBar->setVolumeAvailable(
++                    false, leanText("the instance is not known", "无法确认当前实例"));
++            return;
++        }
++        if (auto* next = qobject_cast<NextTitleBar*>(mTitleBar)) {
++            next->setMediaVolume(new MediaVolume(
++                    QString::fromStdString(adb->adbPath()),
++                    QString::fromStdString(mAdbServerPort),
++                    QString::fromStdString(serial), [this] { showPanel(); },
++                    next));
+             return;
+         }
+-        new MediaVolumePopup(mTitleBar, QString::fromStdString(adb->adbPath()),
+-                             QString::fromStdString(mAdbServerPort),
+-                             QString::fromStdString(serial),
+-                             [this] { showPanel(); });
+-        return;
+     }
+ #endif
+     connect(mTitleBar->volumeButton(), &QPushButton::clicked, this,
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 19508437b70d7445877ed2e32ebaea481d572f13..9155eddcfd2f95f0e2302d4f15ad41ad76230089 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ #include "android/skin/qt/modavd-keymap-save.h"
++#include "android/skin/qt/lean-title-bar.h"
+ #include "android/skin/qt/modavd-keymap.h"
+ 
+ #include <QCoreApplication>
+@@ -20,7 +21,6 @@
+ #include <QFileInfo>
+ #include <QJsonArray>
+ #include <QJsonDocument>
+-#include <QLocale>
+ #include <QProcess>
+ #include <QSaveFile>
+ #include <QTemporaryFile>
+@@ -37,7 +37,7 @@ namespace modavd::keymap {
+ namespace {
+ 
+ QString message(const char* english, const char* chinese) {
+-    return QString::fromUtf8(QLocale::system().language() == QLocale::Chinese ? chinese
++    return QString::fromUtf8(leanChinese() ? chinese
+                                                                               : english);
+ }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+index b0b60700b6faefced24dc056d64cdf7fff095806..c45d7c648c8dcec19b397b20639a75da88a3ce08 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/native-event-filter-factory.cpp
+@@ -169,8 +169,16 @@ public:
+                     // Qt still receives system shortcuts such as Alt+F4.
+                     return false;
+                 }
++                const bool heldDown = (ev->lParam & (1 << 30)) != 0;
++                if (window && window->titleBarTakesKey(nativeScancode, heldDown)) {
++                    return false;
++                }
++                if (window && heldDown && window->titleBarTookKey(nativeScancode)) {
++                    if (result) *result = 0;
++                    return true;
++                }
+                 if (window && window->routeKeymapScan(nativeScancode, true,
+-                        (ev->lParam & (1 << 30)) != 0,
++                        heldDown,
+                         ev->hwnd == reinterpret_cast<HWND>(window->hostImeKeyWindow()))) {
+                     if (result) *result = 0;
+                     return true;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..e945d65388646003162cd33137259053a33db8f4
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -0,0 +1,688 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/next-panel.h"
++
++#include <QCoreApplication>
++#include <QEnterEvent>
++#include <QHash>
++#include <QKeyEvent>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QScreen>
++#include <QScrollBar>
++#include <QSvgRenderer>
++#include <QTimer>
++#include <QTimerEvent>
++#include <QVBoxLayout>
++#include <QWheelEvent>
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "android/lean-title-bar-logic.h"
++#include "android/next-title-bar-logic.h"
++
++namespace next_ui {
++
++namespace {
++
++constexpr int kRowHeight = 36;
++constexpr int kRowPadding = 10;
++constexpr int kIconSize = 18;
++constexpr int kTickSize = 16;
++constexpr int kCrossSize = 24;
++constexpr int kCrossInset = 6;
++constexpr int kPanelRadius = 12;
++constexpr int kPanelPadding = 6;
++constexpr int kScrollBar = 8;
++// Room around the panel for its shadow, and between it and the title bar.
++constexpr int kShadow = 20;
++constexpr int kGap = 4;
++constexpr int kNoticeHeight = 32;
++constexpr int kNoticeMs = 4000;
++// A turn of the ring, and how long a click may take before it shows.
++constexpr int kTurnMs = 900;
++constexpr int kRingAfterMs = 150;
++
++// Line icons on a 24 x 24 grid with round ends, drawn for the title bar; the
++// names are those of LeanTitleBar's icon files where there is one. %1 is the
++// colour, for the parts that are filled.
++const char* iconShapes(const QString& name) {
++    static const QHash<QString, const char*> icons = {
++            {"back", R"(<path d="M17 5v14L5.75 12z"/>)"},
++            {"home", R"(<circle cx="12" cy="12" r="7"/>)"},
++            {"volume_up",
++             R"(<path d="M4 9.25h3.4L12.25 5v14L7.4 14.75H4z"/><path d="M15.75 9a4.3 4.3 0 0 1 0 6"/><path d="M18.4 6.25a8.1 8.1 0 0 1 0 11.5"/>)"},
++            {"key_volume_mute",
++             R"(<path d="M4 9.25h3.4L12.25 5v14L7.4 14.75H4z"/><path d="M16 9.75l4.5 4.5M20.5 9.75L16 14.25"/>)"},
++            {"more",
++             R"(<g fill="%1" stroke="none"><circle cx="12" cy="5" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="12" cy="19" r="1.8"/></g>)"},
++            {"keyboard",
++             R"(<rect x="2.75" y="6" width="18.5" height="12" rx="2.5"/><path d="M6.75 10h.01M10.25 10h.01M13.75 10h.01M17.25 10h.01M8.5 14h7"/>)"},
++            {"screen_rotation",
++             R"(<rect x="3.75" y="8.25" width="8.5" height="12" rx="2"/><path d="M12.25 4h2.5A4.75 4.75 0 0 1 19.5 8.75v3.5"/><path d="M16.75 9.75l2.75 2.75 2.75-2.75"/>)"},
++            {"screenshot",
++             R"(<path d="M4 8.25V6.5A2.5 2.5 0 0 1 6.5 4h1.75M15.75 4h1.75A2.5 2.5 0 0 1 20 6.5v1.75M20 15.75v1.75a2.5 2.5 0 0 1-2.5 2.5h-1.75M8.25 20H6.5A2.5 2.5 0 0 1 4 17.5v-1.75"/><circle cx="12" cy="12" r="3.25"/>)"},
++            {"frame_rate",
++             R"(<path d="M5.3 17.75a8.5 8.5 0 1 1 13.4 0"/><path d="M12 13l3.6-4.1"/>)"},
++            {"stop",
++             R"(<rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="%1"/>)"},
++            {"app",
++             R"(<g fill="%1" stroke="none"><rect x="4.5" y="4.5" width="6.5" height="6.5" rx="1.6"/><rect x="13" y="4.5" width="6.5" height="6.5" rx="1.6"/><rect x="4.5" y="13" width="6.5" height="6.5" rx="1.6"/><rect x="13" y="13" width="6.5" height="6.5" rx="1.6"/></g>)"},
++            {"arrow_down", R"(<path d="M7.5 9.75l4.5 4.5 4.5-4.5"/>)"},
++            {"arrow_up", R"(<path d="M7.5 14.25l4.5-4.5 4.5 4.5"/>)"},
++            {"tick", R"(<path d="M5.5 12.5l4.25 4.25L18.5 8"/>)"},
++            {"alert",
++             R"(<circle cx="12" cy="12" r="8.25"/><path d="M12 7.75v5M12 16h.01"/>)"},
++            // The window buttons fill the box; a 12 pixel one has thin lines.
++            {"minimize", R"(<path d="M2 12h20"/>)"},
++            {"window_maximize",
++             R"(<rect x="2.2" y="2.2" width="19.6" height="19.6" rx="2.8"/>)"},
++            {"window_restore",
++             R"(<rect x="2.2" y="6.6" width="15.2" height="15.2" rx="2.4"/><path d="M7.2 6.2V4.6a2.4 2.4 0 0 1 2.4-2.4h9.8a2.4 2.4 0 0 1 2.4 2.4v9.8a2.4 2.4 0 0 1-2.4 2.4h-1.6"/>)"},
++            {"close", R"(<path d="M2.8 2.8l18.4 18.4M21.2 2.8L2.8 21.2"/>)"},
++    };
++    return icons.value(name, "");
++}
++
++}  // namespace
++
++const Look& look(bool dark) {
++    const auto make = [](bool dark) {
++        const auto& p = android::lean_title_bar::palette(dark);
++        const auto& c = android::next_title_bar::colors(dark);
++        const auto color = [](const char* name) {
++            return QColor(QLatin1String(name));
++        };
++        return Look{color(p.background), color(p.text),       color(c.quiet),
++                    color(c.note),       color(p.hover),      color(p.pressed),
++                    color(p.divider),    color(p.divider),    color(c.tab),
++                    color(c.tabEdge),    color(c.panel),      color(c.panelHover),
++                    color(c.panelLine),  color(c.accent),     color(c.accentText),
++                    color(c.accentTint), color(c.slider)};
++    };
++    static const Look kLight = make(false);
++    static const Look kDark = make(true);
++    return dark ? kDark : kLight;
++}
++
++QFont sized(QFont font, int pixels, bool bold) {
++    font.setFamilies({font.family(), QStringLiteral("Microsoft YaHei UI")});
++    font.setPixelSize(pixels);
++    font.setWeight(bold ? QFont::DemiBold : QFont::Normal);
++    return font;
++}
++
++QRectF snapped(const QWidget* widget, const QRectF& rect) {
++    const qreal ratio = widget->devicePixelRatioF();
++    const QPointF origin = widget->mapTo(widget->window(), QPoint());
++    const auto line = [ratio](qreal at, qreal from) {
++        return std::round((at + from) * ratio) / ratio - from;
++    };
++    return QRectF(QPointF(line(rect.left(), origin.x()),
++                          line(rect.top(), origin.y())),
++                  QPointF(line(rect.right(), origin.x()),
++                          line(rect.bottom(), origin.y())));
++}
++
++void drawIcon(QPainter& painter, const QString& name, const QRectF& box,
++              const QColor& color, qreal weight) {
++    const QString ink = color.name();
++    const QString svg =
++            QStringLiteral(
++                    R"(<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="%1" stroke-width="%2" stroke-linecap="round" stroke-linejoin="round">%3</svg>)")
++                    .arg(ink)
++                    .arg(weight)
++                    .arg(QString::fromLatin1(iconShapes(name))
++                                 .replace(QLatin1String("%1"), ink));
++    painter.save();
++    painter.setRenderHint(QPainter::Antialiasing);
++    painter.setOpacity(painter.opacity() * color.alphaF());
++    QSvgRenderer(svg.toUtf8()).render(&painter, box);
++    painter.restore();
++}
++
++BusyButton::BusyButton(QWidget* parent) : QPushButton(parent) {
++    // A click must not take the guest's keyboard focus.
++    setFocusPolicy(Qt::NoFocus);
++    setAttribute(Qt::WA_Hover);
++}
++
++void BusyButton::setBusy(bool busy) {
++    if (busy == this->busy()) {
++        return;
++    }
++    if (busy) {
++        mSince.start();
++        mSpin.start(30, this);
++    } else {
++        mSpin.stop();
++    }
++    update();
++}
++
++bool BusyButton::showsRing() const {
++    return busy() && mSince.elapsed() >= kRingAfterMs;
++}
++
++void BusyButton::drawRing(QPainter& painter, const QRectF& box,
++                          const QColor& color) {
++    const qreal width = box.width() / 9;
++    const QRectF circle = box.adjusted(width / 2, width / 2, -width / 2, -width / 2);
++    QColor track = color;
++    track.setAlphaF(0.22f);
++    painter.save();
++    painter.setRenderHint(QPainter::Antialiasing);
++    painter.setBrush(Qt::NoBrush);
++    painter.setPen(QPen(track, width));
++    painter.drawEllipse(circle);
++    // A quarter of the circle, going round clockwise from the top.
++    painter.setPen(QPen(color, width, Qt::SolidLine, Qt::RoundCap));
++    const int turned = static_cast<int>(mSince.elapsed() % kTurnMs) * 360 / kTurnMs;
++    painter.drawArc(circle, (90 - turned) * 16, -90 * 16);
++    painter.restore();
++}
++
++void BusyButton::timerEvent(QTimerEvent* event) {
++    if (event->timerId() == mSpin.timerId()) {
++        update();
++        return;
++    }
++    QPushButton::timerEvent(event);
++}
++
++Cross::Cross(QWidget* parent, const QString& name) : QPushButton(parent) {
++    setFocusPolicy(Qt::NoFocus);
++    setAttribute(Qt::WA_Hover);
++    setAccessibleName(name);
++}
++
++void Cross::paintEvent(QPaintEvent*) {
++    const Look& colors = look(mDark);
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++    const bool lit = isEnabled() && underMouse();
++    if (lit) {
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(isDown() ? colors.line : colors.hover);
++        painter.drawRoundedRect(QRectF(rect()), 6, 6);
++    }
++    if (hasFocus()) {
++        painter.setBrush(Qt::NoBrush);
++        painter.setPen(QPen(colors.slider, 1.5));
++        painter.drawRoundedRect(QRectF(rect()).adjusted(1, 1, -1, -1), 5, 5);
++    }
++    constexpr qreal size = 9;
++    drawIcon(painter, QStringLiteral("close"),
++             QRectF((width() - size) / 2, (height() - size) / 2, size, size),
++             lit ? colors.text : colors.note, 3.4);
++}
++
++Row::Row(Panel* panel, const QString& name)
++    : BusyButton(panel), mPanel(panel), mName(name) {
++    setFixedHeight(kRowHeight);
++    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
++    setAccessibleName(name);
++}
++
++void Row::setNote(const QString& note) {
++    mNote = note;
++    setAccessibleDescription(note);
++}
++
++void Row::setTicked(bool ticked) {
++    mTicked = ticked;
++    setCheckable(true);
++    setChecked(ticked);
++}
++
++void Row::setChosen(bool chosen) {
++    mChosen = chosen;
++    setCheckable(true);
++    setChecked(chosen);
++}
++
++void Row::clickCross() {
++    if (mCross) {
++        mCross->click();
++    }
++}
++
++void Row::setCross(const QString& name, std::function<void()> clicked) {
++    auto* cross = new Cross(this, name);
++    cross->setDark(mPanel->dark());
++    connect(cross, &QPushButton::clicked, this, std::move(clicked));
++    mCross = cross;
++}
++
++QSize Row::sizeHint() const {
++    int width = 2 * kRowPadding + kIconSize + kRowPadding +
++                QFontMetrics(sized(font(), 13)).horizontalAdvance(mName);
++    if (!mNote.isEmpty()) {
++        width += 14 + QFontMetrics(sized(font(), 12)).horizontalAdvance(mNote);
++    }
++    if (mTicked) {
++        width += kRowPadding + kTickSize;
++    }
++    if (mCross) {
++        width += kCrossSize;
++    }
++    return QSize(width, kRowHeight);
++}
++
++void Row::enterEvent(QEnterEvent* event) {
++    mPanel->setCurrent(this);
++    BusyButton::enterEvent(event);
++}
++
++void Row::leaveEvent(QEvent* event) {
++    if (mPanel->current() == this) {
++        mPanel->setCurrent(nullptr);
++    }
++    BusyButton::leaveEvent(event);
++}
++
++void Row::keyPressEvent(QKeyEvent* event) {
++    // Not QPushButton's own arrow keys: the panel moves between its rows.
++    event->ignore();
++}
++
++void Row::resizeEvent(QResizeEvent* event) {
++    BusyButton::resizeEvent(event);
++    if (mCross) {
++        mCross->setGeometry(width() - kCrossInset - kCrossSize,
++                            (height() - kCrossSize) / 2, kCrossSize, kCrossSize);
++    }
++}
++
++void Row::paintEvent(QPaintEvent*) {
++    const Look& colors = look(mPanel->dark());
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++    if (mChosen || (isEnabled() && mPanel->current() == this)) {
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(mChosen || isDown() ? colors.hover : colors.panelHover);
++        painter.drawRoundedRect(QRectF(rect()), 8, 8);
++    }
++    if (!isEnabled()) {
++        painter.setOpacity(0.55);
++    }
++    const QRectF icon(kRowPadding, (height() - kIconSize) / 2.0, kIconSize,
++                      kIconSize);
++    if (busy()) {
++        painter.setOpacity(1);
++        drawRing(painter, icon, colors.accent);
++        painter.setOpacity(isEnabled() ? 1 : 0.55);
++    } else if (!mPicture.isNull()) {
++        mPicture.paint(&painter, icon.toRect());
++    } else {
++        drawIcon(painter, mIconName, icon, colors.quiet);
++    }
++    int right = width() - kRowPadding;
++    if (mCross) {
++        right = width() - kCrossInset - kCrossSize;
++    }
++    if (mTicked) {
++        right -= kTickSize;
++        drawIcon(painter, QStringLiteral("tick"),
++                 QRectF(right, (height() - kTickSize) / 2.0, kTickSize, kTickSize),
++                 colors.accentText, 2.2);
++        right -= kRowPadding;
++    }
++    const int left = 2 * kRowPadding + kIconSize;
++    if (!mNote.isEmpty()) {
++        painter.setFont(sized(font(), 12));
++        painter.setPen(colors.note);
++        painter.drawText(QRect(left, 0, right - left, height()),
++                         Qt::AlignRight | Qt::AlignVCenter | Qt::TextSingleLine,
++                         mNote);
++        right -= painter.fontMetrics().horizontalAdvance(mNote) + 8;
++    }
++    painter.setFont(sized(font(), 13));
++    painter.setPen(colors.text);
++    painter.drawText(QRect(left, 0, right - left, height()),
++                     Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
++                     painter.fontMetrics().elidedText(mName, Qt::ElideRight,
++                                                      right - left));
++}
++
++namespace {
++
++// What a panel holds. The arrow keys go on to the panel, which moves between
++// the rows with them.
++class Rows final : public QScrollArea {
++public:
++    using QScrollArea::QScrollArea;
++
++protected:
++    void keyPressEvent(QKeyEvent* event) override { event->ignore(); }
++
++    void wheelEvent(QWheelEvent* event) override {
++        QScrollArea::wheelEvent(event);
++        // Qt tells the rows about the mouse only when it moves, not when they
++        // move under it.
++        auto* panel = static_cast<next_ui::Panel*>(window());
++        QWidget* at = panel->childAt(
++                panel->mapFromGlobal(event->globalPosition().toPoint()));
++        while (at && !dynamic_cast<Row*>(at)) {
++            at = at->parentWidget();
++        }
++        panel->setCurrent(static_cast<Row*>(at));
++    }
++};
++
++}  // namespace
++
++Panel::Panel(QWidget* titleBar, bool dark)
++    : QFrame(titleBar, Qt::Popup | Qt::FramelessWindowHint |
++                               Qt::NoDropShadowWindowHint),
++      mTitleBar(titleBar),
++      mDark(dark) {
++    setAttribute(Qt::WA_DeleteOnClose);
++    setAttribute(Qt::WA_TranslucentBackground);
++    // The press that closes it is passed on by pressedElsewhere, not by Qt.
++    setAttribute(Qt::WA_NoMouseReplay);
++    auto* outer = new QVBoxLayout(this);
++    constexpr int around = kShadow + kPanelPadding;
++    outer->setContentsMargins(around, around, around, around);
++    mScroll = new Rows(this);
++    mScroll->setFrameShape(QFrame::NoFrame);
++    mScroll->setWidgetResizable(true);
++    mScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    mScroll->setFocusPolicy(Qt::NoFocus);
++    mScroll->verticalScrollBar()->setContextMenuPolicy(Qt::NoContextMenu);
++    // One row is lower than Qt's smallest scroll area.
++    mScroll->setMinimumSize(1, 1);
++    mScroll->setStyleSheet(
++            QStringLiteral(
++                    "QScrollArea { background: transparent; }"
++                    "QScrollBar:vertical { background: transparent; width: %2px; margin: 0; }"
++                    "QScrollBar::handle:vertical { background: %1; border-radius: 2px;"
++                    " min-height: 24px; margin: 0 1px 0 3px; }"
++                    "QScrollBar::add-line, QScrollBar::sub-line { height: 0; }"
++                    "QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }")
++                    .arg(look(dark).line.name())
++                    .arg(kScrollBar));
++    auto* body = new QWidget;
++    mContent = new QVBoxLayout(body);
++    mContent->setContentsMargins(0, 0, 0, 0);
++    mContent->setSpacing(0);
++    mScroll->setWidget(body);
++    body->setAutoFillBackground(false);
++    outer->addWidget(mScroll);
++}
++
++void Panel::clear() {
++    while (QLayoutItem* item = mContent->takeAt(0)) {
++        if (QWidget* widget = item->widget()) {
++            // A click on one of them may be what changes the content.
++            widget->hide();
++            widget->deleteLater();
++        }
++        delete item;
++    }
++    mCurrent = nullptr;
++    mArrowKeys = nullptr;
++}
++
++Row* Panel::addRow(const QString& name, std::function<void()> clicked) {
++    auto* row = new Row(this, name);
++    connect(row, &QPushButton::clicked, this,
++            [this, clicked = std::move(clicked)] {
++                const auto run = clicked;
++                close();
++                if (run) {
++                    run();
++                }
++            });
++    mContent->addWidget(row);
++    return row;
++}
++
++void Panel::addLine() {
++    auto* line = new QFrame(this);
++    line->setFixedHeight(1);
++    line->setStyleSheet(QStringLiteral("background: %1;")
++                                .arg(look(mDark).panelLine.name()));
++    mContent->addSpacing(5);
++    mContent->addWidget(line);
++    mContent->addSpacing(5);
++}
++
++void Panel::addWidget(QWidget* widget) {
++    mContent->addWidget(widget);
++    mArrowKeys = widget;
++}
++
++QRect Panel::sheet() const {
++    return rect().adjusted(kShadow, kShadow, -kShadow, -kShadow);
++}
++
++void Panel::openUnder(QWidget* anchor, int width, Qt::Edge edge, int shift) {
++    mAnchor = anchor;
++    mWidth = width;
++    mEdge = edge;
++    mShift = shift;
++    refit();
++    show();
++    for (Row* row : rows()) {
++        if (row->chosen()) {
++            reveal(row);
++        }
++    }
++}
++
++void Panel::reveal(Row* row) {
++    mScroll->ensureWidgetVisible(row, 0, 0);
++}
++
++void Panel::refit() {
++    if (!mAnchor) {
++        return;
++    }
++    if (isVisible()) {
++        // Qt shows new content in the next round of events, too late to be
++        // measured here.
++        for (int i = 0; i < mContent->count(); ++i) {
++            if (QWidget* widget = mContent->itemAt(i)->widget()) {
++                widget->show();
++            }
++        }
++    }
++    mContent->invalidate();
++    mContent->activate();
++    constexpr int around = 2 * (kShadow + kPanelPadding);
++    const QSize wanted = mContent->sizeHint() + QSize(around, around);
++    const QRect bar(mTitleBar->mapToGlobal(QPoint()), mTitleBar->size());
++    const QScreen* screen = mTitleBar->screen();
++    int width = std::max(wanted.width() - 2 * kShadow, mWidth);
++    int height = wanted.height() - 2 * kShadow;
++    int top = bar.bottom() + 1 + kGap;
++    if (screen) {
++        const QRect area = screen->availableGeometry();
++        if (top + height > area.bottom() + 1) {
++            const int above = bar.top() - kGap - height;
++            // Neither below nor above: over the title bar, as high as the
++            // screen at most.
++            if (height > area.height()) {
++                height = area.height();
++                width += kScrollBar;
++            }
++            top = above >= area.top() ? above : area.bottom() + 1 - height;
++        }
++    }
++
++    const QPoint at = mAnchor->mapToGlobal(QPoint());
++    int left = mEdge == Qt::LeftEdge ? at.x() + mShift
++                                     : at.x() + mAnchor->width() + mShift - width;
++    // Inside the window, and on the screen when that hangs over its edge.
++    const auto keep = [&left, width](int from, int to) {
++        left = std::max(from, std::min(left, to - width));
++    };
++    if (left < bar.left() + android::next_title_bar::kMargin) {
++        // No room to the left of the anchor.
++        left = bar.right() + 1 - android::next_title_bar::kMargin - width;
++    }
++    keep(bar.left() + android::next_title_bar::kMargin,
++         bar.right() + 1 - android::next_title_bar::kMargin);
++    if (screen) {
++        keep(screen->availableGeometry().left(),
++             screen->availableGeometry().right() + 1);
++    }
++    setGeometry(left - kShadow, top - kShadow, width + 2 * kShadow,
++                height + 2 * kShadow);
++}
++
++void Panel::setCurrent(Row* row) {
++    if (mCurrent == row) {
++        return;
++    }
++    if (mCurrent) {
++        mCurrent->update();
++    }
++    mCurrent = row;
++    if (row) {
++        row->update();
++    }
++}
++
++QList<Row*> Panel::rows() const {
++    QList<Row*> rows;
++    for (int i = 0; i < mContent->count(); ++i) {
++        if (auto* row = dynamic_cast<Row*>(mContent->itemAt(i)->widget())) {
++            rows.append(row);
++        }
++    }
++    return rows;
++}
++
++void Panel::step(int by) {
++    QList<Row*> rows = this->rows();
++    rows.removeIf([](Row* row) { return !row->isEnabled(); });
++    if (rows.isEmpty()) {
++        return;
++    }
++    const qsizetype at = mCurrent ? rows.indexOf(mCurrent.data()) : -1;
++    const qsizetype next = at < 0 ? (by > 0 ? 0 : rows.size() - 1)
++                                  : (at + by + rows.size()) % rows.size();
++    setCurrent(rows[next]);
++    reveal(rows[next]);
++    // Screen readers follow the focus.
++    rows[next]->setFocus(Qt::TabFocusReason);
++}
++
++void Panel::keyPressEvent(QKeyEvent* event) {
++    switch (event->key()) {
++        case Qt::Key_Down:
++        case Qt::Key_Tab:
++            step(1);
++            break;
++        case Qt::Key_Up:
++        case Qt::Key_Backtab:
++            step(-1);
++            break;
++        case Qt::Key_Left:
++        case Qt::Key_Right:
++            if (mArrowKeys) {
++                QCoreApplication::sendEvent(mArrowKeys, event);
++            }
++            break;
++        case Qt::Key_Return:
++        case Qt::Key_Enter:
++        case Qt::Key_Space:
++            if (mCurrent && !event->isAutoRepeat()) {
++                mCurrent->click();
++            }
++            break;
++        case Qt::Key_Delete:
++            if (mCurrent && !event->isAutoRepeat()) {
++                mCurrent->clickCross();
++            }
++            break;
++        case Qt::Key_Escape:
++            close();
++            break;
++        default:
++            break;
++    }
++    event->accept();
++}
++
++void Panel::mousePressEvent(QMouseEvent* event) {
++    event->accept();
++    if (sheet().contains(event->position().toPoint())) {
++        return;
++    }
++    const auto passOn = pressedElsewhere;
++    const QPoint at = event->globalPosition().toPoint();
++    close();
++    if (passOn && event->button() == Qt::LeftButton) {
++        passOn(at);
++    }
++}
++
++void Panel::paintEvent(QPaintEvent*) {
++    const Look& colors = look(mDark);
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++    painter.setPen(Qt::NoPen);
++    const QRectF area(sheet());
++    // The shadow: layers that add up, faster and faster, towards the panel.
++    QColor shadow = mDark ? QColor(0, 0, 0) : QColor(60, 32, 24);
++    const qreal strength = mDark ? 0.45 : 0.2;
++    for (int i = kShadow; i > 0; --i) {
++        shadow.setAlphaF(2 * strength / kShadow * (1 - qreal(i - 1) / kShadow));
++        painter.setBrush(shadow);
++        painter.drawRoundedRect(area.adjusted(-i, 4 - i, i, std::min(i + 4, kShadow)),
++                                kPanelRadius + i, kPanelRadius + i);
++    }
++    painter.setBrush(colors.panel);
++    painter.setPen(QPen(colors.line, 1));
++    painter.drawRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), kPanelRadius,
++                            kPanelRadius);
++}
++
++Notice::Notice(QWidget* window, const QString& text, bool dark)
++    : QWidget(window), mText(text), mDark(dark) {
++    setAttribute(Qt::WA_TransparentForMouseEvents);
++    setAccessibleName(text);
++    QTimer::singleShot(kNoticeMs, this, &QObject::deleteLater);
++}
++
++void Notice::place(int top) {
++    const int wanted = 14 + 16 + 8 + 14 +
++                       QFontMetrics(sized(font(), 13)).horizontalAdvance(mText);
++    const int width = std::min(wanted, parentWidget()->width() - 16);
++    setGeometry((parentWidget()->width() - width) / 2, top, width, kNoticeHeight);
++    raise();
++}
++
++void Notice::paintEvent(QPaintEvent*) {
++    const Look& colors = look(mDark);
++    QPainter painter(this);
++    painter.setRenderHint(QPainter::Antialiasing);
++    painter.setBrush(colors.panel);
++    painter.setPen(QPen(colors.line, 1));
++    painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10);
++    drawIcon(painter, QStringLiteral("alert"), QRectF(14, (height() - 16) / 2.0, 16, 16),
++             colors.accentText, 2);
++    painter.setFont(sized(font(), 13));
++    painter.setPen(colors.text);
++    const QRect room = rect().adjusted(38, 0, -14, 0);
++    painter.drawText(room, Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
++                     painter.fontMetrics().elidedText(mText, Qt::ElideRight, room.width() + 1));
++}
++
++}  // namespace next_ui
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a3a62f643688402be22c93f185c65e9c3ffef9da
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.h
+@@ -0,0 +1,207 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QBasicTimer>
++#include <QColor>
++#include <QElapsedTimer>
++#include <QFont>
++#include <QFrame>
++#include <QIcon>
++#include <QList>
++#include <QPointer>
++#include <QPushButton>
++#include <QRectF>
++#include <QScrollArea>
++#include <QString>
++
++#include <functional>
++
++class QPainter;
++class QVBoxLayout;
++
++// What the Next window's title bar (NextTitleBar) and the panels under it are
++// drawn with. Lengths are logical pixels.
++namespace next_ui {
++
++// lean_title_bar::palette() and next_title_bar::colors() together.
++struct Look {
++    QColor background, text, quiet, note;
++    QColor tabHover, hover, pressed, line;
++    QColor tab, tabEdge;
++    QColor panel, panelHover, panelLine;
++    QColor accent, accentText, accentTint, slider;
++};
++
++const Look& look(bool dark);
++
++// |font| at |pixels|. Chinese names look the same on a Windows in another
++// language.
++QFont sized(QFont font, int pixels, bool bold = false);
++
++// |rect| of |widget| moved to whole device pixels, so that edges stay sharp at
++// 125 % and the like.
++QRectF snapped(const QWidget* widget, const QRectF& rect);
++
++// Draws the icon |name| of the table in next-panel.cpp into the square |box|,
++// its lines |weight| wide on a 24 pixel icon.
++void drawIcon(QPainter& painter, const QString& name, const QRectF& box,
++              const QColor& color, qreal weight = 1.75);
++
++// A button that can show that its click is still being carried out.
++class BusyButton : public QPushButton {
++public:
++    explicit BusyButton(QWidget* parent);
++    void setBusy(bool busy);
++    bool busy() const { return mSpin.isActive(); }
++
++protected:
++    // Checked says what is in front or switched on, for screen readers too. A
++    // click does not change it.
++    void nextCheckState() override {}
++    // Whether to draw the ring: not for what is over in the blink of an eye.
++    bool showsRing() const;
++    void drawRing(QPainter& painter, const QRectF& box, const QColor& color);
++    void timerEvent(QTimerEvent* event) override;
++
++private:
++    QBasicTimer mSpin;
++    QElapsedTimer mSince;
++};
++
++class Panel;
++
++// A row of a panel: an icon, a name, a note at the right and a tick or cross.
++class Row final : public BusyButton {
++public:
++    Row(Panel* panel, const QString& name);
++
++    void setIconName(const QString& icon) { mIconName = icon; }
++    void setPicture(const QIcon& picture) { mPicture = picture; }
++    void setNote(const QString& note);
++    void setTicked(bool ticked);
++    // The row of the app that is in front.
++    void setChosen(bool chosen);
++    bool chosen() const { return mChosen; }
++    // Gives the row a cross with the accessible name |name|, which the Delete
++    // key clicks as well.
++    void setCross(const QString& name, std::function<void()> clicked);
++    void clickCross();
++
++    QSize sizeHint() const override;
++
++protected:
++    void enterEvent(QEnterEvent* event) override;
++    void leaveEvent(QEvent* event) override;
++    void keyPressEvent(QKeyEvent* event) override;
++    // The list may open right under the mouse: the second press of a double
++    // click on the tab is not meant for a row.
++    void mouseDoubleClickEvent(QMouseEvent*) override {}
++    void paintEvent(QPaintEvent* event) override;
++    void resizeEvent(QResizeEvent* event) override;
++
++private:
++    Panel* mPanel;
++    QString mName;
++    QString mNote;
++    QString mIconName;
++    QIcon mPicture;
++    bool mTicked = false;
++    bool mChosen = false;
++    QPushButton* mCross = nullptr;
++};
++
++// A small cross that closes what it is on.
++class Cross final : public QPushButton {
++public:
++    Cross(QWidget* parent, const QString& name);
++    void setDark(bool dark) { mDark = dark; }
++
++protected:
++    void paintEvent(QPaintEvent* event) override;
++
++private:
++    bool mDark = false;
++};
++
++// A panel that opens under a button of the title bar: the menu, the list of
++// apps, the volume. A press anywhere else, Esc or a row that was picked closes
++// and deletes it.
++class Panel final : public QFrame {
++public:
++    Panel(QWidget* titleBar, bool dark);
++
++    // The content, from top to bottom. |clicked| runs once the panel is gone.
++    void clear();
++    Row* addRow(const QString& name, std::function<void()> clicked);
++    void addLine();
++    // |widget| gets the left and right arrow keys.
++    void addWidget(QWidget* widget);
++
++    // Opens under |anchor|, at least |width| wide, with its left or right edge
++    // at the anchor's plus |shift|, but inside the title bar's window. It opens
++    // above the title bar, or over it, where there is no room below, and
++    // scrolls if the whole screen is not high enough.
++    void openUnder(QWidget* anchor, int width, Qt::Edge edge, int shift = 0);
++    // Takes on the size of a changed content.
++    void refit();
++
++    // Called with the screen position of the press that closed the panel.
++    std::function<void(const QPoint&)> pressedElsewhere;
++
++    bool dark() const { return mDark; }
++    Row* current() const { return mCurrent; }
++    void setCurrent(Row* row);
++    QList<Row*> rows() const;
++
++protected:
++    void keyPressEvent(QKeyEvent* event) override;
++    void mousePressEvent(QMouseEvent* event) override;
++    void paintEvent(QPaintEvent* event) override;
++
++private:
++    QRect sheet() const;
++    void step(int by);
++    // Scrolls to |row|.
++    void reveal(Row* row);
++
++    QWidget* mTitleBar;
++    const bool mDark;
++    QScrollArea* mScroll;
++    QVBoxLayout* mContent;
++    QPointer<QWidget> mAnchor;
++    QPointer<QWidget> mArrowKeys;
++    QPointer<Row> mCurrent;
++    int mWidth = 0;
++    Qt::Edge mEdge = Qt::LeftEdge;
++    int mShift = 0;
++};
++
++// A line of text under the title bar that goes away by itself. Clicks go
++// through it to the game.
++class Notice final : public QWidget {
++public:
++    // |window| is the title bar's; the notice sits at |top| in its middle.
++    Notice(QWidget* window, const QString& text, bool dark);
++    void place(int top);
++
++protected:
++    void paintEvent(QPaintEvent* event) override;
++
++private:
++    const QString mText;
++    const bool mDark;
++};
++
++}  // namespace next_ui
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..caf3055141a1813f0449707691ab0f9575c224ac
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -0,0 +1,1131 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/next-title-bar.h"
++
++#include <QApplication>
++#include <QCursor>
++#include <QKeyEvent>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPainterPath>
++#include <QSet>
++#include <QShortcut>
++#include <QWindow>
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++#include "android/skin/qt/modavd-keymap-editor.h"
++#include "android/skin/qt/next-volume.h"
++
++namespace nb = android::next_title_bar;
++using next_ui::sized;
++
++namespace {
++
++// A tab takes clicks from the resize band down to the picture and is drawn
++// from a little lower on. What it holds is level with the buttons.
++constexpr int kTabRow = 4;
++constexpr int kTabTop = 6;
++constexpr int kTabRadius = 9;
++constexpr int kTabIcon = 18;
++constexpr int kTabMiddle = nb::kHeight / 2 - kTabRow;
++constexpr int kCross = 22;
++constexpr int kCrossInset = 6;
++constexpr int kSingleMin = 100;
++constexpr int kPatch = 32;
++constexpr int kStopPatch = 28;
++constexpr int kStopMargin = 6;
++// Android that was already running answers sooner than this.
++constexpr int kSlowStartMs = 1500;
++constexpr int kStartLimitMs = 120000;
++constexpr char kTabsShortcut[] = "Ctrl+Alt+T";
++
++void drawFocus(QPainter& painter, const QRectF& rect, const QColor& color) {
++    painter.setBrush(Qt::NoBrush);
++    painter.setPen(QPen(color, 1.5));
++    painter.drawRoundedRect(rect, 7, 7);
++}
++
++}  // namespace
++
++// A button as tall as the title bar. The window buttons light up as a whole,
++// the others as a rounded patch.
++class NextTitleBar::BarButton final : public next_ui::BusyButton {
++public:
++    enum Kind { Tool, Arrow, Stop, Window, Close };
++
++    BarButton(NextTitleBar* bar, int kind, const char* icon, const QString& name)
++        : BusyButton(bar), mBar(bar), mKind(kind) {
++        setProperty(kIconProperty, QString::fromLatin1(icon));
++        // No tool tip: the icons say it. Screen readers get the name.
++        setAccessibleName(name);
++    }
++
++    // The panel under it is open.
++    void setOpen(bool open) {
++        mOpen = open;
++        update();
++    }
++
++    // The stop button's, with its name or only the icon.
++    int widthFor(bool named) const {
++        return kStopMargin + (named ? 40 + nameWidth() : 34);
++    }
++    void setNamed(bool named) {
++        mNamed = named;
++        update();
++    }
++
++protected:
++    void paintEvent(QPaintEvent*) override {
++        const auto& colors = next_ui::look(mBar->mDark);
++        const QString icon = property(kIconProperty).toString();
++        const bool down = isDown() || mOpen;
++        const bool lit = isEnabled() && (down || underMouse() ||
++                                         property("leanHot").toBool());
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        painter.setPen(Qt::NoPen);
++        if (!isEnabled()) {
++            painter.setOpacity(0.4);
++        }
++        const auto centered = [this](qreal width, qreal height) {
++            return QRectF((this->width() - width) / 2,
++                          (this->height() - height) / 2, width, height);
++        };
++        if (mKind == Window || mKind == Close) {
++            const bool red = mKind == Close && lit;
++            if (lit) {
++                painter.fillRect(next_ui::snapped(this, rect()),
++                                 red ? QColor(down ? 0xa92518 : 0xc42b1c)
++                                     : down ? colors.line : colors.hover);
++            }
++            next_ui::drawIcon(painter, icon, centered(12, 12),
++                              red ? QColor(Qt::white) : colors.text, 2.3);
++            return;
++        }
++        if (mKind == Stop) {
++            const QRectF patch(0, (height() - kStopPatch) / 2.0,
++                               width() - kStopMargin, kStopPatch);
++            painter.setBrush(colors.accentTint);
++            painter.drawRoundedRect(patch, 8, 8);
++            if (lit) {
++                painter.drawRoundedRect(patch, 8, 8);
++            }
++            const qreal left = mNamed ? 7 : 8;
++            next_ui::drawIcon(painter, icon,
++                              QRectF(left, (height() - 18) / 2.0, 18, 18),
++                              colors.accentText, 1.6);
++            if (mNamed) {
++                painter.setFont(sized(font(), 13, true));
++                painter.setPen(colors.accentText);
++                painter.drawText(QRectF(left + 22, 0, nameWidth() + 2, height()),
++                                 Qt::AlignLeft | Qt::AlignVCenter, name());
++            }
++            return;
++        }
++        const QRectF patch = centered(std::min(kPatch, width() - 2), kPatch);
++        if (lit) {
++            painter.setBrush(down ? colors.line : colors.hover);
++            painter.drawRoundedRect(patch, 8, 8);
++        }
++        if (showsRing()) {
++            painter.setOpacity(1);
++            drawRing(painter, centered(20, 20), colors.accent);
++        } else {
++            const int size = mKind == Arrow ? 18 : 24;
++            next_ui::drawIcon(painter, icon, centered(size, size),
++                              lit ? colors.text : colors.quiet, 1.6);
++        }
++        if (hasFocus()) {
++            drawFocus(painter, patch.adjusted(1, 1, -1, -1), colors.slider);
++        }
++    }
++
++private:
++    static QString name() { return leanText("Stop", "急停"); }
++    int nameWidth() const {
++        return QFontMetrics(sized(font(), 13, true)).horizontalAdvance(name());
++    }
++
++    NextTitleBar* const mBar;
++    const int mKind;
++    bool mOpen = false;
++    bool mNamed = true;
++};
++
++// A tab: an icon and a name, with a cross for an app, or the arrow of the one
++// tab that lists the apps. Dragging it moves the window.
++class NextTitleBar::Tab final : public next_ui::BusyButton {
++public:
++    explicit Tab(NextTitleBar* bar) : BusyButton(bar), mBar(bar) {
++        setCheckable(true);
++    }
++
++    QString name;
++    QIcon picture;
++    // The instance's own: a larger name that keeps the number at its end.
++    bool instance = false;
++    bool selected = false;
++    bool arrow = false;
++    bool open = false;
++
++    next_ui::Cross* cross() const { return mCross; }
++    void addCross() {
++        mCross = new next_ui::Cross(this, QString());
++        mCross->setObjectName(QStringLiteral("leanAppTabClose"));
++        mCross->setDark(mBar->mDark);
++        mCross->hide();
++    }
++
++    // The width that shows the whole name.
++    int wantedWidth() const { return nameLeft(true) + nameWidth() + nameRight(0); }
++
++    // Whether the mouse is over it, as far as events tell. None comes when a
++    // tab is moved: closing one brings the next under the mouse, whose cross
++    // has to be there for the next click.
++    bool hovered() const { return mHovered; }
++    void moveTo(const QRect& place) {
++        const QPoint at = QCursor::pos();
++        if (geometry() != place) {
++            setGeometry(place);
++            mHovered = rect().contains(mapFromGlobal(at)) &&
++                       QApplication::topLevelAt(at) == window();
++        }
++        arrange();
++    }
++
++    // After any change of the above.
++    void arrange() {
++        setChecked(selected);
++        if (mCross) {
++            mCross->setGeometry(width() - kCrossInset - kCross,
++                                kTabMiddle - kCross / 2, kCross, kCross);
++            mCross->setVisible(
++                    isEnabled() &&
++                    (hovered() || hasFocus() || mCross->hasFocus() ||
++                     (selected && width() >= nb::kTabCross)));
++        }
++        // Only the one tab that has to share a portrait window's title bar
++        // gives up its icon for the name.
++        mPictured = !arrow || wantedWidth() <= width();
++        const int room = std::max(0, nameRight(width()) - nameLeft(mPictured));
++        const QFontMetrics metrics(nameFont());
++        mShown = instance ? leanInstanceName(metrics, name, room)
++                          : metrics.elidedText(name, Qt::ElideRight, room);
++        // Names come from the guest: never as HTML.
++        setToolTip(mShown == name ? QString()
++                                  : QStringLiteral("<qt>%1</qt>")
++                                            .arg(name.toHtmlEscaped()));
++        update();
++    }
++
++protected:
++    bool event(QEvent* event) override {
++        const bool result = BusyButton::event(event);
++        switch (event->type()) {
++            case QEvent::Enter:
++            case QEvent::Leave:
++            case QEvent::Hide:
++                mHovered = event->type() == QEvent::Enter;
++                arrange();
++                break;
++            case QEvent::Resize:
++            case QEvent::EnabledChange:
++            case QEvent::FocusIn:
++            case QEvent::FocusOut:
++                arrange();
++                break;
++            default:
++                break;
++        }
++        return result;
++    }
++
++    void mousePressEvent(QMouseEvent* event) override {
++        mPressedAt = event->position().toPoint();
++        mDragged = false;
++        BusyButton::mousePressEvent(event);
++    }
++
++    void mouseMoveEvent(QMouseEvent* event) override {
++        if (!mDragged && isDown() &&
++            (event->position().toPoint() - mPressedAt).manhattanLength() >=
++                    QApplication::startDragDistance()) {
++            // Not a click any more: the system moves the window, as it does
++            // on the empty part of the title bar.
++            mDragged = true;
++            setDown(false);
++            if (QWindow* handle = window()->windowHandle()) {
++                handle->startSystemMove();
++            }
++        }
++        if (!mDragged) {
++            BusyButton::mouseMoveEvent(event);
++        }
++    }
++
++    void paintEvent(QPaintEvent*) override {
++        const auto& colors = next_ui::look(mBar->mDark);
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        const bool lit = isEnabled() && (hovered() || isDown() || open);
++        if (selected || lit) {
++            const QRectF area = next_ui::snapped(
++                    this, QRectF(rect()).adjusted(0, kTabTop - kTabRow, 0, 0));
++            painter.fillPath(outline(area), selected ? colors.tab : colors.tabHover);
++            if (selected) {
++                // Whole pixels wide, inside the tab.
++                const qreal ratio = devicePixelRatioF();
++                const qreal line = std::max(1.0, std::floor(ratio)) / ratio;
++                painter.strokePath(outline(area.adjusted(line / 2, line / 2,
++                                                         -line / 2, 0)),
++                                   QPen(colors.tabEdge, line));
++            }
++        }
++        if (mPictured) {
++            const QRect icon(iconLeft(), kTabMiddle - kTabIcon / 2, kTabIcon,
++                             kTabIcon);
++            if (showsRing()) {
++                drawRing(painter, icon, colors.accent);
++            } else if (!picture.isNull()) {
++                picture.paint(&painter, icon);
++            } else {
++                next_ui::drawIcon(painter, QStringLiteral("app"), icon,
++                                  colors.quiet);
++            }
++        }
++        const int left = nameLeft(mPictured);
++        painter.setFont(nameFont());
++        painter.setPen(selected || instance ? colors.text : colors.quiet);
++        painter.drawText(QRect(left, 0, nameRight(width()) - left + 2, 2 * kTabMiddle),
++                         Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
++                         mShown);
++        const QRectF arrowBox(width() - 4 - 14, kTabMiddle - 7, 14, 14);
++        if (arrow && !mPictured && showsRing()) {
++            drawRing(painter, arrowBox, colors.accent);
++        } else if (arrow) {
++            next_ui::drawIcon(painter,
++                              open ? QStringLiteral("arrow_up")
++                                   : QStringLiteral("arrow_down"),
++                              arrowBox,
++                              colors.note, 2.2);
++        }
++        if (hasFocus()) {
++            drawFocus(painter, QRectF(rect()).adjusted(4, 5, -4, -4),
++                      colors.slider);
++        }
++    }
++
++private:
++    // Round at the top, straight down to the picture.
++    static QPainterPath outline(const QRectF& area) {
++        QPainterPath path(area.bottomLeft());
++        path.lineTo(area.left(), area.top() + kTabRadius);
++        path.quadTo(area.topLeft(), {area.left() + kTabRadius, area.top()});
++        path.lineTo(area.right() - kTabRadius, area.top());
++        path.quadTo(area.topRight(), {area.right(), area.top() + kTabRadius});
++        path.lineTo(area.bottomRight());
++        return path;
++    }
++
++    QFont nameFont() const { return sized(font(), instance ? 14 : 13, instance); }
++    int nameWidth() const {
++        return QFontMetrics(nameFont()).horizontalAdvance(name);
++    }
++    int iconLeft() const { return arrow ? 7 : 10; }
++    int nameLeft(bool pictured) const {
++        return iconLeft() + (pictured ? kTabIcon + (arrow ? 5 : 8) : 0);
++    }
++    // Where the name has to end in a tab |width| wide.
++    int nameRight(int width) const {
++        if (width == 0) {
++            return arrow ? 23 : 12;
++        }
++        if (arrow) {
++            return width - 23;
++        }
++        // From kTabCross up the cross keeps its room, so that the name does
++        // not move under the mouse.
++        const bool crossed = mCross && (width >= nb::kTabCross ||
++                                        mCross->isVisibleTo(this));
++        return width - (crossed ? kCrossInset + kCross + 4 : 8);
++    }
++
++    NextTitleBar* const mBar;
++    next_ui::Cross* mCross = nullptr;
++    QString mShown;
++    bool mPictured = true;
++    bool mHovered = false;
++    QPoint mPressedAt;
++    bool mDragged = false;
++};
++
++NextTitleBar::NextTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
++    : LeanTitleBar(window, OwnButtons()) {
++    setAttribute(Qt::WA_OpaquePaintEvent);
++    setFixedHeight(kHeight);
++
++    // Rows of the menu click these two; they are never shown themselves.
++    const auto hidden = [this](const char* name) {
++        auto* button = new QPushButton(this);
++        button->setObjectName(QLatin1String(name));
++        button->hide();
++        return button;
++    };
++    if (keymapShown) {
++        mKeymap = hidden("modavdKeymapButton");
++        mKeymapStop = addButton(BarButton::Stop, "stop", modavdKeymapStopTitle(false));
++        mKeymapStop->setObjectName(QStringLiteral("modavdKeymapStopButton"));
++    }
++    mRotate = hidden("leanRotate");
++    if (volumeShown) {
++        mVolume = addButton(BarButton::Tool, "volume_up", leanText("Volume", "音量"));
++    }
++    mBack = addButton(BarButton::Tool, "back", leanText("Back", "返回"));
++    mHome = addButton(BarButton::Tool, "home", leanText("Home screen", "桌面"));
++    mMore = addButton(BarButton::Tool, "more", leanText("More", "更多"));
++    mMore->setObjectName(QStringLiteral("leanMore"));
++    connect(mMore, &QPushButton::clicked, this,
++            [this] { openPanel(Shown::Menu, mMore); });
++    mMinimize = addButton(BarButton::Window, "minimize", leanText("Minimize", "最小化"));
++    mMaximize = addButton(BarButton::Window, "window_maximize",
++                          leanText("Maximize", "最大化"));
++    mClose = addButton(BarButton::Close, "close", leanText("Shut down", "关机"));
++    mClose->setObjectName(QStringLiteral("leanClose"));
++
++    mInstance = new Tab(this);
++    mInstance->instance = true;
++    mInstance->setObjectName(QStringLiteral("leanDesktopTab"));
++    connect(mInstance, &QPushButton::clicked, this, [this] {
++        if (mSingle) {
++            openPanel(Shown::Apps, mInstance);
++        } else {
++            activate({});
++        }
++    });
++    mOverflow = addButton(BarButton::Arrow, "arrow_down", leanText("More apps", "更多应用"));
++    mOverflow->setObjectName(QStringLiteral("leanAppTabsOverflow"));
++    connect(mOverflow, &QPushButton::clicked, this,
++            [this] { openPanel(Shown::Apps, mOverflow); });
++    for (QPushButton* button : {static_cast<QPushButton*>(mInstance),
++                                static_cast<QPushButton*>(mOverflow),
++                                static_cast<QPushButton*>(mMore)}) {
++        button->installEventFilter(this);
++    }
++
++    connect(&mHold, &QTimer::timeout, this, [this] {
++        if (!appTabClientRect().contains(mapFromGlobal(QCursor::pos()))) {
++            mHold.stop();
++            mHeldWidth = 0;
++            relayout();
++        }
++    });
++    mSlowStart.setSingleShot(true);
++    connect(&mSlowStart, &QTimer::timeout, this, [this] {
++        // First it is said, then given up: without adb there is no telling.
++        mStarting = !mStarting;
++        if (mStarting) {
++            mSlowStart.start(kStartLimitMs);
++        }
++        update();
++    });
++    watchWindow();
++}
++
++NextTitleBar::~NextTitleBar() = default;
++
++NextTitleBar::BarButton* NextTitleBar::stopButton() const {
++    return static_cast<BarButton*>(mKeymapStop);
++}
++
++NextTitleBar::BarButton* NextTitleBar::addButton(int kind, const char* icon,
++                                                 const QString& name) {
++    return new BarButton(this, kind, icon, name);
++}
++
++void NextTitleBar::setNavigationShown(bool back, bool home) {
++    mHasBack = back;
++    mHasHome = home;
++    updateGuestButtons();
++}
++
++void NextTitleBar::setKeymapStopState(bool visible, bool stopped) {
++    LeanTitleBar::setKeymapStopState(visible, stopped);
++    if (mStopShown != visible) {
++        mStopShown = visible;
++        relayout();
++    }
++    refreshPanel();
++}
++
++void NextTitleBar::setRotating(bool rotating) {
++    mRotating = rotating;
++    mMore->setBusy(rotating);
++    refreshPanel();
++}
++
++bool NextTitleBar::showNotice(const QString& text) {
++    delete mNotice;
++    mNotice = new next_ui::Notice(mWindow, text, mDark);
++    placeNotice();
++    mNotice->show();
++    return true;
++}
++
++void NextTitleBar::placeNotice() {
++    if (mNotice) {
++        mNotice->place(geometry().bottom() + 1 + 8);
++    }
++}
++
++void NextTitleBar::setMediaVolume(MediaVolume* volume) {
++    mMedia = volume;
++    connect(mVolume, &QPushButton::clicked, this,
++            [this] { openPanel(Shown::Volume, mVolume); });
++    connect(volume, &MediaVolume::changed, this, [this] {
++        setMediaMuted(mMedia->highest() > 0 &&
++                      (mMedia->muted() || mMedia->level() == 0));
++    });
++    updateGuestButtons();
++}
++
++// ---- layout ----
++
++int NextTitleBar::tabCount() const {
++    return mTabsReady && !mBootCovered ? static_cast<int>(mApps.size()) + 1 : 1;
++}
++
++nb::Buttons NextTitleBar::pickButtons() const {
++    const nb::Buttons all = nb::buttonsFor(width());
++    if (portrait() || !all.divider) {
++        return all;
++    }
++    // The tabs of the instance and the app in front come before the name of
++    // the stop button and before the volume button, which the menu has too.
++    const auto single = [this](const nb::Buttons& b) {
++        const int tools = 1 + (mHasHome && b.home) + (mHasBack && b.back) +
++                          (mVolume && b.volume);
++        const int stop = mStopShown ? stopButton()->widthFor(b.stopName) : 0;
++        const int left = width() - 3 * b.window - b.divider - tools * b.tool - stop;
++        return nb::tabsFor(left - nb::kDragRoom - nb::kMargin, tabCount(), false)
++                .single;
++    };
++    nb::Buttons fewer = all;
++    if (single(fewer)) {
++        fewer.stopName = false;
++    }
++    if (single(fewer)) {
++        fewer.volume = false;
++    }
++    return single(fewer) ? all : fewer;
++}
++
++void NextTitleBar::relayout() {
++    mSizes = pickButtons();
++    int x = width();
++    const auto place = [&x](QWidget* button, int size, bool shown) {
++        if (button) {
++            if (shown) {
++                x -= size;
++                button->setGeometry(x, 0, size, kHeight);
++            }
++            button->setVisible(shown);
++        }
++    };
++    place(mClose, mSizes.window, true);
++    place(mMaximize, mSizes.window, true);
++    place(mMinimize, mSizes.window, true);
++    mLineLeft = mSizes.divider ? x - (mSizes.divider + 1) / 2 : -1;
++    x -= mSizes.divider;
++    place(mMore, mSizes.tool, true);
++    place(mHome, mSizes.tool, mHasHome && mSizes.home);
++    place(mBack, mSizes.tool, mHasBack && mSizes.back);
++    place(mVolume, mSizes.tool, mSizes.volume);
++    if (mKeymapStop) {
++        stopButton()->setNamed(mSizes.stopName);
++        place(mKeymapStop, stopButton()->widthFor(mSizes.stopName), mStopShown);
++    }
++    mButtonsLeft = x;
++    const int drag = mStopShown && !mSizes.divider ? nb::kDragRoomBesideStop
++                                                   : nb::kDragRoom;
++    layoutTabs(std::max(0, x - drag - nb::kMargin));
++    update();
++}
++
++void NextTitleBar::layoutTabs(int room) {
++    const bool ready = mTabsReady && !mBootCovered;
++    const int count = tabCount() - 1;
++    nb::Tabs tabs = nb::tabsFor(room, count + 1, portrait());
++    if (mHeldWidth && !tabs.single) {
++        // As many as fit at that width; the others stay behind the arrow.
++        const auto fitting = [this](int space) {
++            return (space + nb::kTabGap) / (mHeldWidth + nb::kTabGap);
++        };
++        int shown = std::min(count + 1, fitting(room));
++        if (shown <= count) {
++            shown = fitting(room - nb::kTabGap - nb::kOverflow);
++        }
++        if (shown > 1 || count == 0) {
++            tabs.shown = std::max(1, shown);
++            tabs.width = mHeldWidth;
++        }
++    }
++    // Without an app there is nothing to list.
++    mSingle = tabs.single && count > 0;
++
++    const AppTab* active = activeApp();
++    mInstance->arrow = mSingle;
++    mInstance->selected = ready && (mSingle || mActive.isEmpty());
++    mInstance->picture = mSingle && active ? active->icon : instancePicture();
++    mInstance->setBusy(ready && mWaiting && (mSingle || mActive.isEmpty()));
++    mInstance->setEnabled(guestReady() && (mSingle || mHasHome));
++    mInstance->setAccessibleName(mInstance->name);
++    mInstance->setAccessibleDescription(
++            !mSingle ? QString()
++                     : active ? appName(*active) : leanText("Home screen", "桌面"));
++    placeTab(mInstance, nb::kMargin,
++             count > 0 && !mSingle
++                     ? tabs.width
++                     : std::min(room, std::max(kSingleMin, mInstance->wantedWidth())));
++
++    // The app in front keeps its tab whatever its place in the row.
++    int others = mSingle ? 0 : tabs.shown - 1 - (active ? 1 : 0);
++    mHidden.clear();
++    for (const AppTab& app : std::as_const(mApps)) {
++        Tab* tab = mTabs.value(app.id);
++        const bool front = &app == active;
++        if (!ready || mSingle || (!front && others-- <= 0)) {
++            tab->hide();
++            if (ready) {
++                mHidden.append(app.id);
++            }
++            continue;
++        }
++        tab->selected = front;
++        tab->setBusy(front && mWaiting);
++        tab->setEnabled(guestReady());
++        placeTab(tab, mTabsRight + nb::kTabGap, tabs.width);
++    }
++    const bool overflow = !mSingle && !mHidden.isEmpty();
++    if (overflow) {
++        mOverflow->setGeometry(mTabsRight + nb::kTabGap, 0, nb::kOverflow, kHeight);
++        mTabsRight += nb::kTabGap + nb::kOverflow;
++        mOverflow->setEnabled(guestReady());
++    }
++    mOverflow->setVisible(overflow);
++    if (mShortcut) {
++        mShortcut->setEnabled(guestReady() && ready);
++    }
++}
++
++void NextTitleBar::placeTab(Tab* tab, int x, int width) {
++    // The narrowest windows have no room for one.
++    const bool fits = width >= 2 * kTabIcon;
++    tab->moveTo(QRect(x, kTabRow, width, kHeight - kTabRow));
++    tab->setVisible(fits);
++    mTabsRight = fits ? x + width : nb::kMargin;
++}
++
++QRect NextTitleBar::appTabClientRect() const {
++    // Until there is something to click, the name is a caption to drag.
++    return guestReady() && mTabsReady && !mInstance->isHidden()
++                   ? QRect(nb::kMargin, kTabRow, mTabsRight - nb::kMargin,
++                           kHeight - kTabRow)
++                   : QRect();
++}
++
++void NextTitleBar::paintEvent(QPaintEvent*) {
++    const auto& colors = next_ui::look(mDark);
++    QPainter painter(this);
++    painter.fillRect(rect(), colors.background);
++    if (mLineLeft >= 0) {
++        painter.fillRect(next_ui::snapped(this, QRectF(mLineLeft, 13, 1, 18)),
++                         colors.line);
++    }
++    if (mShortcut && (mBootCovered || mStarting)) {
++        const QString starting = leanText("Android is starting", "安卓正在启动");
++        painter.setFont(sized(font(), 13));
++        const int left = mTabsRight + nb::kTabGap;
++        if (left + painter.fontMetrics().horizontalAdvance(starting) <=
++            mButtonsLeft - nb::kMargin) {
++            painter.setPen(colors.note);
++            painter.drawText(QRect(left, 0, mButtonsLeft - left, kHeight),
++                             Qt::AlignLeft | Qt::AlignVCenter, starting);
++        }
++    }
++}
++
++void NextTitleBar::resizeEvent(QResizeEvent* event) {
++    QWidget::resizeEvent(event);
++    mHold.stop();
++    mHeldWidth = 0;
++    relayout();
++}
++
++// ---- what LeanTitleBar tells ----
++
++void NextTitleBar::applyTheme() {
++    const bool dark = darkTheme();
++    if (dark == mDark) {
++        return;
++    }
++    mDark = dark;
++    closePanel();
++    for (Tab* tab : std::as_const(mTabs)) {
++        if (tab->cross()) {
++            tab->cross()->setDark(mDark);
++        }
++    }
++    update();
++    for (QWidget* child : findChildren<QWidget*>()) {
++        child->update();
++    }
++}
++
++void NextTitleBar::updateButtonIcon(QPushButton* button) {
++    // It is drawn from the button's icon name.
++    button->update();
++}
++
++void NextTitleBar::updateGuestButtons() {
++    LeanTitleBar::updateGuestButtons();
++    if (rotateAvailable() && mStarting) {
++        // That waits for the end of the boot.
++        mStarting = false;
++        mSlowStart.stop();
++    }
++    // The menu stays: it says what has to wait for Android.
++    mMore->setEnabled(mButtonsEnabled);
++    if (mMedia && mVolume->isEnabled() && mMedia->highest() == 0) {
++        mMedia->refresh();
++    }
++    relayout();
++    refreshPanel();
++}
++
++void NextTitleBar::updateTitle() {
++    mInstance->name = mWindow->windowTitle();
++    if (mInstance->name.isEmpty()) {
++        mInstance->name = leanText("Emulator", "模拟器");
++    }
++    relayout();
++}
++
++void NextTitleBar::updateIcon() { relayout(); }
++
++QIcon NextTitleBar::instancePicture() const {
++    const QIcon icon = mWindow->windowIcon();
++    return icon.isNull() ? QApplication::windowIcon() : icon;
++}
++
++// ---- tabs ----
++
++void NextTitleBar::enableAppTabs() {
++    if (mShortcut) {
++        return;
++    }
++    mShortcut = new QShortcut(QKeySequence(QLatin1String(kTabsShortcut)), this);
++    connect(mShortcut, &QShortcut::activated, this, &NextTitleBar::focusTabs);
++    relayout();
++}
++
++void NextTitleBar::setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
++                              bool waiting) {
++    QSet<QString> seen;
++    mApps.clear();
++    for (const AppTab& app : tabs) {
++        if (app.id.isEmpty() || seen.contains(app.id)) {
++            continue;
++        }
++        seen.insert(app.id);
++        mApps.append(app);
++        Tab*& tab = mTabs[app.id];
++        if (!tab) {
++            tab = new Tab(this);
++            tab->setObjectName(QStringLiteral("leanAppTab"));
++            tab->installEventFilter(this);
++            connect(tab, &QPushButton::clicked, this,
++                    [this, id = app.id] { activate(id); });
++            if (app.closeable) {
++                tab->addCross();
++                tab->cross()->installEventFilter(this);
++                connect(tab->cross(), &QPushButton::clicked, this,
++                        [this, id = app.id] { closeTab(id); });
++            }
++        }
++        tab->name = appName(app);
++        tab->picture = app.icon;
++        tab->setAccessibleName(tab->name);
++        if (tab->cross()) {
++            tab->cross()->setAccessibleName(
++                    leanText("Close %1", "关闭 %1").arg(tab->name));
++        }
++    }
++    bool focusGone = false;
++    for (auto it = mTabs.begin(); it != mTabs.end();) {
++        if (seen.contains(it.key())) {
++            ++it;
++            continue;
++        }
++        Tab* tab = it.value();
++        const QWidget* focus = QApplication::focusWidget();
++        focusGone |= focus && (focus == tab || tab->isAncestorOf(focus));
++        // Its own click may be what closed it.
++        tab->hide();
++        tab->deleteLater();
++        it = mTabs.erase(it);
++    }
++    mActive = activeId;
++    mWaiting = waiting;
++    relayout();
++    if (mShown == Shown::Apps) {
++        refreshPanel();
++    }
++    if (focusGone) {
++        focusTabs();
++    }
++}
++
++void NextTitleBar::setAppTabsEnabled(bool enabled) {
++    if (enabled) {
++        mSlowStart.stop();
++        mStarting = false;
++    } else if (!mTabsReady && !mStarting) {
++        // The first list of apps is on its way.
++        mSlowStart.start(kSlowStartMs);
++    }
++    mTabsReady = enabled;
++    relayout();
++    if (mShown == Shown::Apps) {
++        refreshPanel();
++    }
++}
++
++const LeanTitleBar::AppTab* NextTitleBar::activeApp() const {
++    for (const AppTab& app : mApps) {
++        if (app.id == mActive) {
++            return &app;
++        }
++    }
++    return nullptr;
++}
++
++QString NextTitleBar::appName(const AppTab& tab) const {
++    return tab.title.isEmpty() ? leanText("App", "应用") : tab.title;
++}
++
++void NextTitleBar::closeTab(const QString& id) {
++    const Tab* tab = mTabs.value(id);
++    if (tab && tab->hovered()) {
++        mHeldWidth = tab->width();
++        mHold.start(200);
++    }
++    emit appTabClosed(id);
++}
++
++void NextTitleBar::activate(const QString& id) {
++    if (guestReady() && (id.isEmpty() ? mHasHome : mTabsReady)) {
++        emit appTabActivated(id);
++    }
++}
++
++// ---- panels ----
++
++void NextTitleBar::openPanel(Shown what, QPushButton* anchor) {
++    closePanel();
++    auto* panel = new next_ui::Panel(this, mDark);
++    mPanel = panel;
++    mAnchor = anchor;
++    mShown = what;
++    showAnchorOpen(true);
++    panel->pressedElsewhere = [this](const QPoint& at) { pressAt(at); };
++    connect(panel, &QObject::destroyed, this, [this, panel] {
++        // Unless another one has taken its place.
++        if (!mPanel || mPanel == panel) {
++            showAnchorOpen(false);
++            mShown = Shown::Nothing;
++        }
++    });
++    fillPanel();
++    switch (what) {
++        case Shown::Menu:
++            panel->openUnder(anchor, 264, Qt::RightEdge);
++            break;
++        case Shown::Volume:
++            panel->openUnder(anchor, 236, Qt::RightEdge, 12);
++            break;
++        default:
++            panel->openUnder(anchor, 208, Qt::LeftEdge);
++            break;
++    }
++}
++
++void NextTitleBar::closePanel() {
++    if (mPanel) {
++        mPanel->close();
++        showAnchorOpen(false);
++        mPanel = nullptr;
++        mShown = Shown::Nothing;
++    }
++}
++
++void NextTitleBar::showAnchorOpen(bool open) {
++    if (!mAnchor) {
++        return;
++    }
++    if (mAnchor == mInstance) {
++        mInstance->open = open;
++        mInstance->update();
++    } else {
++        static_cast<BarButton*>(mAnchor.data())->setOpen(open);
++    }
++}
++
++void NextTitleBar::pressAt(const QPoint& global) {
++    // On another button the press is that button's click too. On the one the
++    // panel belongs to it only closes the panel, and on the picture it must
++    // not reach the game.
++    auto* button = qobject_cast<QPushButton*>(childAt(mapFromGlobal(global)));
++    if (button && button != mAnchor && button->isEnabled()) {
++        QTimer::singleShot(0, button, &QPushButton::click);
++    }
++}
++
++void NextTitleBar::refreshPanel() {
++    // Never take a slider away while it is dragged.
++    if (mPanel && QGuiApplication::mouseButtons() == Qt::NoButton) {
++        fillPanel();
++    }
++}
++
++void NextTitleBar::fillPanel() {
++    // The keyboard stays on its row, or on the one that took its place.
++    const qsizetype at = mPanel->rows().indexOf(mPanel->current());
++    mPanel->clear();
++    switch (mShown) {
++        case Shown::Menu:
++            fillMenu(mPanel);
++            break;
++        case Shown::Apps:
++            fillApps(mPanel);
++            break;
++        case Shown::Volume:
++            mPanel->addWidget(new VolumeRow(mMedia, mDark, mPanel));
++            break;
++        case Shown::Nothing:
++            break;
++    }
++    if (mPanel) {
++        mPanel->refit();
++        // After that: a row shown under the mouse makes itself the current one.
++        const auto rows = mPanel->rows();
++        if (at >= 0 && !rows.isEmpty()) {
++            mPanel->setCurrent(rows[std::min(at, rows.size() - 1)]);
++        }
++    }
++}
++
++void NextTitleBar::fillMenu(next_ui::Panel* menu) {
++    const QString starting = leanText("Android is starting", "等安卓开机完成");
++    // A row that stands in for |button|.
++    const auto add = [&](const char* icon, const QString& name,
++                         QPushButton* button, const QString& reason = {}) {
++        next_ui::Row* row = menu->addRow(name, [button] { button->click(); });
++        row->setIconName(QLatin1String(icon));
++        row->setEnabled(button->isEnabled());
++        if (!button->isEnabled()) {
++            row->setNote(guestReady() ? reason : starting);
++        }
++        return row;
++    };
++
++    // First what has no room on the title bar.
++    const bool folded = (mVolume && !mSizes.volume) || (mHasBack && !mSizes.back) ||
++                        (mHasHome && !mSizes.home);
++    if (mVolume && !mSizes.volume) {
++        if (mMedia && mVolume->isEnabled()) {
++            menu->addWidget(new VolumeRow(mMedia, mDark, menu));
++        } else {
++            add("volume_up", leanText("Volume", "音量"), mVolume, mVolumeReason);
++        }
++    }
++    if (mHasBack && !mSizes.back) {
++        add("back", leanText("Back", "返回"), mBack);
++    }
++    if (mHasHome && !mSizes.home) {
++        add("home", leanText("Home screen", "桌面"), mHome);
++    }
++    if (folded) {
++        menu->addLine();
++    }
++
++    if (mKeymap) {
++        next_ui::Row* row = add("keyboard", leanText("Key mapping", "按键映射"), mKeymap);
++        if (mKeymap->isEnabled() && mStopShown && !mKeymapStop->isEnabled()) {
++            row->setNote(leanText("Stopped", "已急停"));
++        }
++    }
++    next_ui::Row* rotate = add("screen_rotation",
++                               mRotating ? leanText("Rotating…", "正在旋转…")
++                                         : leanText("Rotate screen", "旋转屏幕"),
++                               mRotate, mRotateReason);
++    if (mRotating) {
++        rotate->setBusy(true);
++        rotate->setEnabled(false);
++    } else if (mRotate->isEnabled() && mRotateNote) {
++        rotate->setNote(mRotateNote());
++    }
++    next_ui::Row* shot = menu->addRow(leanText("Screenshot", "截图"),
++                                      [this] { emit screenshotRequested(); });
++    shot->setIconName(QStringLiteral("screenshot"));
++    shot->setEnabled(guestReady());
++    shot->setNote(guestReady() ? QStringLiteral("Ctrl+S") : starting);
++    menu->addLine();
++    next_ui::Row* rate = menu->addRow(leanText("Show Android FPS", "显示安卓帧率"),
++                                      [this] { emit frameRateToggled(); });
++    rate->setIconName(QStringLiteral("frame_rate"));
++    rate->setNote(QStringLiteral("Ctrl+Shift+F12"));
++    rate->setTicked(mFrameRateShown && mFrameRateShown());
++}
++
++void NextTitleBar::fillApps(next_ui::Panel* list) {
++    // Under the one tab all apps and the home screen, under the arrow those
++    // without a tab.
++    if (mSingle && mHasHome) {
++        next_ui::Row* row = list->addRow(leanText("Home screen", "桌面"),
++                                         [this] { activate({}); });
++        row->setPicture(instancePicture());
++        row->setChosen(mActive.isEmpty());
++    }
++    for (const AppTab& app : std::as_const(mApps)) {
++        if (!mHidden.contains(app.id)) {
++            continue;
++        }
++        const QString name = appName(app);
++        next_ui::Row* row =
++                list->addRow(name, [this, id = app.id] { activate(id); });
++        row->setPicture(app.icon);
++        row->setIconName(QStringLiteral("app"));
++        row->setChosen(app.id == mActive);
++        if (app.closeable) {
++            row->setCross(leanText("Close %1", "关闭 %1").arg(name),
++                          [this, id = app.id] { emit appTabClosed(id); });
++        }
++    }
++    if (mHidden.isEmpty() && !mSingle) {
++        // The last one behind the arrow has got a tab or was closed.
++        closePanel();
++    }
++}
++
++// ---- keyboard ----
++
++QList<QPushButton*> NextTitleBar::tabOrder() const {
++    QList<QPushButton*> order = {mInstance};
++    for (const AppTab& app : mApps) {
++        Tab* tab = mTabs.value(app.id);
++        order.append(tab);
++        if (tab->cross()) {
++            order.append(tab->cross());
++        }
++    }
++    order.append(mOverflow);
++    order.append(mMore);
++    order.removeIf([this](QPushButton* button) {
++        return !button->isVisibleTo(this) || !button->isEnabled();
++    });
++    return order;
++}
++
++void NextTitleBar::focusTabs() {
++    const auto order = tabOrder();
++    QPushButton* active = mTabs.value(mActive);
++    if (!order.contains(active)) {
++        active = order.isEmpty() ? nullptr : order.front();
++    }
++    (active ? static_cast<QWidget*>(active) : mWindow)
++            ->setFocus(Qt::ShortcutFocusReason);
++}
++
++bool NextTitleBar::moveFocus(QPushButton* from, const QKeyEvent* key) {
++    const auto order = tabOrder();
++    const qsizetype at = order.indexOf(from);
++    if (at < 0) {
++        return false;
++    }
++    const bool shortcut = key->key() == Qt::Key_T &&
++                          key->modifiers() == (Qt::ControlModifier | Qt::AltModifier);
++    if (key->key() == Qt::Key_Escape || shortcut) {
++        mWindow->setFocus(Qt::ShortcutFocusReason);
++        return true;
++    }
++    switch (key->key()) {
++        case Qt::Key_Tab:
++        case Qt::Key_Backtab:
++        case Qt::Key_Left:
++        case Qt::Key_Right: {
++            const bool back = key->key() == Qt::Key_Left ||
++                              key->key() == Qt::Key_Backtab ||
++                              key->modifiers().testFlag(Qt::ShiftModifier);
++            order[(at + order.size() + (back ? -1 : 1)) % order.size()]->setFocus(
++                    back ? Qt::BacktabFocusReason : Qt::TabFocusReason);
++            return true;
++        }
++        case Qt::Key_Return:
++        case Qt::Key_Enter:
++        case Qt::Key_Space:
++            if (!key->isAutoRepeat()) {
++                if (!dynamic_cast<next_ui::Cross*>(from)) {
++                    // What comes next is for the app, or for the panel.
++                    mWindow->setFocus(Qt::OtherFocusReason);
++                }
++                from->click();
++            }
++            return true;
++        default:
++            return false;
++    }
++}
++
++bool NextTitleBar::eventFilter(QObject* watched, QEvent* event) {
++    if (watched == mWindow) {
++        switch (event->type()) {
++            case QEvent::Resize:
++                closePanel();
++                // A portrait window is laid out in another way.
++                relayout();
++                placeNotice();
++                break;
++            case QEvent::Move:
++            case QEvent::Hide:
++            case QEvent::WindowDeactivate:
++                closePanel();
++                break;
++            default:
++                break;
++        }
++    } else if (event->type() == QEvent::FocusOut &&
++               dynamic_cast<next_ui::Cross*>(watched)) {
++        // Its tab may hide it again.
++        static_cast<Tab*>(watched->parent())->arrange();
++    } else if (event->type() == QEvent::KeyPress &&
++               moveFocus(static_cast<QPushButton*>(watched),
++                         static_cast<QKeyEvent*>(event))) {
++        return true;
++    }
++    return LeanTitleBar::eventFilter(watched, event);
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d8eb400bc09c7dd719c868bac862b19f76830cfd
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -0,0 +1,153 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include "android/next-title-bar-logic.h"
++#include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/next-panel.h"
++
++#include <QHash>
++#include <QList>
++#include <QPointer>
++#include <QTimer>
++
++#include <functional>
++
++class MediaVolume;
++class QKeyEvent;
++class QShortcut;
++
++// The title bar of the Next window on Windows. Its buttons are taller than
++// LeanTitleBar's and never squeezed: what has no room, and what is used less
++// often, is in a menu. All tabs are equally wide; a portrait window has one,
++// which lists the apps. next-title-bar-logic.h has the sizes.
++class NextTitleBar final : public LeanTitleBar {
++    Q_OBJECT
++
++public:
++    static constexpr int kHeight = android::next_title_bar::kHeight;
++
++    NextTitleBar(QWidget* window, bool volumeShown, bool keymapShown);
++    ~NextTitleBar() override;
++
++    int buttonsLeft() const override { return mButtonsLeft; }
++    void setNavigationShown(bool back, bool home) override;
++    void setKeymapStopState(bool visible, bool stopped) override;
++    void setRotating(bool rotating) override;
++    bool showNotice(const QString& text) override;
++
++    void enableAppTabs() override;
++    void setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
++                    bool waiting = false) override;
++    void setAppTabsEnabled(bool enabled) override;
++    QRect appTabClientRect() const override;
++
++    // What the volume button, or the menu without it, controls.
++    void setMediaVolume(MediaVolume* volume);
++    // What the menu says beside rotate, and whether it ticks the frame rate.
++    void setRotateNote(std::function<QString()> note) { mRotateNote = std::move(note); }
++    void setFrameRateShown(std::function<bool()> shown) { mFrameRateShown = std::move(shown); }
++
++signals:
++    // Rows of the menu that are no buttons of LeanTitleBar.
++    void screenshotRequested();
++    void frameRateToggled();
++
++protected:
++    bool eventFilter(QObject* watched, QEvent* event) override;
++    void paintEvent(QPaintEvent* event) override;
++    void resizeEvent(QResizeEvent* event) override;
++    void applyTheme() override;
++    void updateButtonIcon(QPushButton* button) override;
++    void updateGuestButtons() override;
++    void updateTitle() override;
++    void updateIcon() override;
++
++private:
++    class BarButton;
++    class Tab;
++    enum class Shown { Nothing, Menu, Apps, Volume };
++
++    BarButton* addButton(int kind, const char* icon, const QString& name);
++    BarButton* stopButton() const;
++    bool guestReady() const { return mButtonsEnabled && !mBootCovered; }
++    void relayout();
++    // Picks the buttons that have room at this width.
++    android::next_title_bar::Buttons pickButtons() const;
++    bool portrait() const { return mWindow->height() - kHeight > width(); }
++    int tabCount() const;
++    // Puts the tabs into the |room| right of the left margin.
++    void layoutTabs(int room);
++    void placeTab(Tab* tab, int x, int width);
++    const AppTab* activeApp() const;
++    QString appName(const AppTab& tab) const;
++    QIcon instancePicture() const;
++    void activate(const QString& id);
++    void closeTab(const QString& id);
++
++    void openPanel(Shown what, QPushButton* anchor);
++    void showAnchorOpen(bool open);
++    void placeNotice();
++    void fillPanel();
++    // After a change of what the open panel shows.
++    void refreshPanel();
++    void fillMenu(next_ui::Panel* menu);
++    void fillApps(next_ui::Panel* list);
++    void closePanel();
++    void pressAt(const QPoint& global);
++
++    QList<QPushButton*> tabOrder() const;
++    void focusTabs();
++    bool moveFocus(QPushButton* from, const QKeyEvent* key);
++
++    BarButton* mMore;
++    BarButton* mOverflow;
++    // How the buttons are laid out now.
++    android::next_title_bar::Buttons mSizes = {};
++    int mButtonsLeft = 0;
++    // Where the line between the Android and the window buttons is, or -1.
++    int mLineLeft = -1;
++    bool mHasBack = true;
++    bool mHasHome = true;
++    bool mStopShown = false;
++
++    // The instance's own tab, or the one tab that lists the apps.
++    Tab* mInstance;
++    QHash<QString, Tab*> mTabs;
++    QList<AppTab> mApps;
++    // The apps behind the arrow.
++    QList<QString> mHidden;
++    QString mActive = QStringLiteral("unavailable");
++    bool mWaiting = false;
++    bool mSingle = false;
++    bool mTabsReady = false;
++    int mTabsRight = 0;
++    // After a click on a cross the tabs keep their width while the mouse stays
++    // on them, so that the next cross comes under it. 0: they take all room.
++    int mHeldWidth = 0;
++    QTimer mHold;
++    // Says that Android is starting, right of the instance's name.
++    QTimer mSlowStart;
++    bool mStarting = false;
++    QShortcut* mShortcut = nullptr;
++
++    QPointer<next_ui::Notice> mNotice;
++    QPointer<next_ui::Panel> mPanel;
++    QPointer<QPushButton> mAnchor;
++    Shown mShown = Shown::Nothing;
++    MediaVolume* mMedia = nullptr;
++    std::function<QString()> mRotateNote;
++    std::function<bool()> mFrameRateShown;
++    bool mRotating = false;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9772170c574165a5407f7187a80617e9f871dad
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.cpp
+@@ -0,0 +1,317 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/next-volume.h"
++
++#include <QHBoxLayout>
++#include <QKeyEvent>
++#include <QLabel>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPushButton>
++#include <QRegularExpression>
++#include <QSignalBlocker>
++#include <QSlider>
++#include <QStyle>
++#include <QStyleOptionSlider>
++#include <QToolTip>
++
++#include <algorithm>
++#include <utility>
++
++#include "android/skin/qt/lean-display-rotation.h"
++#include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/next-panel.h"
++
++namespace {
++
++constexpr int kAdbTimeoutMs = 5000;
++
++// A click anywhere on the track should land on that step and start a normal
++// Qt drag. QSlider otherwise pages towards the click.
++class VolumeSlider final : public QSlider {
++public:
++    explicit VolumeSlider(QWidget* parent) : QSlider(Qt::Horizontal, parent) {
++        setPageStep(1);
++        setFocusPolicy(Qt::NoFocus);
++    }
++
++protected:
++    void mousePressEvent(QMouseEvent* event) override {
++        if (event->button() == Qt::LeftButton) {
++            QStyleOptionSlider opt;
++            initStyleOption(&opt);
++            const QRect handle = style()->subControlRect(
++                    QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
++            if (!handle.contains(event->pos())) {
++                setValue(QStyle::sliderValueFromPosition(
++                        minimum(), maximum(), event->pos().x() - handle.width() / 2,
++                        width() - handle.width(), opt.upsideDown));
++            }
++        }
++        QSlider::mousePressEvent(event);
++    }
++};
++
++class SpeakerButton final : public QPushButton {
++public:
++    SpeakerButton(bool dark, QWidget* parent) : QPushButton(parent), mDark(dark) {
++        setFixedSize(30, 30);
++        setFocusPolicy(Qt::NoFocus);
++        setAttribute(Qt::WA_Hover);
++    }
++    void setSilent(bool silent) {
++        mSilent = silent;
++        update();
++    }
++
++protected:
++    void paintEvent(QPaintEvent*) override {
++        const auto& colors = next_ui::look(mDark);
++        QPainter painter(this);
++        if (isEnabled() && underMouse()) {
++            painter.setRenderHint(QPainter::Antialiasing);
++            painter.setPen(Qt::NoPen);
++            painter.setBrush(isDown() ? colors.hover : colors.panelHover);
++            painter.drawRoundedRect(QRectF(rect()), 8, 8);
++        }
++        next_ui::drawIcon(painter,
++                          mSilent ? QStringLiteral("key_volume_mute")
++                                  : QStringLiteral("volume_up"),
++                          QRectF(6, 6, 18, 18), colors.quiet);
++    }
++
++private:
++    const bool mDark;
++    bool mSilent = false;
++};
++
++}  // namespace
++
++MediaVolume::MediaVolume(const QString& adb,
++                         const QString& port,
++                         const QString& serial,
++                         std::function<void()> androidPanel,
++                         QObject* parent)
++    : QObject(parent),
++      mShell({"-P", port, "-s", serial, "shell"}),
++      mAndroidPanel(std::move(androidPanel)) {
++    // The same instance and private server as the rotation watcher. No host
++    // shell interprets the guest command or the adb path.
++    limitToStandardHandles(&mAdb);
++    mAdb.setProgram(adb);
++    mAdb.setStandardErrorFile(QProcess::nullDevice());
++    mTimeout.setSingleShot(true);
++    connect(&mTimeout, &QTimer::timeout, &mAdb, &QProcess::kill);
++    connect(&mAdb, &QProcess::errorOccurred, this,
++            [this](QProcess::ProcessError error) {
++                if (error == QProcess::FailedToStart) {
++                    finish(false);
++                }
++            });
++    connect(&mAdb, &QProcess::finished, this,
++            [this](int code, QProcess::ExitStatus status) {
++                finish(status == QProcess::NormalExit && code == 0);
++            });
++}
++
++MediaVolume::~MediaVolume() {
++    disconnect(&mAdb, nullptr, this, nullptr);
++    if (mAdb.state() != QProcess::NotRunning) {
++        mAdb.kill();
++        mAdb.waitForFinished(500);
++    }
++}
++
++void MediaVolume::refresh() {
++    // The answer to a change says the same.
++    if (mAdb.state() == QProcess::NotRunning) {
++        ask({Action::Read, 0});
++    }
++}
++
++void MediaVolume::setLevel(int level) {
++    level = std::clamp(level, 0, mHighest);
++    // The left end mutes. Writing a zero would lose the guest's last audible
++    // level, and leave nothing to go back to.
++    ask({level == 0 ? Action::Mute : Action::Set, level});
++    mLevel = level;
++    mMuted = level == 0;
++    emit changed();
++}
++
++void MediaVolume::setMuted(bool muted) {
++    ask({muted ? Action::Mute : Action::Unmute, 0});
++    mMuted = muted;
++    emit changed();
++}
++
++void MediaVolume::ask(Request request) {
++    if (mAdb.state() != QProcess::NotRunning) {
++        // Only the last of several quick changes counts.
++        mNext = request;
++        return;
++    }
++    mRequest = request;
++    QString command;
++    switch (request.action) {
++        case Action::Read:
++            break;
++        case Action::Mute:
++            command = QStringLiteral("cmd audio adj-mute 3");
++            break;
++        case Action::Unmute:
++            command = QStringLiteral("cmd audio adj-unmute 3");
++            break;
++        case Action::Set:
++            command = QStringLiteral("cmd audio set-volume 3 %1").arg(request.level);
++            break;
++    }
++    if (!command.isEmpty()) {
++        command += QStringLiteral(" >/dev/null && ");
++    }
++    // Read both in the same adb call. A muted stream reports level zero even
++    // when a louder one is stored, and only Android can bring that back.
++    command += QStringLiteral(
++            "cmd audio is-stream-mute 3 && cmd media_session volume --stream 3 --get");
++    mTimeout.start(kAdbTimeoutMs);
++    mAdb.start(mAdb.program(), mShell + QStringList{command});
++}
++
++void MediaVolume::finish(bool ok) {
++    mTimeout.stop();
++    const auto reply = QString::fromUtf8(mAdb.readAllStandardOutput()).trimmed();
++    if (const auto next = std::exchange(mNext, std::nullopt)) {
++        // Never go back to the result of an older change.
++        ask(*next);
++        return;
++    }
++    static const QRegularExpression answer(
++            R"(^(true|false)\r?\n(?:[^\n]*\n)*\[V\] volume is (\d+) in range \[0\.\.(\d+)\]$)");
++    const auto match = answer.match(reply);
++    const int level = match.captured(2).toInt();
++    const int highest = match.captured(3).toInt();
++    const bool answered = ok && match.hasMatch() && highest > 0 && level <= highest;
++    if (answered) {
++        mAnsweredMuted = match.captured(1) == QLatin1String("true");
++        mAnsweredLevel = level;
++        mHighest = highest;
++    }
++    mUnreadable = !answered && mHighest == 0;
++    mLevel = mAnsweredLevel;
++    mMuted = mAnsweredMuted;
++    emit changed();
++    const Action action = mRequest.action;
++    if (action == Action::Read) {
++        return;
++    }
++    if (!answered || (action == Action::Mute) != mMuted ||
++        (action == Action::Set && level != mRequest.level)) {
++        emit refused(leanText("Android kept its volume", "安卓没有改动音量"));
++    } else if (action == Action::Unmute && level == 0) {
++        emit refused(leanText("The volume is at zero, drag it up",
++                                   "音量是零，往右拖就有声音"));
++    }
++}
++
++VolumeRow::VolumeRow(MediaVolume* volume, bool dark, QWidget* parent)
++    : QWidget(parent), mVolume(volume) {
++    const auto& colors = next_ui::look(dark);
++    setFixedHeight(36);
++    auto* row = new QHBoxLayout(this);
++    row->setContentsMargins(4, 0, 10, 0);
++    row->setSpacing(6);
++
++    auto* speaker = new SpeakerButton(dark, this);
++    mSpeaker = speaker;
++    mSlider = new VolumeSlider(this);
++    mSlider->setAccessibleName(leanText("Media volume", "媒体音量"));
++    mSlider->setFixedHeight(28);
++    mSlider->setMinimumWidth(120);
++    mSlider->setStyleSheet(
++            QStringLiteral(
++                    "QSlider::groove:horizontal { height: 4px; background: %1; border-radius: 2px; }"
++                    "QSlider::sub-page:horizontal { background: %2; border-radius: 2px; }"
++                    "QSlider::handle:horizontal { background: %2; width: 14px; margin: -5px 0; border-radius: 7px; }"
++                    "QSlider::handle:horizontal:disabled, QSlider::sub-page:horizontal:disabled { background: %1; }")
++                    .arg(colors.line.name(), colors.slider.name()));
++    mNumber = new QLabel(this);
++    mNumber->setFixedWidth(18);
++    mNumber->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
++    mNumber->setStyleSheet(QStringLiteral("color: %1; font-size: 12px;")
++                                   .arg(colors.note.name()));
++    mAndroidPanel = new QPushButton(
++            leanText("Open Android's volume panel", "打开安卓音量面板"), this);
++    mAndroidPanel->setFocusPolicy(Qt::NoFocus);
++    mAndroidPanel->setStyleSheet(
++            QStringLiteral("QPushButton { color: %1; background: transparent; border: 0;"
++                           " border-radius: 6px; font-size: 13px; padding: 5px; }"
++                           "QPushButton:hover { background: %2; }")
++                    .arg(colors.text.name(), colors.panelHover.name()));
++    row->addWidget(mSpeaker);
++    row->addWidget(mSlider, 1);
++    row->addWidget(mNumber);
++    row->addWidget(mAndroidPanel, 1);
++
++    connect(mSpeaker, &QPushButton::clicked, volume,
++            [volume] { volume->setMuted(!volume->muted()); });
++    connect(mSlider, &QSlider::valueChanged, volume, &MediaVolume::setLevel);
++    connect(mAndroidPanel, &QPushButton::clicked, this, [this] {
++        window()->close();
++        mVolume->showAndroidPanel();
++    });
++    connect(volume, &MediaVolume::changed, this, &VolumeRow::showLevel);
++    connect(volume, &MediaVolume::refused, this, [this](const QString& reason) {
++        QToolTip::showText(mapToGlobal(QPoint(0, height())), reason, this);
++    });
++    showLevel();
++    // The level may have been changed in Android since.
++    volume->refresh();
++}
++
++void VolumeRow::showLevel() {
++    const bool known = mVolume->highest() > 0;
++    const bool silent = known && (mVolume->muted() || mVolume->level() == 0);
++    const int shown = mVolume->muted() ? 0 : mVolume->level();
++    const bool usable = !mVolume->unreadable();
++    const bool swapped = mAndroidPanel->isHidden() != usable;
++    mSlider->setVisible(usable);
++    mNumber->setVisible(usable);
++    mAndroidPanel->setVisible(!usable);
++    mSlider->setEnabled(known);
++    mSpeaker->setEnabled(known && usable);
++    static_cast<SpeakerButton*>(mSpeaker)->setSilent(silent);
++    const auto name = mVolume->muted() ? leanText("Unmute media", "取消媒体静音")
++                                       : leanText("Mute media", "媒体静音");
++    mSpeaker->setAccessibleName(name);
++    mNumber->setText(known ? QString::number(shown) : QString());
++    const QSignalBlocker quiet(mSlider);
++    mSlider->setRange(0, std::max(1, mVolume->highest()));
++    mSlider->setValue(shown);
++    if (auto* panel = dynamic_cast<next_ui::Panel*>(window()); panel && swapped) {
++        panel->refit();
++    }
++}
++
++void VolumeRow::keyPressEvent(QKeyEvent* event) {
++    if (event->key() == Qt::Key_Left || event->key() == Qt::Key_Right) {
++        if (mSlider->isEnabled()) {
++            mSlider->setValue(mSlider->value() +
++                              (event->key() == Qt::Key_Left ? -1 : 1));
++        }
++        // Taken in any case: it came from the panel and must not go back.
++        event->accept();
++        return;
++    }
++    QWidget::keyPressEvent(event);
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..405ae5c224c82de56ff6e7c386c250509cfc53c0
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-volume.h
+@@ -0,0 +1,104 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QObject>
++#include <QProcess>
++#include <QStringList>
++#include <QTimer>
++#include <QWidget>
++
++#include <functional>
++#include <optional>
++
++class QLabel;
++class QPushButton;
++class QSlider;
++
++// The media volume of the window's own instance, read and set with adb. Every
++// answer of Android's names the level and whether it is muted; until the
++// answer to the last change is there, level() is what was asked for.
++class MediaVolume final : public QObject {
++    Q_OBJECT
++
++public:
++    // |port| is the manager's private adb server. |androidPanel| brings up
++    // Android's own volume panel, for a guest that answers in another way.
++    MediaVolume(const QString& adb,
++                const QString& port,
++                const QString& serial,
++                std::function<void()> androidPanel,
++                QObject* parent);
++    ~MediaVolume() override;
++
++    int level() const { return mLevel; }
++    bool muted() const { return mMuted; }
++    // 0 until Android has answered for the first time.
++    int highest() const { return mHighest; }
++    // Android has answered, but never in a way this can read.
++    bool unreadable() const { return mUnreadable; }
++
++    void refresh();
++    void setLevel(int level);
++    void setMuted(bool muted);
++    void showAndroidPanel() { mAndroidPanel(); }
++
++signals:
++    void changed();
++    // Android did not do what was asked.
++    void refused(const QString& reason);
++
++private:
++    enum class Action { Read, Mute, Unmute, Set };
++    struct Request {
++        Action action;
++        int level;
++    };
++
++    void ask(Request request);
++    void finish(bool ok);
++
++    QProcess mAdb;
++    QStringList mShell;
++    QTimer mTimeout;
++    std::function<void()> mAndroidPanel;
++    Request mRequest = {Action::Read, 0};
++    // The latest change asked for while adb was busy with another one.
++    std::optional<Request> mNext;
++    int mLevel = 0;
++    bool mMuted = false;
++    int mHighest = 0;
++    // What Android's last answer said.
++    int mAnsweredLevel = 0;
++    bool mAnsweredMuted = false;
++    bool mUnreadable = false;
++};
++
++// A mute button, a slider and the level, for a panel of the title bar.
++class VolumeRow final : public QWidget {
++public:
++    VolumeRow(MediaVolume* volume, bool dark, QWidget* parent);
++
++protected:
++    void keyPressEvent(QKeyEvent* event) override;
++
++private:
++    void showLevel();
++
++    MediaVolume* mVolume;
++    QPushButton* mSpeaker;
++    QSlider* mSlider;
++    QLabel* mNumber;
++    QPushButton* mAndroidPanel;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index 915bddb707f43d6f65513a14f2035146fad2c548..cd5ebbcff6dee782541155a82d0f1b375ffa3cdd 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -100,6 +100,9 @@
+ #include "android/skin/qt/modavd-keymap-editor.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/lean-volume.h"
++#ifdef _WIN32
++#include "android/skin/qt/next-title-bar.h"
++#endif
+ #include "android/skin/qt/posture-selection-dialog.h"
+ #include "android/skin/qt/qt-settings.h"
+ #include "android/skin/qt/qt-ui-commands.h"
+@@ -233,9 +236,19 @@ bool ToolWindow::inWindowNav() {
+ #endif
+ }
+ 
++// The height of the lean window's title bar; the Next window has its own kind.
++static int leanTitleBarHeight() {
++#ifdef _WIN32
++    if (getConsoleAgents()->settings->android_cmdLineOptions()->grpc_ui) {
++        return NextTitleBar::kHeight;
++    }
++#endif
++    return LeanTitleBar::kHeight;
++}
++
+ // static
+ QSize ToolWindow::windowChrome() {
+-    return inWindowNav() ? QSize(0, LeanTitleBar::kHeight) : QSize(0, 0);
++    return inWindowNav() ? QSize(0, leanTitleBarHeight()) : QSize(0, 0);
+ }
+ 
+ template <typename T>
+@@ -997,8 +1010,16 @@ void ToolWindow::createLeanTitleBar() {
+ #endif
+     const bool volumeShown = android::lean_title_bar::volumeButtonShown(
+             options->audio, noAudio);
+-    mLeanTitleBar = new LeanTitleBar(mEmulatorWindow->containerWindow(),
+-                                    volumeShown, modavd::keymap::hasEditorContext());
++#ifdef _WIN32
++    if (options->grpc_ui) {
++        createNextTitleBar(volumeShown);
++    }
++#endif
++    if (!mLeanTitleBar) {
++        mLeanTitleBar = new LeanTitleBar(mEmulatorWindow->containerWindow(),
++                                         volumeShown,
++                                         modavd::keymap::hasEditorContext());
++    }
+     attachModavdKeymapEditor(mLeanTitleBar->keymapButton(), mEmulatorWindow);
+     if (auto* stop = mLeanTitleBar->keymapStopButton()) {
+         auto* window = mEmulatorWindow;
+@@ -1013,7 +1034,7 @@ void ToolWindow::createLeanTitleBar() {
+     }
+     // Room for it from the start, before the guest screen is placed.
+     mEmulatorWindow->containerWindow()->setLeanTitleBarHeight(
+-            LeanTitleBar::kHeight);
++            leanTitleBarHeight());
+ 
+     if (volumeShown) {
+         EmulatorQtWindow* window = mEmulatorWindow;
+@@ -1032,7 +1053,7 @@ void ToolWindow::createLeanTitleBar() {
+     // orientation it started at (hw.initialOrientation) and the other one.
+     {
+         EmulatorQtWindow* window = mEmulatorWindow;
+-        auto* rotate = new LeanRotateControl(
++        mLeanRotate = new LeanRotateControl(
+                 mLeanTitleBar, [window] { return window->getAdbInterface(); },
+                 window->adbServerPort(),
+                 [window] {
+@@ -1043,12 +1064,12 @@ void ToolWindow::createLeanTitleBar() {
+                 [this](int to) { rotateLeanWindow(to); },
+                 [window] {
+                     return static_cast<int>(window->initialSkinRotation());
+-                });
+-        QTimer::singleShot(0, rotate, [rotate] { rotate->checkAvailable(); });
++                },
++                [window](const QString& text) { window->showLeanNotice(text); });
++        QTimer::singleShot(0, mLeanRotate, [this] { mLeanRotate->checkAvailable(); });
+     }
+ 
+     QPushButton* back = mLeanTitleBar->backButton();
+-    back->setVisible(!mToolsUi->back_button->isHidden());
+     QObject::connect(back, &QPushButton::pressed, this,
+                      &ToolWindow::on_back_button_pressed);
+     QObject::connect(back, &QPushButton::released, this,
+@@ -1057,8 +1078,10 @@ void ToolWindow::createLeanTitleBar() {
+     // AVDs whose home is in the all apps button (AllAppsForHomeTray) hide the
+     // home button and keep that one.
+     QPushButton* home = mLeanTitleBar->homeButton();
++    mLeanTitleBar->setNavigationShown(!mToolsUi->back_button->isHidden(),
++                                      !mToolsUi->home_button->isHidden() ||
++                                              !mToolsUi->all_apps_button->isHidden());
+     if (mToolsUi->home_button->isHidden()) {
+-        home->setVisible(!mToolsUi->all_apps_button->isHidden());
+         QObject::connect(home, &QPushButton::pressed, this,
+                          &ToolWindow::on_all_apps_button_pressed);
+         QObject::connect(home, &QPushButton::released, this,
+@@ -1086,6 +1109,25 @@ void ToolWindow::createLeanTitleBar() {
+     positionLeanTitleBar();
+ }
+ 
++#ifdef _WIN32
++void ToolWindow::createNextTitleBar(bool volumeShown) {
++    auto* bar = new NextTitleBar(mEmulatorWindow->containerWindow(), volumeShown,
++                                 modavd::keymap::hasEditorContext());
++    mLeanTitleBar = bar;
++    EmulatorQtWindow* window = mEmulatorWindow;
++    connect(bar, &NextTitleBar::screenshotRequested, window,
++            [window] { window->screenshot(); });
++    connect(bar, &NextTitleBar::frameRateToggled, window,
++            [window] { window->toggleGameFps(); });
++    bar->setFrameRateShown([window] { return window->gameFpsShown(); });
++    bar->setRotateNote([window] {
++        return window->width() > window->height()
++                       ? leanText("to portrait", "转为竖屏")
++                       : leanText("to landscape", "转为横屏");
++    });
++}
++#endif
++
+ void ToolWindow::rotateLeanWindow(int rotation) {
+     // The guest has taken the display rotation that goes with |rotation|:
+     // the safe shutdown puts it back to the start's.
+@@ -1110,7 +1152,11 @@ void ToolWindow::rotateLeanWindow(int rotation) {
+             QString::fromStdString(port),
+             QString::fromStdString(adb->serialString()), [this](int rotation) {
+         const auto skin = static_cast<SkinRotation>((4 - rotation) % 4);
++        const bool turned = skin != mEmulatorWindow->skinRotation();
+         mEmulatorWindow->followGuestRotation(skin);
++        if (turned) {
++            mLeanRotate->displayTurned();
++        }
+     });
+ }
+ 
+@@ -1832,7 +1878,7 @@ void ToolWindow::dockMainWindow() {
+         // This window stays hidden; the title bar is in the main window,
+         // above the guest screen.
+         if (auto* area = qobject_cast<EmulatorContainer*>(parentWidget())) {
+-            area->setLeanTitleBarHeight(LeanTitleBar::kHeight);
++            area->setLeanTitleBarHeight(leanTitleBarHeight());
+             positionLeanTitleBar();
+         }
+     } else if (leanToolbar()) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+index c9c5cd9a425b390ee74d3a4fd777dbb735bbe2fa..24e125f362209bcadb6ae0aac440dd0c1b944414 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.h
+@@ -51,6 +51,7 @@
+ #include "android/xr-defines.h"
+ #include "host-common/qt_ui_defs.h"
+ 
++class LeanRotateControl;
+ class LeanTitleBar;
+ class PostureSelectionDialog;
+ class XrEnvironmentModeDialog;
+@@ -230,6 +231,10 @@ private:
+     virtual void hideEvent(QHideEvent* event) override;
+     void rebuildBackingStoreIfStale();
+     void createLeanTitleBar();
++#ifdef _WIN32
++    // The standalone Next window's own kind of title bar.
++    void createNextTitleBar(bool volumeShown);
++#endif
+     // The title bar's rotate button (ModAVD#225), once the guest has taken
+     // the display rotation: turns the window to the SkinRotation |rotation|.
+     void rotateLeanWindow(int rotation);
+@@ -252,6 +257,7 @@ private:
+             mTouchpadWindow;
+     std::unique_ptr<Ui::ToolControls> mToolsUi;
+     LeanTitleBar* mLeanTitleBar = nullptr;
++    LeanRotateControl* mLeanRotate = nullptr;
+     bool mWatchingLeanRotation = false;
+     bool mStartedAdbStopProcess = false;
+     ShortcutKeyStore<QtUICommand> mShortcutKeyStore;
+diff --git a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+index 054df77fb67671b89236e2eaa4d3c287de8eff56..3318529f3dad64fae210af37e639d036d12ae341 100644
+--- a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+@@ -6,7 +6,8 @@ android_add_library(
+   SOURCE_DIR src
+   INCLUDES include
+   SRC android/initial-window-scale.c android/instance-window-title.c
+-      android/lean-title-bar-logic.cpp android/lean-window-frame.cpp)
++      android/lean-title-bar-logic.cpp android/lean-window-frame.cpp
++      android/next-title-bar-logic.cpp)
+ 
+ android_add_test(
+   TARGET aemu-ui-lean-window_unittests
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h b/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..740b7ca7cc772dd32abd20854f30c950b93d7fa8
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/next-title-bar-logic.h
+@@ -0,0 +1,97 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++// The layout and colours of the Next window's title bar (NextTitleBar), without
++// any windowing system, so that they can be tested on their own. All lengths
++// are logical pixels.
++//
++// From the left: the tabs, room to drag the window by, the Android buttons,
++// the menu button and the window buttons. Buttons keep their width: one that
++// has no room goes into the menu instead of being squeezed.
++namespace android {
++namespace next_title_bar {
++
++// A multiple of four, so a whole number of pixels at 125, 150 and 175 %.
++constexpr int kHeight = 40;
++// Left of the first tab, between tabs, and the room left to drag by. A tab can
++// be dragged too, so in a narrow window the stop button may take most of it.
++constexpr int kMargin = 8;
++constexpr int kTabGap = 4;
++constexpr int kDragRoom = 24;
++constexpr int kDragRoomBesideStop = 6;
++// All tabs of a window are equally wide. The narrowest still shows a name of
++// four Chinese characters; from kTabCross up there is room for a cross too.
++constexpr int kTabMax = 180;
++constexpr int kTabMin = 96;
++constexpr int kTabCross = 120;
++// The arrow that lists the apps whose tabs do not fit.
++constexpr int kOverflow = 28;
++
++// The buttons on the right of a window of a given width. The menu, minimize,
++// maximize and close are always there.
++struct Buttons {
++    // The width of each Android button and the menu button, of each window
++    // button, and of the gap with a line in it between the two groups.
++    int tool;
++    int window;
++    int divider;
++    // Whether the button has room; otherwise it is in the menu.
++    bool volume;
++    bool home;
++    bool back;
++    // Whether the stop button of the key mapping has room for its name.
++    bool stopName;
++};
++
++Buttons buttonsFor(int windowWidth);
++
++// How |count| tabs, the instance's own included, share |room|.
++struct Tabs {
++    // One tab with the instance's name that lists the apps when clicked:
++    // always in a |portrait| window, and where two tabs do not fit.
++    bool single;
++    // The width of each tab, and how many are shown. The others are listed
++    // under the arrow. Not for the single tab.
++    int width;
++    int shown;
++};
++
++Tabs tabsFor(int room, int count, bool portrait);
++
++// The colours lean_title_bar::palette() does not have, from the same place:
++// the manager's internal/ui/web/app.css. #AARRGGBB where one is see-through.
++struct Colors {
++    // Icons and tabs at rest, and side notes.
++    const char* quiet;
++    const char* note;
++    // The selected tab and the line around it.
++    const char* tab;
++    const char* tabEdge;
++    // A panel under the title bar, a row of it under the mouse and the line
++    // between two groups of rows.
++    const char* panel;
++    const char* panelHover;
++    const char* panelLine;
++    // The brand colour: what is busy; as text; behind text; on the slider.
++    const char* accent;
++    const char* accentText;
++    const char* accentTint;
++    const char* slider;
++};
++
++const Colors& colors(bool dark);
++
++}  // namespace next_title_bar
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp b/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..71c8844e745b5d3e5f1b767a4b7a5e62b082327c
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/src/android/next-title-bar-logic.cpp
+@@ -0,0 +1,78 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/next-title-bar-logic.h"
++
++#include <algorithm>
++
++namespace android {
++namespace next_title_bar {
++
++Buttons buttonsFor(int windowWidth) {
++    if (windowWidth >= 440) {
++        const bool wide = windowWidth >= 560;
++        return {40, 46, 11, wide, true, true, wide};
++    }
++    // A portrait window is 360 wide on a 200 % screen. Home goes before back:
++    // the list under the single tab starts with the home screen.
++    return {36, 40, 0, false, windowWidth >= 360, windowWidth >= 324, false};
++}
++
++Tabs tabsFor(int room, int count, bool portrait) {
++    count = std::max(1, count);
++    // How many of the narrowest tabs fit.
++    const auto fitting = [](int space) {
++        return (space + kTabGap) / (kTabMin + kTabGap);
++    };
++    int shown = count;
++    if (count > fitting(room)) {
++        room -= kTabGap + kOverflow;
++        shown = std::clamp(fitting(room), 1, count);
++    }
++    const bool single = portrait || (count > 1 && shown < 2);
++    const int width = (room - kTabGap * (shown - 1)) / shown;
++    return {single, std::clamp(width, 0, kTabMax), shown};
++}
++
++const Colors& colors(bool dark) {
++    static const Colors kLight = {
++            "#66504A",    // --text-2
++            "#7A635B",    // --text-3
++            "#FFFFFF",    // --seg-on
++            "#214A2C25",  // rgba(74, 44, 37, .13)
++            "#FFFDFA",    // --raised
++            "#F5EFE9",    // --hover over --raised
++            "#EADFD4",    // --line
++            "#F07060",    // --accent
++            "#B2402E",    // --accent-text
++            "#24F07060",  // --accent, 14 %
++            "#C9503F",    // --bar-fill
++    };
++    static const Colors kDark = {
++            "#D3C1B0",    // --text-2
++            "#A8968A",    // --text-3
++            "#342A25",    // --seg-on
++            "#1AFDEFDC",  // rgba(253, 239, 220, .1)
++            "#241C19",    // --raised
++            "#312824",    // --hover over --raised
++            "#2F2520",    // --line
++            "#F07060",    // --accent
++            "#F58A7B",    // --accent-text
++            "#26F07060",  // --accent, 15 %
++            "#F07060",    // --accent
++    };
++    return dark ? kDark : kLight;
++}
++
++}  // namespace next_title_bar
++}  // namespace android
+-- 
+2.56.1.windows.2
+

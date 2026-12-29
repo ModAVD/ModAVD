@@ -78,6 +78,7 @@ $SeriesTests = @(
     '@goldfish//emulator/plugin/grpc/keyboard:qemu_keyboard_sink_unittests'
     '@goldfish//emulator/launcher:session_end_shutdown_test'
     '@goldfish//emulator/libs/windows:session_end_window_test'
+    '@goldfish//emulator/libs/windows:guest_control_socket_test'
     '@qemu//:main_loop_win32_test'
     '@libslirp//:winsocktest'
 )

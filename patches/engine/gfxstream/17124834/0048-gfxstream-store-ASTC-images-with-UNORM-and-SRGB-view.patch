@@ -1,0 +1,225 @@
+From ae9c33dfd2230e827c02f982e97e232de81de259 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 17:36:55 +0100
+Subject: [PATCH 1/2] gfxstream: store ASTC images with UNORM and SRGB views as
+ BC7
+
+ANGLE creates every ASTC texture of a GLES game with MUTABLE_FORMAT and a list
+of the UNORM and the SRGB format, for GL_EXT_texture_format_sRGB_override.
+Mode 3 refused images with create flags or a pNext chain, so it did nothing
+for these games.
+
+BC7 has a UNORM and an SRGB format too, and views already get the BC7 format
+that belongs to theirs. So mode 3 now takes MUTABLE_FORMAT and a list with only
+these two formats. Mode 2 still refuses MUTABLE_FORMAT: it has no BC3 format
+for a UNORM view.
+
+The list is not passed on for these images. It has ASTC formats, but the views
+of the output image and of the compressed mipmaps have others.
+
+Refs ModAVD/ModAVD#921
+---
+ .../emulated_textures/astc_bc3_policy.cpp     | 26 ++++++-
+ .../emulated_textures/astc_bc3_policy.h       | 10 ++-
+ .../astc_bc3_policy_unittest.cpp              | 71 +++++++++++++++++--
+ .../compressed_image_info.cpp                 |  6 ++
+ 4 files changed, 105 insertions(+), 8 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.cpp b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+index 8f439347d..c3de358b2 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.cpp
+@@ -147,6 +147,19 @@ std::vector<VkFormat> astcBc3OutputFormats(AstcBc3Mode mode) {
+     return {};
+ }
+ 
++// Whether the formats that the guest lists for views are only the UNORM and SRGB formats with
++// the block size of `format`.
++static bool listsOnlyAstcVariants(const VkImageFormatListCreateInfo& list, VkFormat format) {
++    const VkExtent2D block = astcBlockExtent(format);
++    for (uint32_t i = 0; i < list.viewFormatCount; ++i) {
++        const VkExtent2D view = astcBlockExtent(list.pViewFormats[i]);
++        if (view.width == 0 || view.width != block.width || view.height != block.height) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
+     AstcBc3ImageDesc desc;
+     desc.format = createInfo.format;
+@@ -158,7 +171,14 @@ AstcBc3ImageDesc astcBc3ImageDesc(const VkImageCreateInfo& createInfo) {
+     desc.tiling = createInfo.tiling;
+     desc.usage = createInfo.usage;
+     desc.flags = createInfo.flags;
+-    desc.hasCreateChain = createInfo.pNext != nullptr;
++    for (auto* s = static_cast<const VkBaseInStructure*>(createInfo.pNext); s; s = s->pNext) {
++        if (s->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO ||
++            !listsOnlyAstcVariants(*reinterpret_cast<const VkImageFormatListCreateInfo*>(s),
++                                   createInfo.format)) {
++            desc.hasCreateChain = true;
++            break;
++        }
++    }
+     return desc;
+ }
+ 
+@@ -177,7 +197,9 @@ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
+     // The compressed image's decompression storage view is one compatible 2D layer.
+     if (image.imageType != VK_IMAGE_TYPE_2D) return keepRgba8(AstcBc3Reason::NotImage2D);
+     if (image.arrayLayers != 1) return keepRgba8(AstcBc3Reason::MultiLayer);
+-    if (image.flags != 0) return keepRgba8(AstcBc3Reason::Flags);
++    const VkImageCreateFlags allowedFlags =
++        mode == AstcBc3Mode::Bc7 ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0;
++    if (image.flags & ~allowedFlags) return keepRgba8(AstcBc3Reason::Flags);
+     if (image.hasCreateChain) return keepRgba8(AstcBc3Reason::CreateChain);
+     constexpr VkImageUsageFlags kPlainUsage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index 1bbfc6b19..d1c206355 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -97,7 +97,8 @@ enum class AstcBc3Reason {
+     UnormSmallBlock,  // mode 3: the same with small blocks, which are used for precise data
+     NotImage2D,   // 1D or 3D image
+     MultiLayer,   // more than one array layer (cube maps too)
+-    Flags,        // create flags other than none (MUTABLE_FORMAT, CUBE_COMPATIBLE, sparse, ...)
++    Flags,        // create flags (CUBE_COMPATIBLE, sparse, ...), but see decideAstcBc3() for
++                  // MUTABLE_FORMAT
+     CreateChain,  // images with additional create requirements in pNext
+     Usage,        // not sampled, or used for something other than sampling or transfers
+     Tiling,       // not VK_IMAGE_TILING_OPTIMAL
+@@ -118,6 +119,8 @@ struct AstcBc3ImageDesc {
+     VkImageTiling tiling = VK_IMAGE_TILING_OPTIMAL;
+     VkImageUsageFlags usage = 0;
+     VkImageCreateFlags flags = 0;
++    // Something in pNext other than a format list with only the UNORM and SRGB formats of the
++    // image's block size.
+     bool hasCreateChain = false;
+ };
+ 
+@@ -143,9 +146,12 @@ struct AstcBc3Decision {
+ };
+ 
+ // Modes 2 and 3 accept only optimal 2D, single-layer, single-sample, sampled images
+-// without mutable-format, cube, sparse or chained creation requirements, of the formats
++// without cube, sparse or chained creation requirements, of the formats
+ // that astcBc3PossibleForFormat() allows. Transfer
+ // usages may be present. The shader clamps partial blocks to the mip dimensions.
++// Mode 3 also accepts MUTABLE_FORMAT. ANGLE sets it on every ASTC texture, so that GLES games
++// can switch between UNORM and SRGB views. These are the only LDR formats that are compatible
++// with an ASTC format, and BC7 has both. Mode 2 cannot: a UNORM view has no BC3 format here.
+ // The bounded host check reuses startup properties, not another host query per image.
+ // `hasDispatchBase` is about the VkDevice of the image, which can have a lower version than ours.
+ AstcBc3Decision decideAstcBc3(AstcBc3Mode mode, const AstcBc3ImageDesc& image,
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index bac39a4e9..3e1a751cc 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -197,11 +197,14 @@ TEST_P(AstcBc3ImageRules, RequireOrdinary2DSingleLayerSampledImages) {
+     image.arrayLayers = 6;
+     image.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+     noBc3(image, AstcBc3Reason::MultiLayer);
+-    for (auto flags : {VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+-                       VK_IMAGE_CREATE_SPARSE_BINDING_BIT}) {
++    for (auto flags :
++         {VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, VK_IMAGE_CREATE_SPARSE_BINDING_BIT,
++          VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT}) {
+         image = good;
+         image.flags = flags;
+         noBc3(image, AstcBc3Reason::Flags);
++        image.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++        noBc3(image, AstcBc3Reason::Flags);
+     }
+     for (auto usage : {VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_USAGE_STORAGE_BIT,
+                        VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT,
+@@ -495,9 +498,69 @@ TEST_P(AstcBc3ImageRules, CreateInfoChainNotAssumedOrdinary) {
+         .tiling = VK_IMAGE_TILING_OPTIMAL,
+         .usage = VK_IMAGE_USAGE_SAMPLED_BIT,
+     };
+-    EXPECT_EQ(decideAstcBc3(mode, astcBc3ImageDesc(create)).reason, AstcBc3Reason::CreateChain);
++    auto decide = [&, mode = mode] { return decideAstcBc3(mode, astcBc3ImageDesc(create)); };
++    // An empty list says nothing.
++    EXPECT_TRUE(decide().transcoded());
++    // Formats that the BC image has no view for, alone and next to a good one.
++    for (auto bad : {VK_FORMAT_R32G32B32A32_UINT, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
++                     VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK, VK_FORMAT_UNDEFINED}) {
++        const VkFormat formats[] = {format, bad};
++        list.viewFormatCount = 2;
++        list.pViewFormats = formats;
++        EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain) << bad;
++    }
++    // Anything else in the chain, also behind a good list.
++    VkExternalMemoryImageCreateInfo external = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++    };
++    list.viewFormatCount = 1;
++    list.pViewFormats = &create.format;
++    EXPECT_TRUE(decide().transcoded());
++    list.pNext = &external;
++    EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain);
++    create.pNext = &external;
++    EXPECT_EQ(decide().reason, AstcBc3Reason::CreateChain);
+     create.pNext = nullptr;
+-    EXPECT_TRUE(decideAstcBc3(mode, astcBc3ImageDesc(create)).transcoded());
++    EXPECT_TRUE(decide().transcoded());
++}
++
++// What ANGLE creates for the ASTC textures of a GLES game.
++TEST(AstcBc3Policy, OnlyBc7ModeTakesImagesWithUnormAndSrgbViews) {
++    for (const auto& f : allAstcFormats()) {
++        for (auto format : {f.unorm, f.srgb}) {
++            const VkFormat views[] = {format, format == f.unorm ? f.srgb : f.unorm};
++            const VkImageFormatListCreateInfo list = {
++                .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++                .viewFormatCount = 2,
++                .pViewFormats = views,
++            };
++            const VkImageCreateInfo create = {
++                .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++                .pNext = &list,
++                .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
++                .imageType = VK_IMAGE_TYPE_2D,
++                .format = format,
++                .extent = {2048, 2048, 1},
++                .mipLevels = 1,
++                .arrayLayers = 1,
++                .samples = VK_SAMPLE_COUNT_1_BIT,
++                .tiling = VK_IMAGE_TILING_OPTIMAL,
++                .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
++                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++            };
++            const AstcBc3ImageDesc image = astcBc3ImageDesc(create);
++            EXPECT_FALSE(image.hasCreateChain);
++            const auto bc7 = decideAstcBc3(AstcBc3Mode::Bc7, image);
++            EXPECT_EQ(bc7.transcoded(), astcBc3PossibleForFormat(AstcBc3Mode::Bc7, format));
++            EXPECT_FALSE(decideAstcBc3(AstcBc3Mode::ColorOnly, image).transcoded());
++            // Both views have the storage of the image: all BC7 or all RGBA8.
++            for (auto view : views) {
++                const VkFormat stored = astcOutputFormat(view, bc7.output);
++                EXPECT_EQ(stored == VK_FORMAT_BC7_UNORM_BLOCK || stored == VK_FORMAT_BC7_SRGB_BLOCK,
++                          bc7.transcoded());
++            }
++        }
++    }
+ }
+ 
+ TEST_P(AstcBc3ImageRules, OutsideHostImageLimitsStaysOnRgba8) {
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index c5355af7e..1ffcac2d6 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -358,6 +358,12 @@ VkImageCreateInfo CompressedImageInfo::getOutputCreateInfo(
+     const VkImageCreateInfo& createInfo) const {
+     VkImageCreateInfo result = createInfo;
+     result.format = mOutputFormat;
++    if (mAstcBc3.transcoded()) {
++        // All there can be is a list of ASTC formats, see decideAstcBc3(). It would be wrong for
++        // the BC image and for the compressed mipmaps, whose views have other formats. Without a
++        // list, all compatible formats are allowed.
++        result.pNext = nullptr;
++    }
+ 
+     result.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                     // Needed for ASTC->BC3 / BC7 transcoding so that we can create a BC image with
