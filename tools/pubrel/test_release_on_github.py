@@ -1184,6 +1184,12 @@ class Release(unittest.TestCase):
         self.result()
         self.go("1.2.1", until="checks")
         for platform in platforms:
+            with self.subTest(platform=platform):
+                pins[platform]["version"] = "1.2.2"
+                self.move("main", {path: json.dumps(pins)})
+                self.merge(fails=f"package-inputs.json.*{platform}.*恢复原登记")
+                self.nothing_released()
+                pins[platform]["version"] = version
             files = pins[platform]["package"]["files"]
             for name, digest in list(files.items()):
                 with self.subTest(file=name):
@@ -1321,8 +1327,11 @@ class Release(unittest.TestCase):
         self.assertFalse(self.hub.ref("tags/v1.2.1"))
         self.result()
         self.summary()
-        self.plan("1.2.1")
+        _, plan = self.plan("1.2.1")
         self.assertIn("回归结果：" + self.LINK, self.summary())
+        with mock.patch.dict(os.environ, {"PLAN": plan}):
+            self.step("agree", "--version", "1.2.1", "--commit=", "--work", str(self.work),
+                      fails=f"批准的时候发版 PR 合在 {self.hub.pulls[0]['merge_commit_sha']}，现在要重新做")
         self.go("1.2.1", between=lambda: self.result(self.LINK + "8"), agree="回归结果.*再批准")
         self.assertEqual(len(self.hub.sent), sent)
         self.check_released(self.go("1.2.1"))

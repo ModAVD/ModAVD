@@ -623,7 +623,7 @@ def tested_command(args, gh, _):
 def agree_command(args, gh, _):
     """The approval was for what `show` showed. Everything was made again since, so compare."""
     plan = json.loads(os.environ["PLAN"])
-    if "head" in plan and not args.commit:
+    if "head" in plan and "commit" not in plan and not args.commit:
         raise ValueError(f"批准的时候发版 PR 等着合，现在要重新做。看一眼它。{AGAIN}")
     if args.commit or "commit" in plan:
         if args.commit != plan.get("commit"):
@@ -835,7 +835,10 @@ def check_platforms(gh, version, wanted):
             raw = gh.file_bytes(REPO, "tools/pubrel/config/package-inputs.json", "main")
             if raw is None:
                 raise ValueError("main 上没有 tools/pubrel/config/package-inputs.json")
-        _, parts = inputs.load_pins(raw.decode("utf-8"), version, platform)
+        try:
+            _, parts = inputs.load_pins(raw.decode("utf-8"), version, platform)
+        except inputs.PlatformVersionMismatch:
+            raise ValueError(f"main 上 package-inputs.json 登记的 {platform} 版本和发版 PR 的 {version} 不同。核对并恢复原登记。{AGAIN}") from None
         files = parts.get("package", {}).get("files", {})
         for name in records.release_files(version, [item]):
             if files.get(name) != wanted[name][1]:
