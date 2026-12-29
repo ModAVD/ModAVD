@@ -74,14 +74,12 @@ class WindowManifestTests(unittest.TestCase):
         profile = json.loads((source / "internal/displayproto/testdata/window-v1.json").read_bytes())
         self.assertEqual(profile, {**CONTROL, "engine_build": MANIFEST["engine_build"],
                                    "window_protocol": MANIFEST["window_protocol"]})
-        guides = [source / "docs" / lang / "macos.md" for lang in ("zh", "en")]
-        if not any(path.exists() for path in guides):
-            # Earlier v1 releases documented both roles in internal/engine.
-            guides = [source / "internal/engine" / name for name in ("README.md", "README.en.md")]
-        for path in guides:
-            guide = path.read_text(encoding="utf-8")
-            for role in ("cli_identifier", "display_identifier"):
-                self.assertIn(CONTROL[role], guide, str(path))
+        for lang in ("zh", "en"):
+            path = source / "docs" / lang / "macos.md"
+            with self.subTest(guide=str(path)):
+                guide = path.read_text(encoding="utf-8")
+                for role in ("cli_identifier", "display_identifier"):
+                    self.assertIn(CONTROL[role], guide, str(path))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")

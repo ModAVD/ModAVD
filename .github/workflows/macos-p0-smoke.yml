@@ -16,6 +16,10 @@ on:
         description: Reviewed ModAVDManager commit (full 40-character SHA)
         required: true
         type: string
+      window_manager_sha:
+        description: Optional window v1 Manager SHA (defaults to manager_sha on manual builds)
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -41,13 +45,19 @@ jobs:
         id: pin
         env:
           MANAGER_SHA: ${{ github.event_name == 'pull_request' && '11c2c6ee3a91117fe963ad59ac6bab3b6bd2a64d' || inputs.manager_sha }}
+          WINDOW_MANAGER_SHA: ${{ github.event_name == 'pull_request' && 'c738a1de11989e9be7324294b57b928babd4af0b' || inputs.window_manager_sha || inputs.manager_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::manager_sha must be a full lowercase commit SHA"
             exit 1
           fi
+          if [[ ! "$WINDOW_MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::window_manager_sha must be a full lowercase commit SHA"
+            exit 1
+          fi
           echo "sha=$MANAGER_SHA" >> "$GITHUB_OUTPUT"
+          echo "window_sha=$WINDOW_MANAGER_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Checkout ModAVD
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,13 +78,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      # The packaging baseline predates NextDisplay. Keep its source tree and
-      # the manually selected build independent from the v1 compatibility check.
+      # The PR packaging baseline predates NextDisplay. Manual builds check
+      # the selected Manager unless given a separate reviewed v1 baseline.
       - name: Checkout the reviewed Manager window contract
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ModAVD/ModAVDManager
-          ref: c738a1de11989e9be7324294b57b928babd4af0b
+          ref: ${{ steps.pin.outputs.window_sha }}
           path: window-manager
           persist-credentials: false
           sparse-checkout-cone-mode: false
