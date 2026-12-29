@@ -10,11 +10,12 @@
 | --- | --- |
 | `window-sparse.ps1` | Slim checkout: only what Windows needs from the Qt, common and clang prebuilt projects |
 | `fishtank.py` | `build` builds and installs only the `fishtank` target; `install` puts `fishtank.exe` into an SDK and checks the DLLs it imports |
+| `framegen.py`, `framegen-sdk.json` | The three SDKs for frame generation and super resolution: download, verify, keep only the headers; after the build, check that all three backends are there |
 | `package-window.py` | Packs the built window into an independent archive and checks the source lock, the file list and the licenses |
 | `window-source-lock.json` | Every source repository and commit of this release's window |
 | `window-runtime-files.txt` | The files the archive must contain |
 | `build-sdk.ps1` | The old build script of the classic engine, [no longer used](#classic-engine-no-longer-used) |
-| `test_fishtank.py`, `test_package_window.py` | Offline tests (run in CI) |
+| `test_fishtank.py`, `test_framegen.py`, `test_package_window.py` | Offline tests (run in CI) |
 
 How a release uses the archive: [tools/pubrel/README.en.md](../pubrel/README.en.md), "Assemble and verify". How the package version is chosen: [RELEASING.en.md](../../RELEASING.en.md), "Package version number".
 
@@ -131,11 +132,24 @@ Continue in the same PowerShell session after the checkout succeeds, with the sa
 ```powershell
 $objs = Join-Path $src 'objs'
 Set-Location -LiteralPath (Join-Path $src 'external/qemu')
-python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest
+$framegen = @(python "$modavd/tools/build/framegen.py" prepare --out (Join-Path (Split-Path $src) 'framegen-sdk') --gfxstream '<engine gfxstream repository>')
+if ($LASTEXITCODE -ne 0) { throw 'Frame generation SDKs are not ready' }
+$framegen = @($framegen | ForEach-Object { '--cmake_option'; $_ })
+python android/build/python/cmake.py --out $objs --task-disable clean --task-disable removeleftover --task-disable compile --task-disable distribution --task-disable prebuilts --task-disable ctest --task-disable emugentest --task-disable genentriestest --task-disable coveragereport --task-disable packagesamples --task-disable zipintegrationtests --task-disable integrationtest @framegen
 if ($LASTEXITCODE -ne 0) { throw 'Fishtank configure failed' }
 python "$modavd/tools/build/fishtank.py" build --aosp $src --objs $objs
 if ($LASTEXITCODE -ne 0) { throw 'Fishtank build failed' }
+python "$modavd/tools/build/framegen.py" check --install (Join-Path $objs 'distribution-fishtank/fishtank')
+if ($LASTEXITCODE -ne 0) { throw 'Fishtank lacks a frame generation backend' }
 ```
+
+`framegen.py prepare` gets the three SDKs for frame generation and super resolution (FSR, XeSS, DLSS) at the versions and SHA-256 pinned in `framegen-sdk.json`, takes the shared `capture-v4-wire.h` from the engine's gfxstream, and prints four CMake options. Downloads stay in `dl\` under `--out` and are fetched again if deleted. Anything that cannot be downloaded or verified stops it.
+
+- `--gfxstream` is a Git repository with the gfxstream commit of this version's engine: `hardware/google/gfxstream` of the engine build, or a clone of [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream). The default commit is the one `patches/series.json` registers for `engine/gfxstream`; until the engine patches are registered, name it with `--gfxstream-commit`.
+- Put `bin\10.0.26100.0\x64` of the Windows SDK on PATH before configuring; the shaders need its `dxc.exe`.
+- When an SDK is missing, CMake reports no error and leaves that backend out, so run `framegen.py check` after the build. It looks in `fishtank.exe` for the code of each backend that loads its runtime library. The `.mdpr` section only shows that the DLSS SDK was there and is no evidence.
+- The vendors' runtime libraries do not ship with the window; the manager downloads them from the vendors. `check` stops if one is in the install directory.
+- Window sources of 0.60.0 and earlier do not have these backends: skip these steps. You can also build without the SDKs while changing something else, but such a window cannot be packaged.
 
 The component goes into `$objs\distribution-fishtank\fishtank\`. To try your own change, run `fishtank.py install --objs $objs --engine <copy path> --require-same-dlls` on a **copy** of an installed `sdk\emulator`. It checks the DLLs and overwrites `fishtank.exe` in the target. Do not run it on the SDK in use.
 
@@ -153,7 +167,8 @@ python -I tools/build/package-window.py --source <slim-root> --install <slim-roo
 
 - the effective manifest and the synced projects match the lock exactly, no project has local changes, and every HEAD is the locked commit;
 - every DLL the window EXE imports directly is there, and the install directory matches `window-runtime-files.txt` with nothing missing or extra, including both locations of the Qt WebEngine resources;
-- the license directory has the window's own `NOTICE.txt` and `NOTICE.csv`, the full `LGPL-3.0.txt` and `GPL-3.0.txt` for Qt, a `GPL-2.0.txt` identical to `external/qemu/COPYING` in the locked QEMU checkout, and the applicable third-party texts. The "Binaries using the license" column of `NOTICE.csv` has to list each Qt DLL and every file under `lib64/qt/`. If the dependencies have not changed, use the `LICENSES` folder of the previous window ZIP in [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), without its `window-source-lock.json`, and change the ModAVDQemu commit and the window version in `NOTICE.txt` and `NOTICE.csv` to those of this version, whichever one they name now (`external/qemu` in `window-source-lock.json` has the commit). The packaging script does not check these two: if you miss them, the source links stay old.
+- if the window source has the frame generation backends, all three are built in and no vendor library is in the directory (the same as `framegen.py check`);
+- the license directory has the window's own `NOTICE.txt` and `NOTICE.csv`, the full `LGPL-3.0.txt` and `GPL-3.0.txt` for Qt, a `GPL-2.0.txt` identical to `external/qemu/COPYING` in the locked QEMU checkout, and the applicable third-party texts. The "Binaries using the license" column of `NOTICE.csv` has to list each Qt DLL and every file under `lib64/qt/`. If the dependencies have not changed, use the `LICENSES` folder of the previous window ZIP in [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts), without its `window-source-lock.json`, and change the ModAVDQemu commit and the window version in `NOTICE.txt` and `NOTICE.csv` to those of this version, whichever one they name now (`external/qemu` in `window-source-lock.json` has the commit). The packaging script does not check these two: if you miss them, the source links stay old. For the first version with the frame generation backends, also add `fsr\Kits\FidelityFX\docs\license.md` and `streamline\license.txt` from `framegen.py prepare` to the license directory and list both in the two NOTICE files: code from these two is compiled into `fishtank.exe`.
 
 Any mismatch stops it. The result is a ZIP and a JSON manifest with the size and SHA-256 of the ZIP and of every file; the ZIP carries a copy of the source lock.
 
