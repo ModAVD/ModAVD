@@ -150,22 +150,41 @@ class Smoke:
         return executable
 
     def patch_sdk_catalogue(self, executable, slug):
-        source = self.manager / "internal/root/components.go"
+        # Newer managers keep the ARM image in a separate catalogue function.
+        base = self.manager / "internal/root"
         if slug == "legacy":
-            self.catalogue_source = source.read_text()
-        code = self.catalogue_source
-        start = code.index("func DarwinComponents()")
-        end = code.index("\n// Dir is the component", start)
-        block = code[start:end]
+            self.catalogue_source = {p: p.read_text() for p in (base / "components.go", base / "macos_next.go")
+                                     if p.is_file()}
+        sources = self.catalogue_source.copy()
         license_documents = {}
         for item in self.catalogue["components"]:
             archive_path = self.mirror / item["archivePath"]
             archive_path.parent.mkdir(parents=True, exist_ok=True)
-            props = {"Pkg.Revision": item["revision"], **item.get("requiredProperties", {})}
             files = {name: f"synthetic {slug} file {name}\n".encode() for name in item["requiredFiles"]}
             for name in item.get("executableFiles", []):
                 files[name] = executable.read_bytes()
-            files["source.properties"] = "".join(f"{key}={value}\n" for key, value in props.items()).encode()
+            image = item["id"] == "system-image" and "catalogueRevision" in item
+            source = base / ("macos_next.go" if image else "components.go")
+            require(source in sources, f"Missing Manager catalogue source: {source.name}")
+            code = sources[source]
+            if image:
+                # Reuse Manager's exact r08 metadata so its own validation tests
+                # also exercise the unchanged source.properties digest.
+                fixture = (self.manager / "internal/testutil/play37.go").read_text()
+                match = re.search(r"const Play37Properties = `([^`]*)`", fixture)
+                require(match, "Missing image metadata fixture")
+                metadata = match[1].encode()
+                require(hashlib.sha256(metadata).hexdigest() == item["keyHashes"]["source.properties"],
+                        "Changed image metadata fixture")
+                files["source.properties"] = metadata
+                start = code.index("func DarwinNextImage()")
+                end = code.index("\n}", start)
+            else:
+                props = {"Pkg.Revision": item["revision"], **item.get("requiredProperties", {})}
+                files["source.properties"] = "".join(f"{key}={value}\n" for key, value in props.items()).encode()
+                start = code.index("func DarwinComponents()")
+                end = code.index("\n// Dir is the component", start)
+            block = code[start:end]
             with zipfile.ZipFile(archive_path, "w") as archive:
                 for name, data in files.items():
                     entry = zipfile.ZipInfo(item["archiveRoot"] + "/" + name)
@@ -188,11 +207,13 @@ class Smoke:
                 block = block.replace(old, new)
             block, count = re.subn(rf"(\bSize:\s*){pins['size']}\b", rf"\g<1>{archive_path.stat().st_size}", block)
             require(count == 1, f"Could not locate archive size for {item['id']}")
+            sources[source] = code[:start] + block + code[end:]
         for name, document in license_documents.items():
             path = self.mirror / name
             path.parent.mkdir(parents=True, exist_ok=True)
             ET.ElementTree(document).write(path, encoding="utf-8")
-        source.write_text(code[:start] + block + code[end:])
+        for path, data in sources.items():
+            path.write_text(data)
         if slug == "legacy":
             self.run("git", "init", "--quiet", "--template=", cwd=self.manager)
         self.run("git", "add", ".", cwd=self.manager)
