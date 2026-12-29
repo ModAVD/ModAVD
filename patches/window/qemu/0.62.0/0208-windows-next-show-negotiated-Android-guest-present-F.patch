@@ -1,0 +1,413 @@
+From daa9e20db6c20d79470211d0eb32b68fcb25f4b2 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 07:14:01 +0900
+Subject: [PATCH] windows-next: show negotiated Android guest present FPS
+
+---
+ .../android/skin/qt/SharedStreamEmulator.cpp  |  11 +-
+ .../android/skin/qt/SharedStreamEmulator.h    |   3 +-
+ .../android/skin/qt/emulator-container.cpp    |   3 +-
+ .../android/skin/qt/emulator-qt-window.cpp    |  33 +++-
+ .../src/android/skin/qt/emulator-qt-window.h  |   5 +
+ .../src/android/skin/qt/fishtank-game-fps.h   | 153 ++++++++++++++++++
+ .../android/skin/qt/guest-present-fps-wire.h  |  30 ++++
+ 7 files changed, 232 insertions(+), 6 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-present-fps-wire.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+index ae6c24cd..4602d47c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.cpp
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ #include "android/skin/qt/SharedStreamEmulator.h"
++#include "android/skin/qt/guest-present-fps-wire.h"
+ 
+ #include <algorithm>
+ #include <limits>
+@@ -33,10 +34,11 @@ SharedStreamEmulator::SharedStreamEmulator(
+         int height,
+         StreamTransport transport,
+         std::shared_ptr<android::emulation::control::EmulatorGrpcClient> client,
+-        uint32_t displayId)
++        uint32_t displayId, bool reportGuestFrames)
+     : mWidth(width),
+       mHeight(height),
+       mDisplayId(displayId),
++      mReportGuestFrames(reportGuestFrames),
+       mClient(client),
+       mHandle(handle),
+       mTransport(transport),
+@@ -98,6 +100,8 @@ void SharedStreamEmulator::stopStream() {
+ }
+ 
+ void SharedStreamEmulator::streamLoop() {
++    // An opted-in consumer must start each connection without a prior sample.
++    if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+     mContext = mClient->newContext();
+     android::emulation::control::ImageFormat request;
+     request.set_format(android::emulation::control::ImageFormat::RGB888);
+@@ -105,6 +109,10 @@ void SharedStreamEmulator::streamLoop() {
+     request.set_width(mWidth);
+     request.set_height(mHeight);
+     request.set_display(mDisplayId);
++    if (mReportGuestFrames) {
++        mContext->AddMetadata(std::string(guest_present_fps_wire::kMetadata),
++                              std::string(guest_present_fps_wire::kVersion));
++    }
+ 
+     auto* transport = request.mutable_transport();
+     if (mTransport == StreamTransport::MMAP) {
+@@ -125,6 +133,7 @@ void SharedStreamEmulator::streamLoop() {
+         }
+     }
+ 
++    if (mReportGuestFrames && mFrameCallback) mFrameCallback(nullptr);
+     auto status = mReader->Finish();
+     if (!status.ok() && status.error_code() != grpc::StatusCode::CANCELLED) {
+         LOG(ERROR) << "Screenshot stream finished with error: "
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+index 2d7760e8..8a37f818 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/SharedStreamEmulator.h
+@@ -94,7 +94,7 @@ public:
+             StreamTransport transport = StreamTransport::MMAP,
+             std::shared_ptr<android::emulation::control::EmulatorGrpcClient>
+                     client = nullptr,
+-            uint32_t displayId = 0);
++            uint32_t displayId = 0, bool reportGuestFrames = false);
+     ~SharedStreamEmulator();
+ 
+     // RGB888 映射须能容纳同一显示器两个方向的原尺寸画面。
+@@ -127,6 +127,7 @@ private:
+     int mWidth;
+     int mHeight;
+     uint32_t mDisplayId;
++    bool mReportGuestFrames;
+     std::shared_ptr<android::emulation::control::EmulatorGrpcClient> mClient;
+     std::string mHandle;
+     StreamTransport mTransport;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+index 7805b7a0..4aeb97eb 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-container.cpp
+@@ -822,7 +822,8 @@ bool EmulatorContainer::nativeEvent(const QByteArray& eventType,
+                                     qintptr* result) {
+ #ifdef _WIN32
+     if (mLeanFrame && eventType == "windows_generic_MSG" &&
+-        mLeanFrame->handleMessage(message, result)) {
++        (mEmulatorWindow->handleGameFpsMenu(message, result) ||
++         mLeanFrame->handleMessage(message, result))) {
+         return true;
+     }
+ #endif
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 37a0d970..bb86313f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -62,6 +62,8 @@
+ #include "android/skin/qt/extended-pages/snapshot-page.h"
+ #include "android/skin/qt/extended-pages/telephony-controller.h"
+ #include "android/skin/qt/extended-pages/telephony-page.h"
++#include "android/skin/qt/fishtank-game-fps.h"
++#include "android/skin/qt/guest-present-fps-wire.h"
+ #include "android/skin/qt/host-ime-transport.h"
+ #include "android/skin/qt/lean-title-bar.h"
+ #include "android/skin/qt/multi-display-widget.h"
+@@ -2213,7 +2215,7 @@ void EmulatorQtWindow::maskWindowFrame() {
+     }
+ }
+ 
+-void EmulatorQtWindow::paintEvent(QPaintEvent*) {
++void EmulatorQtWindow::paintEvent(QPaintEvent* event) {
+     QPainter painter(this);
+     QRect bg(QPoint(0, 0), this->size());
+     painter.fillRect(bg, Qt::black);
+@@ -2257,6 +2259,13 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+             painter.drawPixmap(r, mRotatedScreenMaskPixmap);
+         }
+     }
++    if (mGameFps) {
++        double dpr = 1.0;
++        slot_getDevicePixelRatio(&dpr);
++        const auto r = (mBackingSurface && mDeviceGeometry.isValid())
++                ? mDeviceGeometry : contentsRect();
++        mGameFps->paint(painter, r, dpr > 0.0 ? dpr : 1.0, *event);
++    }
+ }
+ 
+ void EmulatorQtWindow::raise() {
+@@ -2277,6 +2286,12 @@ void EmulatorQtWindow::setSharedMemoryRenderer(SharedMemoryRenderer* renderer) {
+     }
+ }
+ 
++#ifdef _WIN32
++bool EmulatorQtWindow::handleGameFpsMenu(void* message, qintptr* result) {
++    return mGameFps && mGameFps->nativeMenu(message, result);
++}
++#endif
++
+ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                                           StreamTransport transport_type) {
+     using android::emulation::control::Image;
+@@ -2311,9 +2326,21 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                 this, &EmulatorQtWindow::slot_updateGuestScreen);
+     }
+ 
++    const auto fps = isDecoupledClient()
++            ? std::make_shared<std::atomic<int>>(guest_present_fps_wire::kUnknownRate)
++            : nullptr;
++    if (fps) mGameFps = std::make_unique<FishtankGameFps>(this, fps);
+     mStreamer = std::make_unique<SharedStreamEmulator>(
+             shm_handle,
+-            [this, transport_type](const Image* image) {
++            [this, transport_type, fps](const Image* image) {
++                if (fps && !image) {
++                    fps->store(guest_present_fps_wire::kUnknownRate, std::memory_order_relaxed);
++                } else if (image && fps) {
++                    if (const auto rate = guest_present_fps_wire::decode(
++                                image->has_format(), image->image())) {
++                        fps->store(*rate, std::memory_order_relaxed);
++                    }
++                }
+                 if (!image || !image->has_format()) {
+                     return;
+                 }
+@@ -2359,7 +2386,7 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+                 }
+             },
+             // 0 × 0 取当前方向的原图，窗口缩放只在客户端做。
+-            0, 0, transport_type);
++            0, 0, transport_type, nullptr, 0, bool(fps));
+     mStreamer->startStream();
+ }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 830cb618..503b7dc8 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -74,6 +74,7 @@ class HostImeTransport;
+ 
+ class CarClusterWindow;
+ class CarClusterConnector;
++class FishtankGameFps;
+ class MultiDisplayWidget;
+ class SharedMemoryRenderer;
+ namespace android {
+@@ -545,6 +546,9 @@ public:
+         return mMainLoopThread && mMainLoopThread->isRunning();
+     }
+ 
++#ifdef _WIN32
++    bool handleGameFpsMenu(void* message, qintptr* result);
++#endif
+     void initializeStreamer(std::string_view shm_handle,
+                             StreamTransport transport = StreamTransport::MMAP);
+ 
+@@ -650,6 +654,7 @@ private:
+     SkinSurface* mBackingSurface;
+ 
+     GuestScreenImage mGuestScreen;
++    std::unique_ptr<FishtankGameFps> mGameFps;
+     QPixmap mScaledBackingImage;
+     bool mBackingBitmapChanged = true;
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+new file mode 100644
+index 00000000..dd02d394
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/fishtank-game-fps.h
+@@ -0,0 +1,153 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include "android/skin/qt/guest-present-fps-wire.h"
++
++#include <QEvent>
++#include <QFontMetrics>
++#include <QKeySequence>
++#include <QLocale>
++#include <QPainter>
++#include <QPixmap>
++#include <QShortcut>
++#include <QTimer>
++#include <QtMath>
++#include <QWidget>
++
++#include <atomic>
++#include <memory>
++#include <utility>
++
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
++class FishtankGameFps final : public QObject {
++public:
++    explicit FishtankGameFps(QWidget* screen, std::shared_ptr<std::atomic<int>> lastRate)
++        : mScreen(screen), mLastRate(std::move(lastRate)) {
++        auto* shortcut = new QShortcut(
++            QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F12), screen);
++        shortcut->setAutoRepeat(false);
++        connect(shortcut, &QShortcut::activated, this, [this] { toggle(); });
++        connect(&mTimer, &QTimer::timeout, this, [this] { refreshRate(); });
++        if (qgetenv("MODAVD_SHOW_FPS") == "1") toggle();
++    }
++
++    void paint(QPainter& p, const QRect& guest, qreal dpr, const QPaintEvent&) {
++        if (!mRunning || mRate == guest_present_fps_wire::kUnknownRate || !p.isActive()) return;
++        if (mBadge.isNull() || mBadge.devicePixelRatio() != dpr) renderBadge(dpr);
++        mBadgeRect = QRect(guest.topLeft() + QPoint(8, 8),
++                           mBadge.deviceIndependentSize().toSize());
++        p.drawPixmap(mBadgeRect.topLeft(), mBadge);
++    }
++
++#ifdef _WIN32
++    bool nativeMenu(void* message, qintptr* result) {
++        constexpr UINT kToggleFps = 0x1CA0;
++        const auto* msg = static_cast<const MSG*>(message);
++        if (msg->message == WM_INITMENUPOPUP) {
++            HMENU menu = reinterpret_cast<HMENU>(msg->wParam);
++            if (!menu || menu != GetSystemMenu(msg->hwnd, FALSE)) return false;
++            if (GetMenuState(menu, kToggleFps, MF_BYCOMMAND) == UINT(-1)) {
++                InsertMenuW(menu, SC_CLOSE, MF_BYCOMMAND | MF_STRING, kToggleFps,
++                  mChinese ? L"显示安卓帧率\tCtrl+Shift+F12"
++                           : L"Show Android FPS\tCtrl+Shift+F12");
++            }
++            CheckMenuItem(menu, kToggleFps, MF_BYCOMMAND |
++                          (mEnabled ? MF_CHECKED : MF_UNCHECKED));
++        } else if (msg->message == WM_SYSCOMMAND &&
++                   (msg->wParam & 0xfff0) == kToggleFps) {
++            toggle();
++            if (result) *result = 0;
++            return true;
++        }
++        return false;
++    }
++#endif
++
++protected:
++    bool eventFilter(QObject*, QEvent* event) override {
++        switch (event->type()) {
++        case QEvent::Hide: setRunning(false); break;
++        case QEvent::Show:
++        case QEvent::WindowStateChange:
++            QTimer::singleShot(0, this, [this] { reconcile(); });
++            break;
++        default: break;
++        }
++        return false;
++    }
++
++private:
++    void toggle() {
++        mEnabled = !mEnabled;
++        if (mEnabled) {
++            mScreen->installEventFilter(this);
++            if (mScreen->window() != mScreen) mScreen->window()->installEventFilter(this);
++        } else {
++            mScreen->removeEventFilter(this);
++            if (mScreen->window() != mScreen) mScreen->window()->removeEventFilter(this);
++        }
++        reconcile();
++    }
++
++    void reconcile() {
++        setRunning(mEnabled && mScreen->isVisible() && !mScreen->window()->isMinimized());
++    }
++
++    void setRunning(bool value) {
++        if (mRunning == value) return;
++        mRunning = value;
++        mScreen->update();
++        if (mRunning) {
++            refreshRate();
++            mTimer.start(100);
++        } else {
++            mTimer.stop();
++        }
++    }
++
++    void refreshRate() {
++        const int value = mLastRate->load(std::memory_order_relaxed);
++        if (mRate == value) return;
++        mRate = value;
++        mBadge = QPixmap();
++        if (mBadgeRect.isEmpty()) mScreen->update();
++        else mScreen->update(mBadgeRect);
++    }
++
++    static QString badgeText(int rate) { return QStringLiteral("%1FPS").arg(rate); }
++
++    void renderBadge(qreal dpr) {
++        QFont font = mScreen->font();
++        font.setPixelSize(13);
++        font.setWeight(QFont::DemiBold);
++        const QFontMetrics metrics(font);
++        const QSize size(metrics.horizontalAdvance(badgeText(8888)) + 18,
++                         metrics.height() + 8);
++        mBadge = QPixmap(qCeil(size.width() * dpr), qCeil(size.height() * dpr));
++        mBadge.setDevicePixelRatio(dpr);
++        mBadge.fill(Qt::transparent);
++        QPainter p(&mBadge);
++        p.setRenderHint(QPainter::Antialiasing);
++        p.setPen(Qt::NoPen);
++        p.setBrush(QColor(0, 0, 0, 180));
++        p.drawRoundedRect(QRect(QPoint(), size), 5, 5);
++        p.setPen(Qt::white);
++        p.setFont(font);
++        p.drawText(QRect(QPoint(), size), Qt::AlignCenter, badgeText(mRate));
++    }
++
++    QWidget* mScreen;
++    std::shared_ptr<std::atomic<int>> mLastRate;
++    QTimer mTimer;
++    QPixmap mBadge;
++    QRect mBadgeRect;
++    int mRate = guest_present_fps_wire::kUnknownRate;
++    bool mEnabled = false;
++    bool mRunning = false;
++    const bool mChinese = QLocale().language() == QLocale::Chinese;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-present-fps-wire.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-present-fps-wire.h
+new file mode 100644
+index 00000000..096c1b6c
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-present-fps-wire.h
+@@ -0,0 +1,30 @@
++// Copyright 2026 ModAVD contributors.
++// SPDX-License-Identifier: Apache-2.0
++
++#pragma once
++
++#include <optional>
++#include <string_view>
++
++namespace guest_present_fps_wire {
++
++inline constexpr int kUnknownRate = -1;
++inline constexpr std::string_view kMetadata = "x-modavd-guest-present-fps";
++inline constexpr std::string_view kVersion = "1";
++inline constexpr std::string_view kPrefix = "modavd.guest-present-fps.v1:";
++
++// Normal screenshot frames always retain their original decoding. Control
++// records never have an ImageFormat and must carry the exact negotiated magic.
++inline std::optional<int> decode(bool hasImageFormat, std::string_view record) {
++    if (hasImageFormat || record.substr(0, kPrefix.size()) != kPrefix) return {};
++    record.remove_prefix(kPrefix.size());
++    if (record.empty() || record.size() > 4) return {};
++    int measured = 0;
++    for (char c : record) {
++        if (c < '0' || c > '9') return {};
++        measured = measured * 10 + (c - '0');
++    }
++    return measured;
++}
++
++}  // namespace guest_present_fps_wire
+-- 
+2.56.1

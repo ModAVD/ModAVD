@@ -1,0 +1,623 @@
+From 83b9f41f83dc24a254aaf38774172067a8dd2394 Mon Sep 17 00:00:00 2001
+From: wess09 <152146621+wess09@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:34:54 +0800
+Subject: [PATCH] Windows Next: build explicit renderer DLSS metadata consumer
+
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   7 +
+ .../skin/qt/explicit-render-dlss-consumer.cpp | 158 ++++++++
+ .../skin/qt/explicit-render-dlss-consumer.h   |  54 +++
+ .../skin/qt/explicit-render-input-contract.h  | 360 ++++++++++++++++++
+ 4 files changed, 579 insertions(+)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 29754a14..7ea9c0b7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -319,6 +319,13 @@ if(WIN32)
+       src/android/skin/qt/dlss-host-presenter.h)
+     if(EXISTS "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include/sl_dlss.h")
+       target_sources(aemu-ui-qt PRIVATE src/android/skin/qt/host-dlss-sr.cpp src/android/skin/qt/host-dlss-sr.h)
++      # Production renderer input consumer shares the normal official SDK build.
++      # No independent experimental build or runtime switch.
++      target_sources(aemu-ui-qt PRIVATE
++        src/android/skin/qt/explicit-render-dlss-consumer.cpp
++        src/android/skin/qt/explicit-render-dlss-consumer.h
++        src/android/skin/qt/explicit-render-input-contract.h)
++      set_property(SOURCE src/android/skin/qt/explicit-render-dlss-consumer.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include")
+       set_property(SOURCE src/android/skin/qt/host-dlss-sr.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${MODAVD_HOST_FRAMEGEN_DLSS_SDK_ROOT}/include")
+       set_property(SOURCE src/android/skin/qt/dlss-host-presenter.cpp APPEND PROPERTY COMPILE_DEFINITIONS MODAVD_HOST_DLSS_SR=1)
+       if(MSVC)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
+new file mode 100644
+index 00000000..998737b1
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.cpp
+@@ -0,0 +1,158 @@
++// SPDX-License-Identifier: Apache-2.0
++#include "explicit-render-dlss-consumer.h"
++namespace modavd::frame_inputs {
++namespace {
++using Microsoft::WRL::ComPtr;
++constexpr auto Read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++constexpr auto Write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++bool sameObject(IUnknown* a,IUnknown* b) noexcept {
++    ComPtr<IUnknown> ai,bi;
++    return a&&b&&SUCCEEDED(a->QueryInterface(IID_PPV_ARGS(&ai)))&&
++        SUCCEEDED(b->QueryInterface(IID_PPV_ARGS(&bi)))&&ai.Get()==bi.Get();
++}
++bool sameDevice(ID3D12DeviceChild* object,ID3D12Device* expected) noexcept {
++    ComPtr<ID3D12Device> d;
++    return object&&expected&&SUCCEEDED(object->GetDevice(IID_PPV_ARGS(&d)))&&sameObject(d.Get(),expected);
++}
++bool texture(ID3D12Resource* r,ID3D12Device* d,DXGI_FORMAT format,
++             uint32_t width,uint32_t height,bool writable=false) noexcept {
++    if(!sameDevice(r,d))return false;
++    const auto x=r->GetDesc();
++    return x.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&x.Width==width&&x.Height==height&&
++        x.DepthOrArraySize==1&&x.MipLevels==1&&x.SampleDesc.Count==1&&
++        x.Format==format&&x.Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
++        !(x.Flags&(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE|D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER))&&
++        (!writable||(x.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
++}
++sl::float4x4 matrix(const Mat4& in) noexcept {
++    sl::float4x4 out{};
++    for(unsigned i=0;i<4;++i)out[i]=sl::float4(in[4*i],in[4*i+1],in[4*i+2],in[4*i+3]);
++    return out;
++}
++sl::float3 vec3(const Vec3& v) noexcept{return sl::float3(v[0],v[1],v[2]);}
++bool registeredAcquisition(const FrameSession& session,const Submission& frame) noexcept {
++    const auto* accepted=session.acquiredForSdk(frame.metadata.epoch,frame.metadata.frame);
++    if(!accepted||encodeMetadata(frame.metadata)!=encodeMetadata(accepted->metadata)||
++       !(accepted->display.owner==frame.display.owner)||
++       accepted->display.presentSerial!=frame.display.presentSerial||
++       !(accepted->ready.object==frame.ready.object)||!(accepted->retired.object==frame.retired.object)||
++       accepted->ready.value!=frame.ready.value||accepted->retired.value!=frame.retired.value||
++       accepted->ready.keepAlive!=frame.ready.keepAlive||accepted->retired.keepAlive!=frame.retired.keepAlive)return false;
++    for(size_t i=0;i<kRoles;++i){
++        const auto& a=accepted->resources[i];const auto& b=frame.resources[i];
++        if(!(a.object==b.object)||!(a.allocation==b.allocation)||a.keepAlive!=b.keepAlive||
++           a.role!=b.role||a.format!=b.format||a.layout!=b.layout||
++           a.allocationOffset!=b.allocationOffset||a.allocationBytes!=b.allocationBytes||
++           !(a.owner==b.owner))return false;
++    }
++    return true;
++}
++}
++bool validRendererGpuLease(const RendererGpuLease& l,ID3D12Device* device) noexcept {
++    const auto& s=l.submission;const auto& m=s.metadata;
++    if(!device||!validMetadata(m)||!s.display.matchedExplicitPresent||s.display.protectedContent||
++       s.display.epoch!=m.epoch||s.display.frame!=m.frame||
++       !sameDevice(l.ready.Get(),device)||!sameDevice(l.retired.Get(),device)||
++       sameObject(l.ready.Get(),l.retired.Get())||
++       !validTimeline(s.ready,s.display.owner)||!validTimeline(s.retired,s.display.owner))return false;
++    const auto ready=l.ready->GetCompletedValue(),retired=l.retired->GetCompletedValue();
++    if(ready==UINT64_MAX||retired==UINT64_MAX||ready<s.ready.value||retired>=s.retired.value)return false;
++    constexpr DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_FORMAT_R32_FLOAT,
++        DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8_UNORM};
++    for(size_t i=0;i<kRoles;++i){
++        if(!validResource(s.resources[i],Role(i),s.display.owner,m)||
++           !texture(l.resources[i].Get(),device,formats[i],m.renderWidth,m.renderHeight))return false;
++        for(size_t j=0;j<i;++j)if(sameObject(l.resources[i].Get(),l.resources[j].Get())||
++           overlap(s.resources[i],s.resources[j]))return false;
++    }
++    return true;
++}
++bool makeRendererConstants(const FrameMetadata& m,sl::Constants& c) noexcept {
++    if(!validMetadata(m))return false;
++    c=sl::Constants{};
++    c.cameraViewToClip=matrix(m.cameraViewToClip);
++    c.clipToCameraView=matrix(m.clipToCameraView);
++    c.clipToPrevClip=matrix(m.clipToPrevClip);
++    c.prevClipToClip=matrix(m.prevClipToClip);
++    // MFI1 no-distortion contract: no fabricated transform for the renderer.
++    Mat4 noDistortion{};for(size_t i=0;i<4;++i)noDistortion[i*4+i]=1.f;
++    c.clipToLensClip=matrix(noDistortion);
++    c.jitterOffset={m.jitterX,m.jitterY};c.mvecScale={m.mvScaleX,m.mvScaleY};
++    c.cameraPinholeOffset={m.pinholeX,m.pinholeY};
++    c.cameraPos=vec3(m.cameraPos);c.cameraUp=vec3(m.cameraUp);
++    c.cameraRight=vec3(m.cameraRight);c.cameraFwd=vec3(m.cameraFwd);
++    c.cameraNear=m.cameraNear;c.cameraFar=m.cameraFar;c.cameraFOV=m.cameraFov;
++    c.cameraAspectRatio=m.cameraAspect;c.motionVectorsInvalidValue=sl::INVALID_FLOAT;
++    c.depthInverted=(m.flags&DepthInverted)?sl::eTrue:sl::eFalse;
++    c.cameraMotionIncluded=sl::eTrue;c.motionVectors3D=sl::eFalse;c.motionVectorsJittered=sl::eFalse;
++    c.orthographicProjection=(m.flags&Orthographic)?sl::eTrue:sl::eFalse;
++    c.reset=(m.flags&Reset)?sl::eTrue:sl::eFalse;
++    return true;
++}
++sl::Result recordRendererDlssSr(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,
++    sl::ViewportHandle viewport,const FrameSession& session,const RendererGpuLease& l,const RendererSdkResources& r) noexcept {
++    ComPtr<ID3D12Device> device;
++    if(!registeredAcquisition(session,l.submission)||!list||FAILED(list->GetDevice(IID_PPV_ARGS(&device)))||!validRendererGpuLease(l,device.Get()))
++        return sl::Result::eErrorInvalidParameter;
++    const auto& m=l.submission.metadata;
++    if(!texture(r.sanitizedMotion,device.Get(),DXGI_FORMAT_R32G32_FLOAT,m.renderWidth,m.renderHeight)||
++       !texture(r.currentColorBias,device.Get(),DXGI_FORMAT_R32_FLOAT,m.renderWidth,m.renderHeight)||
++       !texture(r.exposure,device.Get(),DXGI_FORMAT_R32_FLOAT,1,1)||
++       !texture(r.output,device.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,m.outputWidth,m.outputHeight,true))
++        return sl::Result::eErrorInvalidParameter;
++    ID3D12Resource* generated[]={r.sanitizedMotion,r.currentColorBias,r.exposure,r.output};
++    for(size_t i=0;i<4;++i){
++        for(size_t j=0;j<i;++j)if(sameObject(generated[i],generated[j]))return sl::Result::eErrorInvalidParameter;
++        for(const auto& source:l.resources)if(sameObject(generated[i],source.Get()))return sl::Result::eErrorInvalidParameter;
++    }
++    sl::Constants c{};
++    if(!makeRendererConstants(m,c))return sl::Result::eErrorInvalidParameter;
++    auto status=slSetConstants(c,token,viewport);
++    if(status!=sl::Result::eOk)return status;
++    sl::Resource in(sl::ResourceType::eTex2d,l.resources[size_t(Role::PreHudColor)].Get(),Read),
++        out(sl::ResourceType::eTex2d,r.output,Write),
++        depth(sl::ResourceType::eTex2d,l.resources[size_t(Role::Depth)].Get(),Read),
++        motion(sl::ResourceType::eTex2d,r.sanitizedMotion,Read),
++        bias(sl::ResourceType::eTex2d,r.currentColorBias,Read),
++        exposure(sl::ResourceType::eTex2d,r.exposure,Read);
++    auto life=sl::ResourceLifecycle::eValidUntilEvaluate;
++    sl::Extent extent{0,0,m.renderWidth,m.renderHeight},output{0,0,m.outputWidth,m.outputHeight},one{0,0,1,1};
++    sl::ResourceTag tags[]={{&in,sl::kBufferTypeScalingInputColor,life,&extent},
++        {&out,sl::kBufferTypeScalingOutputColor,life,&output},
++        {&depth,sl::kBufferTypeDepth,life,&extent},{&motion,sl::kBufferTypeMotionVectors,life,&extent},
++        {&bias,sl::kBufferTypeBiasCurrentColorHint,life,&extent},{&exposure,sl::kBufferTypeExposure,life,&one}};
++    status=slSetTagForFrame(token,viewport,tags,6,list);
++    if(status!=sl::Result::eOk)return status;
++    const sl::BaseStructure* args[]={&viewport};
++    return slEvaluateFeature(sl::kFeatureDLSS,token,args,1,list);
++}
++sl::Result tagRendererDlssG(ID3D12GraphicsCommandList* list,const sl::FrameToken& token,
++    sl::ViewportHandle viewport,const FrameSession& session,const RendererGpuLease& l,
++    ID3D12Resource* sanitizedMotion,ID3D12Resource* hudlessOutput) noexcept {
++    ComPtr<ID3D12Device> device;
++    if(!registeredAcquisition(session,l.submission)||!list||
++       FAILED(list->GetDevice(IID_PPV_ARGS(&device)))||!validRendererGpuLease(l,device.Get()))
++        return sl::Result::eErrorInvalidParameter;
++    const auto& m=l.submission.metadata;
++    if(!texture(sanitizedMotion,device.Get(),DXGI_FORMAT_R32G32_FLOAT,m.renderWidth,m.renderHeight)||
++       !texture(hudlessOutput,device.Get(),DXGI_FORMAT_R8G8B8A8_UNORM,m.outputWidth,m.outputHeight)||
++       sameObject(sanitizedMotion,hudlessOutput))return sl::Result::eErrorInvalidParameter;
++    for(const auto& source:l.resources) {
++        if(sameObject(sanitizedMotion,source.Get())||sameObject(hudlessOutput,source.Get()))
++            return sl::Result::eErrorInvalidParameter;
++    }
++    sl::Constants c{};
++    if(!makeRendererConstants(m,c))return sl::Result::eErrorInvalidParameter;
++    auto status=slSetConstants(c,token,viewport);
++    if(status!=sl::Result::eOk)return status;
++    sl::Resource depth(sl::ResourceType::eTex2d,l.resources[size_t(Role::Depth)].Get(),Read),
++        motion(sl::ResourceType::eTex2d,sanitizedMotion,Read),
++        hudless(sl::ResourceType::eTex2d,hudlessOutput,Read);
++    auto life=sl::ResourceLifecycle::eValidUntilPresent;
++    sl::Extent source{0,0,m.renderWidth,m.renderHeight},output{0,0,m.outputWidth,m.outputHeight};
++    sl::ResourceTag tags[]={{&depth,sl::kBufferTypeDepth,life,&source},
++        {&motion,sl::kBufferTypeMotionVectors,life,&source},
++        {&hudless,sl::kBufferTypeHUDLessColor,life,&output}};
++    return slSetTagForFrame(token,viewport,tags,3,list);
++}
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h
+new file mode 100644
+index 00000000..178122ce
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-dlss-consumer.h
+@@ -0,0 +1,54 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <d3d12.h>
++#include <wrl/client.h>
++#include "sl.h"
++#include "sl_dlss.h"
++#include "explicit-render-input-contract.h"
++namespace modavd::frame_inputs {
++// Internal trusted renderer registry materialization, never a guest packet.
++// This object owns actual imports; registry must bind the COM objects to the
++// same native pins named by Submission. No resource or fence addresses are
++// decoded from the wire. Native lifetimes extend until actual retirement.
++struct RendererGpuLease {
++    Submission submission;
++    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,kRoles> resources;
++    Microsoft::WRL::ComPtr<ID3D12Fence> ready, retired;
++};
++// Screen-space SDK use is only selected after this exact renderer input lease
++// has passed both FrameSession and the D3D12 registry materialization checks.
++// Resource validity sanitization outputs are created by the normal renderer
++// adapter GPU command list (invalid MV = SL_INVALID_FLOAT), not guessed.
++struct RendererSdkResources {
++    ID3D12Resource* sanitizedMotion=nullptr;
++    ID3D12Resource* currentColorBias=nullptr;
++    ID3D12Resource* exposure=nullptr;
++    ID3D12Resource* output=nullptr;
++};
++// Validate imported GPU resource shape and exact device, no environment flags.
++// The ordinary presentation path is unchanged if there is no negotiated lease.
++bool validRendererGpuLease(const RendererGpuLease&,ID3D12Device*) noexcept;
++// Set actual renderer camera/depth/jitter/velocity semantics. MFI1 explicitly
++// disallows lens distortion, unknown projection, and separate UI.
++bool makeRendererConstants(const FrameMetadata&,sl::Constants&) noexcept;
++// Records official DLSS evaluation for the bound renderer frame. The caller
++// supplies an acquired FrameSession lease, checked actual GPU ready, and a list
++// that has transitioned source resources to NON_PIXEL_SHADER_RESOURCE and
++// output to UAV. Configured SDK viewport/token belong to the normal window.
++// Session acquisition is verified here; merely passing guest metadata cannot call SDK.
++// For FG the caller must retain all resources through actual Present and retirement.
++sl::Result recordRendererDlssSr(
++    ID3D12GraphicsCommandList*, const sl::FrameToken&,sl::ViewportHandle,
++    const FrameSession&,const RendererGpuLease&,const RendererSdkResources&) noexcept;
++// DLSS-G uses the very same acquired source frame and actual full-resolution
++// HUD-less output; tags stay valid through normal swapchain Present. Caller
++// must retain all COM objects and guest allocation pins until GPU retirement
++// AFTER Present. No independently inferred or screen-space motion is accepted.
++sl::Result tagRendererDlssG(
++    ID3D12GraphicsCommandList*,const sl::FrameToken&,sl::ViewportHandle,
++    const FrameSession&,const RendererGpuLease&,ID3D12Resource* sanitizedMotion,
++    ID3D12Resource* hudlessOutput) noexcept;
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
+new file mode 100644
+index 00000000..fcd19d79
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/explicit-render-input-contract.h
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include <array>
++#include <algorithm>
++#include <cmath>
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <limits>
++#include <memory>
++
++namespace modavd::frame_inputs {
++
++// Transport-neutral V1 metadata. Explicit little-endian serialization; no
++// handles, addresses, PID, credentials or trust asserted by guest bytes.
++constexpr uint32_t kMagic = 0x3149464d;  // "MFI1"
++constexpr uint32_t kVersion = 1;
++constexpr uint32_t kWireBytes = 420;
++static_assert(kWireBytes==16+32+16+28+4*64+4*12+24);
++enum Flag : uint32_t {
++    Reset = 1u, DepthInverted = 2u, Orthographic = 4u,
++    CameraMotionIncluded = 8u, MotionJittered = 16u, SeparateUi = 32u, NoHud = 64u,
++};
++constexpr uint32_t kFlags = Reset | DepthInverted | Orthographic |
++                            CameraMotionIncluded | MotionJittered | SeparateUi | NoHud;
++using Mat4 = std::array<float,16>;
++using Vec3 = std::array<float,3>;
++struct FrameMetadata {
++    uint32_t flags = 0;
++    uint64_t epoch = 0, frame = 0, previous = 0, timestampNs = 0;
++    uint32_t renderWidth = 0, renderHeight = 0, outputWidth = 0, outputHeight = 0;
++    float jitterX = 0, jitterY = 0, mvScaleX = 0, mvScaleY = 0;
++    float deltaMs = 0, exposure = 0, preExposure = 0;
++    // Row-major, non-jittered matrices. Vulkan/D3D normalized [0,1] depth;
++    // current->previous motion in top-left pixel units, excludes jitter.
++    Mat4 cameraViewToClip{}, clipToCameraView{}, clipToPrevClip{}, prevClipToClip{};
++    Vec3 cameraPos{}, cameraUp{}, cameraRight{}, cameraFwd{};
++    float cameraNear = 0, cameraFar = 0, cameraFov = 0, cameraAspect = 0;
++    float pinholeX = 0, pinholeY = 0;
++};
++
++namespace detail {
++struct Writer {
++    std::array<uint8_t,kWireBytes> b{};
++    size_t at=0;
++    void u32(uint32_t x){for(unsigned i=0;i<4;++i)b[at++]=uint8_t(x>>(i*8));}
++    void u64(uint64_t x){for(unsigned i=0;i<8;++i)b[at++]=uint8_t(x>>(i*8));}
++    void f(float v){static_assert(sizeof(float)==4 && std::numeric_limits<float>::is_iec559);
++        uint32_t x;std::memcpy(&x,&v,4);u32(x);}
++    template<size_t N> void a(const std::array<float,N>& v){for(float x:v)f(x);}
++};
++struct Reader {
++    const uint8_t* b; size_t at=0;
++    uint32_t u32(){uint32_t x=0;for(unsigned i=0;i<4;++i)x|=uint32_t(b[at++])<<(i*8);return x;}
++    uint64_t u64(){uint64_t x=0;for(unsigned i=0;i<8;++i)x|=uint64_t(b[at++])<<(i*8);return x;}
++    float f(){uint32_t x=u32();float v;std::memcpy(&v,&x,4);return v;}
++    template<size_t N> void a(std::array<float,N>& v){for(auto& x:v)x=f();}
++};
++inline bool finiteBound(float x,float max){return std::isfinite(x)&&std::abs(x)<=max;}
++template<size_t N> bool finite(const std::array<float,N>& a,float bound=1.e8f){
++    for(float x:a)if(!finiteBound(x,bound))return false;
++    return true;
++}
++inline bool inverse(const Mat4& a,const Mat4& b){
++    if(!finite(a)||!finite(b))return false;
++    for(size_t r=0;r<4;++r)for(size_t c=0;c<4;++c){
++        double sum=0;
++        for(size_t k=0;k<4;++k)sum+=double(a[4*r+k])*b[4*k+c];
++        if(std::abs(sum-(r==c?1.:0.))>0.02)return false;
++    }
++    return true;
++}
++inline double dot(const Vec3& a,const Vec3& b){
++    return double(a[0])*b[0]+double(a[1])*b[1]+double(a[2])*b[2];
++}
++inline bool unitFrame(const Vec3& a,const Vec3& b,const Vec3& c){
++    return finite(a,2)&&finite(b,2)&&finite(c,2)&&
++        std::abs(dot(a,a)-1)<.02&&std::abs(dot(b,b)-1)<.02&&std::abs(dot(c,c)-1)<.02&&
++        std::abs(dot(a,b))<.02&&std::abs(dot(a,c))<.02&&std::abs(dot(b,c))<.02;
++}
++inline bool closeFloat(float a,float b){return std::isfinite(a)&&std::abs(a-b)<=std::max(1.e-7f,std::abs(b)*.001f);}
++}
++
++inline std::array<uint8_t,kWireBytes> encodeMetadata(const FrameMetadata& m){
++    detail::Writer w;
++    w.u32(kMagic);w.u32(kVersion);w.u32(kWireBytes);w.u32(m.flags);
++    w.u64(m.epoch);w.u64(m.frame);w.u64(m.previous);w.u64(m.timestampNs);
++    w.u32(m.renderWidth);w.u32(m.renderHeight);w.u32(m.outputWidth);w.u32(m.outputHeight);
++    w.f(m.jitterX);w.f(m.jitterY);w.f(m.mvScaleX);w.f(m.mvScaleY);
++    w.f(m.deltaMs);w.f(m.exposure);w.f(m.preExposure);
++    w.a(m.cameraViewToClip);w.a(m.clipToCameraView);w.a(m.clipToPrevClip);w.a(m.prevClipToClip);
++    w.a(m.cameraPos);w.a(m.cameraUp);w.a(m.cameraRight);w.a(m.cameraFwd);
++    w.f(m.cameraNear);w.f(m.cameraFar);w.f(m.cameraFov);w.f(m.cameraAspect);
++    w.f(m.pinholeX);w.f(m.pinholeY);
++    return w.b;
++}
++inline bool decodeMetadata(const uint8_t* bytes,size_t length,FrameMetadata& m){
++    if(!bytes||length!=kWireBytes)return false;
++    detail::Reader r{bytes};
++    if(r.u32()!=kMagic||r.u32()!=kVersion||r.u32()!=kWireBytes)return false;
++    FrameMetadata tmp;
++    tmp.flags=r.u32();
++    tmp.epoch=r.u64();tmp.frame=r.u64();tmp.previous=r.u64();tmp.timestampNs=r.u64();
++    tmp.renderWidth=r.u32();tmp.renderHeight=r.u32();tmp.outputWidth=r.u32();tmp.outputHeight=r.u32();
++    tmp.jitterX=r.f();tmp.jitterY=r.f();tmp.mvScaleX=r.f();tmp.mvScaleY=r.f();
++    tmp.deltaMs=r.f();tmp.exposure=r.f();tmp.preExposure=r.f();
++    r.a(tmp.cameraViewToClip);r.a(tmp.clipToCameraView);r.a(tmp.clipToPrevClip);r.a(tmp.prevClipToClip);
++    r.a(tmp.cameraPos);r.a(tmp.cameraUp);r.a(tmp.cameraRight);r.a(tmp.cameraFwd);
++    tmp.cameraNear=r.f();tmp.cameraFar=r.f();tmp.cameraFov=r.f();tmp.cameraAspect=r.f();
++    tmp.pinholeX=r.f();tmp.pinholeY=r.f();
++    if(r.at!=length)return false;
++    m=tmp;return true;
++}
++
++struct Limits {
++    uint32_t maxRenderWidth=4096,maxRenderHeight=4096,maxOutputWidth=4096,maxOutputHeight=4096;
++    uint64_t maxRenderPixels=uint64_t{3840}*2160,maxOutputPixels=uint64_t{3840}*2160;
++    // V1 supports only explicit no-HUD producers; separate UI color/alpha
++    // composition must be independently negotiated by a future version.
++};
++inline bool validMetadata(const FrameMetadata& m,const Limits& l={}){
++    if((m.flags&~kFlags)||!(m.flags&CameraMotionIncluded)||(m.flags&MotionJittered)||
++       !(m.flags&NoHud)||(m.flags&SeparateUi)||!m.epoch||!m.frame||!m.timestampNs)return false;
++    if(!m.renderWidth||!m.renderHeight||!m.outputWidth||!m.outputHeight||
++       m.renderWidth>l.maxRenderWidth||m.renderHeight>l.maxRenderHeight||
++       m.outputWidth>l.maxOutputWidth||m.outputHeight>l.maxOutputHeight||
++       uint64_t(m.renderWidth)*m.renderHeight>l.maxRenderPixels||
++       uint64_t(m.outputWidth)*m.outputHeight>l.maxOutputPixels||
++       m.outputWidth<m.renderWidth||m.outputHeight<m.renderHeight)return false;
++    if(!detail::finiteBound(m.jitterX,.5f)||!detail::finiteBound(m.jitterY,.5f)||
++       !detail::closeFloat(m.mvScaleX,1.f/float(m.renderWidth))||
++       !detail::closeFloat(m.mvScaleY,1.f/float(m.renderHeight))||
++       !std::isfinite(m.deltaMs)||m.deltaMs<=0||m.deltaMs>1000||
++       !std::isfinite(m.exposure)||m.exposure<=0||m.exposure>1.e6f||
++       !std::isfinite(m.preExposure)||m.preExposure<=0||m.preExposure>1.e6f)return false;
++    if(!detail::inverse(m.cameraViewToClip,m.clipToCameraView)||
++       !detail::inverse(m.clipToCameraView,m.cameraViewToClip)||
++       !detail::inverse(m.clipToPrevClip,m.prevClipToClip)||
++       !detail::inverse(m.prevClipToClip,m.clipToPrevClip)||
++       !detail::finite(m.cameraPos)||!detail::unitFrame(m.cameraUp,m.cameraRight,m.cameraFwd))return false;
++    if(!std::isfinite(m.cameraNear)||!std::isfinite(m.cameraFar)||
++       m.cameraNear<0||(!(m.flags&Orthographic)&&m.cameraNear<=0)||m.cameraFar<=m.cameraNear||
++       !std::isfinite(m.cameraFov)||m.cameraFov<0||m.cameraFov>=3.141593f||
++       (!(m.flags&Orthographic)&&m.cameraFov<=0)||
++       !detail::closeFloat(m.cameraAspect,float(m.renderWidth)/float(m.renderHeight))||
++       !detail::finiteBound(m.pinholeX,1.f)||!detail::finiteBound(m.pinholeY,1.f))return false;
++    return true;
++}
++
++// These keys originate solely from the authenticated instance control plane
++// and graphics backend's device/resource registry; they are NEVER decoded
++// from a guest metadata packet. Channel registration must be authorized by
++// user and bound to the opted-in app/device by a trusted guest broker.
++// The core is not itself an authenticator.
++struct Producer {
++    uint64_t instance=0,channel=0,device=0,generation=0,adapter=0,surface=0,surfaceGeneration=0;
++    uint32_t queueFamily=0;
++    bool valid()const{return instance&&channel&&device&&generation&&adapter&&surface&&surfaceGeneration&&queueFamily!=UINT32_MAX;}
++    bool operator==(const Producer& p)const{
++        return instance==p.instance&&channel==p.channel&&device==p.device&&generation==p.generation&&adapter==p.adapter&&surface==p.surface&&surfaceGeneration==p.surfaceGeneration&&queueFamily==p.queueFamily;
++    }
++};
++// Trusted control-plane result, not a decoded guest claim. The adapter
++// must prove the actual negotiated driver implements the dedicated command
++// and resource registry; stock VK_EXT_debug_utils is NOT this protocol.
++struct Negotiation {
++    uint32_t version=0;
++    bool userEnabled=false, appAuthorized=false, driverProtocol=false;
++    bool typedResourceRegistry=false, gpuTimelines=false, displayBinding=false;
++    bool valid()const{return version==kVersion&&userEnabled&&appAuthorized&&driverProtocol&&
++        typedResourceRegistry&&gpuTimelines&&displayBinding;}
++};
++struct ObjectId {
++    uint64_t id=0,generation=0;
++    bool valid()const{return id&&generation;}
++    bool operator==(const ObjectId& o)const{return id==o.id&&generation==o.generation;}
++};
++enum class Role:uint8_t { PreHudColor, Depth, Motion, MotionValid, HudAlpha, Count };
++enum class Format:uint8_t { Rgba8Unorm, D32Float, R32Float, Rg32Float, R8Unorm };
++enum class Layout:uint8_t { Undefined, ShaderRead, DepthRead };
++constexpr size_t kRoles=size_t(Role::Count);
++// Registry-resolved immutable lease of ONE whole image, one mip/layer/sample.
++// If alias allocation provenance is unknown, reject rather than guess.
++struct Resource {
++    Role role=Role::Count; Format format=Format::Rgba8Unorm; Layout layout=Layout::Undefined;
++    Producer owner{};ObjectId object{},allocation{};
++    uint64_t allocationOffset=0,allocationBytes=0;
++    uint32_t width=0,height=0,samples=0,mips=0,layers=0;
++    bool exportedByProducer=false,sampled=false,stored=false,protectedContent=true;
++    // Registry pin owns the actual native resource and allocation lifetime.
++    // A packet must never fabricate or deserialize this reference.
++    std::shared_ptr<const void> keepAlive{};
++};
++struct Timeline {
++    Producer owner{};ObjectId object{};uint64_t value=0;
++    bool trustedShareable=false,protectedContent=true;
++    std::shared_ptr<const void> keepAlive{};
++};
++// Registry-issued matching surface/queue-present token; never supplied
++// directly by guest packet. The backend binds this only after observing the
++// matching explicit present operation for the authorized producer and frame.
++// A timestamp/rgb hash alone cannot prove this correspondence.
++struct DisplayFrame {
++    Producer owner{};
++    uint64_t epoch=0,frame=0,presentSerial=0;
++    bool matchedExplicitPresent=false,protectedContent=true;
++};
++struct Submission {
++    FrameMetadata metadata{};
++    DisplayFrame display{};
++    std::array<Resource,kRoles> resources{};
++    Timeline ready{},retired{};
++};
++inline bool overlap(const Resource& a,const Resource& b){
++    if(a.object==b.object)return true;
++    if(!(a.allocation==b.allocation))return false;
++    // Both ranges were checked for overflow before calling overlap.
++    return a.allocationOffset<b.allocationOffset+b.allocationBytes&&
++           b.allocationOffset<a.allocationOffset+a.allocationBytes;
++}
++inline bool validResource(const Resource& r,Role role,const Producer& p,const FrameMetadata& m){
++    if(!(r.owner==p)||r.role!=role||!r.object.valid()||!r.allocation.valid()||
++       !r.allocationBytes||r.allocationOffset>UINT64_MAX-r.allocationBytes||
++       !r.exportedByProducer||!r.sampled||!r.stored||r.protectedContent||!r.keepAlive||
++       r.samples!=1||r.mips!=1||r.layers!=1)return false;
++    if(r.width!=m.renderWidth||r.height!=m.renderHeight)return false;
++    // V1 is deliberately narrow: normalized device depth, no transient,
++    // multisampled, packed stencil, or uncertain color/velocity formats.
++    if(role==Role::Depth)return
++        (r.format==Format::D32Float&&r.layout==Layout::DepthRead)||
++        (r.format==Format::R32Float&&r.layout==Layout::ShaderRead);
++    if(r.layout!=Layout::ShaderRead)return false;
++    if(role==Role::PreHudColor)return r.format==Format::Rgba8Unorm;
++    if(role==Role::Motion)return r.format==Format::Rg32Float;
++    return (role==Role::MotionValid||role==Role::HudAlpha)&&r.format==Format::R8Unorm;
++}
++inline bool validTimeline(const Timeline& f,const Producer& p){
++    return f.owner==p&&f.object.valid()&&f.value&&f.trustedShareable&&!f.protectedContent&&bool(f.keepAlive);
++}
++enum class Result { Ok, Unauthorized, InvalidMetadata, InvalidResource, InvalidFence, InvalidDisplay,
++                    Sequence, Busy, NeedReset, NotReady, NotFound, Order };
++
++// Serialized on the owning graphics queue/service thread. The methods receive
++// registry references and timeline observations ONLY from trusted host code.
++// Backing GPU resources remain pinned through the trusted registry references
++// copied into each slot. Destroy this session ONLY when drained or after the
++// graphics device/queue has been torn down; revoke first on policy change.
++class FrameSession {
++    enum class State { Free, Pending, Acquired, AwaitRetire };
++    struct Slot { State state=State::Free; Submission data{}; bool sdkAuthorized=false; };
++    static constexpr size_t kSlots=3;
++    Producer producer_;
++    Limits limits_;
++    Negotiation negotiated_;
++    FrameMetadata lastMetadata_{};
++    Format lastDepthFormat_=Format::D32Float;
++    std::array<Slot,kSlots> slots_{};
++    uint64_t epoch_=0,lastFrame_=0,lastTimestamp_=0,lastReady_=0,lastRetired_=0,lastDisplaySerial_=0;
++    uint64_t nextConsume_=1;
++    ObjectId readyId_{},retireId_{};
++    bool revoked_=false,historyGood_=false,inConsume_=false;
++
++    Slot* find(uint64_t epoch,uint64_t frame){
++        for(auto& s:slots_)if(s.state!=State::Free&&s.data.metadata.epoch==epoch&&s.data.metadata.frame==frame)return &s;
++        return nullptr;
++    }
++    bool empty()const{for(const auto& s:slots_)if(s.state!=State::Free)return false;return true;}
++public:
++    // Only the trusted, authorized broker may instantiate a real session.
++    explicit FrameSession(Producer p,Negotiation negotiation={},Limits limits={}):producer_(p),limits_(limits),negotiated_(negotiation){}
++    FrameSession(const FrameSession&)=delete;
++    FrameSession& operator=(const FrameSession&)=delete;
++    bool drained()const{return empty();}
++    void revoke(){revoked_=true;historyGood_=false;}
++    Result submit(const Producer& ingress,const Submission& frame){
++        if(revoked_||!negotiated_.valid()||!producer_.valid()||!(ingress==producer_))return Result::Unauthorized;
++        const auto& m=frame.metadata;
++        if(!validMetadata(m,limits_))return Result::InvalidMetadata;
++        const auto& display=frame.display;
++        if(!(display.owner==producer_)||display.epoch!=m.epoch||display.frame!=m.frame||
++           display.presentSerial<=lastDisplaySerial_||!display.matchedExplicitPresent||
++           display.protectedContent)return Result::InvalidDisplay;
++        const bool newEpoch=m.epoch!=epoch_;
++        if(newEpoch){
++            if(m.epoch<=epoch_||m.frame!=1||m.previous!=0||!(m.flags&Reset))return Result::Sequence;
++            if(!empty()||inConsume_)return Result::Busy;
++        }else{
++            if(lastFrame_==UINT64_MAX||m.frame!=lastFrame_+1||m.previous!=lastFrame_||
++               m.timestampNs<=lastTimestamp_)return Result::Sequence;
++            const bool discontinuity=m.renderWidth!=lastMetadata_.renderWidth||
++                m.renderHeight!=lastMetadata_.renderHeight||m.outputWidth!=lastMetadata_.outputWidth||
++                m.outputHeight!=lastMetadata_.outputHeight||
++                ((m.flags^lastMetadata_.flags)&(DepthInverted|Orthographic))||
++                frame.resources[size_t(Role::Depth)].format!=lastDepthFormat_;
++            if(discontinuity&&!(m.flags&Reset))return Result::NeedReset;
++            const double elapsed=double(m.timestampNs-lastTimestamp_)*1.e-6;
++            // Ordinary uninterrupted frames must agree with measured guest timestamp.
++            if(!(m.flags&Reset)&&std::abs(elapsed-double(m.deltaMs))>std::max(2.,elapsed*.1))
++                return Result::InvalidMetadata;
++        }
++        for(size_t i=0;i<kRoles;++i){
++            const auto& r=frame.resources[i];
++            if(!validResource(r,Role(i),producer_,m))return Result::InvalidResource;
++            for(size_t j=0;j<i;++j)if(overlap(r,frame.resources[j]))return Result::InvalidResource;
++            for(const auto& s:slots_)if(s.state!=State::Free)
++                for(const auto& old:s.data.resources)if(overlap(r,old))return Result::Busy;
++        }
++        if(!validTimeline(frame.ready,producer_)||!validTimeline(frame.retired,producer_)||
++           frame.ready.object==frame.retired.object||frame.ready.value<=lastReady_||
++           frame.retired.value<=lastRetired_||
++           (readyId_.valid()&&(!(readyId_==frame.ready.object)||!(retireId_==frame.retired.object))))
++            return Result::InvalidFence;
++        auto free=std::find_if(slots_.begin(),slots_.end(),[](const Slot& s){return s.state==State::Free;});
++        if(free==slots_.end())return Result::Busy;
++        // Commit only after every check; reject does not mutate temporal state.
++        if(newEpoch){epoch_=m.epoch;nextConsume_=1;historyGood_=false;}
++        lastFrame_=m.frame;lastTimestamp_=m.timestampNs;lastDisplaySerial_=frame.display.presentSerial;lastMetadata_=m;lastDepthFormat_=frame.resources[size_t(Role::Depth)].format;lastReady_=frame.ready.value;lastRetired_=frame.retired.value;
++        readyId_=frame.ready.object;retireId_=frame.retired.object;
++        free->data=frame;free->state=State::Pending;
++        return Result::Ok;
++    }
++    // observedReady is the actual host timeline (or the host's verified
++    // queue wait) for this resource, not a guest-supplied readiness boolean.
++    // consumeForSdk=false is an explicit ordinary-display/drop path; it
++    // permits ordered draining after revocation or invalid temporal history.
++    Result acquire(uint64_t epoch,uint64_t frame,const Timeline& observedReady,bool consumeForSdk=true){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::Pending||inConsume_||epoch!=epoch_||frame!=nextConsume_)return Result::Order;
++        if(!validTimeline(observedReady,producer_)||!(observedReady.object==slot->data.ready.object)||
++           observedReady.value<slot->data.ready.value)return Result::NotReady;
++        if(consumeForSdk&&(revoked_||(!historyGood_&&!(slot->data.metadata.flags&Reset))))return Result::NeedReset;
++        inConsume_=true;slot->sdkAuthorized=consumeForSdk;slot->state=State::Acquired;return Result::Ok;
++    }
++    // After submitting the SDK/ordinary-path work AND scheduling the
++    // retirement signal on the consuming GPU queue. A failed/not-evaluated
++    // frame breaks history; later frames require an explicit reset.
++    // Native consumers obtain input only from an already-authorized acquisition.
++    // A guest packet cannot create this state; it originates in submit/acquire.
++    const Submission* acquiredForSdk(uint64_t epoch,uint64_t frame) const {
++        if(revoked_||!inConsume_||!negotiated_.valid())return nullptr;
++        for(const auto& slot:slots_)if(slot.state==State::Acquired&&slot.sdkAuthorized&&
++            slot.data.metadata.epoch==epoch&&slot.data.metadata.frame==frame)return &slot.data;
++        return nullptr;
++    }
++    Result submitted(uint64_t epoch,uint64_t frame,bool evaluated){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::Acquired||!inConsume_||frame!=nextConsume_)return Result::Order;
++        if(evaluated&&(!slot->sdkAuthorized||revoked_))return Result::Unauthorized;
++        historyGood_=evaluated&&!revoked_;inConsume_=false;
++        nextConsume_=(frame==UINT64_MAX?0:frame+1);slot->state=State::AwaitRetire;return Result::Ok;
++    }
++    Result retire(uint64_t epoch,uint64_t frame,const Timeline& observedRetired){
++        auto* slot=find(epoch,frame);if(!slot)return Result::NotFound;
++        if(slot->state!=State::AwaitRetire)return Result::Order;
++        if(!validTimeline(observedRetired,producer_)||!(observedRetired.object==slot->data.retired.object)||
++           observedRetired.value<slot->data.retired.value)return Result::NotReady;
++        *slot=Slot{};return Result::Ok;
++    }
++};
++}  // namespace modavd::frame_inputs
