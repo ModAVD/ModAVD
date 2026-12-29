@@ -103,86 +103,57 @@ def one(node, path):
 
 
 def catalog_package(root, pin):
-    # SDK and Preview can publish the same path on different channels.
     package = pin["package"]
-    channel = "channel-2" if package.startswith("emulators;") else "channel-0"
+    fixed = package.startswith("emulators;")
+    channel = "channel-2" if fixed else "channel-0"
     matches = [p for p in root.findall("remotePackage") if p.get("path") == package
                and one(p, "channelRef").get("ref") == channel]
     require(len(matches) == 1, f"Missing or ambiguous catalog package: {package}")
     entry, = matches
     require(one(entry, "uses-license").get("ref") == pin["license_id"], f"Wrong license: {package}")
+
+    # Stable slots roll forward. XML may omit zero minor/micro fields.
     revision = one(entry, "revision")
-    expected = pin["revision"].split(".")
-    require([e.tag for e in revision] == ["major", "minor", "micro"][:len(expected)]
-            and all(re.fullmatch(r"[0-9]{1,9}", e.text or "") for e in revision), f"Invalid revision: {package}")
-    image = package == COMPONENTS["system-image"]
-    arch = "aarch64" if package in PROGRAMS else None
-    os_name = None if image else "macosx"
-    choices = [a for a in one(entry, "archives").findall("archive")
-               if a.findtext("host-os") == os_name and a.findtext("host-arch") == arch]
-    require(len(choices) == 1, f"Missing or ambiguous archive: {package}")
-    archive, = choices
-    require(len(archive.findall("host-os")) == int(os_name is not None)
-            and len(archive.findall("host-arch")) == int(arch is not None), f"Wrong host: {package}")
-    complete = one(archive, "complete")
-    url = one(complete, "url").text
-    name = pin["url"].rsplit("/", 1)[-1]
-    actual = [e.text for e in revision]
-    if package == "platform-tools" and list(map(int, actual)) > list(map(int, expected)):
-        # Google's moving stable slot no longer lists our offline 37.0.1.
-        # Never substitute the newer ZIP or let it claim the old filename.
-        require(url == f"platform-tools_r{'.'.join(actual)}-darwin.zip" and url != name
-                and re.fullmatch(r"[1-9][0-9]{0,11}", one(complete, "size").text or ""),
-                "Conflicting platform-tools archive")
-        return
-    require(actual == expected and url == name and one(complete, "size").text == str(pin["size"]),
-            f"Catalog package changed: {package}")
+    tags = [e.tag for e in revision]
+    require(tags in (["major"], ["major", "minor"], ["major", "micro"], ["major", "minor", "micro"])
+            and all(not len(e) and re.fullmatch(r"[0-9]{1,9}", e.text or "") for e in revision),
+            f"Invalid revision: {package}")
+    actual = [int(revision.findtext(field, "0")) for field in ("major", "minor", "micro")]
+    expected = [int(part) for part in pin["revision"].split(".")]
+    expected += [0] * (3 - len(expected))
+    require(actual == expected if fixed else actual >= expected, f"Unexpected revision: {package}")
 
 
 def catalogs(directory):
-    # Catalogs supply license text, never installation choices. Forward only
-    # the exact, verified texts to the local mirror. No third-party XML is
-    # reparsed by Manager. stage_inputs still checks every ZIP's SHA-256.
-    result = {}
+    # Google supplies license texts only. Discard all remote archive metadata.
+    # stage_inputs checks local ZIPs against the pinned sizes and digests.
+    manifests, texts, digests = {}, {}, {}
     for route, (name, tag) in CATALOGS.items():
         data = read_file(directory / name, 16 << 20)
         require(b"<!DOCTYPE" not in data and b"\0" not in data, f"Invalid catalog: {name}")
         try:
-            root = ET.fromstring(data.decode("utf-8"))
+            root = ET.fromstring(data.decode("utf-8-sig"))
         except (ET.ParseError, UnicodeError):
             raise ValueError(f"Invalid catalog: {name}") from None
         require(root.tag == tag, f"Wrong catalog: {name}")
         output = ET.Element(tag)
-        seen = set()
         for pin in PINS:
-            if (pin["package"] == COMPONENTS["system-image"]) != (route == PLAY_ROUTE):
+            source = PLAY_ROUTE if pin["package"] == COMPONENTS["system-image"] else SDK_ROUTE
+            if source != route:
                 continue
             catalog_package(root, pin)
             key = pin["license_id"]
-            if key not in seen:
+            if key not in texts:
                 nodes = [el for el in root.iter() if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
                 require(len(nodes) == 1 and nodes[0] in root and nodes[0].text and not len(nodes[0]),
                         f"Missing or ambiguous license: {key}")
-                ET.SubElement(output, "license", id=key).text = nodes[0].text
-                seen.add(key)
-        result[route] = ET.tostring(output, encoding="utf-8")
-    license_texts(result)
-    return result
-
-
-def license_texts(data):
-    # Match Manager: trim outer whitespace and append one newline.
-    result = {}
-    for row in PINS:
-        key = row["license_id"]
-        if key not in result:
-            source = PLAY_ROUTE if key == "android-sdk-arm-dbt-license" else SDK_ROUTE
-            nodes = [el for el in ET.fromstring(data[source])
-                     if el.tag.rsplit("}", 1)[-1] == "license" and el.get("id") == key]
-            require(len(nodes) == 1 and nodes[0].text and not len(nodes[0]), f"Missing or ambiguous license: {key}")
-            result[key] = (nodes[0].text.strip() + "\n").encode("utf-8")
-        require(hashlib.sha256(result[key]).hexdigest() == row["license_sha256"], f"License text changed: {key}")
-    return result
+                text = nodes[0].text.strip() + "\n"
+                texts[key] = text.encode("utf-8")
+                digests[key] = (route, hashlib.sha256(texts[key]).hexdigest())
+                ET.SubElement(output, "license", id=key).text = text
+            require(digests[key] == (route, pin["license_sha256"]), f"License text changed: {key}")
+        manifests[route] = ET.tostring(output, encoding="utf-8")
+    return manifests, {pin["license_id"]: texts[pin["license_id"]] for pin in PINS}
 
 
 @contextmanager
@@ -455,8 +426,7 @@ def assemble(args):
     private_dir(output.parent)
     output = output.parent.resolve(strict=True) / output.name
     accepted = check_consent(args.accepted)
-    data = catalogs(args.catalogs)
-    texts = license_texts(data)
+    data, texts = catalogs(args.catalogs)
     check_tool(args.manager, "Manager")
     check_tool(args.sdk_tool)
     pkg.space(output.parent, 9 * 1024**3)
@@ -520,7 +490,8 @@ def main():
         print(json.dumps(consent_plan(), indent=2))
         return
     if args.action == "licenses":
-        for name, text in license_texts(catalogs(args.catalogs)).items():
+        _, texts = catalogs(args.catalogs)
+        for name, text in texts.items():
             sys.stdout.buffer.write(name.encode() + b"\n" + text + b"\n")
         return
     require(sys.platform == "darwin" and platform.machine() == "arm64", "Native Apple silicon required")

@@ -10,7 +10,7 @@
 
 - `MANAGER` 指向配套的干净 Manager 检出，固定到核对过的提交。
 - `ARCHIVES` 保存[四份原始 ZIP](../../ports/macos/next-headless.json)，按 URL 末尾的文件名存放。普通 SDK 37.3.10 提供工具，N11 37.1.11 是实际启动的引擎，另有 platform-tools 37.0.1 和 Android 17 Google Play ARM64 r08。
-- `CATALOGS` 保存 [SDK 目录](https://dl.google.com/android/repository/repository2-3.xml)和 [Play 镜像目录](https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml)，分别命名为 `sdk.xml` 和 `play.xml`。校验所需条目的渠道、许可引用、版本、目标平台、文件名和大小。无关包变化不影响装配。若稳定版 platform-tools 已滚动到更高版本，仍须提供固定的 37.0.1 归档。新版条目不会替换任何本地输入。四份 ZIP 和三份许可正文均按[固定 SHA-256](../../ports/macos/next-headless.json)验证。只将验证过的许可正文提供给本机 Manager。目标条目缺失、冲突或许可变更时请使用已核验的目录副本。
+- `CATALOGS` 保存 [SDK 目录](https://dl.google.com/android/repository/repository2-3.xml)和 [Play 镜像目录](https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml)，分别命名为 `sdk.xml` 和 `play.xml`。按包名检查渠道、版本和许可引用。N11 使用指定预览版。稳定版 SDK 工具、platform-tools 和系统镜像可以滚动到更高版本，版本中省略的次版本和修订号按零处理。目录仅提供许可，远端归档字段不参与选包。装配仍要求上列四份本地归档及其固定大小。四份 ZIP 和三份许可正文均按[固定 SHA-256](../../ports/macos/next-headless.json)验证。只将验证过的许可正文提供给本机 Manager。目标条目缺失、冲突或许可变更时请使用已核验的目录副本。
 
 ~~~sh
 umask 077
