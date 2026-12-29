@@ -36,7 +36,9 @@ jobs:
       - name: Test making the draft release on GitHub
         run: python3 -I tools/pubrel/test_draft_release.py
       - name: Test the release on GitHub from start to end
-        run: python3 -I tools/pubrel/test_release_on_github.py
+        run: |
+          python3 -I tools/pubrel/test_engine_sources.py
+          python3 -I tools/pubrel/test_release_on_github.py
       - name: Test publishing a preview
         run: python3 -I tools/pubrel/test_preview_release.py
       - name: Test the release workflows' checks

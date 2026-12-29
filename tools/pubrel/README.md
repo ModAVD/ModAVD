@@ -127,19 +127,30 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 ### 从头到尾都在 GitHub 上
 
-没重编引擎的版本由 [`release.yml`](../../.github/workflows/release.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#在-github-上发没重编引擎的版本)。它跑的是同一个 `release-chain.ps1`，加 `-Unattended`：不读本机配置，源码基准从已发布的源码包取，一律走发版 PR，发版 PR 的头直接写成 `Reviewed-Head`；引擎、引擎的补丁和上一版不同，或者什么都没变，就停。工作流分两个任务：`plan` 只能读，把要发的内容写进摘要，试跑也在里面；`release` 要批准，重新做一遍，做出来的提交和摘要里的不同就停。其余步骤（推送、触发拼包、等 CI、合并、核草稿、公开、并回）在 `release_on_github.py`，每个子命令对应工作流里的一步。
+多数版本由 [`release.yml`](../../.github/workflows/release.yml) 发，怎么点、哪些版本发不了见 [RELEASING.md](../../RELEASING.md#在-github-上发)。它跑的是同一个 `release-chain.ps1`，加 `-Unattended`：不读本机配置，源码基准从已发布的源码包取，一律走发版 PR，发版 PR 的头直接写成 `Reviewed-Head`；引擎、窗口或它们的补丁变了却不是为这一版编的，或者什么都没变，就停。工作流分两个任务：`plan` 只能读，把要发的内容写进摘要，试跑也在里面；`release` 要批准，重新做一遍，做出来的提交和摘要里的不同就停。其余步骤（推送、触发拼包、等 CI、合并、核草稿、公开、并回）在 `release_on_github.py`，每个子命令对应工作流里的一步。
 
 预览版（`X.Y.Z-beta.K`）由 [`preview.yml`](../../.github/workflows/preview.yml) 发，怎么点见 [RELEASING.md](../../RELEASING.md#预览版)。`preview_release.py` 不拼包：它取一次跑完的 `package-windows.yml` 的包，把 `modavd-manifest.json` 里的版本号换成预览版的，别的文件有一个不同就停。这里别的工具都不收带后缀的版本号，预览版的 tag 也不算一版。
 
-换了窗口的版本要跑两次。`start` 看发版分支上的窗口源码锁，输出 `gate`：`make` 是这次只做到发版 PR，`hand-over` 写出要回归的包就结束；`ready` 是发版 PR 已经做好、正文里的 `Regression` 那一行对得上它的头和拼包运行，由 `tested` 核对它和批准时看到的一样，直接往下合并，不再跑发版链。那一行由发版链写成 `pending`，重写正文时对得上的留下，对不上的作废。
+换了引擎或窗口的版本要跑两次。`start` 看版本号第三位是不是 0（重编了引擎）和发版分支上的窗口源码锁，输出 `gate`：`make` 是这次只做到发版 PR，`hand-over` 写出要回归的包就结束；`ready` 是发版 PR 已经做好、正文里的 `Regression` 那一行对得上它的头和拼包运行，由 `tested` 核对它和批准时看到的一样，直接往下合并，不再跑发版链。那一行由发版链写成 `pending`，重写正文时对得上的留下，对不上的作废。
 
 它不存状态，每一步先看 GitHub 上这一版已经有什么。发版提交用固定的作者和时间，同样的输入做出同一个提交号，所以续跑时推上去还是那条分支，混进了别的提交就推不上。组件表和 issue 名单以推上去的为准，不重选；推上去的接不上这次做的，在批准前就停。
 
 合并收不回来，所以公开要用的都在合并前核：记录、组件的 Release、后续的工作流、那次拼包的文件。合并以后 `release/<X>.<Y>` 又进了提交没关系，归下一版。只有三种合了不算、同一个版本号重新做，都只在还没有 tag 时：发版记录不是这个 PR 带进来的，说明不是工作流做完的；合并的那一刻分支正好前进，记录说的不是合进去的内容；拼包的文件没了。最后一种也是退路：合了以后有别的问题过不去，把拼包的运行整个删掉就重新做。
 
+### 推引擎源码
+
+重编了引擎的版本，四个源码仓库各得一个新分支和 tag：ModAVDGoldfish 是 `release/<X>.<Y>`、`v<版本>`，ModAVDQemu、ModAVDGfxstream、ModAVDLibslirp 是 `next/release/<X>.<Y>`、`next-v<版本>`。`engine_sources.py` 从上一个引擎版本的 tag 开始，打上 `patches/engine/` 里新增的补丁：
+
+- 开发版 PR 之前做一遍，只核对，不推；合并以后用合进去的提交再做一遍，然后推。提交者固定、日期用补丁自己的，两遍得到同样的提交。
+- 核对：上一版的 tag 和它的 `patches/series.json` 对得上，带过的补丁一个字节没变、新的都加在后面，最后的树和补丁数等于登记的。换了基线、第一次带的补丁组，接不上就停。
+- 只新建，不改、不强推。先看完四个仓库再动第一个：名字已经被别的提交占了就停；是同一个提交就跳过，所以推到一半停下的可以接着做。
+- 没有新补丁的仓库也建，指向原来的提交。
+
+`release-chain.ps1` 在维护者的电脑上用它自己的回放，不走这里。
+
 ### 在 GitHub 上建草稿
 
-发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发没重编引擎的版本) 和维护者的发布脚本会替你触发、等它跑完。
+发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发) 和维护者的发布脚本会替你触发、等它跑完。
 
 - 放哪些文件、每个多大、哈希和发布说明，都以发版提交上的 `release/<版本>.*` 为准；取来的文件有一个对不上就不建。这个提交必须在受保护的发版分支的历史里。
 - 版本已经有草稿或 Release 就停，不改已有的。建到一半失败的，把草稿删掉再跑。

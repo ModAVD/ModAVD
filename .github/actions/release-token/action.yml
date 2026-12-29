@@ -1,7 +1,7 @@
 name: Release token
 description: >-
-  The identity that release.yml writes with: a one-hour token of the release app, for this repository alone and with only
-  the permissions asked for. To release under another identity, change this file.
+  The identity that release.yml writes with: a one-hour token of the release app, for this repository alone unless others are
+  named, and with only the permissions asked for. To release under another identity, change this file.
 
 inputs:
   app-id:
@@ -10,6 +10,9 @@ inputs:
   private-key:
     description: Private key of the app (secret RELEASE_APP_PRIVATE_KEY of the environment release)
     required: true
+  repositories:
+    description: Names of repositories of the same owner, separated by commas; the token is for these and not for this one
+    default: ''
   contents:
     description: read or write
     default: read
@@ -33,6 +36,7 @@ runs:
       with:
         client-id: ${{ inputs.app-id }}
         private-key: ${{ inputs.private-key }}
+        repositories: ${{ inputs.repositories }}
         permission-contents: ${{ inputs.contents }}
         permission-pull-requests: ${{ inputs.pull-requests }}
         permission-workflows: ${{ inputs.workflows }}

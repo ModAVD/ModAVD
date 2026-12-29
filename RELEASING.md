@@ -4,12 +4,14 @@
 
 整包只组装，不编译、签名或发布组件。管理器独立编号：整包 B 可以重复使用同一管理器 M。无需为了发整包而先发布管理器，选已经发布的正式组件，用冻结记录核对仓库、tag、提交与附件。截图库、输入法、KernelSU 模块、桌面和 Digitalis 转译层也独立编号。组件有新增或移除进第二位，只有修复或变更进第三位，第一位只在维护者要求时调整。各组件核过自己的 CI 后，在组件仓库已合入 main 的提交上推 `vX.Y.Z` tag 发版，与整包发版分开。
 
-## 在 GitHub 上发（没重编引擎的版本）
+<a id="在-github-上发没重编引擎的版本"></a>
 
-只换了管理器、别的组件或随包脚本的版本都这样发，不用谁的电脑，也不上机回归：引擎和窗口就是上一版回归过的那份。要 `maintainers` 组里的人批准。只重编了窗口的版本也在这里发，中间多一次上机回归，见[换了窗口的版本](#换了窗口的版本)。
+## 在 GitHub 上发
+
+只换了管理器、别的组件或随包脚本的版本这样发，不用谁的电脑，也不上机回归：引擎和窗口就是上一版回归过的那份。要 `maintainers` 组里的人批准。重编了引擎或窗口的版本也在这里发，中间多一次上机回归，见[换了引擎或窗口的版本](#换了引擎或窗口的版本)。
 
 1. 要带的组件先发好 Release，要带的随包改动先进 `release/<X>.<Y>`。不想随这一版关的 issue，先去掉它的 `0-pending-release`。
-2. 打开 [Release 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml)，点 Run workflow，分支留 `main`。版本号留空就是上一版第三位加一。
+2. 打开 [Release 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml)，点 Run workflow，分支留 `main`。版本号留空就是下一版：登记表里有为下一个 Y 编的引擎，就是第二位加一；没有就是第三位加一。
 3. 打开刚出来的那次运行，等第一个任务跑完（十分钟左右），**把下面的摘要读一遍**：版本号、每个组件从哪版到哪版、发版分支上的提交、改了的随包文件、中英更新内容、扣下的说明、会关的 issue。
 4. 没问题就点 Review deployments，勾 `release`，点 Approve and deploy。只要批准这一次。批准等于放行摘要里的内容，也放行这次运行那个提交上的发版代码。批准前又有组件出了新版、分支又进了提交，它会停下，要重新点一次、看新的内容。issue 名单在开发版 PR 时再定一次，可能和摘要里的不同。
 5. 等它跑完，一般一个多小时。摘要写着发了哪些文件、关了哪些 issue。
@@ -33,19 +35,24 @@
 - **已经公开的 Release 不删，附件不改**，发错了就发下一版。只改说明的文字没关系。
 - 并回 `main` 有冲突：从 `main` 开新分支，把 `release/<X>.<Y>` 合进去解决，开 PR，由管理员用合并提交合（不是 squash，不走合并队列），再点一次。
 
-引擎、引擎的补丁和上一版不一样，要动第一、二位版本号，新发版线的第一版，不带 Windows 的版本：它会停下，改走后面的本机流程。和上一版比没有任何变化也会停。
+它会停下、要改走后面本机流程的：要动第一位版本号，没重编引擎却要动第二位，引擎补丁换了基线或第一次带某个补丁组，不带 Windows 的版本。和上一版比没有任何变化也会停。
 
 **这两种它看不出来，要自己判断**：有要用户动手的事得手写说明（`-Note`）；某条说明不该在这一版公布（`-Hold`），比如组件里只和 macOS 有关的。摘要里读到不对的就别批准，走本机流程。
 
-### 换了窗口的版本
+<a id="换了窗口的版本"></a>
 
-引擎沿用上一版、只重编了窗口、第三位加一的版本，点两次、批准两次，中间上机回归。工作流按发版分支上窗口源码锁的 `release_version` 认：它就是这一版，就要回归。
+### 换了引擎或窗口的版本
 
-1. 先把窗口[传到 ModAVDPrebuilts](tools/pubrel/README.md#只用已发布的成品拼包)，在 `main` 登记，窗口的补丁组、源码锁和运行时文件清单合进 `release/<X>.<Y>`。窗口和锁都要是为这一版编的。
+点两次、批准两次，中间上机回归。工作流这样认：第三位是 0，就是重编了引擎；发版分支上窗口源码锁的 `release_version` 是这一版，就是重编了窗口。有一样就要回归。
+
+1. 先把引擎、窗口[传到 ModAVDPrebuilts](tools/pubrel/README.md#只用已发布的成品拼包)，在 `main` 登记。都要是为这一版编的。
+   - 重编了引擎：引擎补丁先合进 `main`。`release/<X>.<Y>` 不用自己建，批准以后工作流从批准时看到的 `main` 建。窗口一起重编的，它的补丁组、源码锁和运行时文件清单也先合进 `main`。
+   - 只重编了窗口：窗口的补丁组、源码锁和运行时文件清单合进 `release/<X>.<Y>`。
+   - 用户看得见的改动要在主仓的 `changelog.d/` 有说明，管理器那边写了不算。公告里没有本体的「更新内容」时，摘要会提醒，补上再点。
 2. 照上面点 Run workflow、读摘要、批准。这次只做到发版 PR，CI 过了就停，不合并、不发布。
 3. 照这次运行最后的摘要下载标准包、核对 SHA-256、上机回归。拼好的包只留 30 天。
 4. 过了，把结果写成发版 PR 里的一条评论，再把 PR 正文里 `Regression: pending head=… run=… attempt=…` 的 `pending` 换成这条评论的链接，后面的不动。只认 `https://github.com/ModAVD/` 下的链接。
-5. 用同一个版本号再点一次 Run workflow。摘要里有回归结果的链接和要发的几个文件的哈希，核对后批准。它合并、建草稿、公开，用的就是回归过的包，不重新拼；这中间 `main` 上的发版工具变了也不影响。
+5. 用同一个版本号再点一次 Run workflow。摘要里有回归结果的链接和要发的几个文件的哈希，核对后批准。它合并、建草稿、公开，用的就是回归过的包，不重新拼；重编了引擎的，合并以后先把[引擎源码](tools/pubrel/README.md#推引擎源码)推到四个源码仓库；这中间 `main` 上的发版工具变了也不影响。
 
 没写结果就点，第一个任务会停下，写明该怎么补。回归结果只对应这次的 PR 头和拼包运行。回归没过，或发版 PR 做好后有人在拼包运行上点了 Re-run，关掉发版 PR、删掉 `release-prep/<版本>`，处理好后从头做并重新回归。不要把 `attempt` 改成重跑的次数。没等回归就合了 PR 的，补上那一行才能接着发。批准后换了回归链接，或等着合并时 PR 被别人合了，都需要重新核对和批准。已经公开的版本并回 `main` 时不再要求这一行。
 
@@ -59,30 +66,30 @@
 
 预览版不另外拼包：它就是等着回归的那份 X.Y.Z，只改了清单里的版本号和文件名，工具逐个文件核过。所以试下来没问题，接着发的正式版就是同一份包。
 
-1. 先有拼好的 X.Y.Z：换窗口的版本，按上一节点到发版 PR 做好为止；换引擎的版本，按[准备候选包](#准备候选包)跑到触发 `package-windows.yml`，等它跑完。
-2. 打开 [Preview 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/preview.yml)点 Run workflow，填 `X.Y.Z-beta.K`，K 从 1 起。拼包运行的编号，发版 PR 是工作流开的就留空，换引擎的要填。
+1. 先有拼好的 X.Y.Z：按上一节点到发版 PR 做好为止。在电脑上发的，按[准备候选包](#准备候选包)跑到触发 `package-windows.yml`，等它跑完。
+2. 打开 [Preview 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/preview.yml)点 Run workflow，填 `X.Y.Z-beta.K`，K 从 1 起。拼包运行的编号，发版 PR 是工作流开的就留空，在电脑上发的要填。
 3. 第一个任务做好草稿后，读摘要和草稿里的说明，再点 Review deployments 批准。批准的就是摘要里那几个哈希的文件。
 
 发出来的是 GitHub 的 pre-release，不标 Latest；Mirror 酱按 tag 里的 `beta` 放进测试通道。预览版不关 issue，不并回 `main`，更新说明留给正式版。停在半路，在那次运行里点 Re-run failed jobs。
 
 - **包里的管理器要支持更新通道**，否则停。发布时跑的是 tag 上的工作流，`close-released-issues.yml` 跳过预览版的那一行也要先在发版分支上，没有的话那次运行会报红，但不会关 issue。
-- 换引擎的版本，拼包用的提交常常只在 fork 上。工具会停下并给出命令，由管理员把它推成主仓的 `release-prep/X.Y.Z-beta.K`。编引擎用的补丁要已经在这个提交的 `patches/engine/` 里，基线提交要在对应的源码仓库里。
+- 在电脑上发的版本，拼包用的提交常常只在 fork 上。工具会停下并给出命令，由管理员把它推成主仓的 `release-prep/X.Y.Z-beta.K`。编引擎用的补丁要已经在这个提交的 `patches/engine/` 里，基线提交要在对应的源码仓库里。
 - 发出去的预览版不能改、不能重发。有问题就修好，关掉发版 PR、删掉 `release-prep/X.Y.Z`，重新拼包，发 `beta.K+1`。同一个版本要重编窗口或引擎，上传时加 `-Rebuild 2`，见[在哪台电脑上编、怎么上传](tools/pubrel/README.md#在哪台电脑上编怎么上传)。
 
 **转正**有两种：
 
-- **原样转正**：照常把回归结果写进发版 PR（换引擎的用 `-ReviewedHead`），接着发 X.Y.Z。拼包运行的文件只留 30 天，要在这之前发。在预览版上做的回归算数，两者只差清单里的版本号；结果里写明测的是哪个预览版。
+- **原样转正**：照常把回归结果写进发版 PR（在电脑上发的用 `-ReviewedHead`），接着发 X.Y.Z。拼包运行的文件只留 30 天，要在这之前发。在预览版上做的回归算数，两者只差清单里的版本号；结果里写明测的是哪个预览版。
 - **带小修转正**：重新拼 X.Y.Z，按新的包回归，再发。可以不再发一个预览版。
 
 用户从预览版更新到同号的正式版，只下载变了的文件。
 
 ### 发布用的身份
 
-工作流用 GitHub App `modavd-release` 的一小时令牌写仓库，令牌只限本仓库，每一步各取各的、只带那一步要的权限。编号和私钥在环境 `release` 里（变量 `RELEASE_APP_ID`、密钥 `RELEASE_APP_PRIVATE_KEY`），这个环境只许 `main`，要 `maintainers` 组批准。取令牌只在 [`release-token`](.github/actions/release-token/action.yml) 一处，换身份只改它。
+工作流用 GitHub App `modavd-release` 的一小时令牌写仓库，每一步各取各的、只带那一步要的权限。令牌只限本仓库；推引擎源码的那个只限 ModAVDGoldfish、ModAVDQemu、ModAVDGfxstream、ModAVDLibslirp，应用也要装在这四个仓库上，没装的话在推任何东西之前就停。编号和私钥在环境 `release` 里（变量 `RELEASE_APP_ID`、密钥 `RELEASE_APP_PRIVATE_KEY`），这个环境只许 `main`，要 `maintainers` 组批准。取令牌只在 [`release-token`](.github/actions/release-token/action.yml) 一处，换身份只改它。
 
 | 应用的权限 | 用在 |
 | --- | --- |
-| Contents 读写 | 推 `release-prep/<版本>`，合两个 PR，看草稿，建 tag，公开 Release |
+| Contents 读写 | 建 `release/<X>.<Y>`，推 `release-prep/<版本>`，合两个 PR，看草稿，建 tag，公开 Release；在四个源码仓库里建分支和 tag |
 | Pull requests 读写 | 开发版 PR、并回 main 的 PR |
 | Workflows 读写 | 推分支、合并、建 tag、公开：发版分支上的工作流文件可能和 `main` 不同 |
 
@@ -95,11 +102,11 @@
 | `main` | 只在 PR 上：并回要用合并提交，不进合并队列 |
 | 建、推 `release-prep/*` | 是。别人除了管理员都推不了，所以上面的提交就是工作流做的 |
 
-`release/*` 不用放行，它要求走 PR、批准数 0。
+`release/*` 不用放行，它要求走 PR、批准数 0，不拦新建。四个源码仓库的规则集只拦删除、强推和 `v*` tag，不拦这里新建的分支和 `next-v*` tag；ModAVDGoldfish 用 `v*` tag，不要给它加限制新建的规则。
 
 ## 准备组件和构建输入
 
-从这里往下是在维护者的电脑上发：重编了引擎的版本，和上面列的那些情况。
+从这里往下是在维护者的电脑上发：上面列的那些工作流会停下的情况。第 1、2 步在 GitHub 上发时也要做。
 
 1. 确认组件已有可用的正式 Release。桌面、输入法核正式签名，InstallerX 镜像要有对应源码。发版开始时取最新正式 Release，要暂缓就在[组件配置](tools/pubrel/config/components.json)里写 `tag`。不以分支头或本机重编件代替附件。Windows 新引擎必带 ModAVDDigitalis，组件发布前就要测好。在线打包时，ZIP 和 `SHA256SUMS.txt` 都要匹配 GitHub 公布的 SHA-256，缓存也一样。预检还会核对[管理器要求的大小上限和必备文件](tools/pubrel/README.md)。若选中的管理器提交仍声明 `DigitalisDigest`，内层 `SHA256SUMS` 的摘要必须与它一致。
 2. 核对[新引擎](tools/build/next/README.md)和[独立窗口](tools/build/README.md)的成品、源码锁与本版选中的补丁组。重编的要先传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再开 PR 登记进 [`package-inputs.json`](tools/pubrel/config/package-inputs.json)，`keep_incoming` 写上这一版留在 `incoming/` 的主题（连上层目录写，如 `window/linux-next-fishtank`）；没重编的不用动。发版链只按这份登记表取引擎、窗口，以及 0.53.0 的整包和源码包（`qemu-img.exe` 等共享文件和它们的源码从里面取）。补丁的上游基准提交变了，或者改了新的上游项目，同时更新 [NOTICE.txt](package/LICENSES/NOTICE.txt) 的「MODIFIED SOFTWARE」。独立窗口没有任何改动时，登记表留着版本 W 的窗口，就是原样沿用：不换锁、不重编、不建窗口源码分支或 tag，发版链自己取版本 W 发布的整包来核对；条件和核对项见[编译说明](tools/build/README.md#沿用已发布的窗口不换锁)。
