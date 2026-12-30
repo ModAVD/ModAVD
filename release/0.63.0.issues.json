@@ -1,0 +1,90 @@
+{
+  "version": "0.63.0",
+  "manager": "1.11.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.61.1-flutterui.1",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.5",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.11.0"
+  },
+  "issues": [
+    {
+      "issue": 921,
+      "prs": [
+        "ModAVD#1042",
+        "ModAVD#1048",
+        "ModAVD#922",
+        "ModAVD#947",
+        "ModAVDManager#700",
+        "ModAVDManager#790"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1003,
+      "prs": [
+        "ModAVDManager#763"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1005,
+      "prs": [
+        "ModAVDManager#796",
+        "ModAVDManager#802"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1008,
+      "prs": [],
+      "kind": "hold",
+      "note": "ModAVD/ModAVDDigitalis#54 不在本版组件提交 18f25e80088a0b9392a8dfb7cd95da4a1089bf8e；ModAVD/ModAVDDigitalis#60 不在本版组件提交 18f25e80088a0b9392a8dfb7cd95da4a1089bf8e；保留到含修复的版本发出。"
+    },
+    {
+      "issue": 1022,
+      "prs": [
+        "ModAVD#1044",
+        "ModAVD#1048",
+        "ModAVDManager#795"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1023,
+      "prs": [
+        "ModAVDManager#795"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1029,
+      "prs": [
+        "ModAVDManager#783"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1043,
+      "prs": [
+        "ModAVD#1046",
+        "ModAVD#1048",
+        "ModAVDManager#794"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
