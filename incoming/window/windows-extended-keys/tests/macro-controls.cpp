@@ -178,6 +178,30 @@ int main(int argc, char** argv) {
     advance(100);
     assert(events.count(1) == 8 && events.count(-1) == 8);
 
+    // Releasing the first held contact clears the slot error. A synchronous
+    // capability change can then cancel even the navigating macro itself.
+    map.setCapabilities(caps);
+    QJsonArray held{bindingB};
+    for (int i = 0; i < 8; ++i) {
+        QJsonObject trigger = button;
+        trigger["code"] = "Key" + QString(QChar('C' + i));
+        held.append(QJsonObject{{"id", QString::number(i)}, {"trigger", trigger},
+                               {"action", QJsonObject{{"type", "hold"}, {"point", QJsonArray{.4, .4}}}}});
+    }
+    macro["onPress"] = QJsonArray{QJsonObject{{"op", "wait"}, {"durationMs", 40}}, back, tap};
+    load(button, held);
+    assert(key(true) && key(false));
+    for (int i = 0; i < 8; ++i)
+        assert(map.input(100 + i, "Key" + QString(QChar('C' + i)), 0, true, false, true, false));
+    assert(map.input(48, "KeyB", 0, true, false, true, false));
+    assert(events.size() == 8);
+    onChange = [&] { map.setCapabilities({}); };
+    advance(40);
+    onChange = {};
+    advance(100);
+    assert(map.runtime()["state"] == "unsupported");
+    assert(events.size() == 16 && events.count(-1) == 8);
+
     macro["onPress"] = QJsonArray{QJsonObject{{"op", "systemKey"}, {"key", "ESCAPE"}}};
     assert(!ModavdKeymap::validMacro(macro));
 }
