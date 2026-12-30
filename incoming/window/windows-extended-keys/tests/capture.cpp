@@ -10,6 +10,7 @@
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QTimer>
+#include <QWheelEvent>
 #include <cassert>
 
 #ifdef NDEBUG
@@ -54,7 +55,27 @@ int main(int argc, char** argv) {
     assert(record(0x27, Qt::Key_Colon, Qt::ShiftModifier)["code"] == "Semicolon");
     const auto mouse = record(0, 0, Qt::ControlModifier);
     assert(mouse["code"] == "MouseMiddle" && mouse["modifiers"].toArray().contains("Control"));
+    auto wheel = [](QPoint angle, Qt::KeyboardModifiers mods) {
+        QTimer::singleShot(0, [=] {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            assert(dialog);
+            QWheelEvent event({}, {}, {}, angle, Qt::NoButton, mods,
+                              Qt::NoScrollPhase, false);
+            QApplication::sendEvent(dialog, &event);
+            if (dialog->isVisible()) dialog->reject();
+        });
+        return captureModavdKeymapTrigger(nullptr, {}, false);
+    };
+    assert(wheel({0, 120}, Qt::NoModifier)["code"] == "MouseWheelUp");
+    assert(wheel({120, 0}, Qt::NoModifier).isEmpty());
+    assert(wheel({120, -120}, Qt::AltModifier)["code"] == "MouseWheelDown");
+#ifdef _WIN32
+    const auto up = wheel({120, 0}, Qt::AltModifier);
+    assert(up["code"] == "MouseWheelUp" && up["modifiers"].toArray().contains("Alt"));
+    assert(wheel({-120, 0}, Qt::AltModifier)["code"] == "MouseWheelDown");
+#endif
     paired = false;
+    assert(wheel({0, 120}, Qt::NoModifier).isEmpty());
     assert(record(0, 0).isEmpty());
     assert(record(0x3b, Qt::Key_F1).isEmpty());
     assert(record(2, Qt::Key_1)["code"] == "Digit1");

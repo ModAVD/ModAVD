@@ -105,6 +105,15 @@ int main(int argc, char** argv) {
     assert(map.startRecording(item));
     map.inputLost();
     assert(!r.active() && log.size() == 6);
+    using Reason = ModavdRecording::StopReason;
+    assert(r.takeStopReason() == Reason::InputLost && r.stoppedStep() == 3);
+    assert(r.takeStopReason() == Reason::Normal);
+    assert(map.startRecording(item));
+    advance(521);
+    assert(!r.active() && r.takeStopReason() == Reason::Late && r.stoppedStep() == 3);
+    ModavdRecording full([] { return now; }, [](const QString&, int, QPointF) { return false; }, [] {});
+    assert(full.play(item) && !full.active());
+    assert(full.takeStopReason() == Reason::NoContact && full.stoppedStep() == 1);
 
     r.discard();
     assert(map.startRecording());
@@ -128,4 +137,11 @@ int main(int argc, char** argv) {
     map.setEmergencyStopped(false);
     assert(map.startRecording());
     r.stop();
+    assert(r.takeStopReason() == Reason::Normal);
+    assert(map.startRecording());
+    r.touch("touchDown", 1, {.1, .1});
+    for (int i = 0; i < 60000; ++i) r.touch("touchMove", 1, {double(i % 2), .1});
+    assert(!r.active() && r.limited() && r.takeStopReason() == Reason::Limit);
+    const auto capped = r.draft()["events"].toArray();
+    assert(capped.size() <= 60000 && capped.last().toObject()["op"] == "touchUp");
 }
