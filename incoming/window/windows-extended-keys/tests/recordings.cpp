@@ -87,6 +87,22 @@ int main(int argc, char** argv) {
     assert(map.startRecording(item));
     advance(5);
     assert(!r.active() && log == QVector<int>({16, 17, -16, -17}));
+    // Pause can arrive before the timer queued for the five-ms deadline.
+    for (int elapsed : {4, 5, 6}) {
+        log.clear();
+        assert(map.startRecording(item));
+        now += elapsed;
+        r.pause();
+        assert(log == QVector<int>({16, 17, -16, -17}));
+        now += 1000;
+        r.pause();
+        advance(1);
+        assert(!r.active());
+        if (elapsed < 5)
+            assert(log == QVector<int>({16, 17, -16, -17, 16, 17, -16, -17}));
+        else
+            assert(log == QVector<int>({16, 17, -16, -17}));
+    }
     item["playback"] = QJsonObject{{"speed", 1}, {"loopMode", "manual"}, {"loopIntervalMs", 50}};
     assert(map.startRecording(item));
     map.setEmergencyStopped(true);
