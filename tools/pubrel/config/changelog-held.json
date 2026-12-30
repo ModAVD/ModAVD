@@ -1,4 +1,9 @@
 {
+  "v0.63.1": {
+    "ModAVDManager": [
+      "1045-ibt-kernelsu-auto-off.fix.md"
+    ]
+  },
   "v0.63.0": {
     "ModAVD": [
       "781-windows-two-packages.change.md",
