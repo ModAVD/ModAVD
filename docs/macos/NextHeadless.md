@@ -10,7 +10,7 @@
 
 - `MANAGER` 指向配套的干净 Manager 检出，固定到核对过的提交。
 - `ARCHIVES` 保存[四份原始 ZIP](../../ports/macos/next-headless.json)，按 URL 末尾的文件名存放。普通 SDK 37.3.10 提供工具，N11 37.1.11 是实际启动的引擎，另有 platform-tools 37.0.1 和 Android 17 Google Play ARM64 r08。
-- `CATALOGS` 保存同批 N0a 的 `repository2-3.xml` 和 Play 的 `sys-img2-3.xml`，分别命名为 `sdk.xml` 和 `play.xml`。脚本固定两份文件的 SHA-256，拒绝换用新版目录。
+- `CATALOGS` 保存 [SDK 目录](https://dl.google.com/android/repository/repository2-3.xml)和 [Play 镜像目录](https://dl.google.com/android/repository/sys-img/google_apis_playstore/sys-img2-3.xml)，分别命名为 `sdk.xml` 和 `play.xml`。按包名检查渠道、版本和许可引用。N11 使用指定预览版。稳定版 SDK 工具、platform-tools 和系统镜像可以滚动到更高版本，版本中省略的次版本和修订号按零处理。目录仅提供许可，远端归档字段不参与选包。装配仍要求上列四份本地归档及其固定大小。四份 ZIP 和三份许可正文均按[固定 SHA-256](../../ports/macos/next-headless.json)验证。只将验证过的许可正文提供给本机 Manager。目标条目缺失、冲突或许可变更时请使用已核验的目录副本。
 
 ~~~sh
 umask 077
@@ -37,7 +37,7 @@ python3 -B -I ports/macos/next_headless.py verify \
   --output "$R" --sdk-tool "$STAGE/macossdk" --accepted "$STAGE/accepted.json"
 ~~~
 
-脚本校验私有副本，再用 `ditto` 解压。普通工具和 N11 保持在 `sdk/emulator` 与 `sdk/engine-next` 两个同级目录，嵌套会破坏资源签名。核对 Mach-O、arm64、HVF 权限及签名扩展属性。仅在许可检查通过后，让 Manager 从本机已核验归档安装 adb 和镜像，沙箱只允许连接提供两份固定目录的回环端口。再次显式指定 Next 补全时，两项均须跳过。**8/8/7/7** 是与另一次 SDK Manager 安装的对账结果。装配核对目录版本 8，通过 ZIP 的 SHA-256 间接确认包内属性版本 7，直接核对安装属性版本 7。原始 ZIP 不带 package.xml，Manager 仅在它存在时检查该文件。
+脚本校验私有副本，再用 `ditto` 解压。普通工具和 N11 保持在 `sdk/emulator` 与 `sdk/engine-next` 两个同级目录，嵌套会破坏资源签名。核对 Mach-O、arm64、HVF 权限及签名扩展属性。仅在许可检查通过后，让 Manager 从本机已核验归档安装 adb 和镜像，沙箱只允许连接提供两份许可清单的回环端口。再次显式指定 Next 补全时，两项均须跳过。**8/8/7/7** 是与另一次 SDK Manager 安装的对账结果。装配核对目录版本 8，通过 ZIP 的 SHA-256 间接确认包内属性版本 7，直接核对安装属性版本 7。原始 ZIP 不带 package.xml，Manager 仅在它存在时检查该文件。
 
 同一用户的测试根放在同一私有 `POOL` 下。每次指定未存在的直接子目录，例如 `R="$POOL/b"`。装配器在目录锁下检查其他根的分配，逐个探测 100 个 IPv4 和可用的 IPv6 TCP 端口，探测后立即释放。启动前其他程序仍可能占用端口。`--port-base` 可指定 21000 到 49000 之间的整百值，已占用则失败。实例 5 保留。现有根不会自动改配。清单摘要覆盖 `tools`、`sdk`、`licenses` 与签名属性，不收集密钥、日志或客体数据。核验时使用同一份私有收据。
 
