@@ -1,5 +1,72 @@
 [
   {
+    "version": "v0.63.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "安卓 17 新实例自带 InstallerX 应用安装器，已有实例可在设置里更换 (ModAVD/ModAVD#661)",
+        "Windows 第三方界面启动管理器时可关闭托盘图标，断开后自动退出 (ModAVD/ModAVDManager#813)",
+        "新建或编辑实例时可以自定义分辨率，单独修改 DPI 或方向会保留设置的宽高 (ModAVD/ModAVDManager#812)",
+        "命令行和第三方界面安装 APK 时可以指定包名，防止装错应用或覆盖已有版本 (ModAVD/ModAVDManager#747)",
+        "第三方界面可通过本机 API 隐藏 Windows 和 macOS 上的实例窗口、核对实例创建时间 (ModAVD/ModAVDManager#785)"
+      ],
+      "变更": [
+        "Windows 管理器刷新实例列表时，查找模拟器进程的耗时更短 (ModAVD/ModAVDManager#807)"
+      ],
+      "修复": [
+        "使用 InstallerX 时，从浏览器安装 APK 不再因下载地址过长而失败 (ModAVD/ModAVD#1002)",
+        "整包更新分段下载时会显示实时进度，可以取消下载，也可以从托盘取消下载并退出 (ModAVD/ModAVDManager#814)",
+        "组件页的应用安装器改为显示有几台实例在用，不再把随包附带当成已安装 (ModAVD/ModAVD#661)",
+        "开机途中关掉实例后，下次开机不再误报 Digitalis 不能用，也不再一直停在 Google 转译 (ModAVD/ModAVDManager#816)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "New Android 17 instances come with the InstallerX package installer; existing ones can switch in the settings (ModAVD/ModAVD#661)",
+        "Third-party front ends on Windows can hide the manager tray icon and let it exit once idle (ModAVD/ModAVDManager#813)",
+        "Set a custom resolution when creating or editing an instance. Changing DPI or orientation keeps the selected dimensions (ModAVD/ModAVDManager#812)",
+        "The CLI and third-party frontends can now check the APK package name and avoid replacing an installed app (ModAVD/ModAVDManager#747)",
+        "Third-party clients can hide instance windows on Windows and macOS and check instance creation times via the local API (ModAVD/ModAVDManager#785)"
+      ],
+      "Changed": [
+        "On Windows, the manager finds emulator processes faster when refreshing the instance list (ModAVD/ModAVDManager#807)"
+      ],
+      "Fixed": [
+        "With InstallerX, installing an APK from a browser no longer fails when its download address is too long (ModAVD/ModAVD#1002)",
+        "Full package updates show progress within each range. Cancel the download in the manager or when exiting from the tray (ModAVD/ModAVDManager#814)",
+        "Components now shows how many instances use the package installer instead of calling it installed (ModAVD/ModAVD#661)",
+        "Stopping an instance while it starts no longer fails the next start or leaves it on the Google translator (ModAVD/ModAVDManager#816)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.11.0",
+        "to": "v1.12.0",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2,
+            3
+          ],
+          "新增": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ],
+          "变更": [
+            0
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.63.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",

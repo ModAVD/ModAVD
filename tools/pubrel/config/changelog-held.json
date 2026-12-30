@@ -1,7 +1,58 @@
 {
   "v0.63.1": {
+    "ModAVD": [
+      "781-windows-two-packages.change.md",
+      "linux-flutter-update.feat.md",
+      "linux-native-volume.feat.md",
+      "linux-next-digitalis.change.md",
+      "linux-next-keymap.feat.md",
+      "linux-next-window-fps.feat.md"
+    ],
+    "ModAVDDigitalis": [
+      "784-fp-flags-and-signals.fix.md"
+    ],
     "ModAVDManager": [
-      "1045-ibt-kernelsu-auto-off.fix.md"
+      "1005-start-game.feat.md",
+      "1045-ibt-kernelsu-auto-off.fix.md",
+      "169-macos-mirror-full.fix.md",
+      "169-macos-signature-timeout.fix.md",
+      "169-macos-verified-archive.fix.md",
+      "576-next-keymap-live.fix.md",
+      "help-by-platform.change.md",
+      "host-memory-linux-macos.feat.md",
+      "linux-back-end-only.change.md",
+      "linux-boot-settings.change.md",
+      "linux-graphics-backend.feat.md",
+      "linux-iqoo13-profile.fix.md",
+      "linux-live-log.feat.md",
+      "linux-log-cleanup.fix.md",
+      "linux-macos-disk-info.feat.md",
+      "linux-package-flutterui.change.md",
+      "linux-package-update.feat.md",
+      "linux-report.feat.md",
+      "linux-user-folders.fix.md",
+      "linux-window-show-detach.feat.md",
+      "linux-x64-manager.feat.md",
+      "macos-host-composer.fix.md",
+      "macos-open-homepage.feat.md",
+      "macos-report-instances.fix.md",
+      "macos-report-privacy.fix.md",
+      "macos-start-without-window.fix.md",
+      "macos-update-permissions.fix.md",
+      "page-linux-virtualization-advice.fix.md",
+      "page-manual-update.fix.md",
+      "page-platform-capabilities.fix.md",
+      "page-window-buttons.feat.md",
+      "playstore-status-linux-macos.fix.md",
+      "stock-app-root-refused.fix.md",
+      "toml-by-platform.fix.md",
+      "unsupported-platform-advice.fix.md"
+    ],
+    "_auto_modavd": [
+      "linux-flutter-update.feat.md",
+      "linux-native-volume.feat.md",
+      "linux-next-digitalis.change.md",
+      "linux-next-keymap.feat.md"
     ]
   },
   "v0.63.0": {
