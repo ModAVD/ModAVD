@@ -1,24 +1,23 @@
 {
   "schema": 1,
-  "version": "0.62.0",
+  "version": "0.63.0",
   "build": "0.53",
-  "content": "41b17c8726a7973b08b279b946922c456b1f8528",
   "keep_incoming": ["window/linux-next-fishtank"],
   "win-x64": {
     "engine": {
       "repo": "ModAVD/ModAVDPrebuilts",
-      "tag": "engine-win-x64-v0.62.0",
+      "tag": "engine-win-x64-v0.63.0",
       "files": {
-        "sdk-repo-windows-emulator-developer.zip": "d8f58ec2f784e933450dbadaddc7770b0747a2306ca7232df8e03eaee7f857de",
-        "build-next-manifest.json": "f4546c750a1d36f531e11280d9fab28599cbd755c670fcda0b43d9dacb04caaa"
+        "sdk-repo-windows-emulator-developer.zip": "70bd2f7f87891c35b0b3027f0af09bc885c5ad12db53c344cd4c9bc16fd1dddf",
+        "build-next-manifest.json": "36f9e5529ddbee037c799991d4e5aa1fb28b24bb1b6f8881a5844ad4214b9f6c"
       }
     },
     "window": {
       "repo": "ModAVD/ModAVDPrebuilts",
-      "tag": "window-win-x64-v0.62.0",
+      "tag": "window-win-x64-v0.63.0",
       "files": {
-        "window-win-x64.zip": "b292c712aa2ee799d68fab8d5ea0ed266b7f8eb96e14272668129c87a39241d5",
-        "window-runtime-manifest.json": "f7fa20c006a2437eae0eff28ca854c0c5ba150c9301704383f8646abf16773e3"
+        "window-win-x64.zip": "90a85b206f8c02484a6745dcae87e433e51fac993c186b61e18724de33292457",
+        "window-runtime-manifest.json": "31db1044b8ac80e61d925c39391aa822c7624e9607cf627bbb0337b1e551b181"
       }
     },
     "shared": {
