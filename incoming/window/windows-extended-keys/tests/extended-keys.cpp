@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
         codes.insert(code);
     }
     assert(codes.size() == 58);
-    codes << "Digit1" << "MouseMiddle";
+    codes << "Digit1" << "Enter" << "MouseMiddle";
     for (const auto& code : codes) {
         QJsonObject trigger{{"type", "button"}, {"code", code},
                             {"device", code == "MouseMiddle" ? "mouse" : "keyboard"}};
@@ -77,6 +77,14 @@ int main(int argc, char** argv) {
         if (!modavdExtendedKey(modavdKeymapCodeForScan(scan))) continue;
         assert(key(scan, true) && key(scan, true, true) && contacts.size() == 1);
         assert(key(scan, false) && contacts.isEmpty());
+    }
+    for (int scan : {0x1c, 0x11c, 0x4f, 0x14f, 0x53, 0x153}) {
+        const int other = scan ^ 0x100;
+        assert(!key(scan, true, true)); // no prior press after focus loss
+        assert(key(scan, true) && key(other, true, true) && contacts.size() == 2);
+        assert(key(other, true, true) && contacts.size() == 2);
+        assert(key(scan, false) && contacts.size() == 1);
+        assert(key(other, false) && contacts.isEmpty());
     }
     assert(key(2, true) && key(0x4f, true) && contacts.size() == 2);
     assert(key(2, false) && contacts.size() == 1);
