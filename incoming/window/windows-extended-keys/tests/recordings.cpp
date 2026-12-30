@@ -111,4 +111,21 @@ int main(int argc, char** argv) {
     r.touch("touchDown", 1, {0., 0.});
     map.viewportChanged({720, 1280}, 90);
     assert(!r.active() && r.draft()["events"].toArray().size() == 2);
+
+    // Finish leaves input available. Emergency stop latches it until resumed.
+    r.discard();
+    assert(map.startRecording());
+    r.touch("touchDown", 1, {.1, .1});
+    map.cancel();
+    assert(!map.emergencyStopped() && r.draft()["events"].toArray().size() == 2);
+    r.discard();
+    assert(map.startRecording());
+    r.touch("touchDown", 1, {.2, .2});
+    map.setEmergencyStopped(true);
+    assert(map.emergencyStopped() && !r.active() && r.draft()["events"].toArray().size() == 2);
+    r.discard();
+    assert(!map.startRecording());
+    map.setEmergencyStopped(false);
+    assert(map.startRecording());
+    r.stop();
 }
