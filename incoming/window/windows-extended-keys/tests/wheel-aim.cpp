@@ -1,6 +1,7 @@
 // Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
 // Link modavd-keymap.cpp and Qt6Core. Run with assertions enabled.
 #include "android/skin/qt/modavd-keymap.h"
+#include "android/skin/linux_keycodes.h"
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <cassert>
@@ -16,10 +17,17 @@ int main(int argc, char** argv) {
     const QJsonObject aim{{"type", "aim"}, {"center", QJsonArray{0.5, 0.5}}, {"radius", .2}};
     const QJsonObject tap{{"type", "tap"}, {"point", QJsonArray{.2, .3}}, {"durationMs", 40}};
     const QJsonObject wheel{{"type", "button"}, {"device", "mouse"}, {"code", "MouseWheelUp"}};
+    const QJsonObject down{{"type", "button"}, {"device", "mouse"}, {"code", "MouseWheelDown"}};
+    auto shiftDown = down;
+    shiftDown["modifiers"] = QJsonArray{"Shift"};
+    const QJsonObject back{{"type", "systemKey"}, {"key", "BACK"}};
+    const QJsonObject home{{"type", "systemKey"}, {"key", "HOME"}};
     const QJsonObject key{{"type", "button"}, {"device", "keyboard"}, {"code", "KeyA"}};
     auto chord = key;
     chord["modifiers"] = QJsonArray{"Shift"};
-    const QJsonArray bindings{QJsonObject{{"id", "chord"}, {"trigger", chord}, {"action", aim}},
+    const QJsonArray bindings{QJsonObject{{"id", "back"}, {"trigger", down}, {"action", back}},
+                              QJsonObject{{"id", "home"}, {"trigger", shiftDown}, {"action", home}},
+                              QJsonObject{{"id", "chord"}, {"trigger", chord}, {"action", aim}},
                               QJsonObject{{"id", "one"}, {"trigger", wheel}, {"action", tap}},
                               QJsonObject{{"id", "two"}, {"trigger", key}, {"action", aim}}};
     const QJsonObject profile{{"id", "p"}, {"name", "test"}, {"viewport", viewport}, {"bindings", bindings}};
@@ -32,6 +40,12 @@ int main(int argc, char** argv) {
     std::optional<QPointF> cursor = QPointF(1., .5);
     ModavdKeymap::Output output;
     output.changed = [] {};
+    QVector<int> keys;
+    ModavdKeymap* loseFocus = nullptr;
+    output.key = [&](int code, bool pressed) {
+        keys.append(pressed ? code : -code);
+        if (!pressed && loseFocus) loseFocus->inputLost();
+    };
     output.snapshot = [&](QObject*, quint32, auto done) { done(doc); };
     output.cursorTarget = [&](QPointF, std::optional<QPoint>) { return cursor; };
     output.touch = [&](Touch phase, int id, QPointF point) {
@@ -49,7 +63,27 @@ int main(int argc, char** argv) {
     assert(map.runtime()["state"] == "unsupported");
     assert(!map.wheelInput(120, 0, {}));
     map.setCapabilities({{"protocol", 1}, {"execute", QJsonArray{"keymap.v1", "wheelAim.v1"}}});
-    assert(!map.wheelInput(-120, 0, {}));
+    assert(map.wheelInput(-120, 0, {}) && map.wheelInput(-120, 0, {}));
+    const QVector<int> twice{LINUX_KEY_BACK, -LINUX_KEY_BACK, LINUX_KEY_BACK, -LINUX_KEY_BACK};
+    assert(keys == twice);
+    keys.clear();
+    assert(map.wheelInput(-240, 0, {}) && keys == twice);
+    keys.clear();
+    assert(map.wheelInput(-180, 0, {}) && map.wheelInput(-60, 0, {}) && keys == twice);
+
+    keys.clear();
+    assert(map.input(42, "Shift", ModavdKeymap::Shift, true, false, true, false));
+    assert(map.wheelInput(-240, ModavdKeymap::Shift, {}));
+    assert(map.input(42, "Shift", 0, false, false, true, false));
+    assert(keys == QVector<int>({LINUX_KEY_HOME, -LINUX_KEY_HOME, LINUX_KEY_HOME, -LINUX_KEY_HOME}));
+
+    keys.clear();
+    loseFocus = &map;
+    assert(map.wheelInput(-300, 0, {}));
+    loseFocus = nullptr;
+    assert(map.wheelInput(-60, 0, {}));
+    assert(keys == QVector<int>({LINUX_KEY_BACK, -LINUX_KEY_BACK}));
+    map.inputLost();
     assert(map.wheelInput(60, 0, {}) && downs == 0);
     assert(map.wheelInput(180, 0, {}) && downs == 1);
     auto advance = [&] {

@@ -1,0 +1,46 @@
+From 2935440b5f7f44fa896c10a45abaec7790a957f1 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 17:21:53 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=BB=9A=E8=BD=AE=E8=A7=A6=E5=8F=91?=
+ =?UTF-8?q?=E8=BF=94=E5=9B=9E=E6=88=96=E4=B8=BB=E9=A1=B5=E6=97=B6=E4=BF=9D?=
+ =?UTF-8?q?=E7=95=99=E5=90=8C=E4=B8=80=E6=AC=A1=E6=BB=9A=E5=8A=A8=E7=9A=84?=
+ =?UTF-8?q?=E5=89=A9=E4=BD=99=E6=A0=BC=E6=95=B0?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index e4daa4b1529..b3d3dd65705 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -880,8 +880,12 @@ void ModavdKeymap::cancelExcept(int keep) {
+     for (int rule : mMacros.keys())
+         if (rule != keep) mMacros.remove(rule);
+     mEarliestWheelDown.clear();
+-    mScrollRule = -1;
+-    mScrollRemainder = 0;
++    // Navigation may belong to the wheel gesture being dispatched. A real
++    // cancellation keeps no rule, including when it arrives inside a callback.
++    if (keep < 0 || keep != mScrollRule) {
++        mScrollRule = -1;
++        mScrollRemainder = 0;
++    }
+     mScrollTaps.clear();
+     const auto ids = mContacts.keys();
+     for (int i : ids) end(i);
+@@ -1166,9 +1170,9 @@ void ModavdKeymap::start(int rule, quint64 order, std::optional<QPoint> mousePos
+         return;
+     }
+     if (r.action == Action::Back || r.action == Action::Home) {
+-        cancelExcept(-1);
+-        updateLoopState();
+         const int key = r.action == Action::Home ? LINUX_KEY_HOME : LINUX_KEY_BACK;
++        cancelExcept(modavdWheelKey(r.code) ? rule : -1);
++        updateLoopState();
+         mOutput.key(key, true);
+         mOutput.key(key, false);
+         return;
