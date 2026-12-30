@@ -1,0 +1,44 @@
+From 6712ab3579f1b2c179de206debf75654f02547ec Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:51:17 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E9=87=8D=E6=8C=89=E9=87=8D=E5=90=AF?=
+ =?UTF-8?q?=E6=97=B6=E5=85=88=E5=8F=96=E6=B6=88=E6=97=A7=E5=AE=8F=EF=BC=8C?=
+ =?UTF-8?q?=E9=81=BF=E5=85=8D=E5=A4=9A=E5=8F=91=E4=B8=80=E6=AC=A1=E4=B8=BB?=
+ =?UTF-8?q?=E9=A1=B5=E6=88=96=E7=82=B9=E6=8C=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp  | 11 +++++++----
+ 1 file changed, 7 insertions(+), 4 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index c19758c3a62..3a8135ddf53 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -949,8 +949,8 @@ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+         const auto other = mPresses.constFind(otherScan);
+         if (otherScan && other != mPresses.cend() && other->owner != Owner::Wait) repeat = false;
+     }
+-    // Process stop edges before a due frame. A release or toggle must not
+-    // start another iteration while the timer event is still queued.
++    // A release, toggle or restart can cancel a frame whose timer is
++    // already queued. Let the physical input take effect first.
+     if (mTimer.isActive() && mNow() >= mNextTick) {
+         bool stopping = false;
+         for (auto it = mMacros.cbegin(); it != mMacros.cend(); ++it) {
+@@ -960,8 +960,11 @@ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+                 stopping = true;
+                 break;
+             }
+-            if (r.macro.toggleLoop && r.code == code &&
+-                ((down && !repeat && !bit) || (!down && bit))) {
++            if ((!r.macro.toggleLoop && !r.macro.restart) || r.code != code) continue;
++            int direction = -1;
++            if ((down && !repeat && !bit && inContent && !reserved &&
++                 match(code, mods, &direction) == it.key()) ||
++                (!down && bit && mPresses.value(id).rule == it.key())) {
+                 stopping = true;
+                 break;
+             }

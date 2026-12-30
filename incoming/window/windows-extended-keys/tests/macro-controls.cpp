@@ -134,6 +134,29 @@ int main(int argc, char** argv) {
     assert(events.size() == 4);
     const QJsonObject back{{"op", "systemKey"}, {"key", "BACK"}};
     const QJsonObject home{{"op", "systemKey"}, {"key", "HOME"}};
+    // A new press at the timer boundary replaces the old navigation or tap.
+    for (const auto& next : {home, tap}) {
+        macro["onPress"] = QJsonArray{QJsonObject{{"op", "wait"}, {"durationMs", 100}}, next};
+        load(button);
+        assert(key(true) && key(false));
+        now += 100;
+        assert(key(true) && key(false) && events.isEmpty());
+        advance(99);
+        assert(events.isEmpty());
+        advance(1);
+        advance(40);
+        assert(events == (next == home ? QVector<int>({LINUX_KEY_HOME, -LINUX_KEY_HOME})
+                                      : QVector<int>({1, -1})));
+    }
+    // An automatic repeat must not postpone the original run.
+    load(button);
+    assert(key(true));
+    now += 100;
+    assert(key(true, true) && events == QVector<int>({1}));
+    assert(key(false));
+    advance(40);
+    assert(events == QVector<int>({1, -1}));
+
     macro["onPress"] = QJsonArray{tap, back, home};
     load(button);
     assert(key(true) && key(false));
