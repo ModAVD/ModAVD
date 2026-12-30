@@ -6904,6 +6904,66 @@ Show 'no-engine-after-series'
         self.assertEqual(rows["engine-changed"][4], hashlib.sha256(b"other").hexdigest())
 
     @unittest.skipUnless(PWSH, "needs pwsh")
+    def test_issue_only_for_unshipped_platform_is_held_without_network(self):
+        root = self.folder()
+        override = root / "issues.psd1"
+        override.write_text("@{Issues=@(@{Issue=1008;Prs=@();Kind='close';Note='manual'})}", encoding="utf-8")
+        text = self.ps_functions("release-chain.ps1", "Find-Issues") + r"""
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$IssueNumbers = @('1005','1006','1007','1008','1009','1010','1011')
+$IssuesFile = $args[0]
+$script:EngineReusePlan = [pscustomobject]@{omitted=@()}
+$Org = 'ModAVD'
+$Unattended = $true
+function Note([string]$m) { Write-Host $m }
+function Get-PreviousEngineRegistration { }
+function Get-PreviousPublishedSeries { }
+function Get-IssuePatchText { }
+function Read-ReleaseComponents { @{components=@{manager=@{repo='ModAVD/ModAVDManager';commit=('b'*40)}}} }
+function Get-GhJson {
+    $labels = switch ($args[2]) {
+        1005 { @('platform:linux','platform:macos','0-pending-release') }
+        1006 { 'platform:macos' }
+        1007 { @('platform:linux','platform:windows') }
+        1008 { throw 'explicit override should not be queried' }
+        1009 { '0-pending-release' }
+        1010 { @('platform:linux','platform:unknown') }
+        1011 { 'platform:linux' }
+        default { throw 'unexpected issue' }
+    }
+    [pscustomobject]@{state='OPEN';title='fixture';labels=@($labels | ForEach-Object { @{name=$_} })}
+}
+function Invoke-GhRead {
+    if ($args[1] -like '*/timeline') { 'ModAVD/ModAVDManager#796' }
+    elseif ($args[1] -like '*/compare/*') { 'identical' }
+    else { throw 'unexpected query' }
+}
+function Get-IssuePr { @{merge=('a'*40);topics=@();platforms=@();only_notes=$false} }
+$PlatformAssets = [ordered]@{}
+$windows = @(Find-Issues @())
+$PlatformAssets = [ordered]@{'linux-x64'='fixture'}
+$linux = @(Find-Issues @())
+$PlatformAssets = [ordered]@{'macos-arm64'='fixture'}
+$macos = @(Find-Issues @())
+@{windows=$windows;linux=$linux;macos=$macos} | ConvertTo-Json -Depth 8 -Compress
+"""
+        code, got = self.pwsh_script(text, override)
+        self.assertEqual(code, 0, got)
+        rows = json.loads(got.strip().splitlines()[-1])
+        def outcomes(group):
+            for row in group[0]:
+                if row["Kind"] == "hold":
+                    self.assertEqual(row["Prs"], [])
+                    self.assertTrue(row["Note"])
+            return {r["Issue"]: r["Kind"] for r in group[0]}
+        self.assertEqual(outcomes(rows["windows"]), {1005: "hold", 1006: "hold", 1007: "close",
+                         1008: "close", 1009: "close", 1010: "close", 1011: "hold"})
+        self.assertEqual(outcomes(rows["linux"]), {1005: "close", 1006: "hold", 1007: "close",
+                         1008: "close", 1009: "close", 1010: "close", 1011: "close"})
+        self.assertEqual(outcomes(rows["macos"]), {1005: "close", 1006: "close", 1007: "close",
+                         1008: "close", 1009: "close", 1010: "close", 1011: "hold"})
+
+    @unittest.skipUnless(PWSH, "needs pwsh")
     def test_issue_for_unshipped_engine_patch_is_held_without_network(self):
         self.folder()
         text = self.ps_functions("release-chain.ps1", "Find-Issues") + r"""
