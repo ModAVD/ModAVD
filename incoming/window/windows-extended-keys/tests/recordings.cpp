@@ -171,6 +171,17 @@ int main(int argc, char** argv) {
         assert(r.takeStopReason() == (delay > 520 ? Reason::Late : Reason::Normal));
     }
 
+    // Moving to the title bar is not the same as leaving the window.
+    r.discard();
+    assert(map.startRecording());
+    map.inputLost(true);
+    assert(r.recording());
+    r.pause();
+    map.inputLost(true);
+    assert(r.paused() && r.active());
+    map.inputLost();
+    assert(!r.active());
+
     // Finish leaves input available. Emergency stop latches it until resumed.
     r.discard();
     assert(map.startRecording());
