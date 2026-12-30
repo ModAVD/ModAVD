@@ -30,6 +30,7 @@ int main(int argc, char** argv) {
     QJsonObject result;
     panel.apply = [&](QJsonObject value) { result = value; };
     panel.show();
+    assert(!panel.changed());
     panel.alignCanvas(QRect(20, 360, 720, 120), true);
     auto button = [&](QString text) -> QPushButton* {
         for (auto* b : panel.findChildren<QPushButton*>())

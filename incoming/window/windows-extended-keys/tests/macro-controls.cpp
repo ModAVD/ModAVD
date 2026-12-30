@@ -19,13 +19,14 @@ int main(int argc, char** argv) {
     ModavdKeymap::Output out;
     out.snapshot = [&](QObject*, quint32, auto done) { done(doc); };
     std::function<void()> onChange;
+    out.cursorTarget = [](QPointF, std::optional<QPoint>) { return QPointF(.5, .5); };
     out.changed = [&] { if (onChange) onChange(); };
     out.touch = [&](Touch phase, int, QPointF) { events.append(phase == Touch::Down ? 1 : -1); };
     out.key = [&](int code, bool down) { events.append(down ? code : -code); };
     ModavdKeymap map({}, out, [] { return now; });
     map.viewportChanged({800, 400}, 0);
     const QJsonObject caps{{"protocol", 1}, {"execute", QJsonArray{
-        "keymap.v1", "keymap.v2", "extendedKeys.v1", "macro.once.v2", "macro.controls.v2", "macro.pressRelease.v2"}}};
+        "keymap.v1", "keymap.v2", "wheelAim.v1", "extendedKeys.v1", "macro.once.v2", "macro.controls.v2", "macro.pressRelease.v2"}}};
     map.setCapabilities(caps);
     const QJsonObject view{{"displayId", 0}, {"width", 800}, {"height", 400}, {"rotation", 0}};
     const QJsonObject tap{{"op", "tap"}, {"slot", 0}, {"point", QJsonArray{.5, .5}}, {"durationMs", 40}};
@@ -184,6 +185,28 @@ int main(int argc, char** argv) {
         advance(100);
         assert(events == QVector<int>({1, -1, code, -code}));
     }
+
+    // An on-time release cancels a queued press frame before navigation.
+    macro["mode"] = "pressRelease";
+    macro["onRelease"] = QJsonArray{tap};
+    load(button);
+    assert(key(true));
+    now += 40;
+    assert(key(false));
+    advance(40);
+    assert(events == QVector<int>({1, -1}));
+    macro.remove("onRelease");
+    macro["mode"] = "once";
+
+    // The second wheel notch must not tap the screen after navigation.
+    const QJsonObject wheel{{"type", "button"}, {"device", "mouse"}, {"code", "MouseWheelUp"}};
+    const QJsonObject wheelBinding{{"id", "w"}, {"trigger", wheel}, {"action", step}};
+    load(button, QJsonArray{wheelBinding});
+    assert(map.wheelInput(240, 0, {}));
+    assert(key(true) && key(false));
+    advance(40);
+    advance(40);
+    assert(events == QVector<int>({1, -1, LINUX_KEY_HOME, -LINUX_KEY_HOME}));
 
     // The slot error callback can revoke capabilities before beginContact returns.
     QJsonArray full;

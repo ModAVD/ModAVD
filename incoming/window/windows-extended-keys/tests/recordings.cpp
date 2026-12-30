@@ -137,6 +137,40 @@ int main(int argc, char** argv) {
     map.viewportChanged({720, 1280}, 90);
     assert(!r.active() && r.draft()["events"].toArray().size() == 2);
 
+    // One finger has already finished when the pause overtakes the timer.
+    auto split = item;
+    split["events"] = QJsonArray{events[0], events[1], events[2], events[3], events[4]};
+    auto samples = split["events"].toArray();
+    auto last = samples.last().toObject();
+    last["atMs"] = 100;
+    samples.replace(4, last);
+    split["events"] = samples;
+    map.viewportChanged({1280, 720}, 0);
+    log.clear();
+    assert(map.startRecording(split));
+    now += 21;
+    r.pause();
+    now += 300;
+    r.pause();
+    advance(100);
+    r.stop();
+    assert(log == QVector<int>({16, 17, -16, -17, 16, -16}));
+
+    // Resume must not re-press a completed single tap or a stale run.
+    split["events"] = QJsonArray{events[0], events[3]};
+    split["playback"] = QJsonObject{{"speed", 1}, {"loopMode", "count"},
+                                    {"loopCount", 1}, {"loopIntervalMs", 50}};
+    for (int delay : {20, 21, 521}) {
+        log.clear();
+        assert(map.startRecording(split));
+        now += delay;
+        r.pause();
+        now += 800;
+        r.pause();
+        assert(!r.active() && log == QVector<int>({16, -16}));
+        assert(r.takeStopReason() == (delay > 520 ? Reason::Late : Reason::Normal));
+    }
+
     // Finish leaves input available. Emergency stop latches it until resumed.
     r.discard();
     assert(map.startRecording());

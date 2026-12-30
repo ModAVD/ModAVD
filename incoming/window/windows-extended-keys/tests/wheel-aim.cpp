@@ -17,6 +17,7 @@ int main(int argc, char** argv) {
     const QJsonObject aim{{"type", "aim"}, {"center", QJsonArray{0.5, 0.5}}, {"radius", .2}};
     const QJsonObject tap{{"type", "tap"}, {"point", QJsonArray{.2, .3}}, {"durationMs", 40}};
     const QJsonObject wheel{{"type", "button"}, {"device", "mouse"}, {"code", "MouseWheelUp"}};
+    const QJsonObject middle{{"type", "button"}, {"device", "mouse"}, {"code", "MouseMiddle"}};
     const QJsonObject down{{"type", "button"}, {"device", "mouse"}, {"code", "MouseWheelDown"}};
     auto shiftDown = down;
     shiftDown["modifiers"] = QJsonArray{"Shift"};
@@ -25,7 +26,8 @@ int main(int argc, char** argv) {
     const QJsonObject key{{"type", "button"}, {"device", "keyboard"}, {"code", "KeyA"}};
     auto chord = key;
     chord["modifiers"] = QJsonArray{"Shift"};
-    const QJsonArray bindings{QJsonObject{{"id", "back"}, {"trigger", down}, {"action", back}},
+    const QJsonArray bindings{QJsonObject{{"id", "middle"}, {"trigger", middle}, {"action", aim}},
+                              QJsonObject{{"id", "back"}, {"trigger", down}, {"action", back}},
                               QJsonObject{{"id", "home"}, {"trigger", shiftDown}, {"action", home}},
                               QJsonObject{{"id", "chord"}, {"trigger", chord}, {"action", aim}},
                               QJsonObject{{"id", "one"}, {"trigger", wheel}, {"action", tap}},
@@ -62,7 +64,7 @@ int main(int argc, char** argv) {
     map.reload();
     assert(map.runtime()["state"] == "unsupported");
     assert(!map.wheelInput(120, 0, {}));
-    map.setCapabilities({{"protocol", 1}, {"execute", QJsonArray{"keymap.v1", "wheelAim.v1"}}});
+    map.setCapabilities({{"protocol", 1}, {"execute", QJsonArray{"keymap.v1", "wheelAim.v1", "extendedKeys.v1"}}});
     assert(map.wheelInput(-120, 0, {}) && map.wheelInput(-120, 0, {}));
     const QVector<int> twice{LINUX_KEY_BACK, -LINUX_KEY_BACK, LINUX_KEY_BACK, -LINUX_KEY_BACK};
     assert(keys == twice);
@@ -132,6 +134,15 @@ int main(int argc, char** argv) {
     assert(map.startRecording(item) && contacts.size() == 1);
     assert(map.wheelInput(60, 0, {}));
     assert(!recorder.playing() && contacts.isEmpty() && downs == 7);
+    const auto held = Qt::LeftButton | Qt::MiddleButton;
+    assert(map.nativeButtons(held) == held);
+    assert(map.input(-int(Qt::MiddleButton), "MouseMiddle", 0, true, false, true, false));
+    assert(map.nativeButtons(held) == Qt::LeftButton);
+    assert(map.nativeButtons(Qt::MiddleButton) == Qt::NoButton);
+    map.cancel();
+    assert(map.nativeButtons(held) == Qt::LeftButton);
+    assert(map.input(-int(Qt::MiddleButton), "MouseMiddle", 0, false, false, true, false));
+    assert(map.nativeButtons(held) == held);
     map.setTextMode(true);
     assert(!map.wheelInput(120, 0, {}));
 }
