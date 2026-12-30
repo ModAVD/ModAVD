@@ -134,6 +134,8 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
 
+issue 仅标注 `platform:linux` / `platform:macos`、且本版没有任何对应平台成品时，自动生成 `hold` 并保留 `0-pending-release`；显式 `-IssuesFile` 仍优先。
+
 `-Build` 是共享文件所属的经典引擎构建号，固定写 0.53。`-MinUpdater` 是能直接升级到本版的最低版本，要填已经正式发布、带两个引擎的整包，现在是 0.54.0。发版工具和组件配置跟随调用方，进包文件取自 `release/<X>.<Y>`。不用为更新工具把 main 并进发版线。
 
 先用 `-DryRun -Until plan` 查看选择。新发版线、进包内容变化或独立窗口按本版重编时，照常走发版提交、PR 和发布后并回。同一发版线从上一版 tag 到分支头进包内容未变时，使用分离 HEAD，跳过建分支、提交、发版 PR 和并回。发版记录作为 GitHub Release 附件上传，tag 指向核过的发版分支头。

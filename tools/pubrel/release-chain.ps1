@@ -1842,7 +1842,18 @@ function Find-Issues([object[]]$sources) {
             Note "#$n（hold）：$reason"; continue
         }
         if ($override.ContainsKey($n)) { $out += , $override[$n]; Note "#$n：按 $IssuesFile"; continue }
-        $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title'
+        $issue = Get-GhJson issue view $n --repo "$Org/ModAVD" --json 'state,title,labels'
+        $platforms = @($issue.labels | ForEach-Object name | Where-Object { $_ -clike 'platform:*' })
+        # 只有明确标为 Linux/macOS、且这一版没有相关平台成品的 issue 才保留；不改变未标注或其它平台的处理。
+        if ($platforms.Count -and -not @($platforms | Where-Object { $_ -cnotin @('platform:linux', 'platform:macos') }).Count) {
+            $shipped = (($platforms -ccontains 'platform:linux') -and @($PlatformAssets.Keys -clike 'linux-*').Count) -or
+                       (($platforms -ccontains 'platform:macos') -and @($PlatformAssets.Keys -clike 'macos-*').Count)
+            if (-not $shipped) {
+                $reason = "这一版没有 issue 所涉及的平台成品（$($platforms -join '、')），保留到对应平台发出。"
+                $out += , @{ Issue = $n; Prs = @(); Kind = 'hold'; Note = $reason }
+                Note "#$n（hold）：$reason"; continue
+            }
+        }
         $kind = if ($issue.state -eq 'CLOSED') { 'comment' } else { 'close' }
         $jq = '.[] | select(.event == "cross-referenced" and .source.issue.pull_request.merged_at != null) | "\(.source.issue.repository.full_name)#\(.source.issue.number)"'
         $kept = @(); $unshipped = @(); $unshippedEngine = @(); $absent = @(); $present = @(); $onMain = @(); $inBranch = $false
