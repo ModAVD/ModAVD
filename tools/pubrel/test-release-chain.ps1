@@ -40,7 +40,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
     'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
-    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText', 'Get-EngineSourcesOnGitHub')
+    'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText', 'Get-EngineSourcesOnGitHub', 'Copy-PreviousRecords')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
 }
@@ -1624,6 +1624,26 @@ Write-Host '== Preflight of the main flow'
         Check-Throws { Run-Preflight -Until plan } '一个平台都不带' 'and needs another platform'
     }
     Remove-Variable -Scope Script -Name PreflightState
+}
+# 接着上一版的记录写，先写在发版分支上的这一版要扣下的说明留着
+& {
+    $WorkRoot = Join-Path $OwnRoot 'previous-records'
+    $Wt = Join-Path $WorkRoot 'ModAVD'; $PreviousDir = Join-Path $WorkRoot 'history'; $Version = '0.60.0'; $Utf8 = [Text.UTF8Encoding]::new($false)
+    $own = Join-Path $Wt 'tools/pubrel/config'
+    New-Item -ItemType Directory -Force $own, $PreviousDir | Out-Null
+    Write-Lf (Join-Path $PreviousDir 'changelog.json') '{"v0.59.0":"published"}'
+    Write-Lf (Join-Path $PreviousDir 'changelog-held.json') '{"v0.59.0":{"ModAVD":["old.fix.md"]}}'
+    foreach ($config in $own, (Join-Path $WorkRoot 'config')) {
+        Write-Lf (Join-Path $own 'changelog.json') '{"v0.59.0":"draft"}'
+        Write-Lf (Join-Path $own 'changelog-held.json') '{"v0.60.0":{"ModAVDManager":["linux.fix.md"]},"v0.59.0":{"ModAVD":["draft.fix.md"]}}'
+        Copy-PreviousRecords $config
+        $held = Get-Content -LiteralPath (Join-Path $config 'changelog-held.json') -Raw | ConvertFrom-Json -AsHashtable
+        Check ($held['v0.60.0'].ModAVDManager -join ',' -ceq 'linux.fix.md') 'what the release branch holds for this version is kept'
+        Check ($held['v0.59.0'].ModAVD -join ',' -ceq 'old.fix.md' -and (Get-Content -LiteralPath (Join-Path $config 'changelog.json') -Raw) -match 'published') 'everything else is the record of the previous release'
+    }
+    Write-Lf (Join-Path $own 'changelog-held.json') '{}'
+    Copy-PreviousRecords $own
+    Check ((Get-FileHash -LiteralPath (Join-Path $own 'changelog-held.json')).Hash -ceq (Get-FileHash -LiteralPath (Join-Path $PreviousDir 'changelog-held.json')).Hash) 'without such an entry the record is copied as it is'
 }
 # 核对窗口来源的提交只取一次，登记每次都核
 & {

@@ -37,7 +37,7 @@ No button to approve? The first job is probably still running, or an earlier run
 
 It stops, and the local procedure below applies, when the major version changes, when the minor version changes without a rebuilt engine, when the engine's patches have a new baseline or a patch group appears for the first time, and for a version without Windows. It also stops when nothing changed since the previous version.
 
-**Two things it cannot see, so you have to**: something the user has to do needs a note written by hand (`-Note`), and a note that should not be announced with this version has to be held back (`-Hold`), such as a component's note that is only about macOS. If the summary has such a thing, do not approve; use the local procedure.
+**Two things it cannot see, so you have to**: something the user has to do needs a note written by hand (`-Note`), which takes the local procedure. A note that should not be announced with this version, such as a component's note that is only about macOS, goes into `tools/pubrel/config/changelog-held.json` under `v<this version>` first, through a pull request: on `main` while the release branch does not exist, on `release/<X>.<Y>` once it does. It then stays held in later versions. If the summary has something wrong, do not approve.
 
 <a id="a-version-with-a-new-window"></a>
 

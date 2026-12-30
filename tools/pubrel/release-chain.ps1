@@ -2007,6 +2007,21 @@ function Write-ReleaseRecords([string]$Root) {
     }
 }
 
+# 更新内容接着上一版的记录写。发版分支上先写好的、这一版要扣下的说明留着（在 GitHub 上发给不了 -Hold）
+function Copy-PreviousRecords([string]$config) {
+    $own = Join-Path $Wt 'tools/pubrel/config/changelog-held.json'
+    $ahead = if (Test-Path -LiteralPath $own) { (Get-Content -LiteralPath $own -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable)["v$Version"] }
+    New-Item -ItemType Directory -Force $config | Out-Null
+    foreach ($name in 'changelog.json', 'changelog-held.json') {
+        Copy-Item -LiteralPath (Join-Path $PreviousDir $name) -Destination $config -Force
+    }
+    if (-not $ahead) { return }
+    $file = Join-Path $config 'changelog-held.json'
+    $held = Get-Content -LiteralPath $file -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+    $held["v$Version"] = $ahead
+    Write-Lf $file ($held | ConvertTo-Json -Depth 5)
+}
+
 function Assert-AttachmentPackage {
     $hint = '换新工作目录加 -RequireReleasePr 走发版 PR'
     if ((Invoke-Git $Wt rev-parse HEAD) -cne $Route.Head -or (Invoke-Git $Wt status --porcelain --untracked-files=all)) {
@@ -2348,10 +2363,7 @@ try {
     $config = if ($Route.Attachments) { Join-Path $WorkRoot 'config' } else { Join-Path $Wt 'tools/pubrel/config' }
     $Changelog = Join-Path $config 'changelog.json'
     if ($PreviousDir -and $State.historyTag -cne $prevTag) {
-        New-Item -ItemType Directory -Force $config | Out-Null
-        foreach ($name in 'changelog.json', 'changelog-held.json') {
-            Copy-Item -LiteralPath (Join-Path $PreviousDir $name) -Destination $config -Force
-        }
+        Copy-PreviousRecords $config
         $State.historyTag = $prevTag
     }
     if ($WithoutWindows) { $ResolvedComponents = Save-PreviousComponents }
