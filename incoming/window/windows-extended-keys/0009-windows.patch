@@ -1,0 +1,30 @@
+From d89bb297df00e76fc1a9fc99b0c6f52ccabb9a17 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 14:22:36 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=BD=95=E5=88=B6=E6=97=B6=E4=BF=9D?=
+ =?UTF-8?q?=E7=95=99=E6=98=A0=E5=B0=84=E5=88=B0=E5=AE=89=E5=8D=93=E8=BF=94?=
+ =?UTF-8?q?=E5=9B=9E=E7=9A=84=E5=AE=A2=E4=BD=93=E6=8C=89=E9=94=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新引擎通过客体按键通道发送返回。只在该通道把 Esc 解释为返回时记录按下，避免回放漏掉两次点按之间的导航。
+---
+ .../aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp     | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 09f1a744fd4..3f9653311d0 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3599,6 +3599,10 @@ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+             } else if (eventType == kEventKeyDown) {
+                 if (event.u.key.keycode == LINUX_KEY_BACK) recorder.navigation("BACK");
+                 if (event.u.key.keycode == LINUX_KEY_HOME) recorder.navigation("HOME");
++            } else if (eventType == kEventKeymapGuestKeyDown &&
++                       event.u.key.keycode == LINUX_KEY_ESC && keymapGuestKeyIsBack()) {
++                // Next maps guest Escape to Android Back without a second kEventKeyDown.
++                recorder.navigation("BACK");
+             }
+         }
+     }
