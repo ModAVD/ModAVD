@@ -1,0 +1,63 @@
+From 27de0c10b81f125a73d1dd5be693beff3ff6158d Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:11:35 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=85=88=E8=AF=86=E5=88=AB=E5=85=B1?=
+ =?UTF-8?q?=E4=BA=AB=E8=99=9A=E6=8B=9F=E9=94=AE=E7=9A=84=E5=81=9C=E6=AD=A2?=
+ =?UTF-8?q?=E6=8C=89=E9=94=AE=EF=BC=8C=E8=A7=A6=E7=82=B9=E5=B7=B2=E6=BB=A1?=
+ =?UTF-8?q?=E6=97=B6=E5=AE=89=E5=85=A8=E5=8F=96=E6=B6=88=E8=BF=9E=E7=BB=AD?=
+ =?UTF-8?q?=E7=82=B9=E6=8C=89?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../src/android/skin/qt/modavd-keymap.cpp     | 22 ++++++++++---------
+ 1 file changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 630bf7e7ccf..0db5f61915e 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -907,6 +907,13 @@ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+                          std::optional<QPoint> mousePosition) {
+     // A physical re-press can arrive before the timer event for an expired UP.
+     const int bit = modifier(code);
++    // Paired keys share Windows' repeat flag. Recognize a new physical
++    // press before deciding whether a toggle should stop a due iteration.
++    if (down && repeat && !bit && !mPresses.contains(id)) {
++        const int otherScan = modavdKeymapPairedScan(id);
++        const auto other = mPresses.constFind(otherScan);
++        if (otherScan && other != mPresses.cend() && other->owner != Owner::Wait) repeat = false;
++    }
+     // Process stop edges before a due frame. A release or toggle must not
+     // start another iteration while the timer event is still queued.
+     if (mTimer.isActive() && mNow() >= mNextTick) {
+@@ -948,15 +955,9 @@ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+         if (it != mPresses.cend()) return it->owner != Owner::Native;
+         // Windows sets bit 30 on the second side's first WM_KEYDOWN because
+         // VK_SHIFT, VK_CONTROL and VK_MENU describe both physical switches.
+-        if (bit) {
+-            if (!std::any_of(mPresses.cbegin(), mPresses.cend(), [bit](const Press& p) {
+-                    return p.modifier == bit && p.owner == Owner::Modifier;
+-                })) return false;
+-        } else {
+-            const int otherScan = modavdKeymapPairedScan(id);
+-            const auto other = mPresses.constFind(otherScan);
+-            if (!otherScan || other == mPresses.cend() || other->owner == Owner::Wait) return false;
+-        }
++        if (!bit || !std::any_of(mPresses.cbegin(), mPresses.cend(), [bit](const Press& p) {
++                return p.modifier == bit && p.owner == Owner::Modifier;
++            })) return false;
+     }
+     if (mPresses.contains(id)) release(id, false);  // Key up went to another app.
+     if (!inContent || !ready()) return false;
+@@ -1136,7 +1137,8 @@ void ModavdKeymap::advanceSequence(int rule, qint64 now) {
+     run->due = now + step.duration;
+     if (step.point) {
+         if (!beginContact(rule, *step.point, now)) {
+-            mSequences.erase(run);
++            // Reporting a slot error can synchronously cancel the sequence.
++            mSequences.remove(rule);
+             return;
+         }
+         mOutput.touch(Touch::Down, mContacts[rule].id, *step.point);
