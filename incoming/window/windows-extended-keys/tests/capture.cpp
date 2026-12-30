@@ -20,6 +20,7 @@ bool paired = true;
 bool leanChinese() { return false; }
 namespace modavd::keymap {
 void dress(QWidget*) {}
+bool canEditWheelAim() { return paired; }
 bool canEditExtendedKeys() { return paired; }
 }
 
