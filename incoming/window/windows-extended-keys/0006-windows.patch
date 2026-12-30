@@ -1,0 +1,946 @@
+From 7cfdc5bf655bbde57d5dfb796cf515dec3e35ae0 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:08:56 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=BD=95=E5=88=B6=E8=A7=A6=E6=91=B8?=
+ =?UTF-8?q?=E5=92=8C=E5=AF=BC=E8=88=AA=E6=93=8D=E4=BD=9C=EF=BC=8C=E6=8C=89?=
+ =?UTF-8?q?=E6=8C=87=E5=AE=9A=E9=80=9F=E5=BA=A6=E5=92=8C=E6=AC=A1=E6=95=B0?=
+ =?UTF-8?q?=E5=9B=9E=E6=94=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../android/skin/qt/emulator-qt-window.cpp    |  36 +++
+ .../src/android/skin/qt/emulator-qt-window.h  |   1 +
+ .../android/skin/qt/modavd-keymap-save.cpp    |  40 ++-
+ .../src/android/skin/qt/modavd-keymap-save.h  |   2 +
+ .../src/android/skin/qt/modavd-keymap.cpp     |  40 ++-
+ .../src/android/skin/qt/modavd-keymap.h       |   6 +-
+ .../android/skin/qt/modavd-recording-dialog.h | 202 +++++++++++++++
+ .../src/android/skin/qt/modavd-recording.h    | 229 ++++++++++++++++++
+ .../src/android/skin/qt/next-panel.cpp        |   4 +
+ .../src/android/skin/qt/next-title-bar.cpp    |  32 ++-
+ .../src/android/skin/qt/next-title-bar.h      |   4 +
+ .../src/android/skin/qt/tool-window.cpp       |  50 +++-
+ 12 files changed, 635 insertions(+), 11 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 61498deafd8..09f1a744fd4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3567,6 +3567,42 @@ std::chrono::nanoseconds EmulatorQtWindow::planNextPoll(
+ 
+ void EmulatorQtWindow::queueSkinEvent(SkinEvent event) {
+     const auto eventType = event.type;
++#ifdef _WIN32
++    // Observe the final display-0 stream after key mapping consumed its inputs.
++    // The queue also has non-UI producers. Never inspect UI state on their threads.
++    if (QThread::currentThread() == thread() && mKeymap) {
++        auto& recorder = mKeymap->recording();
++        if (recorder.playing() && eventType == kEventMouseButtonDown) recorder.stop();
++        if (recorder.recording()) {
++            const auto capture = [&](qint64 id, int x, int y, bool down, bool up) {
++                const auto view = keymapContentRect();
++                if (view.width() < 2 || view.height() < 2 || (down && !view.contains(x, y))) return;
++                recorder.touch(down ? "touchDown" : up ? "touchUp" : "touchMove", id,
++                    {std::clamp(double(x - view.left()) / (view.width() - 1), 0., 1.),
++                     std::clamp(double(y - view.top()) / (view.height() - 1), 0., 1.)});
++            };
++            if (eventType == kEventTouchBegin || eventType == kEventTouchUpdate ||
++                eventType == kEventTouchEnd) {
++                const auto& p = event.u.multi_touch_point;
++                if (!p.display_id) capture(p.id, p.x, p.y, eventType == kEventTouchBegin,
++                                            eventType == kEventTouchEnd);
++            } else if (eventType == kEventMouseButtonDown || eventType == kEventMouseMotion ||
++                       eventType == kEventMouseButtonUp) {
++                const auto& p = event.u.mouse;
++                // Normal left clicks also carry relative deltas. Only a real
++                // virtio mouse bypasses Android's touch translation.
++                if (!p.display_id && !feature_is_enabled(kFeature_VirtioMouse) &&
++                    !feature_is_enabled(kFeature_VirtioTablet) &&
++                    (eventType == kEventMouseMotion || p.button == kMouseButtonLeft))
++                    capture(qint64(1) << 32, p.x, p.y, eventType == kEventMouseButtonDown,
++                            eventType == kEventMouseButtonUp);
++            } else if (eventType == kEventKeyDown) {
++                if (event.u.key.keycode == LINUX_KEY_BACK) recorder.navigation("BACK");
++                if (event.u.key.keycode == LINUX_KEY_HOME) recorder.navigation("HOME");
++            }
++        }
++    }
++#endif
+     const auto rotationEventLayout =
+             (eventType == kEventLayoutRotate)
+                     ? makeOptional(event.u.layout_rotation.rotation)
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 0cbc36865ca..078191efb50 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -415,6 +415,7 @@ public:
+     QSize keymapGuestSize() const;
+     int keymapGuestRotation() const;
+     QString keymapStatus() const;
++    ModavdKeymap* recordingHost() const { return mKeymap.get(); }
+     bool hasKeymap() const { return mKeymap != nullptr; }
+     bool keymapGuestKeyIsBack() const;
+     void setKeymapGuestKeyReplayWindow(int ms);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 4a368cebd0f..456c76de37d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -178,8 +178,9 @@ class ChildProcessScope {
+ 
+ class SaveProcess : public QProcess {
+    public:
+-    SaveProcess(QObject* owner, std::function<void(QJsonObject, QString)> finished)
+-        : QProcess(owner), mFinished(std::move(finished)) {
++    SaveProcess(QObject* owner, std::function<void(QJsonObject, QString)> finished,
++                bool recordings = false)
++        : QProcess(owner), mFinished(std::move(finished)), mRecordings(recordings) {
+         setCreateProcessArgumentsModifier([this](CreateProcessArguments* args) {
+             args->applicationName = reinterpret_cast<const wchar_t*>(mExecutable.utf16());
+             mChild.restrictHandles(args);
+@@ -229,6 +230,11 @@ class SaveProcess : public QProcess {
+                     if (status != NormalExit || code != 0) {
+                         const auto error = reply.value("error").toObject();
+                         const auto reason = error.value("details").toObject().value("reason");
++                        if (mRecordings && reason == "revision_conflict") {
++                            complete({}, message("Recordings changed. Reopen the library and try again.",
++                                                 "录制库已更新，请重新打开后再试。"));
++                            return;
++                        }
+                         if (reason == "revision_conflict") {
+                             complete({}, message("The saved profiles changed. Save a copy of your draft before reloading.",
+                                                  "方案已被其他操作更新。请先另存草稿，再重新加载。"));
+@@ -247,8 +253,14 @@ class SaveProcess : public QProcess {
+                                          : details);
+                         return;
+                     }
+-                    const QJsonObject saved = reply.value("ok").toBool()
+-                        ? checkedDocument(reply.value("data").toObject()) : QJsonObject();
++                    const auto data = reply.value("data").toObject();
++                    QJsonObject saved;
++                    if (reply.value("ok").toBool()) {
++                        if (!mRecordings) saved = checkedDocument(data);
++                        else if (data["format"] == "modavd-record" && data["schemaVersion"] == 1 &&
++                                 data["revision"].isDouble() && data["recordings"].isArray())
++                            saved = data;
++                    }
+                     complete(
+                         saved,
+                         saved.isEmpty()
+@@ -307,6 +319,7 @@ class SaveProcess : public QProcess {
+ 
+     ChildProcessScope mChild;
+     std::function<void(QJsonObject, QString)> mFinished;
++    const bool mRecordings;
+     QTimer mDeadline;
+     QString mExecutable;
+     QByteArray mOutput;
+@@ -357,6 +370,25 @@ QString beginNextSession() {
+     return document;
+ }
+ 
++void recordingLibrary(QObject* owner, const QJsonObject& draft,
++                      std::function<void(QJsonObject, QString)> finished) {
++    const bool write = !draft.isEmpty();
++    const auto bytes = write ? QJsonDocument(draft).toJson(QJsonDocument::Compact) : QByteArray{};
++    if (nextContext.isEmpty() || !QFileInfo(managerCli()).isFile()) {
++        finished({}, message("Open the window from ModAVD Manager.", "请从管理器打开窗口。"));
++        return;
++    }
++    if (bytes.size() > kMaxDocumentBytes) {
++        finished({}, message("The recording library exceeds 8 MiB.", "录制库超过 8 MiB。"));
++        return;
++    }
++    QStringList args{"--root", managerRoot(), "keymap", write ? "save-recordings" : "recordings",
++                     QString::number(instanceIndex())};
++    if (write) args << "--expect-revision" << QString::number(draft["revision"].toInteger());
++    auto* process = new SaveProcess(owner, std::move(finished), true);
++    process->begin(managerCli(), args, bytes, write ? 30000 : 10000);
++}
++
+ void requestSnapshot(QObject* owner, quint32 epoch, std::function<void(QJsonObject)> finished) {
+     if (nextContext.isEmpty() || !epoch || !QFileInfo(managerCli()).isFile()) {
+         finished({});
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+index c2934324a50..e0a92a4d6ba 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+@@ -31,6 +31,8 @@ bool canEditExtendedKeys();
+ bool canEditGuestKey(const QString& key);
+ #ifdef _WIN32
+ QString beginNextSession();
++void recordingLibrary(QObject* owner, const QJsonObject& draft,
++                      std::function<void(QJsonObject, QString)> finished);
+ void requestSnapshot(QObject* owner, quint32 epoch, std::function<void(QJsonObject)> finished);
+ QJsonObject windowCapabilities(bool hasKeyboard);
+ void reportWindowCapabilities(quintptr window, QJsonObject capabilities,
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 1e87de4a554..c19758c3a62 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -243,7 +243,27 @@ bool modavdKeymapViewportMatches(const QJsonObject& v, QSize size, int rotation)
+ }
+ 
+ ModavdKeymap::ModavdKeymap(QString path, Output output, Clock clock)
+-    : mPath(std::move(path)), mOutput(std::move(output)), mNow(clock ? clock : monotonicMilliseconds) {
++    : mPath(std::move(path)), mOutput(std::move(output)), mNow(clock ? clock : monotonicMilliseconds),
++      mRecording(mNow, [this](const QString& op, int slot, QPointF point) {
++          if (op == "BACK" || op == "HOME") {
++              const int key = op == "BACK" ? LINUX_KEY_BACK : LINUX_KEY_HOME;
++              mOutput.key(key, true);
++              mOutput.key(key, false);
++              return true;
++          }
++          // Keep replay owners outside the v2 macro owner range.
++          const int owner = -4096 - slot;
++          if (op == "touchDown") {
++              if (!roomFor(1) || !beginContact(owner, point, mNow())) return false;
++              mOutput.touch(Touch::Down, mContacts[owner].id, point);
++          } else if (op == "touchMove") {
++              move(owner, point);
++          } else {
++              if (mContacts.contains(owner)) mContacts[owner].position = point;
++              end(owner);
++          }
++          return true;
++      }, [this] { mOutput.changed(); }) {
+     mTimer.setTimerType(Qt::PreciseTimer);
+     QObject::connect(&mTimer, &QTimer::timeout, &mTimer, [this] { tick(); });
+     if (!mPath.isEmpty()) {
+@@ -809,6 +829,18 @@ void ModavdKeymap::guestState(bool running, bool reset) {
+     else mOutput.changed();
+ }
+ 
++bool ModavdKeymap::startRecording(const QJsonObject& playback) {
++    if (!mOutput.snapshot || !mGuestRunning || mLoading || mTextMode || mEditing ||
++        mEmergencyStopped || mRecording.active() || mSize.isEmpty() || mNative.count()) return false;
++    if (!playback.isEmpty() &&
++        !modavdKeymapViewportMatches(playback["viewport"].toObject(), mSize, mRotation)) return false;
++    if (playback.isEmpty() && !mRecording.draft().isEmpty()) return false;
++    cancel();
++    if (!playback.isEmpty()) return mRecording.play(playback);
++    return mRecording.start({{"displayId", 0}, {"width", mSize.width()},
++                             {"height", mSize.height()}, {"rotation", mRotation}});
++}
++
+ void ModavdKeymap::inputLost() {
+     cancelNativeTouches();
+     if (mNative.pen(Touch::Up, false)) {
+@@ -819,6 +851,7 @@ void ModavdKeymap::inputLost() {
+ }
+ 
+ void ModavdKeymap::cancel() {
++    mRecording.stop();
+     cancelExcept(-1);
+     updateLoopState();
+ }
+@@ -892,6 +925,7 @@ void ModavdKeymap::cancelNativeTouches(std::optional<quintptr> device) {
+ }
+ 
+ void ModavdKeymap::prepareNativeInput() {
++    if (mRecording.playing()) mRecording.stop();
+     for (auto it = mPresses.begin(); it != mPresses.end(); ++it) {
+         if (it->owner == Owner::Modifier && !it->guestDown &&
+             !(it->rule >= 0 && mRules[it->rule].immediate)) {
+@@ -905,6 +939,7 @@ void ModavdKeymap::prepareNativeInput() {
+ bool ModavdKeymap::input(int id, const QString& code, int mods, bool down,
+                          bool repeat, bool inContent, bool reserved, bool otherHeld,
+                          std::optional<QPoint> mousePosition) {
++    if (down && mRecording.playing()) mRecording.stop();
+     // A physical re-press can arrive before the timer event for an expired UP.
+     const int bit = modifier(code);
+     // Paired keys share Windows' repeat flag. Recognize a new physical
+@@ -1069,7 +1104,8 @@ void ModavdKeymap::start(int rule, quint64 order, std::optional<QPoint> mousePos
+         return;
+     }
+     if (r.action == Action::Back || r.action == Action::Home) {
+-        cancel();
++        cancelExcept(-1);
++        updateLoopState();
+         const int key = r.action == Action::Home ? LINUX_KEY_HOME : LINUX_KEY_BACK;
+         mOutput.key(key, true);
+         mOutput.key(key, false);
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index 504de55aa8b..e17582d849f 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -15,6 +15,7 @@
+ #include <functional>
+ 
+ #include "modavd-native-contacts.h"
++#include "modavd-recording.h"
+ 
+ std::optional<int> modavdKeymapSequenceRemainingMs(const QJsonObject& action);
+ QString modavdKeymapCodeForScan(int scan);
+@@ -61,8 +62,10 @@ public:
+     void setCapabilities(const QJsonObject& capabilities);
+     void setEditing(bool editing);
+     void setPaused(bool paused);
++    ModavdRecording& recording() { return mRecording; }
++    bool startRecording(const QJsonObject& playback = {});
+     bool showEmergencyStop() const {
+-        return mOutput.snapshot && (mEmergencyStopped || mDocument["enabled"].toBool());
++        return mOutput.snapshot && (mRecording.active() || mEmergencyStopped || mDocument["enabled"].toBool());
+     }
+     bool looping() const { return mLooping; }
+     bool emergencyStopped() const { return mEmergencyStopped; }
+@@ -195,6 +198,7 @@ private:
+     QTimer mReadRetry;
+     QTimer mTimer;
+     Clock mNow;
++    ModavdRecording mRecording;
+     qint64 mNextTick = 0;
+     QJsonObject mDocument, mProfile;
+     QVector<Rule> mRules;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
+new file mode 100644
+index 00000000000..4541fe6b516
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
+@@ -0,0 +1,202 @@
++// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
++#pragma once
++#include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/modavd-keymap-save.h"
++#include "android/skin/qt/modavd-keymap-style.h"
++#include "android/skin/qt/emulator-qt-window.h"
++
++#include <QComboBox>
++#include <QDateTime>
++#include <QDialog>
++#include <QFormLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QMessageBox>
++#include <QPushButton>
++#include <QSpinBox>
++#include <QUuid>
++#include <QVBoxLayout>
++
++namespace modavd::keymap {
++
++// The window owns the unsaved gesture, including when the panel is dismissed
++// or a revision conflict requires reopening the library.
++class RecordingDialog final : public QDialog {
++public:
++    RecordingDialog(QWidget* parent, EmulatorQtWindow* window) : QDialog(parent), mWindow(window) {
++        setAttribute(Qt::WA_DeleteOnClose);
++        setWindowTitle(leanText("Operation recordings", "操作录制"));
++        setMinimumWidth(420);
++        dress(this);
++        auto* layout = new QVBoxLayout(this);
++        auto* form = new QFormLayout;
++        layout->addLayout(form);
++        form->addRow(leanText("Recording", "录制脚本"), mList);
++        form->addRow(leanText("Name", "名称"), mName);
++        mName->setMaxLength(256);  // The manager counts Unicode code points.
++        form->addRow(leanText("Speed", "回放速度"), mSpeed);
++        for (double speed : {.5, 1., 1.5, 2., 3., 4.})
++            mSpeed->addItem(QString::number(speed) + QStringLiteral("×"), speed);
++        form->addRow(leanText("Stop", "停止条件"), mMode);
++        mMode->addItem(leanText("After repetitions", "按次数"), "count");
++        mMode->addItem(leanText("After duration", "按时长"), "duration");
++        mMode->addItem(leanText("Manually", "手动停止"), "manual");
++        mCount->setRange(1, 10000);
++        mDuration->setRange(1, 86400000);
++        mInterval->setRange(20, 60000);
++        form->addRow(leanText("Repetitions", "回放次数"), mCount);
++        form->addRow(leanText("Duration (ms)", "总时长（毫秒）"), mDuration);
++        form->addRow(leanText("Interval (ms)", "间隔（毫秒）"), mInterval);
++        connect(mMode, &QComboBox::currentIndexChanged, this, [this, form](int index) {
++            form->setRowVisible(mCount, index == 0);
++            form->setRowVisible(mDuration, index == 1);
++        });
++        mMode->setCurrentIndex(-1);
++        mMode->setCurrentIndex(0);
++        layout->addWidget(mInfo);
++        mInfo->setTextFormat(Qt::PlainText);
++        mInfo->setWordWrap(true);
++        setRole(mInfo, "note");
++        auto* actions = new QHBoxLayout;
++        layout->addLayout(actions);
++        auto button = [&](const QString& label, const char* role, auto handler) {
++            auto* b = new QPushButton(label);
++            setRole(b, role);
++            actions->addWidget(b);
++            connect(b, &QPushButton::clicked, this, handler);
++            return b;
++        };
++        mRecord = button(leanText("Record", "开始录制"), "tonal", [this] { launch({}); });
++        actions->addStretch();
++        mDelete = button(leanText("Delete", "删除"), "danger", [this] {
++            if (QMessageBox::question(this, windowTitle(),
++                    leanText("Delete this recording?", "删除这条录制？"),
++                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
++            if (draftSelected()) {
++                if (auto* host = mWindow->recordingHost()) host->recording().discard();
++                populate(mLibrary);
++            } else write(true);
++        });
++        mSave = button(leanText("Save", "保存"), "tonal", [this] { write(false); });
++        mPlay = button(leanText("Play", "回放"), "primary", [this] { launch(selected()); });
++        connect(mList, &QComboBox::currentIndexChanged, this, [this] { select(); });
++        setEnabled(false);
++        mInfo->setText(leanText("Loading recordings", "正在读取录制"));
++        recordingLibrary(this, {}, [this](QJsonObject lib, QString error) {
++            if (error.isEmpty()) populate(lib);
++            else {
++                setEnabled(true);
++                for (auto* b : {mRecord, mPlay, mSave, mDelete}) b->setEnabled(false);
++                mInfo->setText(error);
++            }
++        });
++    }
++
++private:
++    bool draftSelected() const { return mList->currentIndex() >= 0 && mList->currentData().toInt() < 0; }
++    void populate(QJsonObject lib, const QString& focus = {}) {
++        mLibrary = lib;
++        setEnabled(true);
++        auto* host = mWindow->recordingHost();
++        if (!host) { reject(); return; }
++        const auto& draft = host->recording().draft();
++        mList->blockSignals(true);
++        mList->clear();
++        mRecord->setEnabled(draft.isEmpty() && lib["recordings"].toArray().size() < 128);
++        if (!draft.isEmpty()) mList->addItem(leanText("Unsaved recording", "未保存的录制"), -1);
++        const auto list = lib["recordings"].toArray();
++        for (int i = 0; i < list.size(); ++i) {
++            auto item = list[i].toObject();
++            mList->addItem(item["name"].toString(), i);
++            if (item["id"].toString() == focus) mList->setCurrentIndex(mList->count() - 1);
++        }
++        mList->blockSignals(false);
++        select();
++    }
++    void select() {
++        const bool enabled = mList->currentIndex() >= 0;
++        for (auto* b : {mPlay, mSave, mDelete}) b->setEnabled(enabled);
++        for (QWidget* w : QList<QWidget*>{mName, mSpeed, mMode, mInterval, mDuration, mCount})
++            w->setEnabled(enabled);
++        if (!enabled) {
++            mName->clear();
++            mSpeed->setCurrentIndex(1);
++            mInterval->setValue(500);
++            mInfo->setText(leanText("Record taps, swipes and navigation in the Android window.",
++                                    "在安卓画面上录制点按、滑动和导航操作"));
++            return;
++        }
++        auto* host = mWindow->recordingHost();
++        if (!host) { reject(); return; }
++        if (draftSelected()) {
++            mItem = host->recording().draft();
++            mItem["id"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
++            if (!mItem.contains("name"))
++                mItem["name"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH-mm-ss");
++        } else mItem = mLibrary["recordings"].toArray().at(mList->currentData().toInt()).toObject();
++        mName->setText(mItem["name"].toString());
++        const auto p = mItem["playback"].toObject();
++        const auto speed = p["speed"].toDouble();
++        if (mSpeed->findData(speed) < 0)
++            mSpeed->addItem(QString::number(speed) + QStringLiteral("×"), speed);
++        mSpeed->setCurrentIndex(mSpeed->findData(speed));
++        mMode->setCurrentIndex(mMode->findData(p["loopMode"].toString()));
++        mCount->setValue(p["loopCount"].toInt(1));
++        mDuration->setValue(p["loopDurationMs"].toInt(10000));
++        mInterval->setValue(p["loopIntervalMs"].toInt());
++        const auto events = mItem["events"].toArray();
++        auto summary = leanText("%1 events · %2 ms", "%1 个事件 · %2 毫秒")
++                .arg(events.size()).arg(events.last().toObject()["atMs"].toInt());
++        if (draftSelected() && host->recording().limited())
++            summary += leanText(" · Recording limit reached", " · 已达到录制上限");
++        if (mLibrary["recordings"].toArray().size() >= 128)
++            summary += leanText(" · Library full (128)", " · 录制库已满（128 条）");
++        mInfo->setText(summary);
++    }
++    QJsonObject selected() const {
++        QJsonObject item = mItem;
++        item["name"] = mName->text().trimmed();
++        QJsonObject p{{"speed", mSpeed->currentData().toDouble()},
++                      {"loopMode", mMode->currentData().toString()}, {"loopIntervalMs", mInterval->value()}};
++        if (mMode->currentIndex() == 0) p["loopCount"] = mCount->value();
++        if (mMode->currentIndex() == 1) p["loopDurationMs"] = mDuration->value();
++        item["playback"] = p;
++        return item;
++    }
++    void write(bool remove) {
++        auto library = mLibrary;
++        auto items = library["recordings"].toArray();
++        const auto index = mList->currentData().toInt();
++        const auto item = selected();
++        if (remove) items.removeAt(index);
++        else if (index < 0) items.append(item);
++        else items.replace(index, item);
++        library["recordings"] = items;
++        setEnabled(false);
++        recordingLibrary(this, library, [this, index, item](QJsonObject lib, QString error) {
++            setEnabled(true);
++            if (!error.isEmpty()) { mInfo->setText(error); return; }
++            if (index < 0 && mWindow->recordingHost()) mWindow->recordingHost()->recording().discard();
++            populate(lib, item["id"].toString());
++        });
++    }
++    void launch(QJsonObject playback) {
++        if (draftSelected() && !playback.isEmpty() && mWindow->recordingHost())
++            mWindow->recordingHost()->recording().rememberOptions(playback);
++        accept();
++        QTimer::singleShot(0, mWindow, [window = mWindow, playback] {
++            auto* host = window->recordingHost();
++            if (!host || !window->isActiveWindow() || !host->startRecording(playback))
++                window->showLeanNotice(leanText("Check the active window, text input and orientation.",
++                                                "请检查窗口焦点、文字输入状态和画面方向"));
++        });
++    }
++    EmulatorQtWindow* mWindow;
++    QJsonObject mLibrary, mItem;
++    QComboBox *mList = new QComboBox, *mMode = new QComboBox, *mSpeed = new QComboBox;
++    QSpinBox *mCount = new QSpinBox, *mDuration = new QSpinBox, *mInterval = new QSpinBox;
++    QLineEdit* mName = new QLineEdit;
++    QLabel* mInfo = new QLabel;
++    QPushButton *mRecord, *mPlay, *mSave, *mDelete;
++};
++}  // namespace modavd::keymap
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
+new file mode 100644
+index 00000000000..0d8723066b7
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
+@@ -0,0 +1,229 @@
++// Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QPointF>
++#include <QTimer>
++#include <array>
++#include <functional>
++#include <algorithm>
++#include <cmath>
++
++// The manager validates the recording library. Only touch and navigation
++// events have a representation here. No physical keyboard events are stored.
++class ModavdRecording {
++public:
++    using Clock = qint64 (*)();
++    using Dispatch = std::function<bool(const QString&, int, QPointF)>;
++    ModavdRecording(Clock now, Dispatch dispatch, std::function<void()> changed)
++        : mNow(now), mDispatch(std::move(dispatch)), mChanged(std::move(changed)) {
++        mTimer.setSingleShot(true);
++        mTimer.setTimerType(Qt::PreciseTimer);
++        QObject::connect(&mTimer, &QTimer::timeout, &mTimer, [this] { advance(); });
++    }
++    bool active() const { return mMode != Idle; }
++    bool playing() const { return mMode == Play; }
++    bool recording() const { return mMode == Record && !mPaused; }
++    bool paused() const { return mPaused; }
++    bool limited() const { return mLimited; }
++    int count() const { return playing() ? mIndex : int(mEvents.size()); }
++    int elapsed() const { return int((mPaused ? mPauseAt : mNow()) - mStart); }
++    const QJsonObject& draft() const { return mDraft; }
++    void discard() { mDraft = {}; }
++    void rememberOptions(const QJsonObject& item) {
++        if (!mDraft.isEmpty()) {
++            mDraft["name"] = item["name"];
++            mDraft["playback"] = item["playback"];
++        }
++    }
++
++    bool start(const QJsonObject& viewport) {
++        if (active() || !mDraft.isEmpty()) return false;
++        mMode = Record;
++        mLimited = false;
++        mView = viewport;
++        mEvents = {};
++        mStart = mNow();
++        mTimer.start(maxTime);
++        mChanged();
++        return true;
++    }
++
++    void touch(const QString& op, qint64 source, QPointF point) {
++        if (!recording()) return;
++        int slot = 0;
++        if (op == "touchDown") {
++            for (const auto& finger : mFingers)
++                if (finger.down && finger.source == source) return;
++            while (slot < 8 && mFingers[slot].down) ++slot;
++            if (slot == 8) { limit(); return; }
++        } else {
++            while (slot < 8 && (!mFingers[slot].down || mFingers[slot].source != source)) ++slot;
++            if (slot == 8 || (op == "touchMove" && mFingers[slot].point == point)) return;
++        }
++        if (!room()) return;
++        mFingers[slot] = {op != "touchUp", source, point};
++        append(op, slot, point);
++    }
++
++    void navigation(const QString& key) {
++        if (recording() && room())
++            mEvents.append(QJsonObject{{"atMs", elapsed()}, {"op", "systemKey"}, {"key", key}});
++    }
++
++    bool play(const QJsonObject& recording) {
++        if (active()) return false;
++        const auto options = recording["playback"].toObject();
++        const auto events = recording["events"].toArray();
++        const auto mode = options["loopMode"].toString();
++        mSpeed = options["speed"].toDouble();
++        mInterval = options["loopIntervalMs"].toInt();
++        mDuration = options["loopDurationMs"].toInt();
++        mCount = options["loopCount"].toInt();
++        if (events.isEmpty() || events.size() > 60000 || mSpeed < .5 || mSpeed > 4 ||
++            mInterval < 20 || mInterval > 60000 ||
++            !((mode == "count" && mCount > 0 && mCount <= 10000 && !mDuration) ||
++              (mode == "duration" && mDuration > 0 && mDuration <= 86400000 && !mCount) ||
++              (mode == "manual" && !mDuration && !mCount))) return false;
++        mEvents = events;
++        mStart = mRound = mNow();
++        mMode = Play;
++        mIndex = mCompleted = 0;
++        mChanged();
++        advance();
++        return true;
++    }
++
++    void pause() {
++        if (!active()) return;
++        if (!mPaused) {
++            mTimer.stop();
++            mPauseAt = mNow();
++            mPaused = true;
++            release(playing());
++        } else {
++            const auto gap = mNow() - mPauseAt;
++            mStart += gap;
++            mPaused = false;
++            if (playing()) {
++                mRound += gap;
++                for (int i = 0; i < 8; ++i) {
++                    auto& f = mFingers[i];
++                    if (f.down && !mDispatch("touchDown", i, f.point)) { stop(); return; }
++                    if (!playing() || mPaused) return;
++                    f.pressed = mNow();
++                }
++                advance();
++            } else mTimer.start(std::max(1, maxTime - elapsed()));
++        }
++        mChanged();
++    }
++
++    void stop() {
++        if (!active() || mStopping) return;
++        mStopping = true;
++        mTimer.stop();
++        if (!mPaused) release(false);
++        mFingers = {};
++        if (mMode == Record && !mEvents.isEmpty()) {
++            mDraft = {{"viewport", mView}, {"events", mEvents},
++                      {"playback", QJsonObject{{"speed", 1}, {"loopMode", "count"},
++                                                {"loopCount", 1}, {"loopIntervalMs", 500}}}};
++        }
++        mMode = Idle;
++        mStopping = false;
++        mPaused = false;
++        mEvents = {};
++        mChanged();
++    }
++
++    // One timer per active timeline, never poll an idle instance. Schedule
++    // against absolute time and yield before dispatching a second batch.
++    void advance() {
++        if (!active() || mPaused) return;
++        if (recording()) { limit(); return; }
++        for (int batch = 0; batch < 128; ++batch) {
++            const qint64 now = mNow();
++            if (mDuration && now >= mStart + mDuration) { stop(); return; }
++            const auto event = mEvents.at(mIndex).toObject();
++            const int at = event["atMs"].toInt(-1);
++            const auto op = event["op"].toString();
++            const int slot = event["slot"].toInt(-1);
++            if (at < 0 || at > maxTime || (op != "systemKey" && (slot < 0 || slot >= 8))) {
++                stop();
++                return;
++            }
++            qint64 due = mRound + qRound(at / mSpeed);
++            if (op == "touchUp") due = std::max(due, mFingers[slot].pressed + 1);
++            if (due > now) {
++                if (mDuration) due = std::min(due, mStart + mDuration);
++                mTimer.start(int(due - now));
++                return;
++            }
++            if (now - due > 500) { stop(); return; }
++            if (op == "systemKey") {
++                const auto key = event["key"].toString();
++                if ((key != "BACK" && key != "HOME") || !mDispatch(key, -1, {})) { stop(); return; }
++            } else {
++                auto& f = mFingers[slot];
++                const auto p = event["point"].toArray();
++                const QPointF point(p.at(0).toDouble(-1), p.at(1).toDouble(-1));
++                if (p.size() != 2 || point.x() < 0 || point.x() > 1 || point.y() < 0 || point.y() > 1 ||
++                    (op != "touchDown" && op != "touchMove" && op != "touchUp") ||
++                    (op == "touchDown") == f.down) { stop(); return; }
++                // Output can synchronously cancel this recording. Publish the
++                // new state first so cancellation sees every active contact.
++                f.point = point;
++                f.down = op != "touchUp";
++                if (op == "touchDown") f.pressed = now;
++                if (!mDispatch(op, slot, point)) { stop(); return; }
++            }
++            if (!playing() || mPaused) return;
++            if (++mIndex == mEvents.size()) {
++                if (++mCompleted == mCount) { stop(); return; }
++                release(false);
++                mRound = now + mInterval;
++                mIndex = 0;
++            }
++        }
++        mTimer.start(1);
++    }
++
++private:
++    struct Finger { bool down = false; qint64 source = 0; QPointF point; qint64 pressed = 0; };
++    enum { Idle, Record, Play } mMode = Idle;
++    static constexpr int maxTime = 3600000;
++    Clock mNow;
++    Dispatch mDispatch;
++    std::function<void()> mChanged;
++    QTimer mTimer;
++    std::array<Finger, 8> mFingers{};
++    QJsonArray mEvents;
++    QJsonObject mDraft, mView;
++    bool mPaused = false, mLimited = false, mStopping = false;
++    qint64 mStart = 0, mRound = 0, mPauseAt = 0;
++    int mIndex = 0, mCompleted = 0, mCount = 0, mDuration = 0, mInterval = 0;
++    double mSpeed = 1;
++
++    void limit() { mLimited = true; stop(); }
++    bool room() {
++        // Reserve room to close every live finger, including on interruption.
++        if (mEvents.size() < 60000 - 8 && elapsed() < maxTime) return true;
++        limit();
++        return false;
++    }
++    void append(const QString& op, int slot, QPointF p) {
++        mEvents.append(QJsonObject{{"atMs", std::min(maxTime, elapsed())}, {"op", op},
++                                  {"slot", slot}, {"point", QJsonArray{p.x(), p.y()}}});
++    }
++    void release(bool keep) {
++        for (int i = 0; i < 8; ++i) {
++            auto& f = mFingers[i];
++            if (!f.down) continue;
++            if (!keep) f.down = false;
++            if (playing()) mDispatch("touchUp", i, f.point);
++            else append("touchUp", i, f.point);
++        }
++    }
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+index 264bbb07dc1..302f5bc6291 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -81,6 +81,10 @@ const char* iconShapes(const QString& name) {
+              R"(<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>)"},
+             {"frame_rate",
+              R"(<path d="M5.3 17.75a8.5 8.5 0 1 1 13.4 0"/><path d="M12 13l3.6-4.1"/>)"},
++            {"record_pause", R"(<path d="M8 5v14M16 5v14" stroke-width="3.5"/>)"},
++            {"record_resume", R"(<path d="M7 5l12 7-12 7z" fill="%1"/>)"},
++            {"record",
++             R"(<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.5" fill="%1"/>)"},
+             {"stop",
+              R"(<rect x="6.5" y="6.5" width="11" height="11" rx="2.5" fill="%1"/>)"},
+             {"app",
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index 8fbdc4df9de..f3b6bcd0e7b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -161,7 +161,10 @@ protected:
+     }
+ 
+ private:
+-    static QString name() { return leanText("Stop", "急停"); }
++    QString name() const {
++        const auto state = property("recordingState").toString();
++        return state.isEmpty() ? leanText("Stop", "急停") : state;
++    }
+     QFont nameFont() const { return sized(font(), 13, name(), true); }
+     int nameWidth() const {
+         return QFontMetrics(nameFont()).horizontalAdvance(name());
+@@ -397,6 +400,10 @@ NextTitleBar::NextTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+     };
+     if (keymapShown) {
+         mKeymap = hidden("modavdKeymapButton");
++        mRecordingPause = addButton(BarButton::Tool, "record_pause", leanText("Pause", "暂停"));
++        mRecordingPause->setFocusPolicy(Qt::NoFocus);
++        mRecordingPause->hide();
++        connect(mRecordingPause, &QPushButton::clicked, this, &NextTitleBar::recordingPauseRequested);
+         mKeymapStop = addButton(BarButton::Stop, "stop", modavdKeymapStopTitle(false));
+         mKeymapStop->setObjectName(QStringLiteral("modavdKeymapStopButton"));
+     }
+@@ -473,9 +480,21 @@ void NextTitleBar::setNavigationShown(bool back, bool home) {
+ }
+ 
+ void NextTitleBar::setKeymapStopState(bool visible, bool stopped) {
++    if (!mKeymapStop) return;
+     LeanTitleBar::setKeymapStopState(visible, stopped);
+-    if (mStopShown != visible) {
++    const auto state = mKeymapStop->property("recordingState").toString();
++    if (!state.isEmpty()) {
++        const auto title = leanText("Stop recording or playback", "结束录制或回放");
++        mKeymapStop->setAccessibleName(title);
++        mKeymapStop->setToolTip(title);
++    }
++    if (mStopShown != visible || mRecordingState != state) {
+         mStopShown = visible;
++        mRecordingState = state;
++        const bool paused = mKeymapStop->property("recordingPaused").toBool();
++        mRecordingPause->setProperty(kIconProperty, paused ? "record_resume" : "record_pause");
++        mRecordingPause->setAccessibleName(paused ? leanText("Resume", "继续") : leanText("Pause", "暂停"));
++        mRecordingPause->update();
+         relayout();
+     }
+     refreshPanel();
+@@ -540,7 +559,7 @@ nb::Buttons NextTitleBar::pickButtons() const {
+     // The tabs of the instance and the app in front come before the name of
+     // the stop button and before the volume button, which the menu has too.
+     const auto single = [this](const nb::Buttons& b) {
+-        const int tools = 1 + (mHasHome && b.home) + (mHasBack && b.back) +
++        const int tools = 1 + !mRecordingState.isEmpty() + (mHasHome && b.home) + (mHasBack && b.back) +
+                           (mVolume && b.volume);
+         const int stop = mStopShown ? stopButton()->widthFor(b.stopName) : 0;
+         const int left = width() - 3 * b.window - b.divider - tools * b.tool - stop;
+@@ -581,6 +600,7 @@ void NextTitleBar::relayout() {
+     if (mKeymapStop) {
+         stopButton()->setNamed(mSizes.stopName);
+         place(mKeymapStop, stopButton()->widthFor(mSizes.stopName), mStopShown);
++        place(mRecordingPause, mSizes.tool, !mRecordingState.isEmpty());
+     }
+     mButtonsLeft = x;
+     const int drag = mStopShown && !mSizes.divider ? nb::kDragRoomBesideStop
+@@ -1002,6 +1022,12 @@ void NextTitleBar::fillMenu(next_ui::Panel* menu) {
+             row->setNote(leanText("Stopped", "已急停"));
+         }
+     }
++    if (mKeymapStop) {
++        auto* row = menu->addRow(leanText("Operation recordings", "操作录制"),
++                                 [this] { emit recordingsRequested(); });
++        row->setIconName(QStringLiteral("record"));
++        row->setEnabled(mKeymap->isEnabled());
++    }
+     next_ui::Row* rotate = add("screen_rotation",
+                                mRotating ? leanText("Rotating…", "正在旋转…")
+                                          : leanText("Rotate screen", "旋转屏幕"),
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index 036d7dcfce9..9be7ecee2d6 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -68,6 +68,8 @@ public:
+ signals:
+     // Rows of the menu that are no buttons of LeanTitleBar.
+     void screenshotRequested();
++    void recordingsRequested();
++    void recordingPauseRequested();
+     void quickSettingsRequested();
+     void fullScreenToggled();
+     void frameRateToggled();
+@@ -120,6 +122,7 @@ private:
+     bool moveFocus(QPushButton* from, const QKeyEvent* key);
+ 
+     BarButton* mMore;
++    BarButton* mRecordingPause = nullptr;
+     BarButton* mOverflow;
+     // How the buttons are laid out now.
+     android::next_title_bar::Buttons mSizes = {};
+@@ -128,6 +131,7 @@ private:
+     int mLineLeft = -1;
+     bool mHasBack = true;
+     bool mHasHome = true;
++    QString mRecordingState;
+     bool mStopShown = false;
+ 
+     // The instance's own tab, or the one tab that lists the apps.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index c5eea0e584d..aaae2767ab9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -102,6 +102,7 @@
+ #include "android/skin/qt/lean-volume.h"
+ #ifdef _WIN32
+ #include "android/skin/qt/next-title-bar.h"
++#include "android/skin/qt/modavd-recording-dialog.h"
+ #endif
+ #include "android/skin/qt/posture-selection-dialog.h"
+ #include "android/skin/qt/qt-settings.h"
+@@ -1090,7 +1091,18 @@ void ToolWindow::createLeanTitleBar() {
+             stop->update();
+         };
+         connect(stop, &QPushButton::pressed, window, [window] {
+-            window->setKeymapEmergencyStopped(true);
++            auto* host = window->recordingHost();
++            if (host && host->recording().active()) {
++                const bool save = !host->recording().playing();
++                host->cancel();
++#ifdef _WIN32
++                if (save && !host->recording().draft().isEmpty()) {
++                    QTimer::singleShot(0, window, [window] {
++                        (new modavd::keymap::RecordingDialog(window->containerWindow(), window))->open();
++                    });
++                }
++#endif
++            } else window->setKeymapEmergencyStopped(true);
+         });
+         connect(window, &EmulatorQtWindow::keymapStatusChanged, mLeanTitleBar, update);
+         update();
+@@ -1182,6 +1194,35 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+     mLeanTitleBar = bar;
+     EmulatorQtWindow* window = mEmulatorWindow;
+     EmulatorContainer* container = mEmulatorWindow->containerWindow();
++    const auto interrupt = [window] {
++        auto* host = window->recordingHost();
++        if (host && host->recording().playing()) host->recording().stop();
++    };
++    connect(bar, &NextTitleBar::appTabActivated, window, interrupt);
++    connect(bar, &NextTitleBar::appTabClosed, window, interrupt);
++    connect(bar, &NextTitleBar::quickSettingsRequested, window, interrupt);
++    connect(bar, &NextTitleBar::recordingsRequested, window, [window, container] {
++        auto* host = window->recordingHost();
++        if (!host) return;
++        host->recording().stop();
++        (new modavd::keymap::RecordingDialog(container, window))->open();
++    });
++    connect(bar, &NextTitleBar::recordingPauseRequested, window, [window] {
++        if (auto* host = window->recordingHost()) host->recording().pause();
++    });
++    if (auto* stop = bar->keymapStopButton()) {
++        connect(window, &EmulatorQtWindow::keymapStatusChanged, stop, [stop, window] {
++            auto* host = window->recordingHost();
++            if (!host) return;
++            const auto& rec = host->recording();
++            QString state;
++            if (rec.active())
++                state = rec.paused() ? leanText("Paused", "已暂停") :
++                        rec.playing() ? leanText("Playing", "回放中") : leanText("Recording", "录制中");
++            stop->setProperty("recordingState", state);
++            stop->setProperty("recordingPaused", rec.paused());
++        });
++    }
+     connect(bar, &NextTitleBar::screenshotRequested, window,
+             [window] { window->screenshot(); });
+     connect(bar, &NextTitleBar::quickSettingsRequested, window, [window] {
+@@ -1929,6 +1970,13 @@ void ToolWindow::forwardGenericEventToEmulator(int type, int code, int value) {
+ }
+ 
+ void ToolWindow::forwardKeyToEmulator(uint32_t keycode, bool down) {
++#ifdef _WIN32
++    if (down && (keycode == LINUX_KEY_HOME || keycode == LINUX_KEY_BACK ||
++                 keycode == ANDROID_KEY_ALL_APPS || keycode == ANDROID_KEY_APPSWITCH)) {
++        auto* host = mEmulatorWindow->recordingHost();
++        if (host && host->recording().playing()) host->recording().stop();
++    }
++#endif
+     SkinEvent skin_event = createSkinEvent(down ? kEventKeyDown : kEventKeyUp);
+     skin_event.u.key.keycode = keycode;
+     skin_event.u.key.mod = 0;
