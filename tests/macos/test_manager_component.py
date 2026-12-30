@@ -19,6 +19,8 @@ ROOT = TESTS.parents[1]
 PORT = ROOT / "ports/macos"
 sys.path.insert(0, str(PORT))
 from manager import build, component
+sys.path.insert(0, str(TESTS))
+from smoke import catalogue_sources
 
 
 class Contract(unittest.TestCase):
@@ -52,6 +54,26 @@ class Contract(unittest.TestCase):
     def verify(self, record=None, tag=None, state=None, builder=None):
         component.check_metadata(self.root, self.record if record is None else record, tag or self.tag,
                                  state or self.state, build, expected_builder=builder)
+
+    def test_catalogue_uses_unique_pins_in_production_files(self):
+        tools, image = "a" * 64, "b" * 64
+        items = [{"id": name, "archive": {"sha256": sha}}
+                 for name, sha in (("platform-tools", tools), ("system-image", image))]
+        first, second = self.root / "renamed.go", self.root / "split.go"
+        (self.root / "copy_test.go").write_text(f'const example = "{image}"')
+        first.write_text(f'var archives = []string{{"{tools}", "{image}"}}')
+        chosen, sources = catalogue_sources(self.root, items)
+        self.assertEqual(chosen, {"platform-tools": first, "system-image": first})
+        self.assertEqual(list(sources), [first])
+        second.write_text(f'const image = "{image}"')
+        with self.assertRaisesRegex(RuntimeError, "system-image"):
+            catalogue_sources(self.root, items)
+        first.write_text(f'const tools = "{tools}"')
+        self.assertEqual(catalogue_sources(self.root, items)[0]["system-image"], second)
+        for text in ("", f'var duplicates = []string{{"{image}", "{image}"}}'):
+            second.write_text(text)
+            with self.assertRaisesRegex(RuntimeError, "system-image"):
+                catalogue_sources(self.root, items)
 
     def test_receipt_not_bound_to_development_version(self):
         self.verify()

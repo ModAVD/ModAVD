@@ -362,6 +362,7 @@ N12 未重复 A7。B7 仅收紧 ADB 的回环访问，启动器自然退出，�
 
 - [x] **Core 窗口回归。** [macOS 工作流](../../.github/workflows/macos-p0-smoke.yml)已接入[回放测试](../../tests/macos/test_next_display.py)。31 个事件使用原生窗口的帧判定、坐标变换与首帧计时器，会话控制由测试驱动模拟。本机已运行[原型探针](../../ports/macos/next-display/README.md)，其中 44 帧均取得有效上屏时间，48 次左右修饰键变化、Command 吞掉普通键释放、纹理槽耗尽、分配失败、静态帧重绘、过期回调、重复结束采样和初始化失败均通过。Manager 端回放、真实游戏和版本兼容矩阵仍待执行。
 
+- [x] **窗口 v1 配置核对。** [macOS 工作流](../../.github/workflows/macos-p0-smoke.yml)用同一份 Manager 检出做离线装配和窗口核对。PR 基线在工作流中固定。手动运行的 `manager_sha` 需为包含窗口 v1 配置和中英文 macOS 指南的完整 40 位小写提交号。核对内容包括协议版本、引擎版本与构建号、两个签名标识和输入锁前缀。Manager 的原生 Go 测试核对配置与编译常量，见[本地复验](../../ports/macos/next-display/README.md#验证)。
 - [ ] Manager 固定已评审的 Core 提交，离线读取同一份样例，验证控制行为与错误映射。相关路径见[迁移表](ModAVD-macOS-Next-Layout.md)。补齐描述符清单、错误语义和兼容表。保持 Manager 生产代码无 gRPC 依赖，协议变更先让接收方兼读旧版，再更新生产方，最后才移除旧样例。
 - [ ] 原生窗口 **AppKit / Metal**（取消 Qt 3 天原型）：先打通核心可玩闭环（`CAMetalLayer` 呈现 + 真实 `MTLDrawable.presentedTime` + 四方向触控/拖动/键盘 + 中文 `NSTextInputClient` + 重连 + `101 px` 边缘 RGB 核查 + 去 Homebrew 依赖），最多 4 个工程日完成第二台 Mac 复核。按路线 4.2.2 的 720p / 60 fps 与包体预算验收。
 - [ ] **R1 发行加固阶段**再验证当前 Manager × 当前 / 上一窗口、上一 Manager × 当前窗口，以及双向 `LOCAL_PEERTOKEN`、`SCM_RIGHTS` 心跳流（D1 W1–W5）。

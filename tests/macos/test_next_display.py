@@ -70,14 +70,16 @@ class WindowManifestTests(unittest.TestCase):
     @unittest.skipUnless(os.getenv("ND_MANAGER_SOURCE"), "requires a paired Manager checkout")
     def test_manager_profile(self):
         # Read data only. The paired repository tests its own compiled constants.
-        source = Path(os.environ["ND_MANAGER_SOURCE"]) / "internal"
-        profile = json.loads((source / "displayproto/testdata/window-v1.json").read_bytes())
+        source = Path(os.environ["ND_MANAGER_SOURCE"])
+        profile = json.loads((source / "internal/displayproto/testdata/window-v1.json").read_bytes())
         self.assertEqual(profile, {**CONTROL, "engine_build": MANIFEST["engine_build"],
                                    "window_protocol": MANIFEST["window_protocol"]})
-        for name in ("README.md", "README.en.md"):
-            guide = (source / "engine" / name).read_text(encoding="utf-8")
-            for role in ("cli_identifier", "display_identifier"):
-                self.assertIn(CONTROL[role], guide)
+        for lang in ("zh", "en"):
+            path = source / "docs" / lang / "macos.md"
+            with self.subTest(guide=str(path)):
+                guide = path.read_text(encoding="utf-8")
+                for role in ("cli_identifier", "display_identifier"):
+                    self.assertIn(CONTROL[role], guide, str(path))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")

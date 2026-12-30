@@ -45,6 +45,19 @@ def write_json(path, obj):
     path.write_text(json.dumps(obj, indent=2) + "\n")
 
 
+def catalogue_sources(root, components):
+    """Locate only production files with the archive pins reported by macossdk."""
+    files = {p: p.read_text() for p in root.glob("*.go") if not p.name.endswith("_test.go")}
+    selected = {}
+    for item in components:
+        pin = json.dumps(item["archive"]["sha256"])
+        matches = [path for path, code in files.items() if pin in code]
+        require(len(matches) == 1 and files[matches[0]].count(pin) == 1,
+                f"Expected one archive pin for {item['id']}")
+        selected[item["id"]] = matches[0]
+    return selected, {path: files[path] for path in set(selected.values())}
+
+
 @contextmanager
 def fixture_mirror(directory):
     class Handler(SimpleHTTPRequestHandler):
@@ -124,10 +137,22 @@ class Smoke:
         self.catalogue = json.loads(self.run("go", "run", "./internal/tools/macossdk", "catalogue", cwd=self.manager))
         ids = {item["id"] for item in self.catalogue["components"]}
         require(ids == {"platform-tools", "system-image"}, f"Unexpected SDK components: {ids}")
+        self.pin_files, self.catalogue_source = catalogue_sources(self.manager / "internal/root",
+                                                                 self.catalogue["components"])
         for component in self.catalogue["components"]:
             license = component["license"]
             require(digest(PORT / "runtime/licenses" / (license["id"] + ".txt")) == license["sha256"],
                     "The checked-in license text has drifted from the Manager catalogue")
+            if component["id"] == "system-image" and "catalogueRevision" in component:
+                # Let Go resolve the fixture symbol. Its file name, literal syntax
+                # and the catalogue functions' layout are not part of the contract.
+                with tempfile.TemporaryDirectory(dir=self.manager) as helper:
+                    path = Path(helper) / "main.go"
+                    path.write_text('package main\nimport ("fmt"; "modavd/internal/testutil")\n'
+                                    'func main() { fmt.Printf("%x", testutil.Play37Properties) }\n')
+                    self.image_metadata = bytes.fromhex(self.run("go", "run", path, cwd=self.manager))
+                require(hashlib.sha256(self.image_metadata).hexdigest() == component["keyHashes"]["source.properties"],
+                        "Changed image metadata fixture")
 
     def sign(self, path, deep=False):
         # Sign inside out and reserve --deep for verification of the finished bundle.
@@ -150,22 +175,19 @@ class Smoke:
         return executable
 
     def patch_sdk_catalogue(self, executable, slug):
-        source = self.manager / "internal/root/components.go"
-        if slug == "legacy":
-            self.catalogue_source = source.read_text()
-        code = self.catalogue_source
-        start = code.index("func DarwinComponents()")
-        end = code.index("\n// Dir is the component", start)
-        block = code[start:end]
+        sources = self.catalogue_source.copy()
         license_documents = {}
         for item in self.catalogue["components"]:
             archive_path = self.mirror / item["archivePath"]
             archive_path.parent.mkdir(parents=True, exist_ok=True)
-            props = {"Pkg.Revision": item["revision"], **item.get("requiredProperties", {})}
             files = {name: f"synthetic {slug} file {name}\n".encode() for name in item["requiredFiles"]}
             for name in item.get("executableFiles", []):
                 files[name] = executable.read_bytes()
-            files["source.properties"] = "".join(f"{key}={value}\n" for key, value in props.items()).encode()
+            if item["id"] == "system-image" and "catalogueRevision" in item:
+                files["source.properties"] = self.image_metadata
+            else:
+                props = {"Pkg.Revision": item["revision"], **item.get("requiredProperties", {})}
+                files["source.properties"] = "".join(f"{key}={value}\n" for key, value in props.items()).encode()
             with zipfile.ZipFile(archive_path, "w") as archive:
                 for name, data in files.items():
                     entry = zipfile.ZipInfo(item["archiveRoot"] + "/" + name)
@@ -183,16 +205,21 @@ class Smoke:
             replacements = {pins["sha1"]: digest(archive_path, "sha1"), pins["sha256"]: digest(archive_path),
                             license["sha256"]: hashlib.sha256(terms.encode()).hexdigest()}
             replacements.update({value: hashlib.sha256(files[name]).hexdigest() for name, value in item.get("keyHashes", {}).items()})
+            source = self.pin_files[item["id"]]
+            code = sources[source]
             for old, new in replacements.items():
-                require(block.count(old) == 1, f"Could not locate catalogue fixture pin for {item['id']}")
-                block = block.replace(old, new)
-            block, count = re.subn(rf"(\bSize:\s*){pins['size']}\b", rf"\g<1>{archive_path.stat().st_size}", block)
+                literal = json.dumps(old)
+                require(code.count(literal) == 1, f"Could not locate catalogue fixture pin for {item['id']}")
+                code = code.replace(literal, json.dumps(new))
+            code, count = re.subn(rf"(\bSize\s*:\s*){pins['size']}\b", rf"\g<1>{archive_path.stat().st_size}", code)
             require(count == 1, f"Could not locate archive size for {item['id']}")
+            sources[source] = code
         for name, document in license_documents.items():
             path = self.mirror / name
             path.parent.mkdir(parents=True, exist_ok=True)
             ET.ElementTree(document).write(path, encoding="utf-8")
-        source.write_text(code[:start] + block + code[end:])
+        for path, data in sources.items():
+            path.write_text(data)
         if slug == "legacy":
             self.run("git", "init", "--quiet", "--template=", cwd=self.manager)
         self.run("git", "add", ".", cwd=self.manager)

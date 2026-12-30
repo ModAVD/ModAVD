@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       manager_sha:
-        description: Reviewed ModAVDManager commit (full 40-character SHA)
+        description: Reviewed ModAVDManager with window v1 (full 40-character SHA)
         required: true
         type: string
 
@@ -40,7 +40,7 @@ jobs:
       - name: Validate the Manager commit
         id: pin
         env:
-          MANAGER_SHA: ${{ github.event_name == 'pull_request' && '11c2c6ee3a91117fe963ad59ac6bab3b6bd2a64d' || inputs.manager_sha }}
+          MANAGER_SHA: ${{ github.event_name == 'pull_request' && 'c738a1de11989e9be7324294b57b928babd4af0b' || inputs.manager_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$MANAGER_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -70,7 +70,9 @@ jobs:
 
       - name: Check NextDisplay input and replay the window contract
         working-directory: modavd
-        run: python3 -B -I -m unittest discover -s tests/macos -p 'test_next_display.py'
+        env:
+          ND_MANAGER_SOURCE: ${{ github.workspace }}/manager
+        run: python3 -B -I -m unittest discover -v -s tests/macos -p 'test_next_display.py'
 
       - name: Read the Manager toolchain
         id: go
