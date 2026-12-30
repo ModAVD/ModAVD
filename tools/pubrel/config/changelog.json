@@ -1,5 +1,101 @@
 [
   {
+    "version": "v0.63.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 按键映射新增「滑动到鼠标位置」，按一下就从指定起点滑到按键时的鼠标位置 (#1030)",
+        "放大预览和手机访问：拖动实时跟手，支持双指缩放等多指操作 (ModAVD/ModAVD#1022)",
+        "放大预览可以直接用键盘打字了，触摸屏电脑也能调出屏幕键盘 (ModAVD/ModAVD#1022)",
+        "手机访问打字实时送入安卓，退格能删掉已经输入的文字，回车直接生效 (ModAVD/ModAVD#1023)",
+        "安卓拒绝 adb 或 adb 连不上时，Windows 新引擎的实例也能保存数据、正常关机 (ModAVD/ModAVD#1043)",
+        "Windows 管理器可预览、导入和启用含「滑动到鼠标位置」的按键方案 (ModAVD/ModAVDManager#781)",
+        "第三方界面能从接口字段看出当前平台支持哪些功能 (ModAVD/ModAVD#808)",
+        "显卡或驱动有问题时，可在 modavd.toml 用 next_render_mode 改成软件渲染 (ModAVD/ModAVDManager#802)",
+        "modavd.toml 新增 next_texture_compression（默认开），贴图颜色不对时可设 off (ModAVD/ModAVDManager#790)",
+        "命令行 set 可以开关窗口帧率显示和智能优化内存 (ModAVD/ModAVDManager#802)"
+      ],
+      "变更": [
+        "使用统计的开机失败分得更细：显卡驱动过旧、显卡过旧、模拟器崩溃各单列一种 (ModAVD/ModAVD#722)",
+        "自定义的 CPU 和 GPU 名称改为保存在 modavd.toml，已有的名称继续有效 (ModAVD/ModAVDManager#802)",
+        "管理器会释放闲置的截图和缩略图缓存，减少多开时的内存占用 (ModAVD/ModAVDManager#787)",
+        "新建的实例默认开声音，后台运行时不开；已有的实例不变 (ModAVD/ModAVDManager#800)",
+        "降低 Windows 多开新引擎窗口时管理器的后台轮询开销，仍完整核验窗口归属 (ModAVD/ModAVDManager#786)"
+      ],
+      "修复": [
+        "用触摸屏的电脑，可以直接在模拟器窗口里点按、滑动和双指缩放了 (#1022)",
+        "adb 连不上时，点窗口的 × 或注销 Windows 也能保存数据、正常关掉安卓 (ModAVD/ModAVD#1043)",
+        "新引擎存放 ASTC 贴图更省显存，贴图多的游戏不容易因显存不足闪退 (#921)",
+        "用 JSON 模式下载补帧组件时，漏传同意许可的参数，断网时也会提示参数错误 (ModAVD/ModAVDManager#783)",
+        "Windows 新引擎实例以后权限文件损坏时会自动恢复，不再开不了机 (ModAVD/ModAVD#990)",
+        "补帧组件下载中断后可以接着下载，不用重下已下载的部分 (ModAVD/ModAVDManager#791)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "On Windows, Swipe to cursor moves from a fixed start to where the pointer was when you pressed the key (#1030)",
+        "In the enlarged preview and on the phone page, drags follow your finger live, and several fingers work at once (ModAVD/ModAVD#1022)",
+        "Type straight into Android in the enlarged preview, with a screen keyboard button on touch screens (ModAVD/ModAVD#1022)",
+        "On the phone page, text reaches Android as you type, and Backspace and Enter act on it directly (ModAVD/ModAVD#1023)",
+        "Instances on the Windows new engine save their data and shut down properly even when adb cannot connect (ModAVD/ModAVD#1043)",
+        "The Windows manager can preview, import and enable key mapping profiles with Swipe to cursor (ModAVD/ModAVDManager#781)",
+        "Third-party front ends can read from the API which features the current platform supports (ModAVD/ModAVD#808)",
+        "If the graphics card causes trouble, next_render_mode in modavd.toml switches an instance to software rendering (ModAVD/ModAVDManager#802)",
+        "New modavd.toml switch next_texture_compression, on by default; set off to compare if textures look wrong (ModAVD/ModAVDManager#790)",
+        "The set command can switch the window frame rate display and smart memory optimization on and off (ModAVD/ModAVDManager#802)"
+      ],
+      "Changed": [
+        "The usage count now tells apart boots that failed over an old graphics driver, an old graphics card or an emulator crash (ModAVD/ModAVD#722)",
+        "Custom CPU and GPU names are now saved in modavd.toml, and existing names keep working (ModAVD/ModAVDManager#802)",
+        "The manager releases idle screenshots and thumbnails to reduce memory use with multiple instances (ModAVD/ModAVDManager#787)",
+        "New instances have sound on by default, except when running in the background; existing instances are unchanged (ModAVD/ModAVDManager#800)",
+        "Reduce background polling overhead for multiple Windows Next engine windows while retaining ownership checks (ModAVD/ModAVDManager#786)"
+      ],
+      "Fixed": [
+        "Tapping, swiping and pinching in the emulator window now work on computers with a touch screen (#1022)",
+        "Closing the window or signing out of Windows saves and shuts Android down properly even when adb cannot connect (ModAVD/ModAVD#1043)",
+        "The new engine keeps ASTC textures in much less VRAM, so texture-heavy games are less likely to crash (#921)",
+        "In JSON mode, missing license consent for frame generation downloads now returns a usage error even offline (ModAVD/ModAVDManager#783)",
+        "On Windows, new-engine instances now restore damaged permission data by themselves instead of failing to start (ModAVD/ModAVD#990)",
+        "Interrupted frame generation component downloads can resume without downloading the same bytes again (ModAVD/ModAVDManager#791)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.10.0",
+        "to": "v1.11.0",
+        "items": {
+          "新增": [
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9
+          ],
+          "修复": [
+            3,
+            4,
+            5
+          ],
+          "变更": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.62.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
