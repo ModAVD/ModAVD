@@ -10,7 +10,7 @@
 
 配套文件包括[实机验收与 23 个 Next 补丁清单](ModAVD-macOS-Next-Checks.md)、[仓库目录与 CI 迁移表](ModAVD-macOS-Next-Layout.md)。本机复验见[无头装配说明](NextHeadless.md)（[English](NextHeadless.en.md)）和[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。
 
-**下一步。** [N4 原生窗口原型](https://github.com/ModAVD/ModAVD/pull/804) 需要与 Manager 的 [N2 组件](https://github.com/ModAVD/ModAVDManager/pull/592)、[N3 无头会话](https://github.com/ModAVD/ModAVDManager/pull/589) 联调。N2 单独使用时只准备组件，N3 才开放创建与启停。N1–N3 的实机结果限本机隔离测试。Core #796 已完成文档与测试迁移，Manager 目录调整和发行加固另行排期。
+**下一步。** [N4 原生窗口原型](https://github.com/ModAVD/ModAVD/pull/804) 需要与 Manager 的 [N2 组件](https://github.com/ModAVD/ModAVDManager/pull/592)、[N3 无头会话](https://github.com/ModAVD/ModAVDManager/pull/589) 联调。N2 单独使用时只准备组件，N3 才开放创建与启停。N1–N3 的实机结果限本机隔离测试。两仓目录调整见[迁移进度](ModAVD-macOS-Next-Layout.md#迁移进度)，发行加固另行排期。
 
 ### 阶段划分：先可玩闭环，再发行加固
 
@@ -170,7 +170,7 @@ N1 随测试建立 `go list` 导入边与 Go AST 检查。新业务代码禁止�
 | N6 · 发行验收 | 根据第 8 节实机记录评估 Next 的发布条件 | 恢复、兼容性、性能和稳定性均达标后才发行。 |
 | C0–C2 · Classic 升级（Mac 已移出范围） | **Mac 不再需要**；仅保留 `37.3.10` 中 `qemu-img` 作为普通工具依赖。Windows Classic（API 34）独立维护。#774 仅针对 macOS Classic，已归档，无活跃目标平台。 | — |
 
-**后续阶段。** 无头路径已经完成本机闭环。窗口和游戏体验仍须独立验收，R0 独立推进，R1 负责安装、更新和回退。目录调整单独排期。
+**后续阶段。** 无头路径已经完成本机闭环。窗口和游戏体验仍须独立验收，R0 独立推进，R1 负责安装、更新和回退。其余目录调整按批次单独排期。
 
 ### 4.1　N0 到 N3 的具体改造
 
@@ -383,6 +383,6 @@ CLI / ModAVD.app ── 正常退出                                │
 
 ## 9　交接给 Mac 上的实现者
 
-N0a 和 N0b 的脱敏结果见[验收表 F](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)。N1–N3 本机记录见[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。N4 原生窗口原型见 [Core #804](https://github.com/ModAVD/ModAVD/pull/804)，N5 仍需联调。R0 可随时独立修 `#375`。发行级加固（`LOCAL_PEERTOKEN`、`SCM_RIGHTS` 心跳、短路径套接字、GC 中间态恢复、第二台 Mac 签名/公证）在真游戏跑通后进入 R1 补齐。目录变更按[独立迁移表](ModAVD-macOS-Next-Layout.md)分批完成（Core #796 已合入；Manager 批次继续等活跃 PR 收敛）。
+N0a 和 N0b 的脱敏结果见[验收表 F](ModAVD-macOS-Next-Checks.md#n0a-无头冷启)。N1–N3 本机记录见[验收表 G](ModAVD-macOS-Next-Checks.md#manager-headless)。N4 原生窗口原型见 [Core #804](https://github.com/ModAVD/ModAVD/pull/804)，N5 仍需联调。R0 可随时独立修 `#375`。发行级加固（`LOCAL_PEERTOKEN`、`SCM_RIGHTS` 心跳、短路径套接字、GC 中间态恢复、第二台 Mac 签名/公证）在真游戏跑通后进入 R1 补齐。两仓已迁移的文档、测试及仍在原位的入口见[迁移进度](ModAVD-macOS-Next-Layout.md#迁移进度)。
 
 提交组织沿用 [Core 贡献约定](../../CONTRIBUTING.md) 和 [Manager 项目要求](https://github.com/ModAVD/ModAVDManager/blob/0e458c9b6d4435fb02f60e1ad55fdfa2b42d9b3e/AGENTS.md)。底层贡献放 `incoming/engine/<主题>/` 或 `incoming/window/<主题>/`，测试夹具放补丁外。正式补丁系列、版本清单和发布交由对应流程处理。用户可见变化附双语发行条目，成对文档同步。Mac 范围可跟踪 [#68](https://github.com/ModAVD/ModAVD/issues/68)。本文未涉及正式发布，N1–N3 的本机结果不代表发行验收。
