@@ -1,2 +1,2 @@
-Windows 新引擎的实例连不上 adb 时，窗口里仍能触摸 (ModAVD/ModAVD#1081)
-Instance windows on the Windows new engine still take touches while adb cannot connect
+Windows 新引擎的实例运行中断开 adb 后，已打开的窗口仍能触摸 (ModAVD/ModAVD#1081)
+On the Windows new engine, open instance windows still take touches after adb disconnects
