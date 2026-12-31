@@ -1,0 +1,128 @@
+From c815198a3143b153fd6b1aa95b61b5245167048e Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:33:09 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=81=A2=E5=A4=8D=E7=AA=97=E5=8F=A3?=
+ =?UTF-8?q?=E5=90=8E=E5=86=8D=E6=98=BE=E7=A4=BA=E6=9C=80=E5=B0=8F=E5=8C=96?=
+ =?UTF-8?q?=E6=97=B6=E7=9A=84=E5=9B=9E=E6=94=BE=E4=B8=AD=E6=96=AD=E6=8F=90?=
+ =?UTF-8?q?=E7=A4=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../src/android/skin/qt/next-title-bar.cpp     | 18 ++++++++++++++++++
+ .../src/android/skin/qt/next-title-bar.h       |  3 +++
+ .../src/android/skin/qt/tool-window.cpp        | 16 ++++++++--------
+ 3 files changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index 9d93c0684d2..2bd843a0c02 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -21,6 +21,7 @@
+ #include <QPainterPath>
+ #include <QSet>
+ #include <QShortcut>
++#include <QTimer>
+ #include <QWindow>
+ 
+ #include <algorithm>
+@@ -501,6 +502,7 @@ void NextTitleBar::setRecordingState(bool active, bool playing, bool paused, int
+     if (!mRecordingFinish || (!active && !mRecordingActive)) return;
+     mRecordingActive = active;
+     if (active) {
++        mPendingRecordingNotice.clear();
+         mRecordingPause->setProperty(kIconProperty, paused ? "record_resume" : "record_pause");
+         mRecordingPause->setAccessibleName(paused ? leanText("Resume", "继续") : leanText("Pause", "暂停"));
+         mRecordingPause->update();
+@@ -523,6 +525,18 @@ void NextTitleBar::setRotating(bool rotating) {
+     refreshPanel();
+ }
+ 
++void NextTitleBar::showRecordingNotice(const QString& text) {
++    // Input is released before showMinimized() changes the window state.
++    // Wait for that transition before starting the notice's four seconds.
++    mPendingRecordingNotice = text;
++    QTimer::singleShot(0, this, &NextTitleBar::flushRecordingNotice);
++}
++
++void NextTitleBar::flushRecordingNotice() {
++    if (mPendingRecordingNotice.isEmpty() || !mWindow->isVisible() || mWindow->isMinimized()) return;
++    showNotice(std::exchange(mPendingRecordingNotice, QString{}));
++}
++
+ bool NextTitleBar::showNotice(const QString& text) {
+     delete mNotice;
+     mNotice = new next_ui::Notice(mWindow, text, mDark);
+@@ -1196,6 +1210,10 @@ bool NextTitleBar::moveFocus(QPushButton* from, const QKeyEvent* key) {
+ bool NextTitleBar::eventFilter(QObject* watched, QEvent* event) {
+     if (watched == mWindow) {
+         switch (event->type()) {
++            case QEvent::Show:
++            case QEvent::WindowStateChange:
++                flushRecordingNotice();
++                break;
+             case QEvent::Resize:
+                 closePanel();
+                 // A portrait window is laid out in another way.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index f01111bfa3d..2f895f1c092 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -45,6 +45,7 @@ public:
+     void setNavigationShown(bool back, bool home) override;
+     void setKeymapStopState(bool visible, bool stopped) override;
+     void setRecordingState(bool active, bool playing, bool paused, int seconds, int count);
++    void showRecordingNotice(const QString& text);
+     void setRotating(bool rotating) override;
+     bool showNotice(const QString& text) override;
+     void showHintNotice(const QString& text, const QString& icon);
+@@ -111,6 +112,7 @@ private:
+     void openPanel(Shown what, QPushButton* anchor);
+     void showAnchorOpen(bool open);
+     void placeNotice();
++    void flushRecordingNotice();
+     void fillPanel();
+     // After a change of what the open panel shows.
+     void refreshPanel();
+@@ -135,6 +137,7 @@ private:
+     bool mHasBack = true;
+     bool mHasHome = true;
+     bool mRecordingActive = false;
++    QString mPendingRecordingNotice;
+     bool mStopShown = false;
+ 
+     // The instance's own tab, or the one tab that lists the apps.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index dd0bc5cb817..4d91cad189a 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -1221,20 +1221,20 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+             using Reason = ModavdRecording::StopReason;
+             switch (rec.takeStopReason()) {
+                 case Reason::Limit:
+-                    bar->showNotice(leanText("Recording limit reached. Open Recordings to save.",
+-                                             "已达录制上限，请打开操作录制保存"));
++                    bar->showRecordingNotice(leanText("Recording limit reached. Open Recordings to save.",
++                                                      "已达录制上限，请打开操作录制保存"));
+                     break;
+                 case Reason::Late:
+-                    bar->showNotice(leanText("Playback fell behind at step %1",
+-                                             "回放延迟过大，已停在第 %1 步").arg(rec.stoppedStep()));
++                    bar->showRecordingNotice(leanText("Playback fell behind at step %1",
++                                                      "回放延迟过大，已停在第 %1 步").arg(rec.stoppedStep()));
+                     break;
+                 case Reason::NoContact:
+-                    bar->showNotice(leanText("No free touch at step %1",
+-                                             "触点已满，回放停在第 %1 步").arg(rec.stoppedStep()));
++                    bar->showRecordingNotice(leanText("No free touch at step %1",
++                                                      "触点已满，回放停在第 %1 步").arg(rec.stoppedStep()));
+                     break;
+                 case Reason::InputLost:
+-                    bar->showNotice(leanText("Playback interrupted at step %1",
+-                                             "回放在第 %1 步中断").arg(rec.stoppedStep()));
++                    bar->showRecordingNotice(leanText("Playback interrupted at step %1",
++                                                      "回放在第 %1 步中断").arg(rec.stoppedStep()));
+                     break;
+                 case Reason::Normal:
+                     break;

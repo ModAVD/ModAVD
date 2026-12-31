@@ -1,0 +1,279 @@
+From e0d0cd7a9926d18d0c13082a9eb0af926eeeb208 Mon Sep 17 00:00:00 2001
+From: qiyinxi <qiyinxi@foxmail.com>
+Date: Mon, 14 Dec 2026 17:58:54 +0100
+Subject: [PATCH 182/194] =?UTF-8?q?fishtank:=20=E7=AA=97=E5=8F=A3=E6=8C=89?=
+ =?UTF-8?q?=E8=87=AA=E5=B7=B1=E7=9A=84=E5=A4=A7=E5=B0=8F=E7=BC=A9=E6=94=BE?=
+ =?UTF-8?q?=E5=AE=A2=E4=BD=93=E7=94=BB=E9=9D=A2=E5=86=8D=201:1=20=E7=94=BB?=
+ =?UTF-8?q?=E5=87=BA?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新引擎的窗口程序（fishtank）通过 gRPC 拿客体画面。窗口程序向引擎要的一直是客体原始分辨率（SharedStreamEmulator 用 hw_lcd_width x hw_lcd_height，窗口缩放时不会重开流），引擎不缩；缩小发生在窗口程序画的时候：paintEvent 用 painter.drawPixmap(contentsRect, 整幅 pixmap)，没开 SmoothPixmapTransform，Qt 光栅引擎按最近邻采样，窗口越小丢的像素越多，细线和小字变得断断续续，所以越小越糊。
+
+改成：GuestScreenImage 保存最新一帧（RGB888 用 libyuv 转成 32 位，同时把帧从共享内存拷出来），paintEvent 按窗口的设备像素大小（含 devicePixelRatio）用 FrameScaler 缩好并缓存（同一帧、同一尺寸只缩一次，没有新帧时窗口缩放也能重缩），再 1:1 画出，不再让 QPainter 缩放。主窗口（EmulatorQtWindow）和副显示窗口（MultiDisplayWidget）都改。经典窗口不走这条路径（mGuestScreen 只在 initializeStreamer 之后有值，经典窗口从不调用它）。
+
+Refs ModAVD/ModAVD#576
+
+Change-Id: Iae83290a64c6b1e91c31dd4eb62b8b51e695cbb3
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |  2 +
+ .../android/skin/qt/emulator-qt-window.cpp    | 18 +++--
+ .../src/android/skin/qt/emulator-qt-window.h  |  3 +-
+ .../android/skin/qt/guest-screen-image.cpp    | 68 +++++++++++++++++++
+ .../src/android/skin/qt/guest-screen-image.h  | 46 +++++++++++++
+ .../android/skin/qt/multi-display-widget.cpp  |  8 ++-
+ .../android/skin/qt/multi-display-widget.h    |  3 +-
+ 7 files changed, 139 insertions(+), 9 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 9841039ad..6aad365e9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -28,6 +28,7 @@ android_qt_lib(
+       android/skin/qt/extended-window.cpp
+       android/skin/qt/extended.ui
+       android/skin/qt/FramelessDetector.cpp
++      android/skin/qt/guest-screen-image.cpp
+       android/skin/qt/GlassesStatusOverlay.cpp
+       android/skin/qt/init-qt.cpp
+       android/skin/qt/lean-display-rotation.cpp
+@@ -112,6 +113,7 @@ android_qt_lib(
+        Qt${QT_VERSION_MAJOR}::Core
+        Qt${QT_VERSION_MAJOR}::Gui
+        Qt${QT_VERSION_MAJOR}::Svg
++       ui-frame-scaler
+        ui-shared-stream
+        ui-shared-stream
+        ui::common
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 11bbf69cb..f05303300 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2138,10 +2138,20 @@ void EmulatorQtWindow::paintEvent(QPaintEvent*) {
+             painter.drawPixmap(r, mScaledBackingImage);
+         }
+     }
+-    if (!mGuestScreenPixmap.isNull()) {
+-        // Draw the pixmap to fill the frame's contents rect or device geometry if available
++    if (!mGuestScreen.isNull()) {
++        // Draw the guest screen to fill the frame's contents rect or device geometry if available.
++        // The frame is scaled to the window's size in device pixels here, with a filter that
++        // keeps thin lines and small text readable when the window is smaller than the guest
++        // screen, then drawn one to one. Letting QPainter scale it would use nearest neighbour.
+         auto r = (mBackingSurface && mDeviceGeometry.isValid()) ? mDeviceGeometry : contentsRect();
+-        painter.drawPixmap(r, mGuestScreenPixmap);
++        double dpr = 1.0;
++        slot_getDevicePixelRatio(&dpr);
++        if (dpr <= 0.0) {
++            dpr = 1.0;
++        }
++        const QSize pixelSize(qRound(r.width() * dpr), qRound(r.height() * dpr));
++        const QImage& guestScreen = mGuestScreen.scaledTo(pixelSize, dpr);
++        painter.drawImage(r.topLeft(), guestScreen);
+         if (mScreenMaskChanged) {
+             updateScreenMask();
+         }
+@@ -2249,7 +2259,7 @@ void EmulatorQtWindow::initializeStreamer(std::string_view shm_handle,
+ 
+ void EmulatorQtWindow::slot_updateGuestScreen(const QImage& frame) {
+     // This code runs safely on the UI thread.
+-    mGuestScreenPixmap = QPixmap::fromImage(frame);
++    mGuestScreen.setFrame(frame);
+     // Trigger a repaint of the window to display the new pixmap.
+     update();
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index c98687994..8adb74559 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -27,6 +27,7 @@
+ // #include "android/skin/qt/car-cluster-window.h"
+ #include "android/skin/qt/emulator-container.h"
+ #include "android/skin/qt/emulator-overlay.h"
++#include "android/skin/qt/guest-screen-image.h"
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/error-dialog.h"
+ // #include "android/skin/qt/extended-pages/car-cluster-connector/car-cluster-connector.h"
+@@ -633,7 +634,7 @@ private:
+ 
+     SkinSurface* mBackingSurface;
+ 
+-    QPixmap mGuestScreenPixmap;
++    GuestScreenImage mGuestScreen;
+     QPixmap mScaledBackingImage;
+     bool mBackingBitmapChanged = true;
+ 
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
+new file mode 100644
+index 000000000..d33bd96ca
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.cpp
+@@ -0,0 +1,68 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/skin/qt/guest-screen-image.h"
++
++void GuestScreenImage::setFrame(const QImage& frame) {
++    mScaledValid = false;
++    if (frame.isNull()) {
++        mSource = QImage();
++        return;
++    }
++    // RGB888 is the format the screenshot stream uses; convert it with libyuv
++    // into a QImage of our own, which also takes the frame out of the shared
++    // memory region. Anything else goes through Qt.
++    if (frame.format() == QImage::Format_RGB888) {
++        if (mSource.size() != frame.size() ||
++            mSource.format() != QImage::Format_RGB32 || mSource.isNull()) {
++            mSource = QImage(frame.size(), QImage::Format_RGB32);
++        }
++        if (android::skin::FrameScaler::rgb888ToArgb(
++                    frame.constBits(), static_cast<int>(frame.bytesPerLine()),
++                    mSource.bits(), static_cast<int>(mSource.bytesPerLine()),
++                    frame.width(), frame.height())) {
++            return;
++        }
++    }
++    mSource = frame.format() == QImage::Format_RGB32
++                      ? frame.copy()
++                      : frame.convertToFormat(QImage::Format_RGB32);
++}
++
++const QImage& GuestScreenImage::scaledTo(const QSize& pixelSize, qreal dpr) {
++    if (mSource.isNull() || pixelSize.isEmpty() || pixelSize == mSource.size()) {
++        mSource.setDevicePixelRatio(dpr);
++        return mSource;
++    }
++    mScaled.setDevicePixelRatio(1.0);
++    if (mScaledValid && mScaled.size() == pixelSize) {
++        mScaled.setDevicePixelRatio(dpr);
++        return mScaled;
++    }
++    if (mScaled.size() != pixelSize || mScaled.format() != QImage::Format_RGB32) {
++        mScaled = QImage(pixelSize, QImage::Format_RGB32);
++    }
++    mScaledValid = mScaler.scale(
++            mSource.constBits(), static_cast<int>(mSource.bytesPerLine()),
++            mSource.width(), mSource.height(), mScaled.bits(),
++            static_cast<int>(mScaled.bytesPerLine()), mScaled.width(),
++            mScaled.height());
++    if (!mScaledValid) {
++        // Cannot happen with a non-empty source and size; show the frame
++        // unscaled rather than nothing.
++        mSource.setDevicePixelRatio(dpr);
++        return mSource;
++    }
++    mScaled.setDevicePixelRatio(dpr);
++    return mScaled;
++}
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
+new file mode 100644
+index 000000000..3d836fd3f
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/guest-screen-image.h
+@@ -0,0 +1,46 @@
++// Copyright 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <QImage>
++#include <QSize>
++
++#include "android/skin/qt/frame-scaler.h"
++
++// The newest guest screen frame, for the windows that get their picture over
++// gRPC (fishtank). It keeps the full-resolution frame and a copy scaled to the
++// size the window is painted at, so that painting a window smaller or larger
++// than the guest screen goes through android::skin::FrameScaler instead of
++// QPainter's nearest-neighbour scaling. Used on the UI thread only.
++class GuestScreenImage {
++public:
++    // Takes a copy of `frame` (any QImage format); the pixels may live in
++    // memory that is overwritten by the next frame.
++    void setFrame(const QImage& frame);
++
++    bool isNull() const { return mSource.isNull(); }
++
++    // The frame for a window that is `pixelSize` device pixels large. The
++    // result is cached until the next frame or the next different size, and
++    // is the unscaled frame itself when the size matches. Its devicePixelRatio
++    // is set to `dpr`, so `QPainter::drawImage(topLeft, image)` paints it
++    // pixel for pixel on a screen with that ratio.
++    const QImage& scaledTo(const QSize& pixelSize, qreal dpr);
++
++private:
++    QImage mSource;  // Format_RGB32, full resolution
++    QImage mScaled;
++    bool mScaledValid = false;
++    android::skin::FrameScaler mScaler;
++};
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.cpp
+index 45a84068e..ae726d50c 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.cpp
+@@ -395,14 +395,16 @@ void MultiDisplayWidget::initializeStreamer(StreamTransport transport_type) {
+ }
+ 
+ void MultiDisplayWidget::slot_updateGuestScreen(const QImage& frame) {
+-    mGuestScreenPixmap = QPixmap::fromImage(frame);
++    mGuestScreen.setFrame(frame);
+     update();
+ }
+ 
+ void MultiDisplayWidget::paintEvent(QPaintEvent* event) {
+-    if (!mGuestScreenPixmap.isNull()) {
++    if (!mGuestScreen.isNull()) {
+         QPainter painter(this);
+-        painter.drawPixmap(rect(), mGuestScreenPixmap);
++        const qreal dpr = devicePixelRatioF() > 0 ? devicePixelRatioF() : 1.0;
++        const QSize pixelSize(qRound(width() * dpr), qRound(height() * dpr));
++        painter.drawImage(QPoint(0, 0), mGuestScreen.scaledTo(pixelSize, dpr));
+     } else {
+         GLWidget::paintEvent(event);
+     }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.h
+index 4db43c591..657c341e9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/multi-display-widget.h
+@@ -15,6 +15,7 @@
+ 
+ #include "GLES3/gl3.h"
+ #include "android/skin/qt/gl-widget.h"
++#include "android/skin/qt/guest-screen-image.h"
+ #include "android/skin/qt/mouse-event-handler.h"
+ #include "android/skin/qt/SharedStreamEmulator.h"
+ 
+@@ -57,7 +58,7 @@ private:
+     GLuint createShader(GLint shaderType, const char* shaderText);
+     void clearGL();
+     std::unique_ptr<SharedStreamEmulator> mStreamer;
+-    QPixmap mGuestScreenPixmap;
++    GuestScreenImage mGuestScreen;
+     void slot_updateGuestScreen(const QImage& frame);
+ 
+ protected:

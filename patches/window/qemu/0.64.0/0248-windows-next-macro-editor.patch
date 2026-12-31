@@ -1,0 +1,1566 @@
+From 51c585f122dd8624dd2a0a705cfa9bfaa97e3e21 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 19:38:36 +0800
+Subject: [PATCH] =?UTF-8?q?windows-next:=20=E5=9C=A8=E6=A8=A1=E6=8B=9F?=
+ =?UTF-8?q?=E5=99=A8=E7=94=BB=E9=9D=A2=E4=B8=8A=E7=BC=96=E8=BE=91=E5=92=8C?=
+ =?UTF-8?q?=E9=A2=84=E6=BC=94=E5=AE=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+在按键映射里新建宏，或双击宏绑定直接编辑。在画面上拖动触点和滑动路径，选中步骤就能改坐标和时长。时间轴只演示触点，不向安卓发送输入。
+
+修改共享宏时为当前按键保留副本。改动先放进方案草稿，首次保存宏时确认升级，再由管理器备份和写入。
+
+移动主窗口时，避免把面板的内容尺寸当成外框尺寸，防止面板越移越小。
+---
+ .../modules/aemu-ui-qt/CMakeLists.txt         |   1 +
+ .../android/skin/qt/modavd-keymap-editor.cpp  | 234 ++++-
+ .../skin/qt/modavd-keymap-macro-panel.cpp     | 905 ++++++++++++++++++
+ .../skin/qt/modavd-keymap-macro-panel.h       | 100 ++
+ .../android/skin/qt/modavd-keymap-save.cpp    |  15 +-
+ .../src/android/skin/qt/modavd-keymap-save.h  |   3 +-
+ .../android/skin/qt/modavd-keymap-style.cpp   |   5 +-
+ .../src/android/skin/qt/modavd-keymap.cpp     |   5 +
+ .../src/android/skin/qt/modavd-keymap.h       |   1 +
+ 9 files changed, 1259 insertions(+), 10 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
+ create mode 100644 android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+index 839a8449dd9..3360d164e56 100644
+--- a/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-qt/CMakeLists.txt
+@@ -40,6 +40,7 @@ android_qt_lib(
+       android/skin/qt/ModalOverlay.cpp
+       android/skin/qt/modavd-keymap-capture.cpp
+       android/skin/qt/modavd-keymap-editor.cpp
++      android/skin/qt/modavd-keymap-macro-panel.cpp
+       android/skin/qt/modavd-keymap-save.cpp
+       android/skin/qt/modavd-keymap-style.cpp
+       android/skin/qt/mouse-event-handler.cpp
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index d625a29645a..832f5004bc4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -53,11 +53,16 @@
+ #include "android/skin/qt/modavd-keymap-capture.h"
+ #include "android/skin/qt/modavd-keymap-guest-label.h"
+ #include "android/skin/qt/modavd-keymap-macro-edit.h"
++#include "android/skin/qt/modavd-keymap-macro-panel.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/modavd-keymap-style.h"
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/tool-window.h"
+ 
++#ifdef _WIN32
++#include <qt_windows.h>
++#endif
++
+ namespace {
+ 
+ QString ui(const char* english, const char* chinese) {
+@@ -268,7 +273,7 @@ bool viewportMatches(const EmulatorQtWindow* window, const QJsonObject& profile)
+                                        window->keymapGuestRotation());
+ }
+ 
+-enum class PointEvent { Press, Move, Release, Cancel };
++using modavd::keymap::PointEvent;
+ 
+ class Canvas : public QWidget {
+    public:
+@@ -304,6 +309,7 @@ class Canvas : public QWidget {
+     }
+ 
+     std::function<void(QPointF, PointEvent)> movePoint;
++    QPointer<modavd::keymap::MacroPanel> macro;
+ 
+    protected:
+     void paintEvent(QPaintEvent*) override {
+@@ -311,6 +317,7 @@ class Canvas : public QWidget {
+         // A fully transparent pixel in a layered Windows window passes clicks through.
+         if (mEditing) painter.fillRect(rect(), QColor(0, 0, 0, 1));
+         painter.setRenderHint(QPainter::Antialiasing);
++        if (mEditing && macro) return macro->draw(painter, rect());
+         painter.setOpacity(mEditing ? 1 : mOpacity);
+         const auto drawLabel = [this, &painter](QPointF at, const QString& label) {
+             const qreal labelWidth = std::max(
+@@ -398,6 +405,7 @@ class Canvas : public QWidget {
+         event->accept();
+         if (!(event->buttons() & Qt::LeftButton)) {
+             cancelPress();
++            if (macro) setCursor(macro->cursorFor(event->position(), rect()));
+         } else if (mPressed && movePoint) {
+             movePoint(event->position(), PointEvent::Move);
+         }
+@@ -506,6 +514,9 @@ class KeymapEditor : public QDialog {
+         return localizedActionLabel(action, mWindow && mWindow->keymapGuestKeyIsBack());
+     }
+     void closeToGuest(DialogCode result, bool switchToGameControls = false);
++#ifdef _WIN32
++    bool nativeEvent(const QByteArray& type, void* message, qintptr* result) override;
++#endif
+     void positionBesideWindow();
+     void reloadDraft();
+     void refresh();
+@@ -522,6 +533,8 @@ class KeymapEditor : public QDialog {
+     void deleteProfile();
+     void adaptProfile();
+     bool editMacroPositions(QJsonObject viewport, qsizetype dragged = -1, QPointF offset = {});
++    void openMacro(bool create);
++    void closeMacro();
+     void addControl(QString type);
+     void addBinding(QJsonObject action, QJsonObject trigger = {});
+     void movePoint(QPointF at, PointEvent event);
+@@ -555,6 +568,10 @@ class KeymapEditor : public QDialog {
+ 
+     QLabel* mRuntime = nullptr;
+     QLabel* mNotice = nullptr;
++    QWidget* mMain = nullptr;
++    QPushButton* mEditMacro = nullptr;
++    QPushButton* mNewMacro = nullptr;
++    QPointer<modavd::keymap::MacroPanel> mMacro;
+     QWidget* mBody = nullptr;
+     QComboBox* mProfiles = nullptr;
+     QPushButton* mClone = nullptr;
+@@ -596,7 +613,11 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+       mCanvas(new Canvas(window)) {
+     setWindowTitle(modavdKeymapEditorTitle());
+     using modavd::keymap::setRole;
+-    auto* layout = new QVBoxLayout(this);
++    auto* pages = new QVBoxLayout(this);
++    pages->setContentsMargins(0, 0, 0, 0);
++    mMain = new QWidget(this);
++    pages->addWidget(mMain);
++    auto* layout = new QVBoxLayout(mMain);
+     layout->setContentsMargins(14, 10, 14, 14);
+     layout->setSpacing(10);
+     const auto heading = [this](const QString& text) {
+@@ -674,6 +695,8 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     history->setSpacing(0);
+     history->addWidget(heading(ui("Controls", "控件")));
+     history->addStretch();
++    mNewMacro = button(history, ui("New macro", "新建宏"), [this] { openMacro(true); });
++    setRole(mNewMacro, "tonal");
+     body->addLayout(history);
+     mBindings = new QListWidget(mBody);
+     mBindings->setAccessibleName(ui("Bindings", "按键绑定"));
+@@ -681,6 +704,9 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     mBindings->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+     mBindings->setMinimumHeight(96);
+     body->addWidget(mBindings);
++    connect(mBindings, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem*) {
++        if (mEditMacro->isVisible()) openMacro(false);
++    });
+     connect(mBindings, &QListWidget::currentItemChanged, this,
+             [this](QListWidgetItem* current) {
+                 mDrag.reset();
+@@ -707,6 +733,10 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     modavd::keymap::dress(macroMenu);
+     connect(addMenu, &QMenu::aboutToShow, macroMenu, [this, macroMenu] {
+         macroMenu->clear();
++        if (modavd::keymap::canEditMacro()) {
++            macroMenu->addAction(ui("New macro…", "新建宏…"), this, [this] { openMacro(true); });
++            macroMenu->addSeparator();
++        }
+         const auto viewport = selectedProfile(mDraft).value("viewport");
+         for (const auto entry : mDraft.value("macros").toArray()) {
+             const auto macro = entry.toObject();
+@@ -743,6 +773,10 @@ KeymapEditor::KeymapEditor(EmulatorQtWindow* window)
+     controls->addStretch();
+     body->addLayout(controls);
+ 
++    mEditMacro = new QPushButton(ui("Edit macro…", "编辑宏…"), mBody);
++    mEditMacro->setAutoDefault(false);
++    connect(mEditMacro, &QPushButton::clicked, this, [this] { openMacro(false); });
++    body->addWidget(mEditMacro);
+     auto* stepRow = new QHBoxLayout;
+     mSteps = new QComboBox(mBody);
+     mSteps->setAccessibleName(ui("Sequence steps", "连续点按步骤"));
+@@ -908,6 +942,24 @@ void KeymapEditor::openEditor() {
+     activateWindow();
+ }
+ 
++#ifdef _WIN32
++bool KeymapEditor::nativeEvent(const QByteArray& type, void* message, qintptr* result) {
++    // When the owner moves, the emulator's Qt also moves its dialogs. It
++    // passes the current client size as the new outer size, losing one
++    // caption and border per move. Keep the size for that move only.
++    const auto* event = static_cast<MSG*>(message);
++    if (event->message == WM_WINDOWPOSCHANGING && isVisible()) {
++        auto* pos = reinterpret_cast<WINDOWPOS*>(event->lParam);
++        RECT client{};
++        if (pos->flags == (SWP_NOZORDER | SWP_NOACTIVATE) &&
++            GetClientRect(event->hwnd, &client) &&
++            pos->cx == client.right && pos->cy == client.bottom)
++            pos->flags |= SWP_NOSIZE;
++    }
++    return QDialog::nativeEvent(type, message, result);
++}
++#endif
++
+ void KeymapEditor::positionBesideWindow() {
+     const QWidget* anchor = mWindow->containerWindow();
+     if (anchor->isMinimized() || !anchor->screen()) return;
+@@ -937,6 +989,21 @@ void KeymapEditor::reloadDraft() {
+ }
+ 
+ void KeymapEditor::reject() {
++    if (mMacro) {
++        if (mMacro->escape()) return;
++        if (mMacro->changed()) {
++            QMessageBox box(QMessageBox::Question, windowTitle(),
++                    ui("Discard changes to this macro?", "放弃对这个宏的修改吗？"),
++                    QMessageBox::NoButton, this);
++            auto* discard = box.addButton(ui("Discard", "放弃修改"), QMessageBox::DestructiveRole);
++            box.setDefaultButton(box.addButton(ui("Keep editing", "继续编辑"), QMessageBox::RejectRole));
++            modavd::keymap::dress(&box);
++            box.exec();
++            if (box.clickedButton() != discard) return;
++        }
++        closeMacro();
++        return;
++    }
+     if (mDrag) {
+         mDrag.reset();
+         refreshCanvas();
+@@ -1045,6 +1112,8 @@ void KeymapEditor::refresh() {
+     mDeleteProfile->setEnabled(hasProfile);
+     mAdapt->setVisible(hasProfile && !compatible);
+     mAdd->setEnabled(hasProfile);
++    mNewMacro->setVisible(modavd::keymap::canEditMacro());
++    mNewMacro->setEnabled(hasProfile);
+     mAdapt->setEnabled(!mWindow->keymapGuestSize().isEmpty());
+     mBindings->clear();
+     for (const auto& entry : bindings()) {
+@@ -1100,6 +1169,7 @@ void KeymapEditor::refreshBinding() {
+     const auto type = action.value("type");
+     const auto remaining = modavdKeymapSequenceRemainingMs(action);
+     const bool invalidSequence = type == "sequence" && !remaining;
++    mEditMacro->setVisible(type == "macroRef" && modavd::keymap::canEditMacro());
+     mSequenceError->setVisible(invalidSequence);
+     mRecord->setEnabled(selected >= 0 && !invalidSequence);
+     mDeleteBinding->setEnabled(selected >= 0);
+@@ -1163,6 +1233,12 @@ void KeymapEditor::refreshCanvas() {
+     const QRect content = mWindow->keymapContentRect();
+     // Even a proportional resize changes the coordinate system of the press.
+     if (!editing || !show || mBusy || mCanvas->size() != content.size()) mDrag.reset();
++    if (mMacro) {
++        if (mCanvas->size() != content.size()) mMacro->pointer({}, {}, PointEvent::Cancel);
++        mCanvas->display(content, {}, {}, editing, 1, 0);
++        mMacro->alignCanvas(mCanvas->geometry(), show && editing && mCanvas->isVisible());
++        return;
++    }
+     auto items = mDrag ? mDrag->preview : profile.value("bindings").toArray();
+     // Only the display copy gets an anchor, never the stored reference.
+     if (show && document.value("schemaVersion") == 2) {
+@@ -1362,6 +1438,142 @@ void KeymapEditor::adaptProfile() {
+     }
+ }
+ 
++void KeymapEditor::openMacro(bool create) {
++    if (mMacro || mBusy || !modavd::keymap::canEditMacro()) return;
++    auto document = mDraft;
++    auto profile = selectedProfile(document);
++    if (profile.isEmpty() || !viewportMatches(mWindow, profile)) {
++        mNotice->setText(ui("Adapt this profile to the current Android view first.",
++                            "请先把此方案适配到当前 Android 画面。"));
++        return;
++    }
++    auto library = document.value("macros").toArray();
++    auto items = bindings();
++    auto index = create ? items.size() : bindingIndex();
++    const auto viewport = profile.value("viewport").toObject();
++    QJsonObject macro;
++    bool shared = false;
++    if (create) {
++        if (items.size() >= 256 || library.size() >= 128) {
++            mNotice->setText(ui("No room for a new macro or binding.", "宏库或方案的按键数量已达上限。"));
++            return;
++        }
++        auto name = ui("New macro", "新建宏");
++        for (const auto entry : library) {
++            if (!name.compare(entry.toObject()["name"].toString(), Qt::CaseInsensitive)) {
++                name = modavd::keymap::macroCopyName(name, library);
++                break;
++            }
++        }
++        macro = {{"id", freshId()}, {"name", name}, {"viewport", viewport},
++                 {"mode", "once"}, {"reentry", "ignore"}, {"onPress", QJsonArray{}}};
++        document.insert("schemaVersion", 2);
++        library.append(macro);
++        document.insert("macros", library);
++        QJsonObject action{{"type", "macroRef"}, {"macroId", macro.value("id")}};
++        items.append(QJsonObject{{"id", freshId()}, {"action", action}});
++    } else {
++        if (index < 0) return;
++        const auto original = referencedMacro(items.at(index).toObject()["action"].toObject());
++        if (original.isEmpty() || !modavd::keymap::canEditMacro(original.contains("onRelease"))) {
++            mNotice->setText(ui("This window cannot edit the referenced macro.", "当前窗口无法编辑此宏。"));
++            return;
++        }
++        if (modavd::keymap::editMacros(document, profile, viewport, index) !=
++            modavd::keymap::MacroEdit::Ok) {
++            mNotice->setText(ui("Make room in the library for a copy of the shared macro.",
++                                "请先为共享宏的副本腾出宏库空间。"));
++            return;
++        }
++        items = profile.value("bindings").toArray();
++        const auto id = items.at(index).toObject().value("action").toObject().value("macroId");
++        for (const auto entry : document.value("macros").toArray())
++            if (entry.toObject()["id"] == id) macro = entry.toObject();
++        if (macro.isEmpty()) return;
++        shared = original["id"] != macro["id"];
++    }
++    mPlacing.clear();
++    mDrag.reset();
++    mNotice->clear();
++    auto binding = items.at(index).toObject();
++    auto trigger = binding.value("trigger").toObject();
++    auto* panel = new modavd::keymap::MacroPanel(this, macro, modavd::keymap::canEditMacro(true),
++            trigger.isEmpty() ? ui("Record binding", "录入按键") : triggerLabel(trigger), shared);
++    mMacro = panel;
++    mCanvas->macro = panel;
++    panel->repaintCanvas = [this] {
++        if (mCanvas) mCanvas->update();
++    };
++    panel->cancel = [this] { closeMacro(); };
++    panel->record = [this, panel, index] {
++        const auto next = captureModavdKeymapTrigger(this, {}, false);
++        if (next.isEmpty() || mMacro != panel) return;
++        if (next["type"] != "button")
++            return panel->warn(ui("Choose a regular button.", "请选择普通按键。"));
++        auto existing = bindings();
++        for (qsizetype i = 0; i < existing.size(); ++i) {
++            if (i != index && conflicts(next, existing.at(i).toObject()["trigger"].toObject()))
++                return panel->warn(ui("This binding is in use.", "按键已被占用。"));
++        }
++        panel->setTrigger(next, triggerLabel(next));
++        panel->warn({});
++    };
++    panel->apply = [this, panel, document, profile, items, index, binding, macro, shared]
++                   (QJsonObject result) mutable {
++        const auto recorded = panel->recordedTrigger();
++        if (shared && macro == result) {
++            // Changing just the key must not fork an otherwise untouched shared definition.
++            auto existing = bindings();
++            auto item = existing.at(index).toObject();
++            if (!recorded.isEmpty()) item.insert("trigger", recorded);
++            existing.replace(index, item);
++            closeMacro();
++            updateBinding(existing);
++            return;
++        }
++        auto macros = document.value("macros").toArray();
++        for (qsizetype i = 0; i < macros.size(); ++i) {
++            const auto other = macros.at(i).toObject();
++            if (other["id"] == result["id"]) macros.replace(i, result);
++            else if (!other["name"].toString().compare(result["name"].toString(), Qt::CaseInsensitive))
++                return panel->warn(ui("Choose a unique macro name.", "请使用不同的宏名称。"));
++        }
++        if (!recorded.isEmpty()) binding.insert("trigger", recorded);
++        if (binding.value("trigger").toObject().isEmpty())
++            return panel->warn(ui("Record a binding first.", "请先录入按键。"));
++        items.replace(index, binding);
++        profile.insert("bindings", items);
++        replaceProfile(&document, profile);
++        document.insert("macros", macros);
++        mSelection = binding.value("id").toString();
++        closeMacro();
++        edit(document);
++    };
++    mMain->hide();
++    layout()->addWidget(panel);
++    setWindowTitle(ui("Macro editor", "宏编辑器"));
++    panel->show();
++    adjustSize();
++    positionBesideWindow();
++    refreshCanvas();
++}
++
++void KeymapEditor::closeMacro() {
++    auto* old = mMacro.data();
++    mMacro = nullptr;
++    mCanvas->macro = nullptr;
++    mCanvas->unsetCursor();
++    old->alignCanvas({}, false);
++    old->hide();
++    layout()->removeWidget(old);
++    old->deleteLater();
++    mMain->show();
++    setWindowTitle(modavdKeymapEditorTitle());
++    adjustSize();
++    positionBesideWindow();
++    refreshCanvas();
++}
++
+ void KeymapEditor::addControl(QString type) {
+     const auto profile = selectedProfile(mDraft);
+     if (!viewportMatches(mWindow, profile)) {
+@@ -1384,6 +1596,10 @@ void KeymapEditor::addBinding(QJsonObject action, QJsonObject trigger) {
+ }
+ 
+ void KeymapEditor::movePoint(QPointF at, PointEvent event) {
++    if (mMacro) {
++        mMacro->pointer(at, mCanvas->rect(), event);
++        return;
++    }
+     if (event == PointEvent::Cancel || mBusy || !viewportMatches(mWindow, selectedProfile(mDraft))) {
+         if (mDrag) {
+             mDrag.reset();
+@@ -1800,6 +2016,18 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+         }
+     }
+     auto document = mDraft;
++    const bool upgrade = mSaved.value("schemaVersion") == 1 && document.value("schemaVersion") == 2;
++    if (upgrade) {
++        QMessageBox confirm(QMessageBox::Question, windowTitle(),
++                ui("The first macro needs format v2. Manager will back up v1. Older versions cannot read v2.",
++                   "首次保存宏需要升级到 v2。管理器会备份原方案，旧版无法读取升级后的文件。"),
++                QMessageBox::NoButton, this);
++        auto* yes = confirm.addButton(ui("Upgrade and save", "升级并保存"), QMessageBox::AcceptRole);
++        confirm.setDefaultButton(confirm.addButton(ui("Cancel", "取消"), QMessageBox::RejectRole));
++        modavd::keymap::dress(&confirm);
++        confirm.exec();
++        if (confirm.clickedButton() != yes) return;
++    }
+     const bool enablesMapping = enable && !profile.isEmpty();
+     document.insert("enabled", enablesMapping);
+     mBusy = true;
+@@ -1833,7 +2061,7 @@ void KeymapEditor::save(bool enable, const std::function<void(bool)>& next) {
+             if (next) {
+                 next(applied);
+             }
+-        });
++        }, upgrade);
+ }
+ 
+ void KeymapEditor::saveCopy(const std::function<void()>& next) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
+new file mode 100644
+index 00000000000..f16d00ac6d4
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.cpp
+@@ -0,0 +1,905 @@
++// Copyright 2026 jinghero
++// SPDX-License-Identifier: Apache-2.0
++#include "modavd-keymap-macro-panel.h"
++
++#include "lean-title-bar.h"
++#include "modavd-keymap.h"
++#include "modavd-keymap-style.h"
++
++#include <QApplication>
++#include <QComboBox>
++#include <QHBoxLayout>
++#include <QLabel>
++#include <QLineEdit>
++#include <QListWidget>
++#include <QMenu>
++#include <QMouseEvent>
++#include <QPainter>
++#include <QPushButton>
++#include <QScreen>
++#include <QShortcut>
++#include <QSignalBlocker>
++#include <QSpinBox>
++#include <QStyledItemDelegate>
++#include <QVBoxLayout>
++#include <algorithm>
++#include <array>
++
++namespace modavd::keymap {
++namespace {
++
++QString trText(const char* en, const char* zh) {
++    return QString::fromUtf8(leanChinese() ? zh : en);
++}
++
++struct Operation { const char *op, *en, *zh; int ms; };
++constexpr Operation operations[] = {
++    {"tap", "Tap", "点按", 80}, {"swipe", "Swipe", "滑动", 600},
++    {"hold", "Hold", "按住", 800}, {"wait", "Wait", "等待", 300},
++    {"touchDown", "Down", "按下", 0}, {"touchMove", "Move", "移动", 0},
++    {"touchUp", "Up", "抬起", 0}, {"releaseMacroTouches", "Release all", "全部抬起", 0}
++};
++
++QPointF point(const QJsonValue& value) {
++    const auto p = value.toArray();
++    return {p.at(0).toDouble(), p.at(1).toDouble()};
++}
++
++QJsonArray pair(QPointF p) { return {p.x(), p.y()}; }
++
++const QColor accent(248, 130, 112);
++
++QString operationName(const QJsonObject& step) {
++    for (const auto& op : operations)
++        if (step["op"] == op.op) return trText(op.en, op.zh);
++    return {};
++}
++
++constexpr int kStepHeight = 38;
++
++// One editor follows the active item. Keep it outside the model so a move,
++// undo or rebuild never destroys a spin box while it is handling input.
++class StepList final : public QListWidget {
++public:
++    QSize sizeHint() const override { return {360, 340}; }
++    StepList() {
++        setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
++        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
++    }
++
++    void expand(QWidget* details, int row) {
++        mDetails = details;
++        const int height = row < 0 ? 0 : details->sizeHint().height();
++        auto next = indexFromItem(item(row));
++        if (next != mExpanded || height != mHeight) {
++            if (mExpanded.isValid())
++                itemFromIndex(mExpanded)->setSizeHint(QSize(1, kStepHeight));
++            mExpanded = next;
++            mHeight = height;
++            if (next.isValid()) item(row)->setSizeHint(QSize(1, kStepHeight + height));
++            doItemsLayout();
++            if (next.isValid()) scrollTo(next);
++        }
++        positionDetails();
++    }
++
++protected:
++    void resizeEvent(QResizeEvent* event) override {
++        QListWidget::resizeEvent(event);
++        positionDetails();
++    }
++    void scrollContentsBy(int dx, int dy) override {
++        QListWidget::scrollContentsBy(dx, dy);
++        positionDetails();
++    }
++
++private:
++    void positionDetails() {
++        if (!mDetails) return;
++        const auto r = visualRect(mExpanded);
++        if (mExpanded.isValid())
++            mDetails->setGeometry(r.left(), r.top() + kStepHeight, r.width(), mHeight);
++        mDetails->setVisible(mExpanded.isValid() && !r.isEmpty());
++    }
++    QPersistentModelIndex mExpanded;
++    QWidget* mDetails = nullptr;
++    int mHeight = 0;
++};
++
++class StepDelegate final : public QStyledItemDelegate {
++public:
++    using QStyledItemDelegate::QStyledItemDelegate;
++    void paint(QPainter* painter, const QStyleOptionViewItem& option,
++               const QModelIndex& index) const override {
++        auto style = option;
++        initStyleOption(&style, index);
++        style.text.clear();
++        auto* theme = style.widget ? style.widget->style() : QApplication::style();
++        theme->drawControl(QStyle::CE_ItemViewItem, &style, painter, style.widget);
++        painter->save();
++        auto r = option.rect.adjusted(12, 0, -14, 0);
++        r.setHeight(kStepHeight);
++        const bool active = option.state & QStyle::State_Selected;
++        if (active) painter->fillRect(option.rect.adjusted(0, 4, 3 - option.rect.width(), -4), accent);
++        const auto center = r.center().y();
++        painter->setRenderHint(QPainter::Antialiasing);
++        painter->setPen(Qt::NoPen);
++        painter->setBrush(option.palette.color(QPalette::PlaceholderText));
++        for (int dy : {-5, 0, 5})
++            for (int dx : {0, 5}) painter->drawEllipse(QPoint(r.x() + dx, center + dy), 1, 1);
++        painter->setPen(option.palette.color(QPalette::Text));
++        painter->drawText(r.adjusted(20, 0, 0, 0), Qt::AlignVCenter, QString::number(index.row() + 1));
++        auto font = painter->font();
++        font.setBold(active);
++        painter->setFont(font);
++        painter->drawText(r.adjusted(59, 0, 0, 0), Qt::AlignVCenter, index.data(Qt::UserRole).toString());
++        painter->drawText(r, Qt::AlignRight | Qt::AlignVCenter, index.data(Qt::UserRole + 1).toString());
++        painter->restore();
++    }
++};
++
++class Track final : public QWidget {
++public:
++    using QWidget::QWidget;
++    std::function<void(double, bool)> scrub;
++    QJsonArray steps;
++    int current = -1, time = 0, total = 0;
++
++protected:
++    void mousePressEvent(QMouseEvent* e) override { mouseMoveEvent(e); }
++    double fraction(QMouseEvent* e) const {
++        return std::clamp(e->position().x() / std::max(1, width() - 1), 0., 1.);
++    }
++    void mouseMoveEvent(QMouseEvent* e) override {
++        if (e->buttons() & Qt::LeftButton) scrub(fraction(e), true);
++    }
++    void mouseReleaseEvent(QMouseEvent* e) override {
++        if (e->button() == Qt::LeftButton) scrub(fraction(e), false);
++    }
++    bool event(QEvent* event) override {
++        if (event->type() == QEvent::UngrabMouse && total && scrub)
++            scrub(double(time) / total, false);
++        return QWidget::event(event);
++    }
++    void paintEvent(QPaintEvent*) override {
++        QPainter p(this);
++        const auto x = [this](int t) { return qRound(t * (width() - 1.) / std::max(1, total)); };
++        int at = 0;
++        p.setRenderHint(QPainter::Antialiasing);
++        if (!total) p.fillRect(rect().adjusted(0, 5, 0, -4), QColor(125, 125, 125, 38));
++        for (int i = 0; i < steps.size(); ++i) {
++            const auto step = steps.at(i).toObject();
++            int next = at + step["durationMs"].toInt();
++            const QColor color = i == current ? accent :
++                    QColor(135, 135, 140, step["op"] == "wait" ? 65 : 180);
++            const QRect block(x(at), 5, std::max(1, x(next) - x(at) - 2), height() - 9);
++            p.setPen(Qt::NoPen);
++            p.setBrush(color);
++            p.drawRoundedRect(block, 3, 3);
++            const auto label = QStringLiteral("%1 · %2").arg(i + 1).arg(operationName(step));
++            const int space = p.fontMetrics().horizontalAdvance(label) + 15;
++            auto area = block;
++            if (block.contains(x(time), 6)) {
++                if (x(time) - block.left() >= space) area.setRight(x(time) - 2);
++                else area.setLeft(x(time) + 2);
++            }
++            if (area.width() >= space) {
++                p.setPen(i == current ? QColor(49, 24, 20) : palette().windowText().color());
++                p.drawText(area.adjusted(7, 0, 0, 0), Qt::AlignVCenter, label);
++            }
++            at = next;
++        }
++        if (!total) return;
++        p.setPen(QPen(palette().windowText().color(), 2));
++        p.drawLine(x(time), 1, x(time), height() - 1);
++        p.drawLine(x(time) - 3, 2, x(time) + 3, 2);
++    }
++};
++
++}  // namespace
++
++MacroPanel::MacroPanel(QWidget* parent, QJsonObject macro, bool release, QString trigger, bool shared)
++    : QWidget(parent), mOriginal(macro), mState{std::move(macro)} {
++    auto* layout = new QVBoxLayout(this);
++    layout->setContentsMargins(12, 10, 12, 12);
++    layout->setSpacing(8);
++    const auto row = [layout] {
++        auto* line = new QHBoxLayout;
++        line->setSpacing(5);
++        layout->addLayout(line);
++        return line;
++    };
++    const auto button = [this](QHBoxLayout* line, QString text, auto action) {
++        auto* b = new QPushButton(text);
++        b->setAutoDefault(false);
++        line->addWidget(b);
++        connect(b, &QPushButton::clicked, this, action);
++        return b;
++    };
++    auto* title = row();
++    mName = new QLineEdit(mState.macro["name"].toString());
++    mName->setMaxLength(256);
++    mName->setAccessibleName(trText("Macro name", "宏名称"));
++    title->addWidget(mName, 1);
++    mKey = button(title, trigger, [this] { stop(); record(); });
++    mKey->setToolTip(trText("Record binding", "录入按键"));
++    if (shared) {
++        auto* label = new QLabel(trText("Editing a copy for this binding", "正在编辑此按键专用的宏副本"));
++        setRole(label, "note");
++        layout->addWidget(label);
++    }
++    auto* phases = row();
++    auto switchTo = [this](QString phase) {
++        if (mDrag) pointer({}, {}, PointEvent::Cancel);
++        mState.phase = phase;
++        mState.row = 0;
++        refresh();
++    };
++    mPress = button(phases, trText("On press", "按下时"), [switchTo] { switchTo("onPress"); });
++    mRelease = button(phases, trText("On release", "松开时"), [switchTo] { switchTo("onRelease"); });
++    for (auto* b : {mPress, mRelease}) b->setCheckable(true);
++    mRelease->setEnabled(release);
++    phases->addStretch();
++    mUndo = button(phases, trText("Undo", "撤销"), [this] { restore(mPast, mFuture); });
++    mRedo = button(phases, trText("Redo", "重做"), [this] { restore(mFuture, mPast); });
++    mUndo->setShortcut(QKeySequence::Undo);
++    mRedo->setShortcut(QKeySequence::Redo);
++    auto* tools = row();
++    auto* more = new QMenu(this);
++    dress(more);
++    for (const auto& op : operations) {
++        auto text = trText(op.en, op.zh);
++        const auto run = [this, key = QString::fromLatin1(op.op)] {
++            if (key == "wait" || key == "touchUp" || key == "releaseMacroTouches")
++                insert(key);
++            else
++                place(mTool == key ? QString() : key);
++        };
++        if (op.ms) {
++            auto* b = button(tools, text, run);
++            b->setCheckable(true);
++            b->setProperty("op", op.op);
++            mTools.append(b);
++        } else {
++            more->addAction(text, this, run);
++        }
++    }
++    auto* extra = button(tools, trText("More", "更多"), [] {});
++    extra->setMenu(more);
++    extra->setProperty("menu", true);
++
++    mList = new StepList;
++    mList->setMinimumWidth(344);
++    mList->setItemDelegate(new StepDelegate(mList));
++    mList->setMinimumHeight(200);
++
++    mList->setDragDropMode(QAbstractItemView::InternalMove);
++    mList->setDefaultDropAction(Qt::MoveAction);
++    mList->setAccessibleName(trText("Macro steps", "宏步骤"));
++    mList->setToolTip(trText("Space to play or pause, arrows to seek 10 ms, Ctrl+D to duplicate",
++                             "空格播放或暂停，左右键微调 10 毫秒，Ctrl+D 复制"));
++    layout->addWidget(mList, 1);
++    connect(mList, &QListWidget::currentRowChanged, this, [this](int i) {
++        if (i >= 0 && i < mState.steps().size()) select(i);
++    });
++    connect(mList->model(), &QAbstractItemModel::rowsMoved, this,
++            [this](const QModelIndex&, int first, int, const QModelIndex&, int target) {
++        auto steps = mState.steps();
++        if (target > first) --target;
++        steps.insert(target, steps.takeAt(first));
++        remember(mState);
++        mState.macro.insert(mState.phase, steps);
++        // Let QListWidget finish its internal move before rebuilding the rows.
++        mState.row = target;
++        QTimer::singleShot(0, this, [this] { refresh(); });
++    });
++    mDetails = new QWidget(mList->viewport());
++    mDetails->setObjectName("macroDetails");
++    auto* parameters = new QVBoxLayout(mDetails);
++    parameters->setContentsMargins(14, 0, 12, 10);
++    parameters->setSpacing(5);
++    auto* fields = new QHBoxLayout;
++    fields->setSpacing(5);
++    parameters->addLayout(fields);
++    const auto spin = [this](QHBoxLayout* line, QString label, int min, int max) {
++        auto* box = new QSpinBox;
++        box->setRange(min, max);
++        box->setAccessibleName(label);
++        box->setKeyboardTracking(false);
++        line->addWidget(box, 1);
++        return box;
++    };
++    mMs = spin(fields, trText("Duration", "时长"), 1, 10000);
++    mMs->setSuffix(" ms");
++    mSlot = spin(fields, trText("Finger", "指位"), 1, 8);
++    mSlot->setPrefix(trText("Finger ", "指位 "));
++    auto update = [this](QString field, int value) {
++        auto steps = mState.steps();
++        auto step = steps.at(mState.row).toObject();
++        step.insert(field, value);
++        steps.replace(mState.row, step);
++        replace(steps, mState.row);
++    };
++    connect(mMs, &QSpinBox::valueChanged, this, [update](int v) { update("durationMs", v); });
++    connect(mSlot, &QSpinBox::valueChanged, this, [update](int v) { update("slot", v - 1); });
++    auto* copy = button(fields, trText("Copy", "复制"), [this] {
++        auto steps = mState.steps();
++        if (mState.row < 0) return;
++        const QJsonValue step = steps.at(mState.row);
++        steps.insert(mState.row + 1, step);
++        replace(steps, mState.row + 1);
++    });
++    auto* remove = button(fields, trText("Delete", "删除"), [this] {
++        auto steps = mState.steps();
++        if (mState.row < 0) return;
++        steps.removeAt(mState.row);
++        replace(steps, mState.row);
++    });
++    setRole(copy, "plain");
++    setRole(remove, "danger");
++    auto listShortcut = [this](QKeySequence key, auto action) {
++        auto* shortcut = new QShortcut(key, mList);
++        shortcut->setContext(Qt::WidgetShortcut);
++        connect(shortcut, &QShortcut::activated, this, action);
++    };
++    listShortcut(QKeySequence::Delete, [remove] { remove->click(); });
++    listShortcut(QKeySequence(Qt::CTRL | Qt::Key_D), [copy] { copy->click(); });
++    listShortcut(QKeySequence(Qt::Key_Space), [this] { togglePlayback(); });
++    listShortcut(QKeySequence(Qt::Key_Left), [this] { place(); seek(mTime - 10); });
++    listShortcut(QKeySequence(Qt::Key_Right), [this] { place(); seek(mTime + 10); });
++    const auto viewport = mState.macro["viewport"].toObject();
++    for (int n = 0; n < 2; ++n) {
++        mCoords[n] = new QWidget;
++        auto* line = new QHBoxLayout(mCoords[n]);
++        line->setContentsMargins(0, 0, 0, 0);
++        parameters->addWidget(mCoords[n]);
++        auto label = n ? trText("End", "终点") : trText("Start", "起点");
++        auto* field = new QLabel(label);
++        if (!n) mPositionLabel = field;
++        line->addWidget(field);
++        mX[n] = spin(line, label + " X", 0, viewport["width"].toInt() - 1);
++        mY[n] = spin(line, label + " Y", 0, viewport["height"].toInt() - 1);
++        mX[n]->setPrefix("X  ");
++        mY[n]->setPrefix("Y  ");
++        for (auto* box : {mX[n], mY[n]}) {
++            connect(box, &QSpinBox::valueChanged, this, [this, box, n](int v) {
++                auto steps = mState.steps();
++                auto step = steps.at(mState.row).toObject();
++                const auto field = n ? "to" : step.contains("point") ? "point" : "from";
++                auto p = step[field].toArray();
++                p.replace(box == mX[n] ? 0 : 1, double(v) / std::max(1, box->maximum()));
++                step.insert(field, p);
++                steps.replace(mState.row, step);
++                replace(steps, mState.row);
++            });
++        }
++    }
++    mHint = new QLabel;
++    mHint->setWordWrap(true);
++    mHint->setTextFormat(Qt::PlainText);
++    setRole(mHint, "warning");
++    layout->addWidget(mHint);
++
++    mTransport = new QWidget(this);
++    mTransport->setObjectName("macroTransport");
++    layout->addWidget(mTransport);
++    auto* transport = new QVBoxLayout(mTransport);
++    transport->setContentsMargins(6, 5, 6, 5);
++    auto* playback = new QHBoxLayout;
++    playback->setSpacing(4);
++    transport->addLayout(playback);
++    button(playback, trText("Start", "回到开头"), [this] { commitFields(); place(); seek(0); });
++    mPlay = button(playback, {}, [this] { togglePlayback(); });
++    mPlay->setToolTip(trText("Preview only. No input goes to Android.", "只预演触点，不操作安卓。"));
++    setRole(mPlay, "tonal");
++    button(playback, trText("Next", "下一步"), [this] {
++        commitFields();
++        select(std::min(mState.row + 1, int(mState.steps().size()) - 1));
++        mResume = true;
++    });
++    mTimeLabel = new QLabel;
++    playback->addSpacing(6);
++    playback->addWidget(mTimeLabel);
++    playback->addStretch();
++    mRate = new QComboBox;
++    for (double speed : {0.25, 0.5, 1., 2.}) mRate->addItem(QString::number(speed) + "×", speed);
++    mRate->setCurrentIndex(2);
++    playback->addWidget(mRate);
++    connect(mRate, &QComboBox::currentIndexChanged, this, [this] {
++        mStart = mTime;
++        mClock.restart();
++    });
++    auto* track = new Track;
++    mTrack = track;
++    track->setFixedHeight(35);
++    track->setAccessibleName(trText("Preview timeline", "预演时间轴"));
++    track->setCursor(Qt::SizeHorCursor);
++    track->scrub = [this](double fraction, bool active) {
++        if (!active && !mScrubbing) return;
++        if (!mScrubbing) {
++            commitFields();
++            place();
++        }
++        mScrubbing = active;
++        seek(qRound(fraction * duration()));
++        expandSelection();
++    };
++    transport->addWidget(track);
++    connect(&mTimer, &QTimer::timeout, this, [this] {
++        seek(mStart + qRound(mClock.elapsed() * mRate->currentData().toDouble()));
++        if (mTime >= duration()) stop();
++    });
++    auto* finish = row();
++    button(finish, trText("Cancel", "取消"), [this] { cancel(); });
++    setRole(button(finish, trText("Apply to draft", "应用到草稿"), [this] { commit(); }), "primary");
++    refresh();
++}
++
++void MacroPanel::setTrigger(QJsonObject trigger, const QString& text) {
++    mRecorded = std::move(trigger);
++    mKey->setText(text);
++}
++
++bool MacroPanel::changed() const {
++    return !mRecorded.isEmpty() || mName->text().trimmed() != mOriginal["name"].toString() ||
++           mState.macro != mOriginal;
++}
++
++void MacroPanel::warn(const QString& message) {
++    mHint->setText(message);
++    mHint->setVisible(!message.isEmpty());
++}
++
++void MacroPanel::commitFields() {
++    // Neither the canvas nor the timeline takes focus. Apply a number that is
++    // still being typed before they select a step and refill the fields.
++    for (auto* box : {mMs, mSlot, mX[0], mY[0], mX[1], mY[1]})
++        if (box->isVisibleTo(this)) box->interpretText();
++}
++
++void MacroPanel::togglePlayback() {
++    if (mTimer.isActive()) return stop();
++    commitFields();
++    if (!duration() || !mUsable || mDrag) return;
++    place();
++    // Selecting a row shows its midpoint for editing. Only a pause or
++    // explicit seek should skip the start of a new preview.
++    if (!mResume || mTime >= duration()) seek(0);
++    mStart = mTime;
++    mPlay->setText(trText("Pause", "暂停"));
++    mClock.start();
++    mTimer.start(16);
++    expandSelection();
++}
++
++void MacroPanel::stop() {
++    const bool playing = mTimer.isActive();
++    mTimer.stop();
++    mPlay->setText(trText("Preview", "预演"));
++    if (playing) expandSelection();
++}
++
++void MacroPanel::place(QString op) {
++    stop();
++    mTool = op;
++    for (auto* b : mTools) b->setChecked(!op.isEmpty() && b->property("op") == op);
++    if (!mUsable) {
++        warn(trText("Return to the profile orientation to edit points.", "请恢复方案对应的画面方向后再取点。"));
++    } else if (op.isEmpty()) {
++        warn({});
++    } else {
++        warn(op == "swipe" ? trText("Drag on Android to draw the swipe.", "在画面上拖出滑动路径。")
++                            : trText("Click on Android to place the point.", "点击画面取点。"));
++    }
++}
++
++void MacroPanel::insert(QString op, QPointF p) {
++    QJsonObject step{{"op", op}};
++    if (op != "wait" && op != "releaseMacroTouches") step.insert("slot", 0);
++    for (const auto& item : operations)
++        if (op == item.op && item.ms) step.insert("durationMs", item.ms);
++    if (op == "swipe") {
++        step.insert("from", pair(p));
++        step.insert("to", pair(p));
++    } else if (op == "tap" || op == "hold" || op == "touchDown" || op == "touchMove") {
++        step.insert("point", pair(p));
++    }
++    auto steps = mState.steps();
++    steps.insert(mState.row + 1, step);
++    if (op == "wait" || op == "touchUp" || op == "releaseMacroTouches") {
++        replace(steps, mState.row + 1);
++    } else {
++        mDrag = Drag{mState, p, op == "swipe" ? "to" : "point", true};
++        mState.macro.insert(mState.phase, steps);
++        ++mState.row;
++        refresh();
++    }
++}
++
++void MacroPanel::remember(State before) {
++    if (mPast.size() == 80) mPast.removeFirst();
++    mPast.append(std::move(before));
++    mFuture.clear();
++}
++
++void MacroPanel::restore(QVector<State>& from, QVector<State>& to) {
++    if (from.isEmpty() || mDrag) return;
++    to.append(mState);
++    mState = from.takeLast();
++    refresh();
++}
++
++void MacroPanel::replace(QJsonArray steps, int row) {
++    // A shortcut or spin box can still receive keys during a canvas drag.
++    // Keep its provisional step out of the undo stack until release.
++    if (mDrag) {
++        syncFields();
++        return;
++    }
++    const auto other = mState.phase == "onPress" ? "onRelease" : "onPress";
++    if (steps.size() + mState.macro.value(other).toArray().size() > 256) {
++        warn(trText("At most 256 steps in both phases.", "两段合计最多 256 步。"));
++        return;
++    }
++    if (mState.steps() == steps) return;
++    remember(mState);
++    mState.macro.insert(mState.phase, steps);
++    mState.row = row;
++    refresh();
++}
++
++void MacroPanel::refresh() {
++    const QSignalBlocker block(mList);
++    mPress->setChecked(mState.phase == "onPress");
++    mRelease->setChecked(!mPress->isChecked());
++    mUndo->setEnabled(!mPast.isEmpty());
++    mRedo->setEnabled(!mFuture.isEmpty());
++    mList->clear();
++    for (const auto value : mState.steps()) {
++        const auto step = value.toObject();
++        auto text = operationName(step);
++        if (step.value("slot").toInt() || (!step.contains("durationMs") && step.contains("slot")))
++            text += trText("    Finger %1", "    指位 %1").arg(step["slot"].toInt() + 1);
++        QString duration;
++        if (step.contains("durationMs"))
++            duration = QStringLiteral("%1 ms").arg(step["durationMs"].toInt());
++        auto* item = new QListWidgetItem(QStringLiteral("%1    %2    %3")
++                                             .arg(mList->count() + 1).arg(text, duration), mList);
++        item->setSizeHint(QSize(1, kStepHeight));
++        item->setData(Qt::UserRole, text);
++        item->setData(Qt::UserRole + 1, duration);
++    }
++    select(std::min(mState.row < 0 ? 0 : mState.row, mList->count() - 1));
++}
++
++void MacroPanel::select(int row) {
++    // The canvas does not take focus. Keep both the list and the drag
++    // on the original row even if the list has already handled an arrow.
++    if (mDrag && row != mState.row) {
++        const QSignalBlocker block(mList);
++        mList->setCurrentRow(mState.row);
++        return;
++    }
++    place();
++    mState.row = row;
++    mResume = false;
++    mTime = row < 0 ? 0 : duration(row) + mState.steps().at(row).toObject()["durationMs"].toInt() / 2;
++    syncFields();
++    showTime();
++    if (row < 0 && mUsable)
++        warn(mState.phase == "onPress" ? trText("Choose an action to start.", "选择上方动作开始编辑。")
++                                     : trText("Empty: run on press only.", "留空时仅在按下时执行。"));
++}
++
++void MacroPanel::syncFields() {
++    const QSignalBlocker list(mList), ms(mMs), slot(mSlot);
++    mList->setCurrentRow(mState.row);
++    const auto step = mState.row < 0 ? QJsonObject{} : mState.steps().at(mState.row).toObject();
++    mPositionLabel->setText(step.contains("point") ? trText("Point", "位置") : trText("Start", "起点"));
++    mMs->setVisible(step.contains("durationMs"));
++    mMs->setValue(step["durationMs"].toInt());
++    mSlot->setVisible(step.contains("slot"));
++    mSlot->setValue(step["slot"].toInt() + 1);
++    for (int n = 0; n < 2; ++n) {
++        const auto p = step[n ? "to" : step.contains("point") ? "point" : "from"];
++        mCoords[n]->setVisible(p.isArray());
++        if (!p.isArray()) continue;
++        const QSignalBlocker x(mX[n]), y(mY[n]);
++        mX[n]->setValue(qRound(point(p).x() * mX[n]->maximum()));
++        mY[n]->setValue(qRound(point(p).y() * mY[n]->maximum()));
++    }
++    expandSelection();
++}
++
++void MacroPanel::expandSelection() {
++    const int expanded = mScrubbing || mTimer.isActive() ? -1 : mState.row;
++    static_cast<StepList*>(mList)->expand(mDetails, expanded);
++}
++
++int MacroPanel::duration(int count) const {
++    auto steps = mState.steps();
++    int ms = 0;
++    for (int i = 0; i < steps.size() && i != count; ++i)
++        ms += steps.at(i).toObject()["durationMs"].toInt();
++    return ms;
++}
++
++void MacroPanel::seek(int ms) {
++    if (mDrag) return;
++    mResume = true;
++    mTime = std::clamp(ms, 0, duration());
++    const auto steps = mState.steps();
++    int at = 0, i = 0;
++    while (i + 1 < steps.size()) {
++        at += steps.at(i).toObject()["durationMs"].toInt();
++        if (at > mTime) break;
++        ++i;
++    }
++    if (!steps.isEmpty() && mState.row != i) {
++        mState.row = i;
++        syncFields();
++    }
++    showTime();
++}
++
++void MacroPanel::showTime() {
++    auto* track = static_cast<Track*>(mTrack);
++    track->steps = mState.steps();
++    track->current = mState.row;
++    track->time = mTime;
++    track->total = duration();
++    track->update();
++    mTimeLabel->setText(QStringLiteral("%1 / %2 s").arg(mTime / 1000., 0, 'f', 3)
++                                .arg(track->total / 1000., 0, 'f', 3));
++    mPlay->setEnabled(mUsable && track->total != 0);
++    if (repaintCanvas) repaintCanvas();
++}
++
++void MacroPanel::commit() {
++    stop();
++    if (mDrag) return;
++    auto macro = mState.macro;
++    auto name = mName->text().trimmed();
++    if (name.isEmpty()) return warn(trText("Enter a macro name.", "请输入宏名称。"));
++    if (name.toUcs4().size() > 128)
++        return warn(trText("Use up to 128 characters.", "名称不能超过 128 个字符。"));
++    macro.insert("name", name);
++    const bool paired = !macro.value("onRelease").toArray().isEmpty();
++    if (!paired) macro.remove("onRelease");
++    macro.insert("mode", paired ? "pressRelease" : "once");
++    if (!ModavdKeymap::validMacro(macro))
++        return warn(trText("Check touches, swipe endpoints, finger order and the 60 second limit.",
++                           "每段须有触摸动作。请检查滑动端点、指位顺序和 60 秒总时长限制。"));
++    apply(macro);
++}
++
++bool MacroPanel::escape() {
++    if (mDrag) {
++        pointer({}, {}, PointEvent::Cancel);
++        return true;
++    }
++    if (mTimer.isActive() || !mTool.isEmpty()) {
++        place();
++        return true;
++    }
++    return false;
++}
++
++void MacroPanel::alignCanvas(const QRect& image, bool usable) {
++    if (!usable && mDrag) pointer({}, {}, PointEvent::Cancel);
++    if (usable != mUsable) {
++        mUsable = usable;
++        select(mState.row);
++    }
++    const auto area = window()->screen()->availableGeometry();
++    const int h = mTransport->sizeHint().height();
++    const QRect below(image.left(), image.bottom() + 1, image.width(), h);
++    const bool detach = usable && area.contains(below) &&
++                        below.width() >= mTransport->minimumSizeHint().width() &&
++                        !below.intersects(window()->frameGeometry());
++    if (detach != mDetached) {
++        mDetached = detach;
++        if (detach) {
++            layout()->removeWidget(mTransport);
++            mTransport->setParent(this, Qt::Tool | Qt::FramelessWindowHint |
++                                         Qt::WindowDoesNotAcceptFocus);
++            mTransport->setAttribute(Qt::WA_ShowWithoutActivating);
++        } else {
++            mTransport->setParent(this, Qt::Widget);
++            static_cast<QVBoxLayout*>(layout())->insertWidget(layout()->count() - 1, mTransport);
++        }
++        mTransport->show();
++    }
++    if (detach) mTransport->setGeometry(below);
++}
++
++static QRectF stepBadge(QPointF center, const QRect& rect) {
++    QRectF badge(0, 0, 30, 23);
++    badge.moveCenter({std::clamp(center.x(), 15., std::max(15., rect.width() - 15.)),
++                      center.y() < 44 ? center.y() + 31 : center.y() - 31});
++    return badge;
++}
++
++void MacroPanel::draw(QPainter& painter, const QRect& rect) const {
++    if (!mUsable) return;
++    const auto pixel = [rect](QPointF p) {
++        return QPointF(p.x() * (rect.width() - 1), p.y() * (rect.height() - 1));
++    };
++    auto steps = mState.steps();
++    // Draw the selected handle last, even where several actions share a point.
++    for (int n = 0; n <= steps.size(); ++n) {
++        if (n == mState.row) continue;
++        int i = n == steps.size() ? mState.row : n;
++        if (i < 0) continue;
++        const auto step = steps.at(i).toObject();
++        bool swipe = step.contains("from");
++        if (!swipe && !step.contains("point")) continue;
++        bool selected = i == mState.row;
++        QColor ink = selected ? accent : Qt::white;
++        painter.setOpacity(selected ? 1. : .8);
++        QPointF start = pixel(point(step[swipe ? "from" : "point"]));
++        painter.setPen(QPen(ink, selected ? 4 : 2));
++        painter.setBrush(QColor(18, 20, 25, 100));
++        if (swipe) {
++            QPointF end = pixel(point(step["to"]));
++            QLineF line(start, end);
++            painter.drawLine(line);
++            if (line.length() > 32) {
++                auto d = (end - start) / line.length();
++                QPointF side(-d.y(), d.x());
++                painter.drawLine(end - d * 9, end - d * 21 + side * 6);
++                painter.drawLine(end - d * 9, end - d * 21 - side * 6);
++            }
++            painter.setBrush(Qt::white);
++            painter.drawEllipse(end, 9, 9);
++        }
++        const int radius = swipe ? 9 : 15;
++        painter.drawEllipse(start, radius, radius);
++        const auto badge = stepBadge(start, rect);
++        painter.setPen(Qt::NoPen);
++        painter.setBrush(ink);
++        painter.drawRoundedRect(badge, 11, 11);
++        painter.setPen(Qt::black);
++        painter.drawText(badge, Qt::AlignCenter, QString::number(i + 1));
++    }
++    // Interpret only visual contacts. Never schedule events on the input runtime.
++    std::array<std::optional<QPointF>, 8> contacts{};
++    int at = 0;
++    for (const auto entry : steps) {
++        if (at > mTime) break;
++        const auto step = entry.toObject();
++        const auto op = step["op"];
++        const int slot = step["slot"].toInt();
++        const int ms = step["durationMs"].toInt();
++        if (op == "releaseMacroTouches") contacts = {};
++        else if (slot >= 0 && slot < 8 && op != "wait") {
++            if (op == "touchUp") contacts[slot].reset();
++            else if (op == "touchDown" || op == "touchMove") contacts[slot] = point(step["point"]);
++            else if (mTime < at + ms) {
++                if (op == "swipe") {
++                    auto a = point(step["from"]);
++                    contacts[slot] = a + (point(step["to"]) - a) * (double(mTime - at) / ms);
++                } else contacts[slot] = point(step["point"]);
++            }
++        }
++        at += ms;
++    }
++    painter.setOpacity(1.);
++    for (const auto& contact : contacts) {
++        if (!contact) continue;
++        painter.setPen(QPen(accent, 1));
++        painter.setBrush(QColor(248, 130, 112, 60));
++        painter.drawEllipse(pixel(*contact), 28, 28);
++        painter.setBrush(accent);
++        painter.drawEllipse(pixel(*contact), 8, 8);
++    }
++}
++
++std::optional<MacroPanel::Target> MacroPanel::targetAt(QPointF pos, const QRect& rect) const {
++    const auto pixels = [&rect](QPointF p) {
++        return QPointF((rect.width() - 1) * p.x(), (rect.height() - 1) * p.y());
++    };
++    const auto steps = mState.steps();
++    // Hit-test in reverse paint order. A numbered badge is another handle,
++    // useful for grabbing a point right at the edge of the Android view.
++    for (int n = int(steps.size()); n >= 0; --n) {
++        if (n == mState.row) continue;
++        const int i = n == steps.size() ? mState.row : n;
++        if (i < 0) continue;
++        const auto step = steps.at(i).toObject();
++        for (const char* key : {"point", "to", "from"}) {
++            if (!step.contains(key)) continue;
++            const auto handle = pixels(point(step[key]));
++            if (QLineF(pos, handle).length() <= 18 ||
++                (QLatin1String(key) != "to" && stepBadge(handle, rect).contains(pos)))
++                return Target{i, QString::fromLatin1(key)};
++        }
++        if (!step.contains("from")) continue;
++        const auto start = pixels(point(step["from"]));
++        const auto delta = pixels(point(step["to"])) - start;
++        const auto length2 = QPointF::dotProduct(delta, delta);
++        if (length2 < 1) continue;
++        const double t = QPointF::dotProduct(pos - start, delta) / length2;
++        if (t > 0 && t < 1 && QLineF(pos, start + t * delta).length() <= 9)
++            return Target{i, {}};
++    }
++    return {};
++}
++
++Qt::CursorShape MacroPanel::cursorFor(QPointF pos, const QRect& rect) const {
++    if (!mUsable) return Qt::ForbiddenCursor;
++    if (!mTool.isEmpty()) return Qt::CrossCursor;
++    return targetAt(pos, rect) ? Qt::OpenHandCursor : Qt::ArrowCursor;
++}
++
++void MacroPanel::pointer(QPointF pos, const QRect& rect, PointEvent event) {
++    if (event == PointEvent::Cancel) {
++        if (mDrag) {
++            mState = mDrag->before;
++            mDrag.reset();
++            refresh();
++        }
++        return;
++    }
++    if (!mUsable || rect.isEmpty()) return;
++    const int w = std::max(1, rect.width() - 1), h = std::max(1, rect.height() - 1);
++    const QPointF p(std::clamp(pos.x() / w, 0., 1.), std::clamp(pos.y() / h, 0., 1.));
++    if (event == PointEvent::Press) {
++        // Applying a typed value rebuilds the steps, which puts the tool away
++        // and can move the handle under the pointer.
++        const auto tool = mTool;
++        const auto target = targetAt(pos, rect);
++        commitFields();
++        stop();
++        if (!tool.isEmpty()) {
++            if (mState.macro.value("onPress").toArray().size() +
++                mState.macro.value("onRelease").toArray().size() >= 256)
++                return warn(trText("At most 256 steps.", "最多 256 步。"));
++            insert(tool, p);
++            return;
++        }
++        if (target) {
++            select(target->row);
++            mDrag = Drag{mState, p, target->field, false};
++        }
++        return;
++    }
++    if (!mDrag) return;
++    auto steps = mState.steps();
++    auto step = steps.at(mState.row).toObject();
++    if (mDrag->adding) {
++        step.insert(mDrag->field, pair(p));
++    } else {
++        const auto original = mDrag->before.steps().at(mState.row).toObject();
++        auto delta = p - mDrag->start;
++        if (mDrag->field.isEmpty()) {
++            const auto a = point(original["from"]), b = point(original["to"]);
++            delta.setX(std::clamp(delta.x(), -std::min(a.x(), b.x()), 1. - std::max(a.x(), b.x())));
++            delta.setY(std::clamp(delta.y(), -std::min(a.y(), b.y()), 1. - std::max(a.y(), b.y())));
++            step.insert("from", pair(a + delta));
++            step.insert("to", pair(b + delta));
++        } else {
++            const auto target = point(original[mDrag->field]) + delta;
++            step.insert(mDrag->field, pair({std::clamp(target.x(), 0., 1.),
++                                           std::clamp(target.y(), 0., 1.)}));
++        }
++    }
++    steps.replace(mState.row, step);
++    mState.macro.insert(mState.phase, steps);
++    if (event == PointEvent::Release) {
++        const auto before = mDrag->before;
++        mDrag.reset();
++        if (step.contains("from") && step["from"] == step["to"]) {
++            mState = before;
++            refresh();
++            return warn(trText("Drag to a different endpoint.", "请拖到不同的终点。"));
++        }
++        if (before.macro != mState.macro) remember(before);
++        refresh();
++    } else {
++        syncFields();
++        if (repaintCanvas) repaintCanvas();
++    }
++}
++
++}  // namespace modavd::keymap
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.h
+new file mode 100644
+index 00000000000..69cc6978b97
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-macro-panel.h
+@@ -0,0 +1,100 @@
++// Copyright 2026 jinghero
++// SPDX-License-Identifier: Apache-2.0
++#pragma once
++
++#include <QElapsedTimer>
++#include <QJsonArray>
++#include <QJsonObject>
++#include <QTimer>
++#include <QWidget>
++#include <functional>
++#include <optional>
++
++class QComboBox;
++class QLabel;
++class QLineEdit;
++class QListWidget;
++class QPushButton;
++class QSpinBox;
++
++namespace modavd::keymap {
++
++enum class PointEvent { Press, Move, Release, Cancel };
++
++class MacroPanel final : public QWidget {
++public:
++    MacroPanel(QWidget* parent, QJsonObject macro, bool release, QString trigger, bool shared);
++    std::function<void()> repaintCanvas;
++    std::function<void()> cancel;
++    std::function<void()> record;
++    std::function<void(QJsonObject)> apply;
++
++    void setTrigger(QJsonObject trigger, const QString& text);
++    const QJsonObject& recordedTrigger() const { return mRecorded; }
++    bool changed() const;
++    void warn(const QString& message);
++    void draw(QPainter& painter, const QRect& rect) const;
++    void pointer(QPointF pos, const QRect& rect, PointEvent event);
++    Qt::CursorShape cursorFor(QPointF pos, const QRect& rect) const;
++    void alignCanvas(const QRect& image, bool usable);
++    bool escape();
++
++private:
++    struct State {
++        QJsonObject macro;
++        QString phase = "onPress";
++        int row = 0;
++        QJsonArray steps() const { return macro.value(phase).toArray(); }
++    };
++    struct Drag {
++        State before;
++        QPointF start;
++        QString field;
++        bool adding;
++    };
++    struct Target {
++        int row;
++        QString field;
++    };
++    std::optional<Target> targetAt(QPointF pos, const QRect& rect) const;
++    void stop();
++    void place(QString op = {});
++    void insert(QString op, QPointF point = {});
++    void replace(QJsonArray steps, int row);
++    void remember(State before);
++    void restore(QVector<State>& from, QVector<State>& to);
++    void refresh();
++    void select(int row);
++    void syncFields();
++    void expandSelection();
++    void togglePlayback();
++    void seek(int ms);
++    void showTime();
++    void commit();
++    void commitFields();
++    int duration(int count = -1) const;
++    const QJsonObject mOriginal;
++    QJsonObject mRecorded;
++    State mState;
++    QVector<State> mPast, mFuture;
++    std::optional<Drag> mDrag;
++    QString mTool;
++    bool mUsable = false;
++    bool mDetached = false;
++    bool mScrubbing = false;
++    bool mResume = false;
++    int mTime = 0;
++    int mStart = 0;
++    QTimer mTimer;
++    QElapsedTimer mClock;
++    QLineEdit* mName;
++    QPushButton *mKey, *mUndo, *mRedo, *mPress, *mRelease, *mPlay;
++    QListWidget* mList;
++    QLabel *mHint, *mTimeLabel, *mPositionLabel;
++    QSpinBox *mMs, *mSlot, *mX[2], *mY[2];
++    QWidget *mCoords[2], *mTransport, *mTrack, *mDetails;
++    QComboBox* mRate;
++    QVector<QPushButton*> mTools;
++};
++
++}  // namespace modavd::keymap
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 9155eddcfd2..b87d930a734 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -305,6 +305,11 @@ class SaveProcess : public QProcess {
+ 
+ }  // namespace
+ 
++bool canEditMacro(bool release) {
++    return nextContext.value("maxSchemaVersion") == 2 &&
++           (!release || nextContext.value("features").toArray().contains("macro.pressRelease.v2"));
++}
++
+ bool canEditGuestKey(const QString& key) {
+     return windowEditableGuestKeys.contains(modavdKeymapGuestKeyCode(key)) && !isStandaloneSnapshot() &&
+            managedProtocol();
+@@ -578,7 +583,7 @@ QJsonObject loadDocument(QString* error) {
+ }
+ 
+ void saveDocument(QObject* owner, const QJsonObject& document,
+-                  std::function<void(QJsonObject, QString)> finished) {
++                  std::function<void(QJsonObject, QString)> finished, bool upgrade) {
+ #ifdef _WIN32
+     if (const auto error = guestKeyEditError(document); !error.isEmpty()) {
+         finished({}, error);
+@@ -597,10 +602,10 @@ void saveDocument(QObject* owner, const QJsonObject& document,
+             return;
+         }
+         auto* process = new SaveProcess(owner, std::move(finished));
+-        process->begin(cli,
+-                       {"--root", root, "keymap", "save", QString::number(instance),
+-                        "--expect-revision",
+-                        QString::number(document.value("revision").toInteger())},
++        QStringList args{"--root", root, "keymap", "save", QString::number(instance),
++                         "--expect-revision", QString::number(document.value("revision").toInteger())};
++        if (upgrade) args.append("--upgrade-v2");
++        process->begin(cli, args,
+                        bytes, 15000);  // The CLI waits up to ten seconds for the instance config lock.
+         return;
+     }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+index 8d7cc9cf6dc..61521b87bfc 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+@@ -24,6 +24,7 @@ namespace modavd::keymap {
+ constexpr qint64 kMaxDocumentBytes = 8 * 1024 * 1024;
+ 
+ bool hasEditorContext();
++bool canEditMacro(bool release = false);
+ bool canEditGuestKey(const QString& key);
+ #ifdef _WIN32
+ QString beginNextSession();
+@@ -37,6 +38,6 @@ void saveDraftCopy(QObject* owner, const QString& path, const QJsonObject& docum
+                       std::function<void(QString)> finished);
+ QJsonObject loadDocument(QString* error);
+ void saveDocument(QObject* owner, const QJsonObject& document,
+-                  std::function<void(QJsonObject, QString)> finished);
++                  std::function<void(QJsonObject, QString)> finished, bool upgrade = false);
+ 
+ }  // namespace modavd::keymap
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-style.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-style.cpp
+index 118d83efee8..572bd16a9b9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-style.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-style.cpp
+@@ -38,7 +38,8 @@ QString styleSheet(bool dark) {
+     const auto& c = android::next_title_bar::colors(dark);
+     QString sheet = QStringLiteral(R"(
+ QWidget { color: @text; font-family: "@font", "Microsoft YaHei UI"; font-size: 13px; }
+-QDialog { background: @bg; }
++QDialog, QWidget#macroTransport { background: @bg; }
++QPushButton:checked { color: @accentText; background: @tint; border-color: @accent; }
+ QToolTip { color: @text; background: @raised; border: 1px solid @line; }
+ 
+ QLabel[role="note"], QLabel[role="heading"] { color: @note; font-size: 12px; }
+@@ -90,6 +91,8 @@ QSpinBox::up-arrow { image: url(@arrowUp); width: 10px; height: 10px; }
+ QSpinBox::down-arrow { image: url(@arrow); width: 10px; height: 10px; }
+ 
+ QListWidget { border-radius: 9px; padding: 4px; }
++QWidget#macroDetails QPushButton { padding: 0 7px; }
++QWidget#macroDetails QSpinBox { padding-left: 6px; padding-right: 18px; }
+ QListWidget::item { min-height: 30px; padding: 0 8px; border-radius: 6px; }
+ QListWidget::item:hover { background: @panelHover; }
+ QListWidget::item:selected { background: @tint; color: @text; }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 63c3d823b14..8bd1c1f6e13 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -164,6 +164,11 @@ ModavdKeymap::ModavdKeymap(QString path, Output output, Clock clock)
+     }
+ }
+ 
++bool ModavdKeymap::validMacro(const QJsonObject& macro) {
++    MacroPlan plan;
++    return compileMacro(macro, &plan);
++}
++
+ // A v2 macro is an immutable, non-reentrant plan. All edges in one frame
+ // share a deadline. Logical slots belong to the run, never to the guest.
+ bool ModavdKeymap::compileMacro(const QJsonObject& macro, MacroPlan* plan) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index b15a5bbb982..8df260c9233 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -40,6 +40,7 @@ public:
+ 
+     using Clock = qint64 (*)();  // monotonic milliseconds
+     ModavdKeymap(QString path, Output output, Clock clock = nullptr);
++    static bool validMacro(const QJsonObject& macro);
+     bool reload();
+     bool reloadSaved(const QJsonObject& saved);
+     QJsonObject runtime() const;

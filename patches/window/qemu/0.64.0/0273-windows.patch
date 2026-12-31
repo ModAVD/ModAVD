@@ -1,0 +1,470 @@
+From 735d24a4e085241b11e3fe779250da088ebb22fb Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:51:17 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=88=86=E5=BC=80=E7=BB=93=E6=9D=9F?=
+ =?UTF-8?q?=E5=BD=95=E5=88=B6=E5=92=8C=E6=80=A5=E5=81=9C=EF=BC=8C=E5=88=87?=
+ =?UTF-8?q?=E6=8D=A2=E8=84=9A=E6=9C=AC=E5=89=8D=E7=A1=AE=E8=AE=A4=E6=9C=AA?=
+ =?UTF-8?q?=E4=BF=9D=E5=AD=98=E7=9A=84=E4=BF=AE=E6=94=B9?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+窄窗口优先保留暂停、结束和急停按钮。切换脚本、关闭和试播分别说明修改是否保存。
+---
+ .../android/skin/qt/modavd-recording-dialog.h | 69 ++++++++++++++---
+ .../src/android/skin/qt/next-panel.cpp        |  1 +
+ .../src/android/skin/qt/next-title-bar.cpp    | 77 +++++++++++++------
+ .../src/android/skin/qt/next-title-bar.h      |  5 +-
+ .../src/android/skin/qt/tool-window.cpp       | 41 +++++-----
+ 5 files changed, 136 insertions(+), 57 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
+index 4541fe6b516..e169d6225a4 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording-dialog.h
+@@ -1,6 +1,7 @@
+ // Copyright 2026 ModAVD contributors. SPDX-License-Identifier: Apache-2.0
+ #pragma once
+ #include "android/skin/qt/lean-title-bar.h"
++#include "android/skin/qt/modavd-keymap-editor.h"
+ #include "android/skin/qt/modavd-keymap-save.h"
+ #include "android/skin/qt/modavd-keymap-style.h"
+ #include "android/skin/qt/emulator-qt-window.h"
+@@ -13,6 +14,7 @@
+ #include <QLineEdit>
+ #include <QMessageBox>
+ #include <QPushButton>
++#include <QSignalBlocker>
+ #include <QSpinBox>
+ #include <QUuid>
+ #include <QVBoxLayout>
+@@ -61,6 +63,7 @@ public:
+         layout->addLayout(actions);
+         auto button = [&](const QString& label, const char* role, auto handler) {
+             auto* b = new QPushButton(label);
++            b->setAutoDefault(false);
+             setRole(b, role);
+             actions->addWidget(b);
+             connect(b, &QPushButton::clicked, this, handler);
+@@ -69,9 +72,8 @@ public:
+         mRecord = button(leanText("Record", "开始录制"), "tonal", [this] { launch({}); });
+         actions->addStretch();
+         mDelete = button(leanText("Delete", "删除"), "danger", [this] {
+-            if (QMessageBox::question(this, windowTitle(),
+-                    leanText("Delete this recording?", "删除这条录制？"),
+-                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
++            if (!confirm(leanText("Delete this recording?", "删除这条录制？"),
++                         leanText("Delete", "删除"))) return;
+             if (draftSelected()) {
+                 if (auto* host = mWindow->recordingHost()) host->recording().discard();
+                 populate(mLibrary);
+@@ -79,7 +81,15 @@ public:
+         });
+         mSave = button(leanText("Save", "保存"), "tonal", [this] { write(false); });
+         mPlay = button(leanText("Play", "回放"), "primary", [this] { launch(selected()); });
+-        connect(mList, &QComboBox::currentIndexChanged, this, [this] { select(); });
++        mSave->setDefault(true);
++        connect(mList, &QComboBox::currentIndexChanged, this, [this] {
++            if (!canLeave()) {
++                QSignalBlocker block(mList);
++                mList->setCurrentIndex(mSelection);
++                return;
++            }
++            select();
++        });
+         setEnabled(false);
+         mInfo->setText(leanText("Loading recordings", "正在读取录制"));
+         recordingLibrary(this, {}, [this](QJsonObject lib, QString error) {
+@@ -92,7 +102,27 @@ public:
+         });
+     }
+ 
++    void reject() override {
++        if (!mSaving && canLeave()) QDialog::reject();
++    }
++
+ private:
++    bool confirm(const QString& message, const QString& action) {
++        QMessageBox box(QMessageBox::Question, windowTitle(), message, QMessageBox::NoButton, this);
++        auto* proceed = box.addButton(action, QMessageBox::AcceptRole);
++        auto* cancel = box.addButton(leanText("Cancel", "取消"), QMessageBox::RejectRole);
++        box.setDefaultButton(cancel);
++        box.setEscapeButton(cancel);
++        box.exec();
++        return box.clickedButton() == proceed;
++    }
++
++    bool canLeave() {
++        return mSelection < 0 || selected() == mInitial ||
++               confirm(leanText("Discard changes to the recording name and playback settings?",
++                                "放弃对录制名称和回放设置的修改？"), leanText("Discard", "放弃修改"));
++    }
++
+     bool draftSelected() const { return mList->currentIndex() >= 0 && mList->currentData().toInt() < 0; }
+     void populate(QJsonObject lib, const QString& focus = {}) {
+         mLibrary = lib;
+@@ -102,7 +132,8 @@ private:
+         const auto& draft = host->recording().draft();
+         mList->blockSignals(true);
+         mList->clear();
+-        mRecord->setEnabled(draft.isEmpty() && lib["recordings"].toArray().size() < 128);
++        mRecord->setEnabled(!host->emergencyStopped() && draft.isEmpty() &&
++                            lib["recordings"].toArray().size() < 128);
+         if (!draft.isEmpty()) mList->addItem(leanText("Unsaved recording", "未保存的录制"), -1);
+         const auto list = lib["recordings"].toArray();
+         for (int i = 0; i < list.size(); ++i) {
+@@ -114,20 +145,24 @@ private:
+         select();
+     }
+     void select() {
+-        const bool enabled = mList->currentIndex() >= 0;
+-        for (auto* b : {mPlay, mSave, mDelete}) b->setEnabled(enabled);
++        mSelection = mList->currentIndex();
++        const bool enabled = mSelection >= 0;
++        auto* host = mWindow->recordingHost();
++        if (!host) { QDialog::reject(); return; }
++        mPlay->setEnabled(enabled && !host->emergencyStopped());
++        mSave->setEnabled(enabled);
++        mDelete->setEnabled(enabled);
+         for (QWidget* w : QList<QWidget*>{mName, mSpeed, mMode, mInterval, mDuration, mCount})
+             w->setEnabled(enabled);
+         if (!enabled) {
+             mName->clear();
+             mSpeed->setCurrentIndex(1);
+             mInterval->setValue(500);
+-            mInfo->setText(leanText("Record taps, swipes and navigation in the Android window.",
++            mInfo->setText(host->emergencyStopped() ? modavdKeymapStopTitle(true) :
++                           leanText("Record taps, swipes and navigation in the Android window.",
+                                     "在安卓画面上录制点按、滑动和导航操作"));
+             return;
+         }
+-        auto* host = mWindow->recordingHost();
+-        if (!host) { reject(); return; }
+         if (draftSelected()) {
+             mItem = host->recording().draft();
+             mItem["id"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+@@ -144,6 +179,7 @@ private:
+         mCount->setValue(p["loopCount"].toInt(1));
+         mDuration->setValue(p["loopDurationMs"].toInt(10000));
+         mInterval->setValue(p["loopIntervalMs"].toInt());
++        mInitial = selected();
+         const auto events = mItem["events"].toArray();
+         auto summary = leanText("%1 events · %2 ms", "%1 个事件 · %2 毫秒")
+                 .arg(events.size()).arg(events.last().toObject()["atMs"].toInt());
+@@ -151,6 +187,7 @@ private:
+             summary += leanText(" · Recording limit reached", " · 已达到录制上限");
+         if (mLibrary["recordings"].toArray().size() >= 128)
+             summary += leanText(" · Library full (128)", " · 录制库已满（128 条）");
++        if (host->emergencyStopped()) summary += " · " + modavdKeymapStopTitle(true);
+         mInfo->setText(summary);
+     }
+     QJsonObject selected() const {
+@@ -172,8 +209,10 @@ private:
+         else if (index < 0) items.append(item);
+         else items.replace(index, item);
+         library["recordings"] = items;
++        mSaving = true;
+         setEnabled(false);
+         recordingLibrary(this, library, [this, index, item](QJsonObject lib, QString error) {
++            mSaving = false;
+             setEnabled(true);
+             if (!error.isEmpty()) { mInfo->setText(error); return; }
+             if (index < 0 && mWindow->recordingHost()) mWindow->recordingHost()->recording().discard();
+@@ -181,6 +220,12 @@ private:
+         });
+     }
+     void launch(QJsonObject playback) {
++        if (playback.isEmpty()) {
++            if (!canLeave()) return;
++        } else if (!draftSelected() && playback != mInitial &&
++                   !confirm(leanText("Play with these settings without saving the changes?",
++                                     "使用当前设置回放？本次修改不会保存。"),
++                            leanText("Play without saving", "不保存并回放"))) return;
+         if (draftSelected() && !playback.isEmpty() && mWindow->recordingHost())
+             mWindow->recordingHost()->recording().rememberOptions(playback);
+         accept();
+@@ -192,7 +237,9 @@ private:
+         });
+     }
+     EmulatorQtWindow* mWindow;
+-    QJsonObject mLibrary, mItem;
++    int mSelection = -1;
++    bool mSaving = false;
++    QJsonObject mLibrary, mItem, mInitial;
+     QComboBox *mList = new QComboBox, *mMode = new QComboBox, *mSpeed = new QComboBox;
+     QSpinBox *mCount = new QSpinBox, *mDuration = new QSpinBox, *mInterval = new QSpinBox;
+     QLineEdit* mName = new QLineEdit;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+index 302f5bc6291..7bcf5838257 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-panel.cpp
+@@ -81,6 +81,7 @@ const char* iconShapes(const QString& name) {
+              R"(<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>)"},
+             {"frame_rate",
+              R"(<path d="M5.3 17.75a8.5 8.5 0 1 1 13.4 0"/><path d="M12 13l3.6-4.1"/>)"},
++            {"record_finish", R"(<circle cx="12" cy="12" r="9"/><path d="M7.5 12l3 3 6-6"/>)"},
+             {"record_pause", R"(<path d="M8 5v14M16 5v14" stroke-width="3.5"/>)"},
+             {"record_resume", R"(<path d="M7 5l12 7-12 7z" fill="%1"/>)"},
+             {"record",
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index f3b6bcd0e7b..9d93c0684d2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -48,6 +48,10 @@ constexpr int kSingleMin = 100;
+ constexpr int kPatch = 32;
+ constexpr int kStopPatch = 28;
+ constexpr int kStopMargin = 6;
++// Leave room for a short instance name as well as the menu arrow.
++constexpr int kSingleTabRoom = nb::kMargin + nb::kDragRoomBesideStop + 3 * kTabIcon;
++// Three window buttons, menu and pause, then stop and finish.
++constexpr int kRecordingFullWidth = kSingleTabRoom + 3 * 40 + 2 * 36 + 2 * 40;
+ // Android that was already running answers sooner than this.
+ constexpr int kSlowStartMs = 1500;
+ constexpr int kStartLimitMs = 120000;
+@@ -65,7 +69,7 @@ void drawFocus(QPainter& painter, const QRectF& rect, const QColor& color) {
+ // the others as a rounded patch.
+ class NextTitleBar::BarButton final : public next_ui::BusyButton {
+ public:
+-    enum Kind { Tool, Arrow, Stop, Window, Close };
++    enum Kind { Tool, Arrow, Stop, Finish, Window, Close };
+ 
+     BarButton(NextTitleBar* bar, int kind, const char* icon, const QString& name)
+         : BusyButton(bar), mBar(bar), mKind(kind) {
+@@ -117,10 +121,11 @@ protected:
+                               red ? QColor(Qt::white) : colors.text, 2.3);
+             return;
+         }
+-        if (mKind == Stop) {
++        if (mKind == Stop || mKind == Finish) {
+             const QRectF patch(0, (height() - kStopPatch) / 2.0,
+                                width() - kStopMargin, kStopPatch);
+-            painter.setBrush(colors.accentTint);
++            const auto ink = mKind == Finish ? colors.text : colors.accentText;
++            painter.setBrush(mKind == Finish ? colors.hover : colors.accentTint);
+             painter.drawRoundedRect(patch, 8, 8);
+             if (lit) {
+                 painter.drawRoundedRect(patch, 8, 8);
+@@ -129,13 +134,13 @@ protected:
+                 painter.setBrush(colors.accentText);
+                 painter.drawEllipse(QPointF(patch.right() - 5, patch.top() + 5), 3, 3);
+             }
+-            const qreal left = mNamed ? 7 : 8;
++            const qreal left = mNamed ? 7 : (patch.width() - 18) / 2;
+             next_ui::drawIcon(painter, icon,
+                               QRectF(left, (height() - 18) / 2.0, 18, 18),
+-                              colors.accentText, 1.6);
++                              ink, 1.6);
+             if (mNamed) {
+                 painter.setFont(nameFont());
+-                painter.setPen(colors.accentText);
++                painter.setPen(ink);
+                 next_ui::drawText(painter,
+                                   QRectF(left + 22, 0, nameWidth() + 2, height()),
+                                   Qt::AlignLeft | Qt::AlignVCenter, name());
+@@ -162,8 +167,7 @@ protected:
+ 
+ private:
+     QString name() const {
+-        const auto state = property("recordingState").toString();
+-        return state.isEmpty() ? leanText("Stop", "急停") : state;
++        return mKind == Finish ? text() : leanText("Stop", "急停");
+     }
+     QFont nameFont() const { return sized(font(), 13, name(), true); }
+     int nameWidth() const {
+@@ -403,6 +407,10 @@ NextTitleBar::NextTitleBar(QWidget* window, bool volumeShown, bool keymapShown)
+         mRecordingPause = addButton(BarButton::Tool, "record_pause", leanText("Pause", "暂停"));
+         mRecordingPause->setFocusPolicy(Qt::NoFocus);
+         mRecordingPause->hide();
++        mRecordingFinish = addButton(BarButton::Finish, "record_finish", leanText("Finish", "结束"));
++        mRecordingFinish->setFocusPolicy(Qt::NoFocus);
++        mRecordingFinish->hide();
++        connect(mRecordingFinish, &QPushButton::clicked, this, &NextTitleBar::recordingFinishRequested);
+         connect(mRecordingPause, &QPushButton::clicked, this, &NextTitleBar::recordingPauseRequested);
+         mKeymapStop = addButton(BarButton::Stop, "stop", modavdKeymapStopTitle(false));
+         mKeymapStop->setObjectName(QStringLiteral("modavdKeymapStopButton"));
+@@ -482,22 +490,31 @@ void NextTitleBar::setNavigationShown(bool back, bool home) {
+ void NextTitleBar::setKeymapStopState(bool visible, bool stopped) {
+     if (!mKeymapStop) return;
+     LeanTitleBar::setKeymapStopState(visible, stopped);
+-    const auto state = mKeymapStop->property("recordingState").toString();
+-    if (!state.isEmpty()) {
+-        const auto title = leanText("Stop recording or playback", "结束录制或回放");
+-        mKeymapStop->setAccessibleName(title);
+-        mKeymapStop->setToolTip(title);
+-    }
+-    if (mStopShown != visible || mRecordingState != state) {
++    if (mStopShown != visible) {
+         mStopShown = visible;
+-        mRecordingState = state;
+-        const bool paused = mKeymapStop->property("recordingPaused").toBool();
++        relayout();
++    }
++    refreshPanel();
++}
++
++void NextTitleBar::setRecordingState(bool active, bool playing, bool paused, int seconds, int count) {
++    if (!mRecordingFinish || (!active && !mRecordingActive)) return;
++    mRecordingActive = active;
++    if (active) {
+         mRecordingPause->setProperty(kIconProperty, paused ? "record_resume" : "record_pause");
+         mRecordingPause->setAccessibleName(paused ? leanText("Resume", "继续") : leanText("Pause", "暂停"));
+         mRecordingPause->update();
+-        relayout();
++        const auto finish = playing ? leanText("End playback", "结束回放") : leanText("Finish recording", "结束录制");
++        const auto state = paused ? leanText("Paused", "已暂停") :
++                           playing ? leanText("Playing", "回放中") : leanText("Recording", "录制中");
++        const auto time = QStringLiteral("%1:%2").arg(seconds / 60, 2, 10, QLatin1Char('0'))
++                                                 .arg(seconds % 60, 2, 10, QLatin1Char('0'));
++        mRecordingFinish->setText(state + " " + time);
++        mRecordingFinish->setAccessibleName(finish);
++        mRecordingFinish->setToolTip(finish + " · " + state + " " + time +
++                                     leanText(" · Events: %1", " · %1 个事件").arg(count));
+     }
+-    refreshPanel();
++    relayout();
+ }
+ 
+ void NextTitleBar::setRotating(bool rotating) {
+@@ -552,17 +569,24 @@ int NextTitleBar::tabCount() const {
+ }
+ 
+ nb::Buttons NextTitleBar::pickButtons() const {
+-    const nb::Buttons all = nb::buttonsFor(width());
++    // Reserve the two recording controls before folding Android buttons.
++    auto all = nb::buttonsFor(width() - (mRecordingActive ? 80 : 0));
++    if (mRecordingActive && width() < kRecordingFullWidth) {
++        // Keep seven targets on screen at 200 px. Preserve the single tab
++        // as soon as its name and arrow fit beside the controls.
++        all.tool = all.window = std::clamp((width() - kSingleTabRoom) / 7, 24, 36);
++    }
+     if (portrait() || !all.divider) {
+         return all;
+     }
+     // The tabs of the instance and the app in front come before the name of
+     // the stop button and before the volume button, which the menu has too.
+     const auto single = [this](const nb::Buttons& b) {
+-        const int tools = 1 + !mRecordingState.isEmpty() + (mHasHome && b.home) + (mHasBack && b.back) +
++        const int tools = 1 + mRecordingActive + (mHasHome && b.home) + (mHasBack && b.back) +
+                           (mVolume && b.volume);
+         const int stop = mStopShown ? stopButton()->widthFor(b.stopName) : 0;
+-        const int left = width() - 3 * b.window - b.divider - tools * b.tool - stop;
++        const int finish = mRecordingActive ? mRecordingFinish->widthFor(b.stopName) : 0;
++        const int left = width() - 3 * b.window - b.divider - tools * b.tool - stop - finish;
+         return nb::tabsFor(left - nb::kDragRoom - nb::kMargin, tabCount(), false)
+                 .single;
+     };
+@@ -599,8 +623,13 @@ void NextTitleBar::relayout() {
+     place(mVolume, mSizes.tool, mSizes.volume);
+     if (mKeymapStop) {
+         stopButton()->setNamed(mSizes.stopName);
+-        place(mKeymapStop, stopButton()->widthFor(mSizes.stopName), mStopShown);
+-        place(mRecordingPause, mSizes.tool, !mRecordingState.isEmpty());
++        const auto size = [this](BarButton* button) {
++            return mRecordingActive && width() < kRecordingFullWidth ? mSizes.tool : button->widthFor(mSizes.stopName);
++        };
++        place(mKeymapStop, size(stopButton()), mStopShown);
++        mRecordingFinish->setNamed(mSizes.stopName);
++        place(mRecordingFinish, size(mRecordingFinish), mRecordingActive);
++        place(mRecordingPause, mSizes.tool, mRecordingActive);
+     }
+     mButtonsLeft = x;
+     const int drag = mStopShown && !mSizes.divider ? nb::kDragRoomBesideStop
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index 9be7ecee2d6..f01111bfa3d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -44,6 +44,7 @@ public:
+     int buttonsLeft() const override { return mButtonsLeft; }
+     void setNavigationShown(bool back, bool home) override;
+     void setKeymapStopState(bool visible, bool stopped) override;
++    void setRecordingState(bool active, bool playing, bool paused, int seconds, int count);
+     void setRotating(bool rotating) override;
+     bool showNotice(const QString& text) override;
+     void showHintNotice(const QString& text, const QString& icon);
+@@ -70,6 +71,7 @@ signals:
+     void screenshotRequested();
+     void recordingsRequested();
+     void recordingPauseRequested();
++    void recordingFinishRequested();
+     void quickSettingsRequested();
+     void fullScreenToggled();
+     void frameRateToggled();
+@@ -123,6 +125,7 @@ private:
+ 
+     BarButton* mMore;
+     BarButton* mRecordingPause = nullptr;
++    BarButton* mRecordingFinish = nullptr;
+     BarButton* mOverflow;
+     // How the buttons are laid out now.
+     android::next_title_bar::Buttons mSizes = {};
+@@ -131,7 +134,7 @@ private:
+     int mLineLeft = -1;
+     bool mHasBack = true;
+     bool mHasHome = true;
+-    QString mRecordingState;
++    bool mRecordingActive = false;
+     bool mStopShown = false;
+ 
+     // The instance's own tab, or the one tab that lists the apps.
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index aaae2767ab9..a6911485d92 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -1091,18 +1091,7 @@ void ToolWindow::createLeanTitleBar() {
+             stop->update();
+         };
+         connect(stop, &QPushButton::pressed, window, [window] {
+-            auto* host = window->recordingHost();
+-            if (host && host->recording().active()) {
+-                const bool save = !host->recording().playing();
+-                host->cancel();
+-#ifdef _WIN32
+-                if (save && !host->recording().draft().isEmpty()) {
+-                    QTimer::singleShot(0, window, [window] {
+-                        (new modavd::keymap::RecordingDialog(window->containerWindow(), window))->open();
+-                    });
+-                }
+-#endif
+-            } else window->setKeymapEmergencyStopped(true);
++            window->setKeymapEmergencyStopped(true);
+         });
+         connect(window, &EmulatorQtWindow::keymapStatusChanged, mLeanTitleBar, update);
+         update();
+@@ -1210,18 +1199,28 @@ void ToolWindow::createNextTitleBar(bool volumeShown) {
+     connect(bar, &NextTitleBar::recordingPauseRequested, window, [window] {
+         if (auto* host = window->recordingHost()) host->recording().pause();
+     });
+-    if (auto* stop = bar->keymapStopButton()) {
+-        connect(window, &EmulatorQtWindow::keymapStatusChanged, stop, [stop, window] {
++    connect(bar, &NextTitleBar::recordingFinishRequested, window, [window, container] {
++        auto* host = window->recordingHost();
++        if (!host || !host->recording().active()) return;
++        const bool capture = !host->recording().playing();
++        host->cancel();
++        if (capture && !host->recording().draft().isEmpty())
++            (new modavd::keymap::RecordingDialog(container, window))->open();
++    });
++    if (bar->keymapStopButton()) {
++        auto* progress = new QTimer(bar);
++        progress->setInterval(1000);
++        const auto updateRecording = [bar, window, progress] {
+             auto* host = window->recordingHost();
+             if (!host) return;
+             const auto& rec = host->recording();
+-            QString state;
+-            if (rec.active())
+-                state = rec.paused() ? leanText("Paused", "已暂停") :
+-                        rec.playing() ? leanText("Playing", "回放中") : leanText("Recording", "录制中");
+-            stop->setProperty("recordingState", state);
+-            stop->setProperty("recordingPaused", rec.paused());
+-        });
++            if (!rec.active() || rec.paused()) progress->stop();
++            else if (!progress->isActive()) progress->start();
++            bar->setRecordingState(rec.active(), rec.playing(), rec.paused(),
++                                   rec.active() ? rec.elapsed() / 1000 : 0, rec.count());
++        };
++        connect(window, &EmulatorQtWindow::keymapStatusChanged, bar, updateRecording);
++        connect(progress, &QTimer::timeout, window, updateRecording);
+     }
+     connect(bar, &NextTitleBar::screenshotRequested, window,
+             [window] { window->screenshot(); });
