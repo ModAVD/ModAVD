@@ -2,9 +2,21 @@
 
 2026-12-22 · R4 范围收敛（基于 Core `71cecfa` 同步） · [Next 迁移路线](ModAVD-macOS-Next-Roadmap.md) · [实机与仓库核对表](ModAVD-macOS-Next-Checks.md)
 
-> **进度同步**：Core 的文档与 macOS 测试迁移（`docs/macos/`、`tests/macos/`、`/tests/contracts/` CODEOWNERS）已在 [PR #796](https://github.com/ModAVD/ModAVD/pull/796)（`fbb385c9`）合入；N0a/N0b 结果已在 [PR #797](https://github.com/ModAVD/ModAVD/pull/797)（`71cecfa`）合入。Manager 批次（`M1`、`M2-UI`）及 Core `tests/pubrel/` 仍待活跃 PR 收敛，跟踪见 [Issue #795](https://github.com/ModAVD/ModAVD/issues/795)。同时 macOS 范围已收敛为 **Next-only + 原生 Swift/AppKit/Metal 窗口（取消 Qt）**。
+> macOS 范围已收敛为 **Next-only + 原生 Swift/AppKit/Metal 窗口（取消 Qt）**。N0a/N0b 结果已在 [PR #797](https://github.com/ModAVD/ModAVD/pull/797)（`71cecfa`）合入。
 
 **先稳定接口，再分批迁移路径。** 在 Mac 上先固定干净基线，完成 N0a、N0b 的可行性判断，提交 N1 的引擎选择和 R0 的恢复修复，核对 #572 的 Linux 变更，#774 已归档。之后文档、测试和目录搬迁各自独立评审。引擎解耦按功能逐段推进，不依赖整库换目录。Core 的首批迁移见 #796，尚未实施的目标路径按下表分批推进。
+
+## 迁移进度
+
+2027-01-01 核对了 Core `e799600` 和 [Manager `cfd423f`](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc)。第 1 节起保留原评审时的路径、数量和计划顺序。后续批次见 [Issue #795](https://github.com/ModAVD/ModAVD/issues/795)。
+
+| 范围 | 核对时的入口 |
+|---|---|
+| Core 的 macOS 文档和测试 | [#796](https://github.com/ModAVD/ModAVD/pull/796)（`fbb385c9`）将发行文档和打包测试分别迁入 [docs/macos/](./) 和 [tests/macos/](../../tests/macos/)，并在 [CODEOWNERS](../../.github/CODEOWNERS) 中为 [tests/contracts/](../../tests/contracts/) 指定了审查人。 |
+| Core 发布测试 | [#1119](https://github.com/ModAVD/ModAVD/pull/1119) 将 11 份 Python 测试迁入 [tests/pubrel/](../../tests/pubrel/)。两个 PowerShell 测试仍在 [tools/pubrel/](../../tools/pubrel/)。运行命令见 [check.yml](../../.github/workflows/check.yml)。 |
+| Manager 设计与协议 | 引擎设计与图标说明见 [docs/architecture/](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc/docs/architecture/)，磁盘整理、回收和按键方案见 [docs/protocols/](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc/docs/protocols/)。[UI API](https://github.com/ModAVD/ModAVDManager/blob/cfd423ff75d29c0f4bd5d32872876723f3618bfc/internal/ui/API.md) 仍在 `internal/ui/`。 |
+| Manager 翻译与更新 | [翻译指南](https://github.com/ModAVD/ModAVDManager/blob/cfd423ff75d29c0f4bd5d32872876723f3618bfc/docs/i18n.md#terms)保留了术语表锚点。macOS 更新约定的中英文版都已迁入 [docs/macos/](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc/docs/macos/)。 |
+| Manager 测试 | [Manager #741](https://github.com/ModAVD/ModAVDManager/pull/741) 将磁盘整理验证脚本和离线测试迁入 [tests/verify/](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc/tests/verify/)。前端测试、下载与分辨率变异检查、客体测试仍在 [scripts/](https://github.com/ModAVD/ModAVDManager/tree/cfd423ff75d29c0f4bd5d32872876723f3618bfc/scripts/)。 |
 
 ## 1　先按将要合入的提交盘点
 
