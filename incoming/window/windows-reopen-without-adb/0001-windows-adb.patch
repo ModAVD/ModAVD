@@ -1,0 +1,617 @@
+From c4bca4e1bf627acbeaf9c9feecd8ee862591843e Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:24:14 +0100
+Subject: [PATCH] =?UTF-8?q?windows:=20adb=20=E6=96=AD=E5=BC=80=E6=9C=9F?=
+ =?UTF-8?q?=E9=97=B4=E9=87=8D=E5=BC=80=E7=9A=84=E7=AA=97=E5=8F=A3=E5=9C=A8?=
+ =?UTF-8?q?=E5=AE=89=E5=8D=93=E5=BC=80=E5=A5=BD=E5=90=8E=E5=8F=AF=E4=BB=A5?=
+ =?UTF-8?q?=E8=A7=A6=E6=91=B8?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+新窗口靠 adb 判断安卓是否开好、画面转了多少度，adb 连不上时停在「Android is starting」，点不动。
+连不上时改经管理器的控制套接字问安卓（STATUS）：已开机、框架在运行、没在关机，且问完 adb 仍连不上，连续三次后按实例的启动方向放开画面和触摸。安卓没开好之前不放开，没给套接字时不变。
+返回、主页和截图不经 adb，照常可用；旋转、快捷设置、音量写明「adb 未连接」。adb 恢复后照旧同步开机状态并确认方向。
+Refs ModAVD/ModAVD#1081
+---
+ .../android/skin/qt/emulator-qt-window.cpp    |  22 ++++
+ .../src/android/skin/qt/emulator-qt-window.h  |   8 ++
+ .../src/android/skin/qt/lean-rotate.cpp       |  79 ++++++++++++++
+ .../src/android/skin/qt/lean-rotate.h         |  21 ++++
+ .../src/android/skin/qt/lean-title-bar.h      |   2 +
+ .../src/android/skin/qt/next-title-bar.cpp    |  21 +++-
+ .../src/android/skin/qt/next-title-bar.h      |   4 +
+ .../src/android/skin/qt/tool-window.cpp       |  14 +++
+ .../include/android/guest-control-request.h   |   6 +
+ .../include/android/guest-state.h             |  82 ++++++++++++++
+ .../src/android/guest-control-request.cpp     | 103 ++++++++++++++----
+ 11 files changed, 340 insertions(+), 22 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/guest-state.h
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 507ebfcf..af9b1521 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -2916,6 +2916,28 @@ void EmulatorQtWindow::lostGuestRotation(int reason) {
+     resetFishtankLayout();
+ }
+ 
++bool EmulatorQtWindow::openWithoutAdb() {
++    if (!awaitsGuestRotation()) return false;
++    auto& view = *mFishtankView;
++    if (view.display != kDisplayDisconnected) return false;
++    const int display =
++            android::lean_title_bar::guestUserRotation(mInitialOrientation);
++    // This window attaches to a running guest after all: the boot sync that
++    // follows once adb is back must not tilt the device.
++    view.attached = display;
++    view.hold(display);
++    resetFishtankLayout();
++    // The frame on the screen has given its slot back, and a still screen sends
++    // no other one: place the picture that is there.
++    if (view.current.hasPixels() &&
++        (mGpuShown || !mGuestScreen.frameSize().isEmpty()) &&
++        view.holds(view.current.captured)) {
++        presentFishtankFrame(
++                fishtank::correction(display, view.current.rotation));
++    }
++    return true;
++}
++
+ void EmulatorQtWindow::resetFishtankLayout() {
+     auto& view = *mFishtankView;
+     invalidateFishtankInput();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index e1c5dce6..061a9294 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -324,6 +324,14 @@ public:
+     void followGuestRotation(SkinRotation rot);
+ #ifdef _WIN32
+     void lostGuestRotation(int reason);
++    // There is an observer, and no rotation of its has been applied yet.
++    bool awaitsGuestRotation() const {
++        return mFishtankView && !mFollowGuestRotation;
++    }
++    // For a guest that runs but that adb does not reach: the picture takes
++    // input at the rotation the window started at, until the observer can tell.
++    // False when the observer is at work.
++    bool openWithoutAdb();
+ #endif
+     SkinRotation skinRotation() const { return mOrientation; }
+     SkinRotation initialSkinRotation() const { return mInitialOrientation; }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+index 8b2d8f35..6f5eafef 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.cpp
+@@ -25,7 +25,9 @@
+ #include <string>
+ #include <utility>
+ 
++#include "aemu/base/threads/Async.h"
+ #include "android/emulation/control/adb/AdbInterface.h"
++#include "android/guest-control-request.h"
+ #include "android/lean-title-bar-logic.h"
+ #include "android/skin/EmulatorSkin.h"
+ #include "android/skin/qt/lean-display-rotation.h"
+@@ -46,6 +48,10 @@ constexpr int kTurnLimitMs = 3000;
+ constexpr int kBootSyncTimeoutMs = 180000;
+ // After a boot sync that failed (adb lost, a boot slower than its limit).
+ constexpr int kBootSyncRetryMs = 5000;
++// See watchWithoutAdb(). The guest answers one client at a time, and the
++// manager wants its turn: no longer than the manager's own questions. How often
++// is android::AttachWithoutAdb's to say.
++constexpr int kAskGuestLimitMs = 700;
+ 
+ // Runs |task| with |control| on the UI thread, if it is still there by then.
+ // adb's callbacks come on the AdbInterface's thread.
+@@ -93,6 +99,9 @@ LeanRotateControl::LeanRotateControl(LeanTitleBar* titleBar,
+                               "画面没有转，当前应用可能只有一个方向"));
+     });
+ 
++    mAskGuest.setSingleShot(true);
++    connect(&mAskGuest, &QTimer::timeout, this, &LeanRotateControl::askGuest);
++
+     limitToStandardHandles(&mSave);
+     connect(&mSave, &QProcess::errorOccurred, this,
+             [this](QProcess::ProcessError error) {
+@@ -200,6 +209,7 @@ void LeanRotateControl::bootSyncDone(bool success) {
+             mRotateWindow(mInitialRotation());
+         }
+         mReady = true;
++        mTitleBar->setWithoutAdb(false);
+         mTitleBar->setRotateAvailable(true, QString());
+         return;
+     }
+@@ -209,6 +219,75 @@ void LeanRotateControl::bootSyncDone(bool success) {
+                        &LeanRotateControl::startBootSync);
+ }
+ 
++void LeanRotateControl::watchWithoutAdb(std::string controlSocket,
++                                        std::function<bool()> waiting,
++                                        std::function<bool()> open) {
++    // An older manager names no socket.
++    if (!mAdbUsable || controlSocket.empty()) {
++        return;
++    }
++    mControlSocket = std::move(controlSocket);
++    mWaiting = std::move(waiting);
++    mOpen = std::move(open);
++    askGuest();
++}
++
++void LeanRotateControl::askGuest() {
++    // Nothing schedules the next round after this: the asking is over.
++    if (!mWaiting() || mAsking) {
++        return;
++    }
++    mAsking = true;
++    QPointer<LeanRotateControl> self(this);
++    if (!android::base::async([self, socket = mControlSocket] {
++            const std::string answer =
++                    android::queryGuest(socket, "STATUS", kAskGuestLimitMs);
++            postToUi(self, [answer](LeanRotateControl& control) {
++                control.guestAnswered(answer);
++            });
++        })) {
++        // No thread, no answer: the next round is due all the same.
++        guestAnswered({});
++    }
++}
++
++void LeanRotateControl::guestAnswered(const std::string& answer) {
++    AdbInterface* adb = mAdb ? mAdb() : nullptr;
++    if (!mWithoutAdb.guestAnswered(answer) || !adb) {
++        mAsking = false;
++        mAskGuest.start(mWithoutAdb.askAgainMs());
++        return;
++    }
++    QPointer<LeanRotateControl> self(this);
++    auto command = adb->runAdbCommand(
++            tb::withAdbServerPort(mAdbServerPort, {"shell", "true"}),
++            [self](const OptionalAdbCommandResult& result) {
++                const bool reached = result && result->exit_code == 0;
++                postToUi(self, [reached](LeanRotateControl& control) {
++                    control.adbAnswered(reached);
++                });
++            },
++            kAdbTimeoutMs, false);
++    if (!command) {
++        adbAnswered(false);
++    }
++}
++
++void LeanRotateControl::adbAnswered(bool reached) {
++    mAsking = false;
++    mAskGuest.start(mWithoutAdb.askAgainMs());
++    if (!mWithoutAdb.adbAnswered(reached) || !mWaiting() || !mOpen()) {
++        return;
++    }
++    // Android is up. What goes through adb waits for it, and says so. The
++    // asking goes on until a frame has been placed: |mWaiting| ends it.
++    if (!mReady) {
++        mTitleBar->setWithoutAdb(true);
++        mTitleBar->setRotateAvailable(
++                false, leanText("adb is not connected", "adb 未连接"));
++    }
++}
++
+ bool LeanRotateControl::targetPortrait() const {
+     return EmulatorSkin::getInstance()->isPortrait() != bool(mTarget() & 1);
+ }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+index 742ca738..b8315586 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-rotate.h
+@@ -22,6 +22,8 @@
+ #include <optional>
+ #include <string>
+ 
++#include "android/guest-state.h"
++
+ class LeanTitleBar;
+ 
+ namespace android {
+@@ -69,6 +71,15 @@ public:
+     // start's, which enables the button once Android has booted.
+     void checkAvailable(bool attached);
+ 
++    // For a window that opened while adb could not reach a running guest
++    // (ModAVD#1081): while |waiting|, asks Android over |controlSocket| whether
++    // it is up, and calls |open| once it is and adb still does not reach it.
++    // |open| returns whether the picture takes input now. The button waits for
++    // adb as before.
++    void watchWithoutAdb(std::string controlSocket,
++                         std::function<bool()> waiting,
++                         std::function<bool()> open);
++
+     // The guest's display has turned, by the button or on its own.
+     void displayTurned(int skinRotation);
+     bool targetPortrait() const;
+@@ -76,6 +87,9 @@ public:
+ private:
+     void startBootSync();
+     void bootSyncDone(bool success);
++    void askGuest();
++    void guestAnswered(const std::string& answer);
++    void adbAnswered(bool reached);
+     void rotate();
+     void guestRotated(int to, bool portrait, bool success);
+     // The click is dealt with; |problem| is what to tell the user, if any.
+@@ -110,4 +124,11 @@ private:
+     // app. Do not let either one finish another click.
+     std::optional<int> mRequested;
+     QTimer mTurnLimit;
++    // See watchWithoutAdb().
++    std::string mControlSocket;
++    std::function<bool()> mWaiting;
++    std::function<bool()> mOpen;
++    android::AttachWithoutAdb mWithoutAdb;
++    QTimer mAskGuest;
++    bool mAsking = false;
+ };
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+index d5e63188..b16da9f2 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/lean-title-bar.h
+@@ -87,6 +87,8 @@ public:
+     virtual void setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
+                             bool waiting = false);
+     virtual void setAppTabsEnabled(bool enabled);
++    // Android is up, but adb does not reach it (|on|), or does again.
++    virtual void setWithoutAdb(bool on) {}
+     // Interactive part of the tab strip, relative to this widget. The empty
+     // area beside it remains native window caption.
+     virtual QRect appTabClientRect() const;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+index 78a95327..c0b0fd0d 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.cpp
+@@ -895,7 +895,7 @@ void NextTitleBar::setAppTabsEnabled(bool enabled) {
+     if (enabled) {
+         mSlowStart.stop();
+         mStarting = false;
+-    } else if (!mTabsReady && !mStarting) {
++    } else if (!mTabsReady && !mStarting && !mWithoutAdb) {
+         // The first list of apps is on its way.
+         mSlowStart.start(kSlowStartMs);
+     }
+@@ -906,6 +906,25 @@ void NextTitleBar::setAppTabsEnabled(bool enabled) {
+     }
+ }
+ 
++void NextTitleBar::setWithoutAdb(bool on) {
++    if (on == mWithoutAdb) {
++        return;
++    }
++    mWithoutAdb = on;
++    const QString reason =
++            on ? leanText("adb is not connected", "adb 未连接") : QString();
++    setQuickSettingsAvailable(!on, reason);
++    if (on) {
++        mSlowStart.stop();
++        mStarting = false;
++        mVolumeWaitsForAdb = volumeAvailable();
++    }
++    if (mVolumeWaitsForAdb) {
++        setVolumeAvailable(!on, reason);
++    }
++    update();
++}
++
+ const LeanTitleBar::AppTab* NextTitleBar::activeApp() const {
+     for (const AppTab& app : mApps) {
+         if (app.id == mActive) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+index 2f895f1c..6d9fa8d7 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/next-title-bar.h
+@@ -54,6 +54,7 @@ public:
+     void setAppTabs(const QList<AppTab>& tabs, const QString& activeId,
+                     bool waiting = false) override;
+     void setAppTabsEnabled(bool enabled) override;
++    void setWithoutAdb(bool on) override;
+     QRect appTabClientRect() const override;
+ 
+     // What the volume button, or the menu without it, controls.
+@@ -158,6 +159,9 @@ private:
+     // Says that Android is starting, right of the instance's name.
+     QTimer mSlowStart;
+     bool mStarting = false;
++    // See setWithoutAdb(). Whether it was this that greyed out the volume.
++    bool mWithoutAdb = false;
++    bool mVolumeWaitsForAdb = false;
+     QShortcut* mShortcut = nullptr;
+ 
+     QPointer<next_ui::Notice> mNotice;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+index 4d91cad1..9c1d39f5 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/tool-window.cpp
+@@ -1133,6 +1133,20 @@ void ToolWindow::createLeanTitleBar() {
+                 nextSerialPort.has_value() && !qEnvironmentVariableIsEmpty("MODAVD_CLI"));
+         QTimer::singleShot(0, mLeanRotate, [this, window] {
+             mLeanRotate->checkAvailable(window->attachedToRunningGuest());
++#ifdef _WIN32
++            // adb may be unable to reach a guest that runs (ModAVD#1081).
++            if (!window->attachedToRunningGuest() &&
++                window->awaitsGuestRotation()) {
++                mLeanRotate->watchWithoutAdb(
++                        qEnvironmentVariable("MODAVD_CONTROL_SOCKET")
++                                .toStdString(),
++                        [window] {
++                            return window->awaitsGuestRotation() &&
++                                   !window->safeShutdownInProgress();
++                        },
++                        [window] { return window->openWithoutAdb(); });
++            }
++#endif
+         });
+     }
+ 
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h b/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
+index 78e4c996..378c4a26 100644
+--- a/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
++++ b/android/android-ui/modules/aemu-ui-window/include/android/guest-control-request.h
+@@ -26,4 +26,10 @@ bool requestFromGuest(const std::string& socketPath,
+                       const std::string& verb,
+                       int timeoutMs);
+ 
++// The same for a |verb| that asks ("STATUS"): what the guest says after
++// "OK <id>", empty when it does not.
++std::string queryGuest(const std::string& socketPath,
++                       const std::string& verb,
++                       int timeoutMs);
++
+ }  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/guest-state.h b/android/android-ui/modules/aemu-ui-window/include/android/guest-state.h
+new file mode 100644
+index 00000000..a4449e0c
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/guest-state.h
+@@ -0,0 +1,82 @@
++// Copyright 2026 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <string_view>
++
++namespace android {
++
++// |answer| is what the guest says to STATUS after "OK <id>" (ModAVD Manager,
++// internal/guestctl). Android is up when it has booted, system_server runs and
++// it is not on its way down. An older guest program does not say the last, and
++// then the answer is not enough.
++inline bool guestSaysUp(std::string_view answer) {
++    bool booted = false;
++    bool framework = false;
++    bool staying = false;
++    while (!answer.empty()) {
++        const auto end = answer.find_first_of(" \r");
++        const auto word = answer.substr(0, end);
++        answer.remove_prefix(end == std::string_view::npos ? answer.size()
++                                                           : end + 1);
++        if (word == "boot=1") {
++            booted = true;
++        } else if (word.substr(0, 3) == "ss=") {
++            framework = word.size() > 3 && word != "ss=0";
++        } else if (word == "down=0") {
++            staying = true;
++        }
++    }
++    return booted && framework && staying;
++}
++
++// When a window that could not attach through adb goes on without it: Android
++// says that it is up, and adb, asked after that, still does not reach it, this
++// many times in a row. A single miss can be adbd on its way.
++//
++// The guest answers one client at a time and the manager asks it too, above all
++// while Android boots: until an answer says that Android is up, the window asks
++// seldom.
++class AttachWithoutAdb {
++public:
++    static constexpr int kMisses = 3;
++    static constexpr int kAskSoonMs = 2000;
++    static constexpr int kAskLaterMs = 10000;
++
++    // Takes the answer to STATUS, empty without one. True when adb is to be
++    // asked now.
++    bool guestAnswered(std::string_view answer) {
++        mUp = guestSaysUp(answer);
++        if (!mUp) {
++            mMisses = 0;
++        }
++        return mUp;
++    }
++
++    // How long after this round, the answer and what followed from it, the
++    // next one is due.
++    int askAgainMs() const { return mUp ? kAskSoonMs : kAskLaterMs; }
++
++    // True when the window is to go on without adb.
++    bool adbAnswered(bool reached) {
++        mMisses = reached ? 0 : mMisses + 1;
++        return mMisses >= kMisses;
++    }
++
++private:
++    int mMisses = 0;
++    bool mUp = false;
++};
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp b/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
+index 9cec100a..9ea21b34 100644
+--- a/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
++++ b/android/android-ui/modules/aemu-ui-window/src/android/guest-control-request.cpp
+@@ -31,32 +31,69 @@ namespace android {
+ 
+ namespace {
+ 
+-bool talk(SOCKET s, const std::string& verb, int timeoutMs) {
+-    using Clock = std::chrono::steady_clock;
+-    const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
++using Clock = std::chrono::steady_clock;
++
++// Waits until |s|, which does not block, can be written or read. False when the
++// connection has failed or |deadline| has passed.
++bool waitFor(SOCKET s, bool write, Clock::time_point deadline) {
++    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(
++                              deadline - Clock::now())
++                              .count();
++    if (left <= 0) {
++        return false;
++    }
++    fd_set ready;
++    FD_ZERO(&ready);
++    FD_SET(s, &ready);
++    fd_set failed = ready;
++    const timeval limit = {static_cast<long>(left / 1000000),
++                           static_cast<long>(left % 1000000)};
++    return select(0, write ? nullptr : &ready, write ? &ready : nullptr,
++                  &failed, &limit) > 0 &&
++           !FD_ISSET(s, &failed);
++}
++
++// connect() that ends at |deadline|. Leaves |s| not blocking, for talk().
++bool reach(SOCKET s, const sockaddr_un& address, Clock::time_point deadline) {
++    u_long nonBlocking = 1;
++    if (ioctlsocket(s, FIONBIO, &nonBlocking) != 0) {
++        return false;
++    }
++    if (connect(s, reinterpret_cast<const sockaddr*>(&address),
++                sizeof(address)) == 0) {
++        return true;
++    }
++    return WSAGetLastError() == WSAEWOULDBLOCK && waitFor(s, true, deadline);
++}
++
++bool talk(SOCKET s,
++          const std::string& verb,
++          Clock::time_point deadline,
++          std::string* values) {
+     std::random_device random;
+     char id[17];
+     snprintf(id, sizeof(id), "%08x%08x", random(), random());
+     // The line break in front ends what a client that went away may have left
+     // half written.
+     const std::string request = "\n" + verb + " " + id + "\n";
+-    if (send(s, request.data(), static_cast<int>(request.size()), 0) !=
+-        static_cast<int>(request.size())) {
+-        return false;
++    for (size_t sent = 0; sent < request.size();) {
++        if (!waitFor(s, true, deadline)) {
++            return false;
++        }
++        const int n = send(s, request.data() + sent,
++                           static_cast<int>(request.size() - sent), 0);
++        if (n <= 0) {
++            return false;
++        }
++        sent += n;
+     }
+     const std::string accepted = std::string("OK ") + id;
+     const std::string refused = std::string("ERR ") + id;
+     std::string pending;
+     while (true) {
+-        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+-                                  deadline - Clock::now())
+-                                  .count();
+-        if (left <= 0) {
++        if (!waitFor(s, false, deadline)) {
+             return false;
+         }
+-        const DWORD limit = static_cast<DWORD>(left);
+-        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+-                   reinterpret_cast<const char*>(&limit), sizeof(limit));
+         char buffer[256];
+         const int received = recv(s, buffer, sizeof(buffer), 0);
+         if (received <= 0) {
+@@ -68,6 +105,9 @@ bool talk(SOCKET s, const std::string& verb, int timeoutMs) {
+             const std::string line = pending.substr(0, end);
+             pending.erase(0, end + 1);
+             if (line.compare(0, accepted.size(), accepted) == 0) {
++                if (values) {
++                    *values = line.substr(accepted.size());
++                }
+                 return true;
+             }
+             if (line.compare(0, refused.size(), refused) == 0) {
+@@ -80,11 +120,10 @@ bool talk(SOCKET s, const std::string& verb, int timeoutMs) {
+     }
+ }
+ 
+-}  // namespace
+-
+-bool requestFromGuest(const std::string& socketPath,
+-                      const std::string& verb,
+-                      int timeoutMs) {
++bool request(const std::string& socketPath,
++             const std::string& verb,
++             int timeoutMs,
++             std::string* values) {
+     sockaddr_un address = {};
+     address.sun_family = AF_UNIX;
+     if (socketPath.empty() || socketPath.size() >= sizeof(address.sun_path)) {
+@@ -98,21 +137,43 @@ bool requestFromGuest(const std::string& socketPath,
+     bool done = false;
+     const SOCKET s = socket(AF_UNIX, SOCK_STREAM, 0);
+     if (s != INVALID_SOCKET) {
+-        done = connect(s, reinterpret_cast<const sockaddr*>(&address),
+-                       sizeof(address)) == 0 &&
+-               talk(s, verb, timeoutMs);
++        // One limit for connecting, asking and the answer.
++        const auto deadline =
++                Clock::now() + std::chrono::milliseconds(timeoutMs);
++        done = reach(s, address, deadline) &&
++               talk(s, verb, deadline, values);
+         closesocket(s);
+     }
+     WSACleanup();
+     return done;
+ }
+ 
++}  // namespace
++
++bool requestFromGuest(const std::string& socketPath,
++                      const std::string& verb,
++                      int timeoutMs) {
++    return request(socketPath, verb, timeoutMs, nullptr);
++}
++
++std::string queryGuest(const std::string& socketPath,
++                       const std::string& verb,
++                       int timeoutMs) {
++    std::string values;
++    request(socketPath, verb, timeoutMs, &values);
++    return values;
++}
++
+ #else
+ 
+ bool requestFromGuest(const std::string&, const std::string&, int) {
+     return false;
+ }
+ 
++std::string queryGuest(const std::string&, const std::string&, int) {
++    return {};
++}
++
+ #endif
+ 
+ }  // namespace android
+-- 
+2.54.0.windows.1
+
