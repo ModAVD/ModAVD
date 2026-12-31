@@ -59,17 +59,19 @@ For example, where you submit a change to the new engine’s game window depends
 - **Local paths** do not go into the repository; use arguments or the local configuration, see [tools/README.en.md](tools/README.en.md).
 - **`scripts/privacy.py`** is one byte-identical copy in ModAVD, ModAVDManager, ModAVDHostIME, ModAVDExtras and modavd.github.io, and each repository's CI compares it with `main` here. Change it here first, then copy it unchanged to the others.
 - **Workflows**: pin third-party actions to a full 40-character commit SHA, do not use self-hosted runners, and do not use `pull_request_target`. The exception is `auto_labels.yml`: it has to label PRs from forks, and it does not check out or run code from the PR. `mirrorchyan_*.yml` is maintained by MirrorChyan and is kept as it is.
-- **A change that spans repositories**: open one PR in each repository, link them to each other in their descriptions, and say in which order to merge them.
+- **A change that spans repositories**: open a PR in each repository, link them to each other and explain merge order, compatibility with older versions and whether the changes must ship together.
 
 ## How pull requests are reviewed and merged
 
 The full version is on the docs site: [How pull requests are reviewed and merged](https://modavd.github.io/en/develop/#review-and-merge). The main points:
 
 - Open PRs from your own fork. For the first PR from a newly registered GitHub account, CI runs only after a maintainer approves it.
-- In the description, say what changed, and give the commands you actually ran and their results. If the change shows on an instance, also describe the test on a real instance: Windows version and GPU, ModAVD version, instance settings, scenarios and results, with logs or screenshots. The pre-release regression does not test your change specifically, and a PR that does not make this clear is not merged.
+- Use the [PR template](.github/pull_request_template.md) to explain what changed and why. A sentence or two is enough for a small fix. Under “Things to note”, explain any impact on older versions, existing data or defaults and how to recover. Omit the section if it does not apply.
+- Give results and gaps first. You can collapse commands and redacted evidence. For docs, CI or tests alone, report the relevant checks. Changes to instance behavior require testing on a real instance before merge. Follow the [instance test guidance](https://modavd.github.io/en/develop/#review-and-merge).
+- For engine or window patches, give the source repository, branch and base commit. For performance changes, alternate between builds over several runs under the same conditions. For disks, upgrades, startup or shutdown, report normal operation and recovery after interruption.
 - Name the issue on a line of its own, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`: the issue is closed when a release that contains the fix is published.
 - If AI helped, list the actual model name, version and reasoning effort for each task in the description. See [minimum effort and examples](https://modavd.github.io/en/develop/ai#ai-pr).
-- For a change that users can see, add `changelog.d/<name>.<feat|fix|change|remove>.md` in the same PR, with two lines: Chinese first, then English.
+- For user-visible changes, add a [release note fragment](changelog.d/README.md) with exactly two lines (Chinese first, then English, no blank line between).
 - A PR can be merged only when CI is all green. For a PR that touches one of the paths in [.github/CODEOWNERS](.github/CODEOWNERS), GitHub asks the code owner for a review automatically; wait for it before merging.
 - Merging goes through the merge queue, which squashes automatically, so you do not have to keep your branch up to date with `main`.
 

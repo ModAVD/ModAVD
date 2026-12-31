@@ -43,7 +43,8 @@ If another repository sent you here: “What to change” (except the item on wo
   - `patches/`: `python scripts/checks.py patches --work <fresh temp dir>`, which only replays patches already taken in.
   - `tools/pubrel/` or `scripts/`: `python -I tools/pubrel/test_release.py --work <fresh temp dir>`.
   - `ports/macos/` or `tests/macos/`: on a Mac, `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`; CI only runs `test_next_display.py` of these.
-- In the PR, state the checks you actually ran, the conditions and the results, and the known limits; say plainly what was not tested.
+- Follow the [PR template](.github/pull_request_template.md). Lead with what people experienced and what happens now. Skip lists of files, functions or PR steps. Omit “Things to note” when it does not apply.
+- Give results and gaps first. You can collapse commands and redacted evidence. Follow the [instance test guidance](https://modavd.github.io/en/develop/#review-and-merge). For docs, CI or tests alone, report the relevant checks.
 - In the PR description, report the model name, version and actual reasoning effort for each task you or other AI tools performed. Follow the [minimum effort and examples](https://modavd.github.io/en/develop/ai#ai-pr). Do not guess missing values.
 - Name the issue on a line of its own in the PR description, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`: the issue is closed when a release that contains the fix is published. How PRs are reviewed and merged is in CONTRIBUTING.en.md.
 

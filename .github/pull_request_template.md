@@ -5,24 +5,41 @@ Write in Chinese or English. How pull requests are reviewed and merged: https://
 
 ## 改了什么 / What changed
 
+<!--
+先说用户遇到了什么、现在有什么变化。别用文件名、函数名或提交流程开头。
+Start with what people experienced and what happens now. Skip lists of files, functions or PR steps.
+-->
 
+## 需要注意的地方 / Things to note
+
+<!--
+有兼容性或数据风险再写影响和恢复办法。跨仓时附配套 PR 和合并、发布顺序。无关可删。
+Mention compatibility or data risks and recovery if relevant. Link companion PRs and give merge and release order. Otherwise omit.
+-->
 
 ## 怎么验证的 / How it was verified
 
 <!--
-实际跑过的命令和结果；没测的照实写。改动会在实例上表现出来的，再写上机测试：Windows 版本和显卡、基于哪个 ModAVD 版本、实例配置、测了哪些场景、结果，附日志或截图。发版回归不会专门测你的改动，这里没写清楚的 PR 不合。用了 AI 工具的，写它实际跑过什么。
-The commands you actually ran and their results; say plainly what was not tested. If the change shows on an instance, also describe the test on a real instance: Windows version and GPU, the ModAVD version it is based on, the instance settings, the scenarios you tested and the results, with logs or screenshots. The pre-release regression does not test your change specifically; a PR that does not make this clear is not merged. If an AI tool was used, say what it actually ran.
+先写实际结果和没测的部分，命令和脱敏证据可折叠。只改文档、CI 或测试时，写对应检查结果即可，无需启动实例。
+若需上机，写明场景和结果。可摘录「问题反馈 → 复制配置信息」或 tools\modavd.exe report-config 的脱敏输出，补齐缺少的版本和实例设置。
+Give results and gaps first. Collapse commands and redacted evidence. Docs, CI or tests only? Report the relevant checks. No instance needed.
+For instance tests, describe the scenario and result. Use redacted excerpts from Problem reports → Copy configuration info or tools\modavd.exe report-config and add missing versions and instance settings.
 -->
 
+<details>
+<summary>截图或详细验证记录（没有可删除） / Screenshots or test details (optional)</summary>
 
+<!-- 粘贴脱敏记录，保留空行。 / Paste redacted evidence between blank lines. -->
+
+</details>
 
 ## AI 使用情况 / AI assistance
 
 <!--
-用过 AI 就必须填。按任务逐行写实际模型和推理强度，规划、执行和审查分开写。只提供开关就写开或关，自动选择且查不到的项写「自动（未显示）」。没用 AI 可删掉本段。
-最低推理强度和示例见 https://modavd.github.io/develop/ai#ai-pr
-Required if you used AI. Use a row per task, including separate rows for planning, execution and review. For a toggle, write on or off. Mark hidden automatic choices as “auto (undisclosed)”. Remove this section if you used no AI.
-Minimum effort and examples are at https://modavd.github.io/en/develop/ai#ai-pr
+没用 AI 可删。规划、执行、审查分行写，换模型或强度另起一行。只填实际做过的事。档位与示例见 https://modavd.github.io/develop/ai#ai-pr
+只显示开关就写开或关。看不到的项写「未显示」，确认由工具自动选择且隐藏时写「自动（未显示）」。不要猜。
+Omit if unused. Separate planning, execution and review. Start a new row when the model or effort changes. See https://modavd.github.io/en/develop/ai#ai-pr
+For a toggle, write on or off. Use “not shown” for hidden fields and “auto (undisclosed)” only for known automatic selection. Do not guess.
 -->
 
 | 任务 / Task | 模型名称和版本 / Model and version | 实际推理强度 / Actual reasoning effort |
@@ -31,9 +48,12 @@ Minimum effort and examples are at https://modavd.github.io/en/develop/ai#ai-pr
 
 ## 核对 / Checklist
 
-- [ ] 跑过的命令和结果写在上面；会在实例上表现出来的改动上机测过，场景和结果也写在上面 / The commands you ran and their results are above; a change that shows on an instance was tested on one, with the scenarios and results above
-- [ ] 用户看得见的改动带了 `changelog.d/<名字>.<feat|fix|change|remove>.md`，两行：先中文、再英文（只动开发、测试、CI、文档的不用） / A change users can see comes with `changelog.d/<name>.<feat|fix|change|remove>.md`, two lines: Chinese, then English (not needed for development, tests, CI or docs)
-- [ ] 中英成对的文档（`X.md`、`X.en.md`）两份都改了；只会一种语言的在上面说一声 / Both files of a Chinese / English pair (`X.md`, `X.en.md`) are changed; if you write only one of the languages, say so above
+<!-- 不适用的项可删。 / Delete items that do not apply. -->
+
+- [ ] 已写明检查结果和没测的部分。界面、启动、输入、截图等实例上能看出来的改动，已在实例测过 / Reported results and gaps. Tested changes to UI, startup, input, capture or other visible behavior on a real instance
+- [ ] 用户可见改动已附 `changelog.d/<名字>.<feat|fix|change|remove>.md`，正好两行（第一行中文，第二行英文，中间不空行） / User-visible changes include `changelog.d/<name>.<feat|fix|change|remove>.md` with exactly two lines (Chinese first, then English, no blank line between)
+- [ ] 已同步中英文文档，或已说明需要协助翻译 / Updated paired documents or asked for translation help
+- [ ] 仅跨仓改动需要，已关联配套 PR 并说明合并和发布顺序 / Cross-repository changes only: linked companion PRs and described merge and release order
 
 <!--
 对应的 issue 写在下面这一行；没有就删掉。不写 Fixes / Closes：issue 在发版时关。
