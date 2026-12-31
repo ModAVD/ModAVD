@@ -1,6 +1,20 @@
 {
   "exceptions": [
     {
+      "path": "modavd",
+      "file_sha256": "ac84eb5064ea4535df99fa799c6f4cd340e54b207b02033ace638064b0c92cc8",
+      "rule": "home-path",
+      "string_sha256": "02f57f108f916e399f5e2b2b11e844213a015c158bb4eb792c0b04a83825af71",
+      "reason": "The official v1.13.0 Linux manager embeds the org.modavd.home.FlushRestrictions DEX class descriptor followed by a Java array descriptor."
+    },
+    {
+      "path": "modavd-gui",
+      "file_sha256": "e00c4619264c2999272e89964f5ad3b92e9834c1e630de71594c7156fbf14c2f",
+      "rule": "home-path",
+      "string_sha256": "02f57f108f916e399f5e2b2b11e844213a015c158bb4eb792c0b04a83825af71",
+      "reason": "The official v1.13.0 Linux manager embeds the org.modavd.home.FlushRestrictions DEX class descriptor followed by a Java array descriptor."
+    },
+    {
       "path": "qtwebengine-everywhere-src-6.5.3/src/3rdparty/chromium/third_party/google-closure-library/scripts/ci/ie_setup.bat",
       "file_sha256": "c0ea1879ecd6601b83e613475b0d3eea159b9fc51b0fe2112ad41512bfb81d83",
       "rule": "own-home",
