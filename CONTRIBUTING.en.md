@@ -67,11 +67,11 @@ The full version is on the docs site: [How pull requests are reviewed and merged
 
 - Open PRs from your own fork. For the first PR from a newly registered GitHub account, CI runs only after a maintainer approves it.
 - Use the [PR template](.github/pull_request_template.md) to explain what changed and why. A sentence or two is enough for a small fix. Under “Things to note”, explain any impact on older versions, existing data or defaults and how to recover. Omit the section if it does not apply.
-- Give results and gaps first, then the commands you ran. Changes visible on an instance require a real instance test. Include the OS version, CPU, GPU, ModAVD and engine versions, instance settings, scenarios and results with redacted logs or screenshots. Release regression tests do not cover your change specifically. We need this evidence to merge.
+- Give results and gaps first. You can collapse commands and redacted evidence. For docs, CI or tests alone, report the relevant checks. Changes to instance behavior require testing on a real instance before merge. Follow the [instance test guidance](https://modavd.github.io/en/develop/#review-and-merge).
 - For engine or window patches, give the source repository, branch and base commit. For performance changes, alternate between builds over several runs under the same conditions. For disks, upgrades, startup or shutdown, report normal operation and recovery after interruption.
 - Name the issue on a line of its own, `Refs ModAVD/ModAVD#<number>`, and do not write `Fixes` or `Closes`: the issue is closed when a release that contains the fix is published.
 - If AI helped, list the actual model name, version and reasoning effort for each task in the description. See [minimum effort and examples](https://modavd.github.io/en/develop/ai#ai-pr).
-- For a change that users can see, add `changelog.d/<name>.<feat|fix|change|remove>.md` in the same PR, with two lines: Chinese first, then English.
+- For user-visible changes, add a [release note fragment](changelog.d/README.md) with exactly two lines (Chinese first, then English, no blank line between).
 - A PR can be merged only when CI is all green. For a PR that touches one of the paths in [.github/CODEOWNERS](.github/CODEOWNERS), GitHub asks the code owner for a review automatically; wait for it before merging.
 - Merging goes through the merge queue, which squashes automatically, so you do not have to keep your branch up to date with `main`.
 

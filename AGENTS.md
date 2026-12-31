@@ -43,8 +43,8 @@
   - `patches/`：`python scripts/checks.py patches --work <全新临时目录>`，它只回放已收录的补丁。
   - `tools/pubrel/` 或 `scripts/`：`python -I tools/pubrel/test_release.py --work <全新临时目录>`。
   - `ports/macos/` 或 `tests/macos/`：在 Mac 上跑 `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`，CI 只跑其中的 `test_next_display.py`。
-- 按[PR 模板](.github/pull_request_template.md)用一两句话说清问题和变化，按需补充实现细节。跨仓改动互链 PR，说明兼容性、合并顺序和能否分开发版。影响已有数据或默认设置时写清风险和恢复办法。没有特别要说明的就删掉「需要注意的地方」。
-- 先写实际结果和没测的部分，再附命令和条件。上机测试写系统版本、CPU、显卡、ModAVD 和引擎版本、实例配置及场景，附脱敏证据。长记录可以折叠。
+- 按[PR 模板](.github/pull_request_template.md)写。第一句说用户遇到了什么、现在有什么变化，别先列文件名、函数名或提交流程。没有特别要说明的就删掉「需要注意的地方」。
+- 先写结果和没测的部分，命令和脱敏证据可折叠。按[实机测试说明](https://modavd.github.io/develop/#review-and-merge)记录实例测试。只改文档、CI 或测试时，写相应检查结果即可。
 - 在 PR 正文里按任务写明你和其他 AI 实际用的模型名称、版本和推理强度。按[最低推理强度和填写示例](https://modavd.github.io/develop/ai#ai-pr)填写，查不到的值不要猜。
 - 对应的 issue 在 PR 正文里单独写一行 `Refs ModAVD/ModAVD#<编号>`，不写 `Fixes`、`Closes`：issue 在带着这个修复的版本发布时才关。PR 怎么审、怎么合见 CONTRIBUTING.md。
 
