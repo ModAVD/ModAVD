@@ -9,8 +9,9 @@ import tempfile
 import unittest
 from unittest import mock
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
+ROOT = Path(__file__).resolve().parents[2]
+PUBREL = ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(ROOT / "scripts")]
 import platform_packages as platforms
 import release_records as records
 

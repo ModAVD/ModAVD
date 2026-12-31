@@ -20,9 +20,9 @@ from unittest import mock
 import xml.etree.ElementTree as ET
 import zipfile
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parents[1] / "scripts"))
-sys.path.insert(0, str(HERE))
+ROOT = Path(__file__).resolve().parents[2]
+PUBREL = ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(ROOT / "scripts")]
 import checks
 import next_engine_notices as engine_notices
 import next_source_closure as next_sources
@@ -943,7 +943,7 @@ class ReleaseChecks(unittest.TestCase):
             _, scanned = self.scan_counting(files, allow, cache)
             self.assertEqual(scanned, ["release-notes.md"])
         # release.ps1 passes the flag with -DraftRelease, inside step 8; and the command line takes it
-        ps = (HERE / "release.ps1").read_text(encoding="utf-8")
+        ps = (PUBREL / "release.ps1").read_text(encoding="utf-8")
         step8 = ps[ps.index("Step 8 "):ps.index("\nif ($DraftRelease) {", ps.index("Step 8 "))]
         self.assertRegex(step8, r"if \(\$DraftRelease -and \$PrivacyCache\) \{ \$cacheArgs \+= '--privacy-cache-write-only' \}")
         self.assertLess(step8.index("--privacy-cache-write-only"), step8.index("Run-Python"))
@@ -1236,7 +1236,7 @@ class ReleaseChecks(unittest.TestCase):
             path, "| 0.32.0 | 0.32.0 | " + "0" * 64 + " | engine/goldfish/1 | " + self.qemu_base() + " | " + self.gfxstream_base() + " |").read_bytes(),
                                  "release/0.32.0.engine-sources.json": b'{"tag": "v0.31.0"}\n'}, "v0.32.0")
         args = SimpleNamespace(output=str(out), changelog=str(path / "changelog.json"), platform_record=list(map(str, assets)), build="0.53.0", version="0.33.0",
-                               patch=0, repository=str(repo), resolved_components=str(HERE / "fixtures/components.resolved.fixture.json"))
+                               patch=0, repository=str(repo), resolved_components=str(PUBREL / "fixtures/components.resolved.fixture.json"))
         release.save(args.changelog, [{"version": "v0.33.0", "build": 33 if windows else "0.53.0",
                                        "min_automas": "5.7.0" if windows else "5.9.0-beta.1",
                                        "changes": {"修复": ["一处"]}, "changes_en": {"Fixed": ["one"]}}])
@@ -1724,7 +1724,7 @@ class ReleaseChecks(unittest.TestCase):
 
 
     def test_independent_window_inventory_matches_pinned_manager_required_files(self):
-        contract = release.load(HERE / "fixtures/manager-491-window.json")
+        contract = release.load(PUBREL / "fixtures/manager-491-window.json")
         _, groups, _ = release.read_inventory()
         expected = set(contract["required"])
         self.assertEqual(contract["commit"], release.WINDOW_LAYOUT_MANAGER)
@@ -2267,7 +2267,7 @@ class ReleaseChecks(unittest.TestCase):
     def assert_qemu_img_manifest(self, tree, data):
         path = tree / "sdk/emulator/qemu-img.exe.manifest"
         original = path.read_bytes()
-        self.assertEqual(original, (HERE / "config/qemu-img.exe.manifest").read_bytes())
+        self.assertEqual(original, (PUBREL / "config/qemu-img.exe.manifest").read_bytes())
         code_page = ET.fromstring(original).find(".//{http://schemas.microsoft.com/SMI/2019/WindowsSettings}activeCodePage")
         self.assertEqual(code_page.text, "UTF-8")
         # Recalculate the package checksums as well. A self-consistent package is not sufficient.
@@ -2495,7 +2495,7 @@ class ReleaseChecks(unittest.TestCase):
         root = self.folder()
         with self.next_only_fixture(root) as (args, current, registration):
             community, own = self.community_inputs(root / "community")
-            for path in (HERE / "config").glob("notice-community-*.txt"):
+            for path in (PUBREL / "config").glob("notice-community-*.txt"):
                 shutil.copyfile(path, release.HERE / "config" / path.name)
 
             def licenses(*_):
@@ -2774,7 +2774,7 @@ class ReleaseChecks(unittest.TestCase):
     def test_next_only_chain_fails_before_writing_worktree(self):
         root = self.folder()
         work = root / "no worktree"
-        command = ["pwsh", "-NoProfile", "-File", str(HERE / "release-chain.ps1"),
+        command = ["pwsh", "-NoProfile", "-File", str(PUBREL / "release-chain.ps1"),
                    "-Build", "1.0", "-Version", "1.0.0", "-WorkRoot", str(work)]
         for flags, problem in [
                 (["-NextOnly"], "requires -MinUpdater"),
@@ -4143,7 +4143,7 @@ class ReleaseChecks(unittest.TestCase):
         ui = release.pins.COMMUNITY[key]
         root.mkdir(parents=True, exist_ok=True)
         files = {**{n: f"{key} {n}".encode() for n in ui["files"].values()}, "tools/modavd.exe": b"cli-community",
-                 "modavd-manager.json": b"{}", "LICENSE": (HERE.parents[1] / "package/LICENSE").read_bytes(), "ui/other.exe": b"no"}
+                 "modavd-manager.json": b"{}", "LICENSE": (ROOT / "package/LICENSE").read_bytes(), "ui/other.exe": b"no"}
         if ui["tree"]:
             files.update({ui["tree"] + "flutter_windows.dll": b"engine", ui["tree"] + "data/app.so": b"app"})
         path = root / f"{ui['repository']}-{tag[1:]}-win-x64.zip"
@@ -4222,8 +4222,8 @@ class ReleaseChecks(unittest.TestCase):
         """Register a third one in a copy of the tools: every step after that is the unchanged code."""
         root = self.folder()
         tools = root / "repo/tools/pubrel"
-        shutil.copytree(HERE.parents[1] / "scripts", root / "repo/scripts", ignore=shutil.ignore_patterns("__pycache__"))
-        shutil.copytree(HERE, tools, ignore=shutil.ignore_patterns("__pycache__", "test*"))
+        shutil.copytree(ROOT / "scripts", root / "repo/scripts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(PUBREL, tools, ignore=shutil.ignore_patterns("__pycache__", "test*"))
         source = (tools / "component_pins.py").read_text(encoding="utf-8")
         mark = "}\n# Every frozen component table"
         self.assertEqual(source.count(mark), 1)
@@ -4521,7 +4521,7 @@ print(json.dumps([sorted(release.map_files(folder)), release.COMPONENT_LABELS["c
         recorded = release.load(release.REPO / "patches/series.json")
         # Reconstruct the committed build input. snapshot_data gives every series the current build's directory.
         series = []
-        for s in release.load(HERE / "config/mas30.json")["series"]:
+        for s in release.load(PUBREL / "config/mas30.json")["series"]:
             actual = next(r for r in recorded if (r["repo"], r["base"], r["head"]) ==
                           (s["repo"], s["base"], revisions[s["repo"]]))
             series.append({**actual, "dir": s["dir"].split("/")[0] + "/0.53.0"})
@@ -5232,7 +5232,7 @@ $stage = $ast.Find({
 if (-not $stage) { throw 'No release Step 4' }
 & ([scriptblock]::Create($stage.Extent.Text))
 """, encoding="utf-8")
-        args = [shutil.which("pwsh"), "-NoProfile", "-File", str(wrapper), "-Release", str(HERE / "release.ps1"),
+        args = [shutil.which("pwsh"), "-NoProfile", "-File", str(wrapper), "-Release", str(PUBREL / "release.ps1"),
                 "-Python", sys.executable, "-Repository", str(repo), "-Output", str(out),
                 "-Mode", "next" if next_only else "dual"]
         if emu_src is not None:
@@ -5349,7 +5349,7 @@ if (-not $stage) { throw 'No release Step 4' }
         env = os.environ | {"MODAVD_TOOLS_CONFIG": str(cfg), "GIT_ALLOW_PROTOCOL": "file"}
         cache = root / "pinned"
         empty = root / "empty-source"
-        selection = release.load(HERE / "fixtures/components.resolved.fixture.json")
+        selection = release.load(PUBREL / "fixtures/components.resolved.fixture.json")
         selected = selection["components"]
         self.commit_files(empty, {"README.md": b"empty component changelog fixture"})
         for rec in selected.values():
@@ -5362,7 +5362,7 @@ if (-not $stage) { throw 'No release Step 4' }
             repo.parent.mkdir(parents=True, exist_ok=True)
             release.run("git", "clone", "-q", "--shared", str(empty), str(repo))
 
-        collect = [shutil.which("pwsh"), "-NoProfile", "-File", str(HERE / "collect-changelog.ps1"),
+        collect = [shutil.which("pwsh"), "-NoProfile", "-File", str(PUBREL / "collect-changelog.ps1"),
                    "-Build", "0.53", "-Version", "1.0.0", "-Repository", str(pub), "-Python", sys.executable,
                    "-Changelog", str(log), "-ComponentsDir", str(cache), "-NextOnly", "-MinUpdater", "0.54.0", "-MinAutoMas", "5.9.0-beta.1"]
 
@@ -6603,7 +6603,7 @@ class ChainRelease(unittest.TestCase):
         prev = {"version": "v0.51.1", "build": "0.51.0"}
         self.commit_files(repo, {"a": b"1"}, prev["version"])
         release.save(log, [prev])
-        cmd = [sys.executable, "-I", str(HERE / "release_tools.py"), "next-version", "--build", "0.51",
+        cmd = [sys.executable, "-I", str(PUBREL / "release_tools.py"), "next-version", "--build", "0.51",
                "--repository", str(repo), "--changelog", str(log)]
         reason = "新引擎改用 Google Play 正式版系统镜像"
         for extra, expected in [([], "0.51.2"), (["--minor-reason", "  "], "0.51.2"),
@@ -6697,7 +6697,7 @@ class ChainRelease(unittest.TestCase):
     @staticmethod
     def ps_functions(script, *names):
         """PowerShell source that defines those functions of release/pubrel/<script> (taken by the parser, so the real ones)."""
-        path = (HERE / script).as_posix()
+        path = (PUBREL / script).as_posix()
         return (f"$ast = [Management.Automation.Language.Parser]::ParseFile('{path}', [ref]$null, [ref]$null)\n"
                 f"foreach ($f in $ast.FindAll({{ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in {','.join(repr(n) for n in names)} }}, $true)) "
                 "{ . ([scriptblock]::Create($f.Extent.Text)) }\n")
@@ -7016,7 +7016,7 @@ Find-Issues @() | ConvertTo-Json -Compress
         text = self.ps_functions("release-chain.ps1", "Test-PackageReuse") + f"""
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $NextEngine = '{archive}'; $NextEngineManifest = '{manifest}'
-$History = '{root / "history"}'; $Python = '{sys.executable}'; $Tool = '{HERE / "release_tools.py"}'
+$History = '{root / "history"}'; $Python = '{sys.executable}'; $Tool = '{PUBREL / "release_tools.py"}'
 function Note([string]$m) {{ Write-Host "NOTE $m" }}
 function Test-PackageWorktree {{ $true }}
 $pk = @{{ data = @{{ fingerprint = 'fp' }} }}; $fp = @{{ hash = 'fp' }}
@@ -7071,7 +7071,7 @@ $fp = @{{ hash = 'fp' }}
                                  "Invoke-Git", "Sha", "Invoke-Package", "Test-Privacy", "Stop-Chain",
                                  "Restore-PackageDirs", "Save-PackageTransition", "Try-Git", "Ok", "Save-State", "Write-Lf") + f"""
 $ErrorActionPreference = 'Stop'
-$ToolRoot = '{HERE}'; $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
+$ToolRoot = '{PUBREL}'; $Output = '{out}'; $Version = '0.50.0'; $Wt = '{wt}'; $WorkRoot = $OutputRoot = $Scanner = '{root}'
 $GitExe = 'git'; $Utf8 = [Text.UTF8Encoding]::new($false)
 $PrivateRules = '{root / "chosen rules.json"}'
 $calls = @{{}}
@@ -7125,7 +7125,7 @@ Invoke-Git $Wt add -- tools/example
     def run_script(self, root, env, script, *args):
         """A pubrel script on stand-in inputs (output as UTF-8, error text included)."""
         tokens = " ".join(a if re.fullmatch(r"-\w+", a) else "'" + a.replace("'", "''") + "'" for a in args)
-        command = f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{HERE / script}' {tokens}"
+        command = f"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); & '{PUBREL / script}' {tokens}"
         p = subprocess.run([self.PWSH, "-NoProfile", "-NonInteractive", "-Command", command], env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
         # PowerShell wraps an error's text at the console width and drops spaces there: compare with squash()
@@ -7266,7 +7266,7 @@ Invoke-Git $Wt add -- tools/example
         version, tag = "1.0.0", "v1.0.0"
         history = root / "history"
         files = {
-            "1.0.0.components.json": (HERE / "fixtures/components.resolved.fixture.json").read_bytes(),
+            "1.0.0.components.json": (PUBREL / "fixtures/components.resolved.fixture.json").read_bytes(),
             "1.0.0.changelog.json": b'[{"version":"v1.0.0","build":"0.53.0"}]',
             "1.0.0.changelog-held.json": b'{"v1.0.0":{"ModAVD":["held.fix.md"]}}',
             "1.0.0.engine-sources.json": b'{"tag":"v0.54.0"}',
@@ -7378,7 +7378,7 @@ Invoke-Git $Wt add -- tools/example
              "changes": {"修复": ["Previous fixture release"]}},
         ])
         component_selection = root / release.pins.RESOLVED_NAME
-        release.save(component_selection, release.load(HERE / "fixtures/components.resolved.fixture.json"))
+        release.save(component_selection, release.load(PUBREL / "fixtures/components.resolved.fixture.json"))
         # Gate succeeds even if this major release also carries forward an older verified Next build.
         series_path = fixture / "patches/series.json"
         series = [r for r in release.load(series_path) if not r["dir"].startswith("engine/")]
@@ -7918,7 +7918,7 @@ class WindowOnly(unittest.TestCase):
         repo, log = root / "modavd", root / "changelog.json"
         self.commit_files(repo, {"a": b"1"}, "v0.53.2")
         release.save(log, [{"version": "v0.53.2", "build": "0.53.0"}])
-        cmd = [sys.executable, "-I", "-X", "utf8", str(HERE / "release_tools.py"), "next-version", "--build", "0.53",
+        cmd = [sys.executable, "-I", "-X", "utf8", str(PUBREL / "release_tools.py"), "next-version", "--build", "0.53",
                "--repository", str(repo), "--changelog", str(log)]
 
         def manifest(version):

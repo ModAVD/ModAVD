@@ -15,7 +15,8 @@ import unittest
 from unittest import mock
 import zipfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+PUBREL = Path(__file__).resolve().parents[2] / "tools/pubrel"
+sys.path.insert(0, str(PUBREL))
 import component_pins as pins
 import release_ci as ci
 import release_tools as release
@@ -75,7 +76,7 @@ class Pins(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.data = pins.read_table(Path(__file__).with_name("fixtures") / "components.resolved.fixture.json")
+        self.data = pins.read_table(PUBREL / "fixtures" / "components.resolved.fixture.json")
 
     def apk_fixture(self, filename, version_name, version_code, *, utf8=True):
         apk = self.root / filename
@@ -639,7 +640,7 @@ class Pins(unittest.TestCase):
         for name, ui in pins.COMMUNITY.items():
             self.assertTrue(name.startswith("community_"))
             self.assertIn(f"LICENSES/{ui['repository']}-NOTICE.txt", ui["files"])
-            self.assertTrue((Path(__file__).with_name("config") / f"notice-{name.replace('_', '-')}.txt").is_file())
+            self.assertTrue((PUBREL / "config" / f"notice-{name.replace('_', '-')}.txt").is_file())
         self.assertEqual(pins.required_names("community_nuxtui", "v0.45.0-nuxtui.3"), ("ModAVD-NuxtUI-0.45.0-nuxtui.3-win-x64.zip",))
         with mock.patch.dict(pins.COMMUNITY, community_third=pins.COMMUNITY["community_nuxtui"]), \
                 mock.patch.dict(pins.REPOSITORIES, community_third="ModAVD-ThirdUI"):

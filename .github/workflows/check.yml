@@ -23,20 +23,20 @@ jobs:
       - name: Test replay selection and isolated shallow worktrees
         run: python3 -B -I scripts/test_checks.py
       - name: Test independent component resolution
-        run: python3 -I tools/pubrel/test_component_pins.py
+        run: python3 -I tests/pubrel/test_component_pins.py
       - name: Test assembling from published releases
-        run: python3 -I tools/pubrel/test_package_inputs.py
+        run: python3 -I tests/pubrel/test_package_inputs.py
       - name: Test taking in packages from GitHub and from other platforms
         run: |
-          python3 -I tools/pubrel/test_ci_package.py
-          python3 -I tools/pubrel/test_desktop_package.py
-          python3 -I tools/pubrel/test_platform_packages.py
+          python3 -I tests/pubrel/test_ci_package.py
+          python3 -I tests/pubrel/test_desktop_package.py
+          python3 -I tests/pubrel/test_platform_packages.py
       - name: Test making the draft release on GitHub
-        run: python3 -I tools/pubrel/test_draft_release.py
+        run: python3 -I tests/pubrel/test_draft_release.py
       - name: Test publishing a preview
-        run: python3 -I tools/pubrel/test_preview_release.py
+        run: python3 -I tests/pubrel/test_preview_release.py
       - name: Test the release workflows' checks
-        run: python3 -I tools/pubrel/test_release_ci.py
+        run: python3 -I tests/pubrel/test_release_ci.py
       - name: Test the SDK build helper
         run: python3 -I tools/build/test_fishtank.py
       - name: Test standalone window producer
@@ -51,11 +51,11 @@ jobs:
       # them finish even when one fails; the job then fails at the end of the group.
       - parallel:
           - name: Test release tooling
-            run: python3 -I tools/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
+            run: python3 -I tests/pubrel/test_release.py --work "$RUNNER_TEMP/modavd-release-tests"
           - name: Test the release on GitHub from start to end
             run: |
-              python3 -I tools/pubrel/test_engine_sources.py
-              python3 -I tools/pubrel/test_release_on_github.py
+              python3 -I tests/pubrel/test_engine_sources.py
+              python3 -I tests/pubrel/test_release_on_github.py
           - name: Replay all patch series from shallow AOSP bases
             env:
               PR_HEAD: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || '' }}
@@ -86,7 +86,7 @@ jobs:
             env:
               GIT_ALLOW_PROTOCOL: file
             run: |
-              python -I -B tools/pubrel/test_release.py --work (Join-Path $env:RUNNER_TEMP rw) ChainRelease.test_independent_window_rechecks_actual_release_worktree_before_components
+              python -I -B tests/pubrel/test_release.py --work (Join-Path $env:RUNNER_TEMP rw) ChainRelease.test_independent_window_rechecks_actual_release_worktree_before_components
 
   zizmor:
     name: Workflow security (zizmor)

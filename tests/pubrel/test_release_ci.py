@@ -1,6 +1,6 @@
 """Tests of release_ci.py (the release workflows' checks) against a fake GitHub; no network.
 
-    python -I tools/pubrel/test_release_ci.py
+    python -I tests/pubrel/test_release_ci.py
 """
 import hashlib
 import io
@@ -14,8 +14,9 @@ import warnings
 import zipfile
 from unittest import mock
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+ROOT = Path(__file__).resolve().parents[2]
+PUBREL = ROOT / "tools/pubrel"
+sys.path.insert(0, str(PUBREL))
 import release_ci as ci  # noqa: E402
 import release_records  # noqa: E402
 
@@ -339,7 +340,7 @@ class CloseIssues(unittest.TestCase):
 
     def test_attached_issue_and_component_records(self):
         s = Scenario()
-        selection = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
+        selection = json.loads((PUBREL / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
         selection["version"] = VER
         selection["components"]["manager"].update(tag=TAG, commit=s.gtag)
         records = {f"{VER}.components.json": json.dumps(selection).encode(),
@@ -606,7 +607,7 @@ class VerifyRelease(unittest.TestCase):
         s = VerifyScenario(version="1.0.1")
         s.gh.files.clear()
         s.gh.commit_pull_list.clear()
-        selection = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
+        selection = json.loads((PUBREL / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
         selection["version"] = s.version
         selection["components"]["manager"]["tag"] = "v1.0.1"
         tags = {k: v["tag"] for k, v in selection["components"].items()}
@@ -888,7 +889,7 @@ class VerifyRelease(unittest.TestCase):
         self.assertEqual(s.gh.calls, [])
 
     def test_workflows_skip_a_release_without_a_windows_package(self):
-        folder = HERE.parents[1] / ".github/workflows"
+        folder = ROOT / ".github/workflows"
         for name in ("mirrorchyan_release.yml", "mirrorchyan_release_note.yml"):
             text = (folder / name).read_text(encoding="utf-8")
             pattern, = re.findall(r'test\("(.+)"\)', text)
@@ -905,7 +906,7 @@ class VerifyRelease(unittest.TestCase):
 
     def test_published_records_read_as_one_package(self):
         """Every release so far: one package, no list; the same check has to go on reading them."""
-        root = HERE.parents[1] / "release"
+        root = ROOT / "release"
         read = 0
         for path in root.glob("*.assets.json"):
             version = path.name.removesuffix(".assets.json")
@@ -922,7 +923,7 @@ class VerifyRelease(unittest.TestCase):
 
     def test_mirror_takes_only_the_standard_package(self):
         """The upload action hands this pattern to a release downloader (minimatch) and uploads what it matches."""
-        text = (HERE.parents[1] / ".github/workflows/mirrorchyan_release.yml").read_text(encoding="utf-8")
+        text = (ROOT / ".github/workflows/mirrorchyan_release.yml").read_text(encoding="utf-8")
         pattern, = re.findall(r"(?m)^\s+filename: '(.+)'$", text)
         head, options, tail = re.fullmatch(r"([^{]*)\{([^{}]*)\}([^{}]*)", pattern).groups()
         rules = []
