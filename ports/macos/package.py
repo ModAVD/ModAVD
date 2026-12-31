@@ -253,11 +253,11 @@ def verify_hypervisor_slice(path, name, arch):
         fail(f"Missing {arch.upper()} {HVF} entitlement on {name}")
 
 
-def verify_hypervisor(emulator):
-    """Check both QEMUs. Each Apple Silicon slice carries its own entitlements."""
+def verify_hypervisor(emulator, executables=QEMU):
+    """Each Apple Silicon slice of every QEMU carries its own entitlements."""
     if sys.platform != "darwin":
         fail("Signature verification requires macOS")
-    for name in QEMU:
+    for name in executables:
         path = emulator / name
         # QEMU requires an explicit arm64 slice. Read the architecture list once,
         # including for thin binaries, where the Mach-O CPU family alone is insufficient.
@@ -483,32 +483,15 @@ def verify_core_receipt(emulator, receipt, props, *, verified=None):
         fail("Core receipt differs from the signed file map")
 
 
-def validate_inputs(args):
-    emulator, manager, runtime = args.emulator, args.manager, args.runtime_root
-    for directory in (manager, runtime):
-        if directory.is_symlink() or not directory.is_dir():
-            fail(f"Input is not a real directory: {directory}")
+def validate_manager(manager, source, revision, version, build_id, pin=None):
     builder = manager_module()
-    version, build_id = builder.package_identity(args.version, args.build)
-    props = check_core(emulator, args.profile, build_id, builder)
-    if args.profile == "custom" and args.core_receipt is None:
-        fail("Custom builds require --core-receipt with source identity and complete file hashes")
-    core = {"profile": args.profile, "sourceProperties": props,
-            "identity": "local-signed-input" if args.profile == "official-validation" else "custom-build-receipt"}
-    if args.core_receipt:
-        if args.core_receipt.is_symlink() or not args.core_receipt.is_file():
-            fail("Expected a regular core receipt")
-        receipt = mgr_component.read_json(args.core_receipt)
-        verify_core_receipt(emulator, receipt, props)
-        core["receipt"] = receipt
-    state = builder.source_state(args.manager_source, args.manager_revision)
-    if args.manager_component:
-        pin = args._manager_release
-        if args.manager_revision != pin["commit"]:
+    state = builder.source_state(source, revision)
+    if pin:
+        if revision != pin["commit"]:
             fail("Manager SDK source commit differs from the frozen Manager release")
         receipt = mgr_component.verify(manager, pin["tag"], state, builder,
-                                       expected_builder=builder.manager_builder_pin(args.manager_source, pin["commit"]))
-        if receipt["toolchain"] != builder.pinned_go(args.manager_source):
+                                       expected_builder=builder.manager_builder_pin(source, pin["commit"]))
+        if receipt["toolchain"] != builder.pinned_go(source):
             fail("Manager component toolchain differs from the frozen source")
     else:
         receipt = mgr_component.read_json(manager / builder.RECEIPT)
@@ -530,10 +513,33 @@ def validate_inputs(args):
         if (info.get("CFBundleExecutable") != "ModAVD" or info.get("CFBundleShortVersionString") != state["managerVersion"] or
                 info.get("CFBundleVersion") != version):
             fail("Manager plist and build receipt disagree")
-    args._selected_apks = optional_apks(args)
-    verify_signatures(emulator, bundle=args.profile == "custom")
     verify_signatures(manager)
     verify_signatures(manager / "ModAVD.app", bundle=True)
+    return receipt
+
+
+def validate_inputs(args):
+    emulator, manager, runtime = args.emulator, args.manager, args.runtime_root
+    for directory in (manager, runtime):
+        if directory.is_symlink() or not directory.is_dir():
+            fail(f"Input is not a real directory: {directory}")
+    builder = manager_module()
+    version, build_id = builder.package_identity(args.version, args.build)
+    props = check_core(emulator, args.profile, build_id, builder)
+    if args.profile == "custom" and args.core_receipt is None:
+        fail("Custom builds require --core-receipt with source identity and complete file hashes")
+    core = {"profile": args.profile, "sourceProperties": props,
+            "identity": "local-signed-input" if args.profile == "official-validation" else "custom-build-receipt"}
+    if args.core_receipt:
+        if args.core_receipt.is_symlink() or not args.core_receipt.is_file():
+            fail("Expected a regular core receipt")
+        receipt = mgr_component.read_json(args.core_receipt)
+        verify_core_receipt(emulator, receipt, props)
+        core["receipt"] = receipt
+    receipt = validate_manager(args.manager, args.manager_source, args.manager_revision, version, build_id,
+                               args._manager_release if args.manager_component else None)
+    args._selected_apks = optional_apks(args)
+    verify_signatures(emulator, bundle=args.profile == "custom")
     return version, build_id, core, receipt
 
 
@@ -610,7 +616,7 @@ def local_sdk_receipts(root):
     }
 
 
-def inventory(root, *, legacy=False, include_components=False):
+def inventory(root, *, legacy=False, include_components=False, program_dirs=PROGRAM_DIRS):
     sdk_receipts = local_sdk_receipts(root) if legacy else set()
     paths = []
     for name in PAYLOAD_FILES:
@@ -618,7 +624,7 @@ def inventory(root, *, legacy=False, include_components=False):
         if path.is_symlink() or not path.is_file():
             fail("Missing package metadata: " + name)
         paths.append(path)
-    directories = LEGACY_DIRS if legacy else PROGRAM_DIRS
+    directories = LEGACY_DIRS if legacy else program_dirs
     if include_components and not legacy:
         directories += ("components",)
     for name in directories:
@@ -696,6 +702,9 @@ def verify(output):
         fail("Output lacks its immutable inventory")
     marker = mgr_component.read_json(output / MARKER)
     manifest = mgr_component.read_json(output / MANIFEST)
+    if manifest.get("profile") == "custom-next":
+        from next_package import verify as verify_next
+        return verify_next(output)
     if (marker.get("schema") != 1 or marker.get("tool") != "ModAVD macOS local assembler" or
             manifest.get("schema") not in (2, INVENTORY_SCHEMA) or manifest.get("owner") != marker.get("owner") or
             manifest.get("platform") != PLATFORM or manifest.get("profile") not in ("custom", "official-validation")):

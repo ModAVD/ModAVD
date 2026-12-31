@@ -111,6 +111,30 @@ extension DisplayApp {
         mouseEvent(w / 2, h / 2, 0)
         mouseEvent(w / 2, -1, 1)
         precondition(canvas.touchPoint == nil && canvas.pointEvents == 4)
+
+        for turn in 0...3 {
+            var g = canvas.viewport
+            g.rot = turn
+            var pinch = TouchGesture(x: 0.5, y: 0.5, zoom: true)
+            let pair = pinch.advance(dx: 0, dy: 0, zoom: 0.3, in: g)
+            precondition(pair.map { $0.id } == [8, 9] && pair.allSatisfy { $0.pressure > 0 })
+            precondition(pair[0].x != pair[1].x || pair[0].y != pair[1].y)
+            precondition(pair.allSatisfy { $0.released.pressure == 0 && $0.id == $0.released.id })
+            var swipe = TouchGesture(x: 0.5, y: 0.5, zoom: false)
+            precondition(swipe.advance(dx: 0, dy: -2, zoom: 0, in: g).count == 1)
+            precondition(swipe.advance(dx: 0, dy: .infinity, zoom: 0, in: g).isEmpty)
+            precondition(g.contact(1, -0.01, 0.5) == nil && g.contact(1, 0.5, 1) == nil)
+            canvas.gestureState = pinch
+            canvas.keyTargets[0] = KeyTarget(id: 1, label: "A", x: 0.2, y: 0.2)
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: clockNow(), windowNumber: win.windowNumber, context: nil,
+                characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+            canvas.keyDown(with: event)
+            precondition(canvas.keys.isEmpty && canvas.heldContacts[0]?.id == 1)
+            canvas.releaseAll()
+            precondition(canvas.gestureState == nil && canvas.heldContacts.isEmpty)
+            clearMappings()
+        }
     }
 
     func runProbe() {
@@ -233,6 +257,13 @@ extension DisplayApp {
             mouseEvent(0, 0, 1)
             out = summary()
         case "fit": fitWindow()
+        case "rotate": rotateRight()
+        case "volume-up": volumeUp()
+        case "volume-down": volumeDown()
+        case "snapshot":
+            if let data = canvas.snapshot(), let rep = NSBitmapImageRep(data: data) {
+                out = ["size": [rep.pixelsWide, rep.pixelsHigh]]
+            } else { out = ["error": "snapshot"] }
         case "bar":
             let b = v.box
             if b.x > 0 || b.y > 0 {

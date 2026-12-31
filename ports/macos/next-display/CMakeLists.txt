@@ -67,7 +67,7 @@ target_include_directories(controller PUBLIC "${gen}")
 target_link_libraries(controller PUBLIC grpc++ libprotobuf z)
 target_compile_options(controller PRIVATE -Wno-deprecated-declarations)
 
-set(swift_files Main.swift ListenerArguments.swift FrameWait.swift Modifiers.swift Input.swift Projection.swift MetalView.swift Metrics.swift)
+set(swift_files Main.swift ListenerArguments.swift FrameWait.swift Modifiers.swift Input.swift Gestures.swift Projection.swift MetalView.swift Metrics.swift)
 if(ND_TESTING)
   list(APPEND swift_files ../../../tests/macos/NextDisplayLab.swift
                           ../../../tests/macos/testdata/NextDisplayModifiers.swift)
@@ -86,17 +86,26 @@ add_custom_command(OUTPUT "${obj}"
 set_source_files_properties("${obj}" PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
 add_executable(NextDisplay MACOSX_BUNDLE "${obj}" Bridge.cpp LocalEndpoint.cpp WindowWire.cpp WindowListener.cpp)
 string(JSON engine_build GET "${manifest}" engine_build)
+string(JSON custom_build GET "${profile}" custom_engine_build)
 string(JSON engine_version GET "${profile}" engine_version)
 string(JSON cli_id GET "${profile}" cli_identifier)
+string(JSON manager_cli_id GET "${profile}" manager_cli_identifier)
+string(JSON manager_id GET "${profile}" manager_identifier)
 string(JSON display_id GET "${profile}" display_identifier)
 string(JSON input_lock_prefix GET "${profile}" input_lock_prefix)
-if(NOT engine_build MATCHES "^[1-9][0-9]*$" OR NOT engine_version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$" OR
+set(roles "${cli_id}" "${manager_cli_id}" "${manager_id}" "${display_id}")
+list(REMOVE_DUPLICATES roles)
+list(LENGTH roles role_count)
+if(NOT custom_build MATCHES "^modavd-[1-9][0-9]*$" OR NOT engine_build MATCHES "^[1-9][0-9]*$" OR NOT engine_version MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$" OR
    NOT input_lock_prefix MATCHES "^[a-z]+[.][a-z]+[.]$" OR
-   NOT cli_id MATCHES "^[a-zA-Z0-9.-]+$" OR NOT display_id MATCHES "^[a-zA-Z0-9.-]+$" OR cli_id STREQUAL display_id)
+   NOT cli_id MATCHES "^[a-zA-Z0-9.-]+$" OR NOT display_id MATCHES "^[a-zA-Z0-9.-]+$" OR
+   NOT manager_cli_id MATCHES "^[a-zA-Z0-9.-]+$" OR NOT manager_id MATCHES "^[a-zA-Z0-9.-]+$" OR
+   NOT role_count EQUAL 4)
   message(FATAL_ERROR "Invalid window/v1 profile")
 endif()
 target_compile_definitions(NextDisplay PRIVATE ND_CLI_ID="${cli_id}" ND_DISPLAY_ID="${display_id}"
-  ND_ENGINE_VERSION="${engine_version}" ND_ENGINE_BUILD="${engine_build}" ND_INPUT_LOCK_PREFIX="${input_lock_prefix}")
+  ND_MANAGER_CLI_ID="${manager_cli_id}" ND_MANAGER_ID="${manager_id}"
+  ND_CUSTOM_BUILD="${custom_build}" ND_ENGINE_VERSION="${engine_version}" ND_ENGINE_BUILD="${engine_build}" ND_INPUT_LOCK_PREFIX="${input_lock_prefix}")
 if(ND_TESTING)
   target_compile_definitions(NextDisplay PRIVATE ND_TESTING)
 endif()

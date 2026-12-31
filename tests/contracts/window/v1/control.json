@@ -1,6 +1,9 @@
 {
+  "custom_engine_build": "modavd-17124834",
   "engine_version": "37.1.11",
   "cli_identifier": "org.modavd.cli",
+  "manager_cli_identifier": "org.modavd.manager-cli",
+  "manager_identifier": "org.modavd.manager",
   "display_identifier": "org.modavd.NextDisplay.lab",
   "input_lock_prefix": "mv.input."
 }

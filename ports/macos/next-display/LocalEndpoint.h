@@ -36,7 +36,8 @@ struct Endpoint {
 };
 
 bool authenticated(int fd, SecRequirementRef requirement, audit_token_t &token, bool again);
-bool receive(int socket, string &buffer, FD &heartbeat, bool attach);
+bool receive(int socket, string &buffer, FD &heartbeat, bool attach, FD *ime = nullptr);
+int commitText(FD &ime, string_view text);
 bool respond(int socket, const string &body);
 bool secureSocket(int fd);
 bool alive(uint32_t pid, uint64_t created);

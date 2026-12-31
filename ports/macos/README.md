@@ -4,11 +4,13 @@
 
 打包完成后，按[发行指南](../../docs/macos/RELEASE.md)生成更新归档并验证离线更新。
 
+需要自编 Next、共享画面、输入法和原生窗口时，按 [Apple Silicon Next 构建与更新](../../docs/macos/NextRelease.md)（[English](../../docs/macos/NextRelease.en.md)）操作。独立的 Next 更新单元保留本地 SDK、镜像和用户数据。
+
 Apple Silicon 上的 Next 无头验证请使用[独立装配入口](../../docs/macos/NextHeadless.md)（[English](../../docs/macos/NextHeadless.en.md)）。这个入口只用经核对并明确接受许可的本机归档，测试包限本机使用，未接入发布流程。另见[路线图](../../docs/macos/ModAVD-macOS-Next-Roadmap.md)、[验收清单](../../docs/macos/ModAVD-macOS-Next-Checks.md)和[目录迁移表](../../docs/macos/ModAVD-macOS-Next-Layout.md)。
 
 新增 macOS 设计、规划、验收清单或发行流程文档请放在 [`docs/macos/`](../../docs/macos/)，文件名不带日期，并从这里或相关文档添加相对链接。配套 README 和组件契约留在工具旁。
 
-[NextDisplay 原生窗口原型](next-display/README.md)用于本地验证 Next 的显示与输入协议，独立构建，不参与发行装配。
+[NextDisplay 原生窗口](next-display/README.md)独立构建。支持与 CLI 和两个 HTTP Manager 入口配套安装。本地 ad-hoc 包使用 [next_display.py](next_display.py) 显式登记签名。
 
 ## 选择管理器输入
 

@@ -19,6 +19,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package as assembler
+import next_package
 
 TRANSPORT = "modavd-update-manifest.json"
 DIRECTORIES = ("sdk/emulator", "ModAVD.app", "tools", "components", "licenses", "provenance")
@@ -48,17 +49,27 @@ def release_identity(source, files, distribution=False):
     version = json.loads((source / "modavd-manifest.json").read_text())
     builder = assembler.manager_module()
     normalized, build_id = builder.package_identity(version.get("version"), version.get("build"))
+    profile = version.get("profile")
     if (version.get("platform") != assembler.PLATFORM or version["version"] != normalized
-            or version["build"] != build_id or version.get("profile") != "custom"):
+            or version["build"] != build_id or profile not in ("custom", next_package.PROFILE)):
         raise RuntimeError("源包的格式或自编核心身份无效")
-    props = assembler.properties(source / "sdk/emulator/source.properties")
-    if props.get("Pkg.BuildId") != builder.core_build_id(build_id):
-        raise RuntimeError("官方 SDK 验证包不能发布为 ModAVD 更新；需要版本匹配的自编核心")
-    qemu = source / "sdk/emulator" / assembler.QEMU[1]
-    if not assembler.contains(qemu, b"free-page-reporting"):
-        raise RuntimeError("自编核心缺少更新器要求的 free-page-reporting 标识")
-    required = ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD",
-                "sdk/emulator/emulator", *("sdk/emulator/" + name for name in assembler.QEMU))
+    required = ("tools/modavd", "tools/modavd-manager", "ModAVD.app/Contents/MacOS/ModAVD")
+    if profile == next_package.PROFILE:
+        # Both passes of assembler.verify check the Next marker, signatures,
+        # signing roles, companion digest and the single ARM64 HVF executable.
+        bundles = ("ModAVD.app", next_package.DISPLAY)
+        required += ("NextDisplay.app/Contents/MacOS/NextDisplay", "sdk/engine-next/emulator",
+                     "sdk/engine-next/emulator-check", "sdk/engine-next/bin/qemu-system-aarch64",
+                     next_package.EXTRAS)
+    else:
+        bundles = ("ModAVD.app", "sdk/emulator")
+        props = assembler.properties(source / "sdk/emulator/source.properties")
+        if props.get("Pkg.BuildId") != builder.core_build_id(build_id):
+            raise RuntimeError("官方 SDK 验证包不能发布为 ModAVD 更新；需要版本匹配的自编核心")
+        qemu = source / "sdk/emulator" / assembler.QEMU[1]
+        if not assembler.contains(qemu, b"free-page-reporting"):
+            raise RuntimeError("自编核心缺少更新器要求的 free-page-reporting 标识")
+        required += ("sdk/emulator/emulator", *("sdk/emulator/" + name for name in assembler.QEMU))
     for name in required:
         assembler.arm64_executable(source / name)
     info = plistlib.loads((source / "ModAVD.app/Contents/Info.plist").read_bytes())
@@ -67,7 +78,7 @@ def release_identity(source, files, distribution=False):
     # Signatures are verified again after streaming, before publishing the ZIP.
     deadline = time.monotonic() + 600
     teams = set()
-    for unit in ("ModAVD.app", "sdk/emulator"):
+    for unit in bundles:
         path = source / unit
         subprocess.run(["/usr/bin/codesign", "--verify", "--deep", "--strict", str(path)], check=True, timeout=120)
         if distribution:
@@ -177,13 +188,17 @@ def record(path, unit):
     return result
 
 
-def collect(source, *, include_components=False):
+def collect(source, *, include_components=False, next_engine=False):
     units, files = [], {}
-    for name in DIRECTORIES:
+    if next_engine and include_components:
+        raise RuntimeError("Next 更新包不能包含 SDK 或用户组件")
+    directories = next_package.UNITS if next_engine else DIRECTORIES
+    required = next_package.UNITS if next_engine else ("sdk/emulator", "ModAVD.app", "tools")
+    for name in directories:
         if name == "components" and not include_components:
             continue
         unit = source / name
-        if not unit.exists() and name not in ("sdk/emulator", "ModAVD.app", "tools"):
+        if not unit.exists() and name not in required:
             continue
         if unit.is_symlink() or not unit.is_dir():
             raise RuntimeError("缺少更新目录单元：" + name)
@@ -199,7 +214,7 @@ def collect(source, *, include_components=False):
             files[relative] = record(path, unit)
         if len(files) > before_count:
             units.append(name)
-        elif name in ("sdk/emulator", "ModAVD.app", "tools"):
+        elif name in required:
             raise RuntimeError("必需更新目录为空：" + name)
     for name in ROOT_FILES:
         path = source / name
@@ -224,7 +239,8 @@ def create(source, output, distribution=False, notary_profile=None):
     if source_manifest["schema"] != assembler.INVENTORY_SCHEMA:
         raise RuntimeError("请先使用新版装配器生成独立于 SDK 的程序清单")
     include_components = any(name.startswith("components/") for name in source_manifest["files"])
-    units, files = collect(source, include_components=include_components)
+    units, files = collect(source, include_components=include_components,
+                           next_engine=source_manifest.get("profile") == next_package.PROFILE)
     version = release_identity(source, files, distribution)
     expected_name = "ModAVD-" + version["version"].removeprefix("v") + "-macos-arm64.zip"
     if output.name != expected_name:

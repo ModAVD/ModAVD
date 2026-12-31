@@ -241,6 +241,15 @@ def build(args):
     if sys.platform != "darwin" or platform.machine() != "arm64":
         raise RuntimeError("Build requires an Apple Silicon Mac and the macOS SDK")
     tag = args.component_tag
+    ime = getattr(args, "ime_apk", None)
+    ime_digest = None
+    if ime is not None:
+        if tag or ime.is_symlink() or not ime.is_file() or not 0 < ime.stat().st_size < 4 << 20:
+            raise RuntimeError("--ime-apk requires a local Next package build and a regular APK smaller than 4 MiB")
+        with zipfile.ZipFile(ime) as apk:
+            if not {"classes.dex", "AndroidManifest.xml"}.issubset(apk.namelist()):
+                raise RuntimeError("Invalid HostIME APK")
+        ime_digest = digest(ime)
     if tag:
         filename = component.asset_name(tag)
         version, build_id = version_string(tag[1:], "component tag"), None
@@ -302,11 +311,15 @@ def build(args):
             program.parent.mkdir(parents=True, exist_ok=True)
             space(output.parent)
             flags = "-s -w"
-            if tag:
+            if ime_digest:
+                flags += " -X modavd/internal/emu/guestime.DarwinIMESHA256=" + ime_digest
+            if tag or ime_digest:
                 flags += " -linkmode=external -extldflags=-mmacosx-version-min=13.0"
             run(["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=" + flags,
                  "-o", program, package], cwd=snapshot, env=env)
             binary = program.read_bytes()
+            if ime_digest and ime_digest.encode() not in binary:
+                raise RuntimeError("This Manager revision cannot bind HostIME")
             if any(payload not in binary for payload in embedded):
                 raise RuntimeError("Built host executable lacks a generated guest payload: " + program.name)
             built_hashes[program.name] = hashlib.sha256(binary).hexdigest()
@@ -345,6 +358,10 @@ def build(args):
                    "signature": "ad-hoc-integrity" if args.sign_identity == "-" else "identity-signed",
                    "appNotarized": submission_id is not None, "notarySubmission": submission_id, "checks": "proxy-daemon-only" if args.skip_checks else "test-and-vet",
                    "builtBinarySha256": built_hashes, "guestPayloads": payloads}
+        if ime_digest:
+            if digest(ime) != ime_digest:
+                raise RuntimeError("HostIME changed during the build")
+            receipt["hostImeSha256"] = ime_digest
         if tag:
             checked_tag(source, tag, args.revision)
             if checked_builder() != builder_commit:
@@ -385,6 +402,7 @@ def main():
     parser.add_argument("--build", type=build_arg, help="Full core version X.Y.Z, or legacy integer Y")
     parser.add_argument("--output", type=Path, default=ROOT / ".macos-work/manager-dist")
     parser.add_argument("--developer-dir", type=Path)
+    parser.add_argument("--ime-apk", type=Path, help="Pin this exact HostIME build for a local Next package")
     parser.add_argument("--sign-identity", default="-", help="Explicit local codesign identity; default is ad hoc")
     parser.add_argument("--notary-profile", help="Explicit notarytool keychain profile; submits only when provided")
     parser.add_argument("--skip-checks", action="store_true", help="Skip the full suite; the guest proxy smoke test still runs")

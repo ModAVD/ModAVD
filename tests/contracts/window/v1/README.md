@@ -1,6 +1,6 @@
 # NextDisplay 本地会话协议 v1
 
-[回放](replay.json)和[摘要](manifest.json)固定画面与输入行为。[控制配置](control.json)给出签名角色、引擎版本和输入锁前缀，构建号取自摘要中的 `engine_build`。本文定义同版本的控制连接。Manager 只负责本地控制，gRPC 客户端在 NextDisplay 内。
+[回放](replay.json)和[摘要](manifest.json)固定画面与输入行为。[控制配置](control.json)给出签名角色、引擎版本和输入锁前缀，原版构建号取自摘要中的 `engine_build`，自编版取自控制配置中的 `custom_engine_build`。Manager 要求发现记录的构建号与校验过的当前引擎匹配，窗口仅接受这两个确定的版本字符串。本文定义同版本的控制连接。Manager 只负责本地控制，gRPC 客户端在 NextDisplay 内。
 
 ## 进程和寻址
 
@@ -9,8 +9,9 @@ Manager 在每个工作区的实例启动锁下取得已就绪的 N11 进程和�
 两端从 `confstr(_CS_DARWIN_USER_TEMP_DIR)` 取得用户临时根，解析真实路径并核对前缀、属主与模式。端点为根下的 `mv.<id>/w`。规范化路径最多 102 个 UTF-8 字节，超出即报 `socket_path_too_long`。目录 0700，socket 0600。禁止传入路径、跟随链接、复用已有目录或替换别人的节点。窗口打开新建目录时取得非阻塞独占锁，核对目录身份后再绑定 socket。输入锁名为 `mv.input.<QEMU PID>.<进程创建时间>`。窗口持锁至清理完成，只移除仍属于它的 socket、输入锁及空目录。
 
 - 两端在每条连接上用 `LOCAL_PEERTOKEN` 核对有效 UID、登录 UID 和审计会话。将完整 audit token 交给 `SecCodeCopyGuestWithAttributes` 的 `kSecGuestAttributeAudit` 及 `SecCodeCheckValidity`。挑战后再次验证。Manager 还比对已登记的 PID 与创建时间。
-- 默认要求双方都由相同团队的 Developer ID Application 签名，角色标识分别为 `org.modavd.cli` 和 `org.modavd.NextDisplay.lab`。
-- 本地 ad-hoc 联调必须显式指定清单标签。私有根下的 `mv.peer.<label>` 是当前用户所有、单硬链接、0600 的普通文件。两行依次为 Manager 和窗口本轮签名的 CDHash，每行 40 个小写十六进制字符并以 LF 结束，必须不同。只传标签。清单、摘要和凭据都不进入命令行或日志。所有实例停止后移除本轮清单。
+- 默认要求双方都由同一团队的 Developer ID Application 签名。控制端只接受 `org.modavd.cli`、`org.modavd.manager-cli` 或 `org.modavd.manager`，窗口只接受 `org.modavd.NextDisplay.lab`。三种控制端可以接管同一会话。
+- 本地 ad-hoc 联调显式指定清单标签。私有根下的 `mv.peer.<label>` 是当前用户所有、单硬链接、0600 的普通文件。旧联调模式两行依次为控制端和窗口的 CDHash。已登记的安装使用四行，依次为 CLI、窗口、tools 中的 Manager、Manager 应用。四行模式同时校验每行对应的签名标识。每行 40 个小写十六进制字符并以 LF 结束，各行必须不同。只传标签。清单、摘要和凭据都不进入命令行或日志。手工联调在所有实例停止后移除清单，四行模式由 Manager 每次创建窗口时随机生成标签，交接完成或失败后清理本次文件。
+- 四行登记由用户主动运行 [next_display.py](../../../../ports/macos/next_display.py)。脚本要求当前用户拥有的可信安装，严格检查四个程序的签名、各自角色和权限。记录在 `~/Library/Application Support/ModAVD/NextDisplay/<key>.pair`（目录 0700、文件 0600），key 是四个程序共同安装根目录的规范绝对路径 UTF-8 字节的 SHA-256 小写十六进制。登记仅在本机生效。Manager 从自身可执行文件反推固定安装根，不采用所选数据目录中的配对文件。
 
 ## 消息
 
@@ -20,12 +21,14 @@ Manager 在每个工作区的实例启动锁下取得已就绪的 N11 进程和�
 | --- | --- | --- |
 | 1 | Manager | `window_protocol=1`、`window_session_id`、`launch_id`、`boot_id`、`request_id`、`command`、`client_nonce` |
 | 2 | 窗口 | 完整回显第 1 帧并增加一次性 `nonce` 与 `state="Challenge"` |
-| 3 | Manager | 第 1 帧全部字段及收到的 `nonce`。仅首次 `Attach` 增加下面四个字段和一个 FD |
+| 3 | Manager | 第 1 帧全部字段及收到的 `nonce`。仅首次 `Attach` 增加下列必要字段和心跳 FD，可另带输入法声明与对应 FD |
 | 4 | 窗口 | 第 1 帧全部字段、`nonce`、`state`，拒绝时另带 `error`。绝不回显交接内容 |
 
 会话 ID、请求 ID 和两个随机数均为 32 个小写十六进制字符。启动 ID 由 1 至 64 个字母、数字、下划线或连字符组成。开机 ID 为小写 UUID。每次重试都重新挑战。挑战、命令或会话三元组错配返回 `Rejected / stale_session`，不会改变现有授权。
 
-`Attach` 的附加字段为 `qemu_pid`、`qemu_created`（Unix 微秒）、`grpc_port`（127.0.0.1，1024 至 65535）及 `grpc_token`（1 至 8192 个可见 ASCII，排除引号、反斜杠和空格）。凭据只从验证过的本轮发现记录读取，在鉴权后用一次 `sendmsg` 发送，随后清零临时缓冲。该帧的长度前缀首字节必须随附一个 `SCM_RIGHTS` 只读 Unix socketpair 端点。接收端设置 `FD_CLOEXEC` 和 `SO_NOSIGPIPE`，拒绝可写端、其他类型、多余或缺少的 FD。
+`Attach` 的附加字段为 `qemu_pid`、`qemu_created`（Unix 微秒）、`grpc_port`（127.0.0.1，1024 至 65535）及 `grpc_token`（1 至 8192 个可见 ASCII，排除引号、反斜杠和空格）。凭据只从验证过的本轮发现记录读取，在鉴权后用一次 `sendmsg` 发送，随后清零临时缓冲。该帧的长度前缀首字节必须随附 `SCM_RIGHTS`。第一个 FD 固定为只读心跳 Unix socketpair 端点。接收端设置 `FD_CLOEXEC` 和 `SO_NOSIGPIPE`，拒绝可写心跳、其他类型、多余或缺少的 FD。
+
+只有附带 `"ime_stream":"commit-v1"` 的 Attach 可以并且必须再传一个本地双向 Unix socketpair 端点。独立的 Manager 子进程绑定本轮启动、开机 ID 和 QEMU 身份，窗口端无法获得 ADB 连接。每条提交为 4 字节大端长度和 1 至 1024 字节 UTF-8 文本，只允许有输入授权的会话发送。按序等待一个状态字节。0 代表已发到输入法，不保证应用显示。1 代表没有输入焦点，2 代表不可用，3 代表结果不确定。超时、未知状态、短写或断连均停止使用该通道，不重发。缺少输入法通道时保留普通按键。
 
 ## 授权与回收
 

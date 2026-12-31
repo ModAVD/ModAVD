@@ -15,6 +15,13 @@ final class MetalCanvas: NSView {
     var selection = NSRange(location: NSNotFound, length: 0)
     var caretPos = NSPoint.zero
     var touchPoint: (Int, Int)?
+    let presentations = Presentations()
+    var gestureState: TouchGesture?
+    var gestureEnd: DispatchWorkItem?
+    var mappingNext = false
+    var keyTargets = [UInt16: KeyTarget]()
+    var heldContacts = [UInt16: NDContact]()
+    let keyHints = KeyHints()
     var keys = [UInt16: Int]()
     #if ND_TESTING
         var imeCommits = 0, imeCancel = 0, preedits = 0
@@ -110,7 +117,9 @@ final class MetalCanvas: NSView {
         let size = CGSize(width: width, height: height)
         let scale = window?.backingScaleFactor ?? 1
         if size == activeSize && scale == scaling { return }
-        if touchPoint != nil { releaseTouch() }
+        releaseTouch()
+        endGesture()
+        releaseMappings()
         activeSize = size
         scaling = scale
         CATransaction.begin()
@@ -130,6 +139,22 @@ final class MetalCanvas: NSView {
     }
     func position() {
         viewport.box = Box.fit(Int(activeSize.width), Int(activeSize.height), viewport.width, viewport.height)
+        updateKeyHints()
+    }
+    // Snapshot the original oriented RGBA texture, never the macOS screen,
+    // text composition, key hints, toolbar, or letterboxing.
+    func snapshot() -> Data? {
+        guard live, front >= 0, let tex = pool[front],
+              fences[front].wait(timeout: .now() + .milliseconds(40)) == .success else { return nil }
+        defer { fences[front].signal() }
+        let w = tex.width, h = tex.height
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+                                         bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                         isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bitmapFormat: .alphaNonpremultiplied, bytesPerRow: 4 * w,
+                                         bitsPerPixel: 32), let buffer = rep.bitmapData else { return nil }
+        tex.getBytes(buffer, bytesPerRow: 4 * w, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+        return rep.representation(using: .png, properties: [:])
     }
     func reset() {
         releaseAll()
@@ -139,6 +164,7 @@ final class MetalCanvas: NSView {
         front = -1
         pool = [nil, nil, nil]
         viewport = Projection()
+        updateKeyHints()
         standby?(true)
         if old && visibleForPresentation, let cmd = queue.makeCommandBuffer(),
             let dst = surface.nextDrawable()
@@ -231,8 +257,10 @@ final class MetalCanvas: NSView {
             let record = meter
         #endif
         if new {
+            let counter = presentations
             out.addPresentedHandler { [weak self] drawable in
                 let t = drawable.presentedTime
+                counter.record(t, epoch: epoch)
                 #if ND_TESTING
                     record.didPresent(t, seq, stamp, epoch)
                 #endif
@@ -460,11 +488,14 @@ final class MetalCanvas: NSView {
         }
     #endif
     override func mouseDown(with e: NSEvent) {
+        endGesture()
         window?.makeFirstResponder(self)
         mouse(e, action: 0)
     }
     override func mouseDragged(with e: NSEvent) { mouse(e, action: 1) }
     override func mouseUp(with e: NSEvent) { mouse(e, action: 2) }
+    override func scrollWheel(with e: NSEvent) { handleScroll(e) }
+    override func magnify(with e: NSEvent) { handlePinch(e) }
     override func doCommand(by selector: Selector) { selectorCommand(selector) }
     override func flagsChanged(with e: NSEvent) { modifiers(e) }
     override func keyDown(with e: NSEvent) { press(e) }

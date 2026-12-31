@@ -17,6 +17,10 @@ extern "C" void *nd_open_attached(uint16_t port, const char *credential, NDNotif
     opened = true;
     return &opened;
 }
+extern "C" void nd_set_ime(void *client, int fd) {
+    assert(client == &opened && fd >= 0);
+    close(fd);
+}
 extern "C" void nd_set_authorizer(void *client, NDAuthorize check, void *context) {
     assert(client == &opened && check);
     gate = check;

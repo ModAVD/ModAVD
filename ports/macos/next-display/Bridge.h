@@ -37,6 +37,7 @@ void *nd_open(int fd, NDNotify callback, void *context);
 // the client to the UI. The gate also guards queued RPCs during revocation.
 void *nd_open_attached(uint16_t port, const char *credential, NDNotify callback, void *context);
 typedef int (*NDAuthorize)(void *, int release);
+void nd_set_ime(void *client, int fd);
 void nd_set_authorizer(void *client, NDAuthorize gate, void *context);
 int nd_start(void *client);
 int nd_verify_orientation(void *client, uint64_t epoch, uint64_t geometry);
@@ -48,6 +49,13 @@ void nd_release(NDFrame *frame);
 NDStats nd_stats(void *client);
 int nd_touch(void *client, int32_t x, int32_t y, int32_t pressure, uint64_t epoch,
              uint64_t geometry);
+typedef struct {
+    int32_t id, x, y, pressure;
+} NDContact;
+// A gesture update is a single transaction. Lift every contact explicitly.
+int nd_contacts(void *client, const NDContact *points, size_t count, uint64_t epoch,
+                uint64_t geometry);
+int nd_rotate(void *client, int32_t quarterTurns, uint64_t epoch, uint64_t geometry);
 int nd_key(void *client, int32_t code, int32_t down, uint64_t epoch);
 int nd_commit(void *client, const char *utf8, uint64_t epoch);
 #ifdef ND_TESTING

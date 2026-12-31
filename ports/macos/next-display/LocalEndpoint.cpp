@@ -76,25 +76,40 @@ static bool trust(int root, string_view manifest, SecRequirementRef *peer) {
         auto name = "mv.peer." + string(manifest);
         FD file(openat(root, name.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
         struct stat st{};
-        char bytes[83]{};
+        char bytes[165]{};
         if (file.value < 0 || fstat(file.value, &st) || !owned(st, S_IFREG | 0600) ||
-            st.st_nlink != 1 || st.st_size != 82 || read(file.value, bytes, sizeof(bytes)) != 82 ||
-            !same(root, name.c_str(), st) || bytes[40] != '\n' || bytes[81] != '\n')
+            st.st_nlink != 1 || (st.st_size != 82 && st.st_size != 164) ||
+            read(file.value, bytes, sizeof(bytes)) != st.st_size || !same(root, name.c_str(), st))
             return false;
-        string first(bytes, 40), second(bytes + 41, 40);
-        if (!hex(first, 40) || !hex(second, 40) || first == second)
-            return false;
-        manager = "cdhash H\"" + first + "\"";
-        display = "cdhash H\"" + second + "\"";
+        // Two entries are a legacy single development pair. The installed
+        // four-role variant also binds each code hash to its signing role.
+        const char *roles[]{ND_CLI_ID, ND_DISPLAY_ID, ND_MANAGER_CLI_ID, ND_MANAGER_ID};
+        string hashes[4];
+        for (int i = 0; i < st.st_size / 41; ++i) {
+            hashes[i].assign(bytes + i * 41, 40);
+            if (!hex(hashes[i], 40) || bytes[i * 41 + 40] != '\n')
+                return false;
+            for (int j = 0; j < i; ++j)
+                if (hashes[j] == hashes[i])
+                    return false;
+            auto rule = "cdhash H\"" + hashes[i] + "\"";
+            if (st.st_size == 164)
+                rule = "(" + rule + " and identifier \"" + roles[i] + "\")";
+            if (i == 1)
+                display = rule;
+            else
+                manager += (manager.empty() ? "" : " or ") + rule;
+        }
     } else {
         auto team = signingTeam(self.value);
         if (team.empty())
             return false;
         auto rule = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
                     " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-                    " and certificate leaf[subject.OU] = \"" + team + "\" and identifier ";
-        manager = rule + "\"" ND_CLI_ID "\"";
-        display = rule + "\"" ND_DISPLAY_ID "\"";
+                    " and certificate leaf[subject.OU] = \"" + team + "\" and ";
+        manager = rule + "(identifier \"" ND_CLI_ID "\" or identifier \"" ND_MANAGER_CLI_ID
+                         "\" or identifier \"" ND_MANAGER_ID "\")";
+        display = rule + "identifier \"" ND_DISPLAY_ID "\"";
     }
     return requirement(display, &own.value) &&
            SecCodeCheckValidity(self.value, 0, own.value) == errSecSuccess &&
