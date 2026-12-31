@@ -1,2 +1,2 @@
-Windows 新引擎支持按住或切换循环宏、限制次数或时长、重按重启、宏内返回和主页，以及单独绑定修饰键。
-Windows Next adds hold and toggle loops, run limits, restart on press, Back and Home steps, and modifier bindings.
+Windows 新引擎的宏可按住或切换循环、限制次数或时长、重按重启，可加返回和主页步骤，也能绑定到单独的修饰键。
+Windows Next macros: hold or toggle loops, count or time limits, restart on re-press, Back, Home, lone modifier keys.
