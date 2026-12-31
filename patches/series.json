@@ -2642,10 +2642,10 @@
   {
     "base": "f0c183f1cc7456ecd6f3607f2f47893768ae4334",
     "dir": "window/qemu/0.64.0",
-    "head": "bd8e29340b0f7018a51e11212a5d8218c4bab37f",
+    "head": "f1fb60ae3dd9e7a75922a0e01895ad86317184f1",
     "repo": "external/qemu",
     "upstream": "platform/external/qemu",
-    "count": 284,
+    "count": 286,
     "platforms": [
       [
         "windows"
@@ -3498,9 +3498,15 @@
       ],
       [
         "windows"
+      ],
+      [
+        "windows"
+      ],
+      [
+        "windows"
       ]
     ],
-    "tree": "fcba61b2622b6124b36f7ba8c6d7bdf64ef064bd"
+    "tree": "20ae0aa9ccb2048e576c3c73ba47627d8c23d526"
   },
   {
     "base": "f0c183f1cc7456ecd6f3607f2f47893768ae4334",
