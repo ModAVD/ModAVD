@@ -14,10 +14,10 @@
     },
     "window": {
       "repo": "ModAVD/ModAVDPrebuilts",
-      "tag": "window-win-x64-v0.64.0",
+      "tag": "window-win-x64-v0.64.0-r2",
       "files": {
-        "window-win-x64.zip": "f2f2be3378343e630957164f04ae3f57254db91978dd9256696ac21fcaf9b949",
-        "window-runtime-manifest.json": "5da7eecd29a16ac5b53f32b657704ff6ca40053bd9124ae5a8673cb79598c196"
+        "window-win-x64.zip": "186775f86c2a300a0200be3779f2a30459a6d138f49b2fe89b426b3e5e80ec4d",
+        "window-runtime-manifest.json": "81d77cfb511a7a8e88109c2c82068a434a62a1098f59ca87e55d13c654c1a6a7"
       }
     },
     "shared": {
