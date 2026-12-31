@@ -1,0 +1,90 @@
+From 0cc7df5dcae3d7eb47fd925c37caec1046ae095b Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:44:54 +0800
+Subject: [PATCH] =?UTF-8?q?qcow2:=20=E9=87=8D=E5=A4=8D=E5=88=B7=E7=9B=98?=
+ =?UTF-8?q?=E6=97=B6=E8=B7=B3=E8=BF=87=E6=B2=A1=E6=9C=89=E8=84=8F=E9=A1=B9?=
+ =?UTF-8?q?=E7=9A=84=E5=85=83=E6=95=B0=E6=8D=AE=E6=89=AB=E6=8F=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+只在脏位变化时增减计数。写回失败保留脏项，依赖顺序和底层刷盘不变。
+---
+ block/qcow2-cache.c | 26 ++++++++++++++++++++++----
+ 1 file changed, 22 insertions(+), 4 deletions(-)
+
+diff --git a/block/qcow2-cache.c b/block/qcow2-cache.c
+index 23d9588..28b0ab9 100644
+--- a/block/qcow2-cache.c
++++ b/block/qcow2-cache.c
+@@ -39,6 +39,7 @@ struct Qcow2Cache {
+     Qcow2CachedTable       *entries;
+     struct Qcow2Cache      *depends;
+     int                     size;
++    int                     nb_dirty; /* Serialized with entries[].dirty */
+     int                     table_size;
+     bool                    depends_on_flush;
+     void                   *table_array;
+@@ -179,6 +180,15 @@ qcow2_cache_flush_dependency(BlockDriverState *bs, Qcow2Cache *c)
+     return 0;
+ }
+ 
++static void qcow2_cache_entry_mark_clean(Qcow2Cache *c, int i)
++{
++    if (c->entries[i].dirty) {
++        assert(c->nb_dirty > 0);
++        c->entries[i].dirty = false;
++        c->nb_dirty--;
++    }
++}
++
+ static int GRAPH_RDLOCK
+ qcow2_cache_entry_flush(BlockDriverState *bs, Qcow2Cache *c, int i)
+ {
+@@ -232,7 +242,7 @@ qcow2_cache_entry_flush(BlockDriverState *bs, Qcow2Cache *c, int i)
+         return ret;
+     }
+ 
+-    c->entries[i].dirty = false;
++    qcow2_cache_entry_mark_clean(c, i);
+ 
+     return 0;
+ }
+@@ -246,7 +256,12 @@ int qcow2_cache_write(BlockDriverState *bs, Qcow2Cache *c)
+ 
+     trace_qcow2_cache_flush(qemu_coroutine_self(), c == s->l2_table_cache);
+ 
+-    for (i = 0; i < c->size; i++) {
++    /*
++     * Repeated FUA writes often leave both metadata caches clean. Skip
++     * only the scan. The caller still flushes the child, and a failed
++     * metadata write keeps its dirty bit and remains eligible for retry.
++     */
++    for (i = 0; c->nb_dirty && i < c->size; i++) {
+         ret = qcow2_cache_entry_flush(bs, c, i);
+         if (ret < 0 && result != -ENOSPC) {
+             result = ret;
+@@ -433,7 +448,10 @@ void qcow2_cache_entry_mark_dirty(Qcow2Cache *c, void *table)
+ {
+     int i = qcow2_cache_get_table_idx(c, table);
+     assert(c->entries[i].offset != 0);
+-    c->entries[i].dirty = true;
++    if (!c->entries[i].dirty) {
++        c->entries[i].dirty = true;
++        c->nb_dirty++;
++    }
+ }
+ 
+ void *qcow2_cache_is_table_offset(Qcow2Cache *c, uint64_t offset)
+@@ -456,7 +474,7 @@ void qcow2_cache_discard(Qcow2Cache *c, void *table)
+ 
+     c->entries[i].offset = 0;
+     c->entries[i].lru_counter = 0;
+-    c->entries[i].dirty = false;
++    qcow2_cache_entry_mark_clean(c, i);
+ 
+     qcow2_cache_table_release(c, i, 1);
+ }
+-- 
+2.56.1
+
