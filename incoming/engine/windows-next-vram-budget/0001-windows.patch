@@ -1,24 +1,25 @@
-From f403bb4188fac747e48e5adf6e89eb7b1fb4fcc3 Mon Sep 17 00:00:00 2001
+From eb1d6f09c489f4791b96512becf145f4f440bfd2 Mon Sep 17 00:00:00 2001
 From: jinghero <44921326+jinghero@users.noreply.github.com>
-Date: Thu, 31 Dec 2026 13:25:52 +0800
-Subject: [PATCH] =?UTF-8?q?windows:=20=E6=98=BE=E5=AD=98=E4=B8=8D=E8=B6=B3?=
- =?UTF-8?q?=E6=97=B6=E4=B8=BA=E7=AA=97=E5=8F=A3=E5=90=88=E6=88=90=E5=92=8C?=
- =?UTF-8?q?=E5=BC=95=E6=93=8E=E9=A2=84=E7=95=99=E7=A9=BA=E9=97=B4?=
+Date: Thu, 31 Dec 2026 20:47:11 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=98=BE=E5=AD=98=E7=B4=A7=E5=BC=A0?=
+ =?UTF-8?q?=E6=97=B6=E4=B8=BA=E7=AA=97=E5=8F=A3=E5=92=8C=E5=BC=95=E6=93=8E?=
+ =?UTF-8?q?=E9=A2=84=E7=95=99=E7=A9=BA=E9=97=B4=EF=BC=8C=E5=85=81=E8=AE=B8?=
+ =?UTF-8?q?=E6=8C=89=E5=AE=9E=E4=BE=8B=E5=85=B3=E9=97=AD?=
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
 
-游戏申请大块本地显存时，先检查同一显卡的 Windows 进程预算和 Vulkan 堆预算。若申请会占用预留空间，提前返回显存不足，让游戏有机会换堆重试。将主动拒绝和驱动分配失败分开记录。
+大块本地显存申请会挤占预留空间时提前返回显存不足。将主动拒绝和驱动报错分开记录。关闭保护时跳过预算检查和分配锁。
 
 Refs ModAVD/ModAVD#1075
 ---
- host/vulkan/vk_common_operations.cpp    | 85 +++++++++++++++++++++----
- host/vulkan/vk_common_operations.h      |  6 ++
+ host/vulkan/vk_common_operations.cpp    | 87 +++++++++++++++++++++----
+ host/vulkan/vk_common_operations.h      |  8 +++
  host/vulkan/vk_decoder_global_state.cpp | 38 ++++++++---
- 3 files changed, 108 insertions(+), 21 deletions(-)
+ 3 files changed, 112 insertions(+), 21 deletions(-)
 
 diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
-index cf54fcba3..af40af372 100644
+index cf54fcba3..e97125dc2 100644
 --- a/host/vulkan/vk_common_operations.cpp
 +++ b/host/vulkan/vk_common_operations.cpp
 @@ -51,6 +51,8 @@
@@ -44,12 +45,14 @@ index cf54fcba3..af40af372 100644
  std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
                                                   gfxstream::host::GlobalState* globalState,
                                                   const gfxstream::host::FeatureSet& features) {
-@@ -1398,6 +1407,21 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
+@@ -1398,6 +1407,23 @@ std::unique_ptr<VkEmulation> VkEmulation::create(VulkanDispatch* gvk,
      emulation->mPhysicalDeviceIndex = selectedGpuIndex;
      emulation->mDeviceInfo = deviceInfos[selectedGpuIndex];
  #ifdef _WIN32
++    emulation->mGuestVramGuardEnabled =
++        gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_VRAM_GUARD") != "0";
 +    const auto& id = emulation->mDeviceInfo.idProps;
-+    if (id.deviceLUIDValid && id.deviceNodeMask) {
++    if (emulation->mGuestVramGuardEnabled && id.deviceLUIDValid && id.deviceNodeMask) {
 +        LUID luid;
 +        static_assert(sizeof(luid) == VK_LUID_SIZE);
 +        std::memcpy(&luid, id.deviceLUID, sizeof(luid));
@@ -66,7 +69,7 @@ index cf54fcba3..af40af372 100644
      for (size_t i = 0; i < deviceInfos.size(); ++i) {
          const auto& props = deviceInfos[i].physdevProps;
          GFXSTREAM_WARNING(
-@@ -2213,15 +2237,26 @@ bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDevic
+@@ -2213,15 +2239,26 @@ bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDevic
                      source, static_cast<int>(result), static_cast<uint64_t>(size), memoryTypeIndex);
      logWindowsMemory();
  
@@ -97,7 +100,7 @@ index cf54fcba3..af40af372 100644
      if (mVulkanApiVersionInUse >= VK_API_VERSION_1_1 &&
          mDeviceInfo.physdevProps.apiVersion >= VK_API_VERSION_1_1 &&
          mIvk->vkGetPhysicalDeviceMemoryProperties2) {
-@@ -2229,16 +2264,42 @@ bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDevic
+@@ -2229,16 +2266,42 @@ bool VkEmulation::logMemoryPressure(const char* source, VkResult result, VkDevic
      } else if (mInstanceSupportsGetPhysicalDeviceProperties2 &&
                 mIvk->vkGetPhysicalDeviceMemoryProperties2KHR) {
          mIvk->vkGetPhysicalDeviceMemoryProperties2KHR(mPhysicalDevice, &props);
@@ -149,23 +152,25 @@ index cf54fcba3..af40af372 100644
  #endif
  
 diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
-index 50d080610..ee71dea5a 100644
+index 50d080610..6beebe4b0 100644
 --- a/host/vulkan/vk_common_operations.h
 +++ b/host/vulkan/vk_common_operations.h
-@@ -223,6 +223,7 @@ class VkEmulation {
+@@ -223,6 +223,8 @@ class VkEmulation {
  
  #ifdef _WIN32
      static void logWindowsMemory();
++    bool isGuestVramGuardEnabled() const { return mGuestVramGuardEnabled; }
 +    bool exceedsGuestMemoryBudget(uint32_t heapIndex, VkDeviceSize size) const;
      // Returns true once per burst so callers can add their own diagnostics.
      bool logMemoryPressure(const char* source, VkResult result, VkDeviceSize size,
                             uint32_t memoryTypeIndex) const;
-@@ -808,6 +809,11 @@ class VkEmulation {
+@@ -808,6 +810,12 @@ class VkEmulation {
  
      // Track what is supported on whatever device was selected.
      DeviceSupportInfo mDeviceInfo;
 +#ifdef _WIN32
 +    struct WindowsAdapter;
++    bool mGuestVramGuardEnabled = true;
 +    std::unique_ptr<WindowsAdapter> mWindowsAdapter;
 +    uint32_t queryMemoryBudget(VkPhysicalDeviceMemoryBudgetPropertiesEXT* budget) const;
 +#endif
@@ -173,7 +178,7 @@ index 50d080610..ee71dea5a 100644
      // Staging buffer to perform reads and updates on color buffers.
      StagingBuffer mStaging GUARDED_BY(mMutex);
 diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
-index 428540303..7005344ce 100644
+index 428540303..5237ed9db 100644
 --- a/host/vulkan/vk_decoder_global_state.cpp
 +++ b/host/vulkan/vk_decoder_global_state.cpp
 @@ -9364,22 +9364,25 @@ class VkDecoderGlobalState::Impl {
@@ -218,13 +223,13 @@ index 428540303..7005344ce 100644
 +        VkResult result;
 +        {
 +#ifdef _WIN32
-+            std::unique_lock<std::mutex> budgetLock(mGuestAllocationMutex, std::defer_lock);
-+            const auto kind = plan.kind();
-+            if (!allocInputs.isSnapshotLoading && plan.allocationSize >= (4ULL << 20) &&
++            std::unique_lock<std::mutex> budgetLock;
++            if (m_vkEmulation->isGuestVramGuardEnabled() && !allocInputs.isSnapshotLoading &&
++                plan.allocationSize >= (4ULL << 20) &&
 +                (plan.hostMemoryInfo.hostPropertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-+                (kind == MemoryAllocationKind::kDriverAllocated ||
-+                 kind == MemoryAllocationKind::kHostVisibleExternalBlob)) {
-+                budgetLock.lock();
++                (std::holds_alternative<DriverAllocatedStrategy>(plan.strategy) ||
++                 std::holds_alternative<HostVisibleExternalBlobStrategy>(plan.strategy))) {
++                budgetLock = std::unique_lock<std::mutex>(mGuestAllocationMutex);
 +                if (m_vkEmulation->exceedsGuestMemoryBudget(plan.hostMemoryInfo.memoryType.heapIndex,
 +                                                           plan.allocationSize)) {
 +                    return std::nullopt;
