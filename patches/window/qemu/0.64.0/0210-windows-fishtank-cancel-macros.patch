@@ -1,0 +1,98 @@
+From 926969db94f7d5243cc5e3c0095b9f8879155d7d Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 21:57:07 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E8=A7=A6=E7=82=B9=E4=B8=8D=E8=B6=B3?=
+ =?UTF-8?q?=E6=97=B6=E4=B8=8D=E5=86=8D=E9=87=8D=E6=92=AD=E5=B7=B2=E5=8F=96?=
+ =?UTF-8?q?=E6=B6=88=E7=9A=84=E5=AE=8F?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../src/android/skin/qt/modavd-keymap.cpp     | 36 +++++++++++--------
+ 1 file changed, 21 insertions(+), 15 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index 788317cdcdfc3642b405d72d9da7780680348ff7..535eaad04a76f7f20d2cc2016523b5fa5f740eea 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -900,8 +900,9 @@ void ModavdKeymap::start(int rule, quint64 order) {
+     }
+     if (r.action == Action::Macro) {
+         if (mMacros.contains(rule)) return;
+         if (mError == "late" || mError == "slots") setError({});
++        if (!ready()) return;  // Reporting the change can revoke capabilities.
+         const auto now = mNow();
+         mMacros.insert(rule, MacroRun{0, now, now, order});
+         tick();
+         return;
+@@ -1132,11 +1133,15 @@ void ModavdKeymap::stopMacro(int rule) {
+     for (int slot = 0; slot < 8; ++slot) end(macroOwner(rule, slot));
+ }
+
+ void ModavdKeymap::advanceMacros(qint64 now, int* next) {
+-    QVector<int> due;
++    // Emitting a status change can synchronously cancel every run. Keep
++    // ordering data in the batch and never insert a missing run on lookup.
++    QVector<std::pair<quint64, int>> due;
+     for (int rule : mMacros.keys()) {
+-        const auto& run = mMacros[rule];
++        const auto it = mMacros.constFind(rule);
++        if (it == mMacros.cend()) continue;
++        const auto run = it.value();
+         const auto& phase = run.phase(mRules.at(rule).macro);
+         // A completed press phase waits for a genuine release without
+         // arming a timer, even if its last frame left contacts held.
+         if (run.frame == phase.size()) continue;
+@@ -1154,20 +1159,19 @@ void ModavdKeymap::advanceMacros(qint64 now, int* next) {
+         const auto& frame = phase.at(run.frame);
+         for (const auto& change : frame.moves)
+             move(macroOwner(rule, change.first), change.second);
+         for (int slot : frame.ups) end(macroOwner(rule, slot));
+-        due.append(rule);
++        due.emplaceBack(run.order, rule);
+     }
+     // Release every expired contact first. Admit an entire simultaneous
+     // group or reject that run, leaving other bindings alone.
+-    std::sort(due.begin(), due.end(), [&](int a, int b) {
+-        return mMacros[a].order < mMacros[b].order;
+-    });
+-    for (int rule : due) {
+-        auto& run = mMacros[rule];
++    std::sort(due.begin(), due.end());
++    for (const auto& [order, rule] : due) {
++        auto run = mMacros.find(rule);
++        if (run == mMacros.end() || run->order != order) continue;
+         const auto& macro = mRules[rule].macro;
+-        const auto& plan = run.phase(macro);
+-        const auto& downs = plan[run.frame].downs;
++        const auto& plan = run->phase(macro);
++        const auto& downs = plan[run->frame].downs;
+         if (!roomFor(int(downs.size()))) {
+             stopMacro(rule);
+             setError("slots");
+             continue;
+@@ -1178,16 +1182,18 @@ void ModavdKeymap::advanceMacros(qint64 now, int* next) {
+                 stopMacro(rule);
+                 break;
+             }
+             mOutput.touch(Touch::Down, mContacts[owner].id, change.second);
++            if (!mMacros.contains(rule)) break;
+         }
+-        if (!mMacros.contains(rule)) continue;
+-        if (++run.frame == plan.size()) {
+-            if (run.releasing || macro.release.isEmpty()) mMacros.remove(rule);
++        run = mMacros.find(rule);
++        if (run == mMacros.end() || run->order != order) continue;
++        if (++run->frame == plan.size()) {
++            if (run->releasing || macro.release.isEmpty()) mMacros.erase(run);
+             continue;
+         }
+-        run.due = std::max(now + 1, run.start + plan[run.frame].at);
+-        *next = std::min(*next, int(run.due - now));
++        run->due = std::max(now + 1, run->start + plan[run->frame].at);
++        *next = std::min(*next, int(run->due - now));
+     }
+ }
+
+ void ModavdKeymap::tick() {

@@ -1,0 +1,400 @@
+From 9d8f0b929dde823e009aff892b178e252c6d4be9 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 09:26:34 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=8C=89=E9=94=AE=E6=98=A0=E5=B0=84?=
+ =?UTF-8?q?=E6=94=AF=E6=8C=81=E5=8A=9F=E8=83=BD=E9=94=AE=E3=80=81=E5=B0=8F?=
+ =?UTF-8?q?=E9=94=AE=E7=9B=98=E3=80=81=E6=A0=87=E7=82=B9=E3=80=81=E5=AF=BC?=
+ =?UTF-8?q?=E8=88=AA=E9=94=AE=E5=92=8C=E9=BC=A0=E6=A0=87=E4=B8=AD=E9=94=AE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+用物理键位区分主键盘和小键盘。单按 F11 仍切换全屏，配合修饰键时可以绑定。窗口和管理器都支持新键位时才允许使用。
+---
+ .../android/skin/qt/emulator-qt-window.cpp    |   7 +-
+ .../android/skin/qt/modavd-keymap-capture.cpp |  22 +++-
+ .../android/skin/qt/modavd-keymap-editor.cpp  |   5 +
+ .../android/skin/qt/modavd-keymap-save.cpp    |  18 +++
+ .../src/android/skin/qt/modavd-keymap-save.h  |   1 +
+ .../src/android/skin/qt/modavd-keymap.cpp     | 105 +++++++++++++++++-
+ .../src/android/skin/qt/modavd-keymap.h       |   4 +
+ 7 files changed, 150 insertions(+), 12 deletions(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index 83265c2818a..027fcf941b3 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -3152,6 +3152,7 @@ bool EmulatorQtWindow::event(QEvent* ev) {
+                 const bool down = ev->type() != QEvent::MouseButtonRelease;
+                 QString code;
+                 switch (mouse->button()) {
++                    case Qt::MiddleButton: code = "MouseMiddle"; break;
+                     case Qt::RightButton: code = "MouseRight"; break;
+                     case Qt::BackButton: code = "MouseBack"; break;
+                     case Qt::ForwardButton: code = "MouseForward"; break;
+@@ -5421,10 +5422,10 @@ bool EmulatorQtWindow::routeKeymapScan(int scan, bool down, bool repeat, bool ta
+     const int mods = (pressed(VK_SHIFT) ? ModavdKeymap::Shift : 0) |
+                      (pressed(VK_CONTROL) ? ModavdKeymap::Control : 0) |
+                      (pressed(VK_MENU) ? ModavdKeymap::Alt : 0);
+-    const bool reserved = pressed(VK_LWIN) || pressed(VK_RWIN) ||
+-        (scan == 1 && (mods & (ModavdKeymap::Control | ModavdKeymap::Alt))) ||
+-        ((scan == 0xf || scan == 0x39) && (mods & ModavdKeymap::Alt));
+     const QString code = modavdKeymapCodeForScan(scan);
++    const bool reserved = pressed(VK_LWIN) || pressed(VK_RWIN) ||
++        modavdReservedKey(code, mods & ModavdKeymap::Control, mods & ModavdKeymap::Alt,
++                          mods & ModavdKeymap::Shift);
+     bool otherHeld = false;
+     if (down && !repeat && (code == "Shift" || code == "Control" || code == "Alt")) {
+         BYTE keys[256];
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
+index 8db7b1c5eb3..85e93095107 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-capture.cpp
+@@ -27,6 +27,7 @@
+ 
+ #include "android/skin/qt/modavd-keymap.h"
+ #include "android/skin/qt/modavd-keymap-style.h"
++#include "android/skin/qt/modavd-keymap-save.h"
+ 
+ namespace {
+ 
+@@ -138,17 +139,17 @@ class KeyCaptureDialog : public QDialog {
+         }
+         mBare.clear();
+ #ifdef _WIN32
+-        if (event->key() == Qt::Key_F11) {
++        if (event->key() == Qt::Key_F11 && names.isEmpty()) {
+             mPrompt->setText(
+-                    ui("F11 toggles full screen and cannot be bound here. Try another key.",
+-                       "F11 用于切换全屏，无法绑定为游戏按键，请换一个按键。"));
++                    ui("F11 toggles full screen. Hold Ctrl, Shift or Alt to bind it.",
++                       "单按 F11 切换全屏。请搭配 Ctrl、Shift 或 Alt 录入。"));
+             return;
+         }
+ #endif
+         const bool alt = names.contains("Alt");
+         const bool control = names.contains("Control");
+-        const bool reserved = (code == "Escape" && (alt || control)) ||
+-                              ((code == "Tab" || code == "Space") && alt);
++        const bool reserved = modavdReservedKey(code, control, alt, names.contains("Shift"));
++        if (modavdExtendedKey(code) && !extendedKeysAvailable()) return;
+         if (code.isEmpty() || reserved || (!mDirection.isEmpty() && !names.isEmpty())) {
+             unsupported();
+             return;
+@@ -180,6 +181,10 @@ class KeyCaptureDialog : public QDialog {
+         }
+         QString code;
+         switch (event->button()) {
++            case Qt::MiddleButton:
++                if (!extendedKeysAvailable()) return;
++                code = QStringLiteral("MouseMiddle");
++                break;
+             case Qt::RightButton:
+                 code = QStringLiteral("MouseRight");
+                 break;
+@@ -216,6 +221,13 @@ class KeyCaptureDialog : public QDialog {
+     }
+ 
+    private:
++    bool extendedKeysAvailable() {
++        if (modavd::keymap::canEditExtendedKeys()) return true;
++        mPrompt->setText(ui("Update the window and ModAVD Manager to use extended keys.",
++                            "请更新窗口和 ModAVD 管理器以使用扩展键位。"));
++        return false;
++    }
++
+     void unsupported() {
+         mPrompt->setText(ui("This input cannot be bound here. Try another key.",
+                             "无法在这里绑定此输入，请换一个按键。"));
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+index 1fdcf2cac39..9135ce66551 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-editor.cpp
+@@ -157,6 +157,11 @@ QString keyLabel(QString code) {
+     if (code == "Control") {
+         return QStringLiteral("Ctrl");
+     }
++    if (code == "MouseMiddle") {
++        return ui("Middle mouse", "鼠标中键");
++    }
++    const auto extended = modavdExtendedKeyLabel(code);
++    if (!extended.isEmpty()) return extended;
+     if (code == "MouseRight") {
+         return ui("Right mouse", "鼠标右键");
+     }
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+index 5a25d2ac4dd..e40e5ed10d9 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.cpp
+@@ -68,6 +68,7 @@ bool managedProtocol() {
+ // Owned by the single EmulatorQtWindow on its UI thread.
+ QSet<int> windowEditableGuestKeys;
+ bool windowEditableSwipeToCursor = false;
++bool windowEditableExtendedKeys = false;
+ 
+ QString bindingEditError(const QJsonObject& document) {
+     auto profiles = document.value("profiles").toArray();
+@@ -75,6 +76,13 @@ QString bindingEditError(const QJsonObject& document) {
+     for (const auto profile : profiles) {
+         for (const auto binding : profile.toObject().value("bindings").toArray()) {
+             const auto action = binding.toObject().value("action").toObject();
++            if (!canEditExtendedKeys()) {
++                const auto trigger = binding.toObject().value("trigger").toObject();
++                for (const auto* name : {"code", "up", "down", "left", "right"})
++                    if (modavdExtendedKey(trigger.value(name).toString()))
++                        return message("Update the window and ModAVD Manager to use extended keys.",
++                                       "请更新窗口和 ModAVD 管理器以使用扩展键位。");
++            }
+             if (action.value("type") == "swipeToCursor" && !canEditSwipeToCursor())
+                 return message("This window and ModAVD Manager must both support Swipe to cursor.",
+                                "此窗口和 ModAVD 管理器都需要支持“滑动到鼠标位置”。");
+@@ -319,6 +327,10 @@ bool canEditGuestKey(const QString& key) {
+            managedProtocol();
+ }
+ 
++bool canEditExtendedKeys() {
++    return windowEditableExtendedKeys;
++}
++
+ bool canEditSwipeToCursor() {
+     return windowEditableSwipeToCursor;
+ }
+@@ -374,6 +386,8 @@ QJsonObject windowCapabilities(bool hasKeyboard) {
+             auto features = capabilities.value(operation).toArray();
+             features.append("keymap.v2");
+             features.append("macro.once.v2");
++            if (nextContext.value("features").toArray().contains("extendedKeys.v1"))
++                features.append("extendedKeys.v1");
+             if (nextContext.value("features").toArray().contains("swipeToCursor.v1"))
+                 features.append("swipeToCursor.v1");
+             if (nextContext.value("features").toArray().contains("macro.pressRelease.v2"))
+@@ -387,6 +401,7 @@ QJsonObject windowCapabilities(bool hasKeyboard) {
+ void reportWindowCapabilities(quintptr window, QJsonObject capabilities, const QJsonObject& runtime) {
+     windowEditableGuestKeys.clear();
+     windowEditableSwipeToCursor = false;
++    windowEditableExtendedKeys = false;
+     if (!window) return;
+     const auto hwnd = reinterpret_cast<HWND>(window);
+     constexpr auto property = L"ModAVD.Keymap.Protocol";
+@@ -431,6 +446,9 @@ void reportWindowCapabilities(quintptr window, QJsonObject capabilities, const Q
+             !SetPropW(hwnd, property, protocol)) return;
+     }
+     windowEditableGuestKeys = modavdKeymapGuestKeys(capabilities, "edit");
++    windowEditableExtendedKeys = !nextContext.isEmpty() &&
++            capabilities.value("edit").toArray().contains("extendedKeys.v1") &&
++            capabilities.value("execute").toArray().contains("extendedKeys.v1");
+     windowEditableSwipeToCursor = !nextContext.isEmpty() &&
+             capabilities.value("edit").toArray().contains("swipeToCursor.v1") &&
+             capabilities.value("execute").toArray().contains("swipeToCursor.v1");
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+index b188a1c441c..a0921d7205b 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap-save.h
+@@ -26,6 +26,7 @@ constexpr qint64 kMaxDocumentBytes = 8 * 1024 * 1024;
+ bool hasEditorContext();
+ bool canEditMacro(bool release = false);
+ bool canEditSwipeToCursor();
++bool canEditExtendedKeys();
+ bool canEditGuestKey(const QString& key);
+ #ifdef _WIN32
+ QString beginNextSession();
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+index f97afdf44e1..92ca6a8c2e3 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.cpp
+@@ -40,6 +40,73 @@ int modifierKey(int scan) {
+     return 0;
+ }
+ 
++// Bit 8 is the Windows extended scan flag. Keep the keypad separate
++// from both the number row and navigation cluster, even with Num Lock off.
++constexpr struct {
++    int scan;
++    const char* code;
++    const char* label;
++} extendedKeyboard[] = {
++    {0x0c, "Minus", "-"},
++    {0x0d, "Equal", "="},
++    {0x1a, "BracketLeft", "["},
++    {0x1b, "BracketRight", "]"},
++    {0x27, "Semicolon", ";"},
++    {0x28, "Quote", "'"},
++    {0x29, "Backquote", "`"},
++    {0x2b, "Backslash", "\\"},
++    {0x33, "Comma", ","},
++    {0x34, "Period", "."},
++    {0x35, "Slash", "/"},
++    {0x37, "NumpadMultiply", "Num *"},
++    {0x3b, "F1", "F1"},
++    {0x3c, "F2", "F2"},
++    {0x3d, "F3", "F3"},
++    {0x3e, "F4", "F4"},
++    {0x3f, "F5", "F5"},
++    {0x40, "F6", "F6"},
++    {0x41, "F7", "F7"},
++    {0x42, "F8", "F8"},
++    {0x43, "F9", "F9"},
++    {0x44, "F10", "F10"},
++    {0x47, "Numpad7", "Num 7"},
++    {0x48, "Numpad8", "Num 8"},
++    {0x49, "Numpad9", "Num 9"},
++    {0x4a, "NumpadSubtract", "Num -"},
++    {0x4b, "Numpad4", "Num 4"},
++    {0x4c, "Numpad5", "Num 5"},
++    {0x4d, "Numpad6", "Num 6"},
++    {0x4e, "NumpadAdd", "Num +"},
++    {0x4f, "Numpad1", "Num 1"},
++    {0x50, "Numpad2", "Num 2"},
++    {0x51, "Numpad3", "Num 3"},
++    {0x52, "Numpad0", "Num 0"},
++    {0x53, "NumpadDecimal", "Num ."},
++    {0x56, "IntlBackslash", "ISO \\"},
++    {0x57, "F11", "F11"},
++    {0x58, "F12", "F12"},
++    {0x64, "F13", "F13"},
++    {0x65, "F14", "F14"},
++    {0x66, "F15", "F15"},
++    {0x67, "F16", "F16"},
++    {0x68, "F17", "F17"},
++    {0x69, "F18", "F18"},
++    {0x6a, "F19", "F19"},
++    {0x6b, "F20", "F20"},
++    {0x6c, "F21", "F21"},
++    {0x6d, "F22", "F22"},
++    {0x6e, "F23", "F23"},
++    {0x76, "F24", "F24"},
++    {0x11c, "NumpadEnter", "Num Enter"},
++    {0x135, "NumpadDivide", "Num /"},
++    {0x147, "Home", "Home"},
++    {0x149, "PageUp", "PageUp"},
++    {0x14f, "End", "End"},
++    {0x151, "PageDown", "PageDown"},
++    {0x152, "Insert", "Insert"},
++    {0x153, "Delete", "Delete"},
++};
++
+ bool ordinaryKey(const QString& code) {
+     if (code.size() == 4 && code.startsWith("Key"))
+         return code.back() >= 'A' && code.back() <= 'Z';
+@@ -47,11 +114,11 @@ bool ordinaryKey(const QString& code) {
+         return code.back() >= '0' && code.back() <= '9';
+     static const QSet<QString> keys = {"Space", "Enter", "Tab", "Escape",
+         "Backspace", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"};
+-    return keys.contains(code);
++    return keys.contains(code) || !modavdExtendedKeyLabel(code).isEmpty();
+ }
+ 
+ bool mouseKey(const QString& code) {
+-    return code == "MouseBack" || code == "MouseForward" || code == "MouseRight";
++    return code == "MouseMiddle" || code == "MouseBack" || code == "MouseForward" || code == "MouseRight";
+ }
+ 
+ bool point(const QJsonValue& value, QPointF* out) {
+@@ -98,6 +165,23 @@ std::optional<int> modavdKeymapSequenceRemainingMs(const QJsonObject& action) {
+     return remaining;
+ }
+ 
++QString modavdExtendedKeyLabel(const QString& code) {
++    for (const auto& key : extendedKeyboard)
++        if (code == key.code) return QString::fromLatin1(key.label);
++    return {};
++}
++
++bool modavdExtendedKey(const QString& code) {
++    return code == "MouseMiddle" || !modavdExtendedKeyLabel(code).isEmpty();
++}
++
++bool modavdReservedKey(const QString& code, bool control, bool alt, bool shift) {
++    return (code == "F11" && !control && !alt && !shift) ||
++           (code == "Delete" && control && alt) ||
++           (code == "Escape" && (control || alt)) ||
++           (alt && (code == "Tab" || code == "Space" || code == "F4"));
++}
++
+ QString modavdKeymapCodeForScan(int scan) {
+     const char* row = nullptr;
+     if (scan >= 0x10 && scan <= 0x19) row = "QWERTYUIOP" + (scan - 0x10);
+@@ -119,7 +203,10 @@ QString modavdKeymapCodeForScan(int scan) {
+         case 0x2a: case 0x36: return "Shift";
+         case 0x1d: case 0x11d: return "Control";
+         case 0x38: case 0x138: return "Alt";
+-        default: return {};
++        default:
++            for (const auto& key : extendedKeyboard)
++                if (key.scan == scan) return QString::fromLatin1(key.code);
++            return {};
+     }
+ }
+ 
+@@ -380,6 +467,7 @@ bool ModavdKeymap::parseRules(const QJsonObject& p, const QJsonArray& macros, QV
+             codes.append(r.code);
+         } else return false;
+         for (const auto& code : codes) {
++            if (modavdReservedKey(code, r.mods & Control, r.mods & Alt, r.mods & Shift)) return false;
+             const QString key = QString::number(r.mods) + code;
+             if (triggers.contains(key)) return false;
+             triggers.insert(key);
+@@ -508,8 +596,11 @@ bool ModavdKeymap::applyDocument(const QJsonObject& doc) {
+     mDeferredModifiers = 0;
+     mRequiredGuestKeys.clear();
+     mNeedsCursor = false;
++    mNeedsExtendedKeys = false;
+     for (const auto& r : mRules) {
+         mNeedsCursor |= r.toCursor;
++        mNeedsExtendedKeys |= modavdExtendedKey(r.code) ||
++                std::any_of(r.directions.cbegin(), r.directions.cend(), modavdExtendedKey);
+         mDeferredModifiers |= r.modifier | r.mods;
+         if (r.guestKey) mRequiredGuestKeys.insert(r.guestKey);
+     }
+@@ -523,6 +614,7 @@ bool ModavdKeymap::compatible() const {
+ }
+ 
+ bool ModavdKeymap::supportsCurrentActions() const {
++    if (mNeedsExtendedKeys && !mSupportsExtendedKeys) return false;
+     if (mNeedsCursor && !mSupportsCursor) return false;
+     return mDocument["schemaVersion"] != 2 ||
+            (mSupportsMacros && (!mNeedsRelease || mSupportsRelease));
+@@ -564,6 +656,8 @@ QString ModavdKeymap::status(bool zh) const {
+     if (mPaused || !mDocument["enabled"].toBool())
+         return zh ? QStringLiteral("已暂停") : "Paused";
+     if (!mGuestRunning) return zh ? QStringLiteral("模拟器已暂停") : "Guest paused";
++    if (mNeedsExtendedKeys && !mSupportsExtendedKeys)
++        return zh ? QStringLiteral("已暂停，当前窗口不支持扩展键位") : "Paused: extended keys unavailable";
+     if (mNeedsCursor && !mSupportsCursor)
+         return zh ? QStringLiteral("已暂停，当前窗口不支持滑动到鼠标位置") : "Paused: Swipe to cursor unavailable";
+     if (!supportsCurrentActions())
+@@ -594,8 +688,11 @@ void ModavdKeymap::setCapabilities(const QJsonObject& capabilities) {
+     const bool release = macros && execute.contains("macro.pressRelease.v2");
+     const bool cursor = mOutput.snapshot && mOutput.cursorTarget && capabilities["protocol"] == 1 &&
+                         execute.contains("keymap.v1") && execute.contains("swipeToCursor.v1");
+-    if (mAvailableGuestKeys == available && macros == mSupportsMacros &&
++    const bool extended = mOutput.snapshot && capabilities["protocol"] == 1 &&
++                          execute.contains("keymap.v1") && execute.contains("extendedKeys.v1");
++    if (mSupportsExtendedKeys == extended && mAvailableGuestKeys == available && macros == mSupportsMacros &&
+         release == mSupportsRelease && cursor == mSupportsCursor) return;
++    mSupportsExtendedKeys = extended;
+     mSupportsCursor = cursor;
+     mSupportsMacros = macros;
+     mSupportsRelease = release;
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+index dec1274b37c..584e95e3beb 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-keymap.h
+@@ -18,6 +18,9 @@
+ 
+ std::optional<int> modavdKeymapSequenceRemainingMs(const QJsonObject& action);
+ QString modavdKeymapCodeForScan(int scan);
++QString modavdExtendedKeyLabel(const QString& code);
++bool modavdExtendedKey(const QString& code);
++bool modavdReservedKey(const QString& code, bool control, bool alt, bool shift);
+ std::optional<QPointF> modavdKeymapCursorTarget(QRect display, QPoint cursor, QPointF from);
+ bool modavdKeymapGuestKeyTrigger(const QJsonObject& trigger);
+ int modavdKeymapGuestKeyCode(const QString& key);
+@@ -191,6 +194,7 @@ private:
+     bool mSupportsRelease = false;
+     bool mNeedsRelease = false;
+     bool mSupportsCursor = false, mNeedsCursor = false;
++    bool mSupportsExtendedKeys = false, mNeedsExtendedKeys = false;
+     QHash<int, qint64> mEarliestWheelDown;
+     QVector<Contact> mPendingTouchUps;
+     QVector<int> mPendingKeyUps;

@@ -1,0 +1,49 @@
+From fe76be55069482c72419fe4e64db36651b208412 Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 22:56:28 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=9A=82=E5=81=9C=E6=97=B6=E5=B7=B2?=
+ =?UTF-8?q?=E5=88=B0=E5=9B=9E=E6=94=BE=E6=97=B6=E9=99=90=E5=B0=B1=E7=BB=93?=
+ =?UTF-8?q?=E6=9D=9F=EF=BC=8C=E9=81=BF=E5=85=8D=E6=81=A2=E5=A4=8D=E6=97=B6?=
+ =?UTF-8?q?=E5=A4=9A=E7=82=B9=E4=B8=80=E6=AC=A1?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../aemu-ui-qt/src/android/skin/qt/modavd-recording.h    | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
+index f6c5e6c4ecc..aa70b6ace81 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/modavd-recording.h
+@@ -104,6 +104,12 @@ public:
+         if (!mPaused) {
+             mTimer.stop();
+             mPauseAt = mNow();
++            // A queued timer may not have observed the deadline yet. Finish
++            // now so a later resume cannot re-press expired contacts.
++            if (playing() && expired(mPauseAt)) {
++                stop();
++                return;
++            }
+             mPaused = true;
+             release(playing());
+         } else {
+@@ -153,7 +159,7 @@ public:
+         if (recording()) { limit(); return; }
+         for (int batch = 0; batch < 128; ++batch) {
+             const qint64 now = mNow();
+-            if (mDuration && now >= mStart + mDuration) { stop(); return; }
++            if (expired(now)) { stop(); return; }
+             const auto event = mEvents.at(mIndex).toObject();
+             const int at = event["atMs"].toInt(-1);
+             const auto op = event["op"].toString();
+@@ -218,6 +224,7 @@ private:
+     double mSpeed = 1;
+ 
+     StopReason mReason = StopReason::Normal;
++    bool expired(qint64 now) const { return mDuration && now >= mStart + mDuration; }
+     void limit() { mLimited = true; stop(StopReason::Limit); }
+     bool room() {
+         // Reserve room to close every live finger, including on interruption.
