@@ -46,7 +46,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
 | `tools/` | 编译和发版工具 | 手写 | 先开 issue，见 [tools/README.md](tools/README.md) |
 | `scripts/` | CI 检查和隐私扫描，发版工具也用 | 手写 | 先开 issue |
 | `ports/` | 各平台的打包工具。`ports/macos/` 是 macOS 的，还有 NextDisplay 原生窗口原型；Linux 的放 `ports/linux/` | 手写 | macOS 的先读 [ports/macos/README.md](ports/macos/README.md) |
-| `tests/` | `tests/macos/` 是 macOS 测试，`tests/contracts/` 是窗口协议的样例；Linux 的测试放 `tests/linux/`。其他测试在被测工具旁边 | 手写 | 和被测的改动放在同一个 PR |
+| `tests/` | `tests/pubrel/` 放发布工具的 Python 测试，`tests/macos/` 放 macOS 测试，`tests/contracts/` 放窗口协议样例。Linux 测试放在 `tests/linux/`，其他测试放在被测工具旁边 | 手写 | 和被测的改动放在同一个 PR |
 | `assets/` | 图标、横幅和截图 | 手写 | 先开 issue，见 [assets/README.md](assets/README.md) |
 | `bridge/` | 指向 ModAVDBridge 的跳转页 | 手写 | 执行桥已停止开发，不收改动 |
 

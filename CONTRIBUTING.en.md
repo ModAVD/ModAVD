@@ -46,7 +46,7 @@ For example, where you submit a change to the new engine’s game window depends
 | `tools/` | Build and release tools | Written by hand | Open an issue first, see [tools/README.en.md](tools/README.en.md) |
 | `scripts/` | CI checks and the privacy scan, also used by the release tools | Written by hand | Open an issue first |
 | `ports/` | Packaging tools for each platform. `ports/macos/` has the ones for macOS and the native NextDisplay window prototype; those for Linux go in `ports/linux/` | Written by hand | For macOS, read [ports/macos/README.md](ports/macos/README.md) first (in Chinese) |
-| `tests/` | `tests/macos/` has the macOS tests and `tests/contracts/` samples of the window protocol; Linux tests go in `tests/linux/`. Other tests sit next to the tool they test | Written by hand | In the same PR as the change they test |
+| `tests/` | `tests/pubrel/` holds the Python tests for the release tools. Put macOS tests in `tests/macos/`, Linux tests in `tests/linux/`, and window protocol samples in `tests/contracts/`. Keep other tests next to the tool they test | Written by hand | In the same PR as the change they test |
 | `assets/` | Icons, banners and screenshots | Written by hand | Open an issue first, see [assets/README.md](assets/README.md) |
 | `bridge/` | A page that points to ModAVDBridge | Written by hand | The execution bridge is discontinued and takes no changes |
 
