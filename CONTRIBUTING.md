@@ -59,14 +59,16 @@ issue、PR、评论和提交说明用中文或英文都可以。
 - **本机路径**不写进仓库，用参数或本机配置，见 [tools/README.md](tools/README.md)。
 - **`scripts/privacy.py`** 在 ModAVD、ModAVDManager、ModAVDHostIME、ModAVDExtras、modavd.github.io 里是逐字节相同的一份，各仓库的 CI 会和这里的 `main` 比。先改这里，再原样复制过去。
 - **workflow**：第三方 action 钉到 40 位提交 SHA，不用自托管 runner，不用 `pull_request_target`。例外是 `auto_labels.yml`：它要给 fork 来的 PR 加标签，不检出、不运行 PR 里的代码。`mirrorchyan_*.yml` 由 Mirror 酱官方维护，照原样保留。
-- **一次改动涉及几个仓库**：每个仓库各开一个 PR，正文里互相链接，写明合并顺序。
+- **一次改动涉及几个仓库**：每个仓库各开一个 PR，正文里互相链接，写明合并顺序、能否搭配旧版以及是否需要同时发布。
 
 ## PR 怎么审、怎么合
 
 完整的写在文档站：[PR 怎么审、怎么合](https://modavd.github.io/develop/#review-and-merge)。要点：
 
 - 从自己的 fork 开 PR。新注册的 GitHub 账号第一次提 PR 时，CI 要维护者批准后才会跑。
-- 正文写改了什么，和实际跑过的命令、结果。改动会在实例上表现出来的，再写上机测试：Windows 版本和显卡、ModAVD 版本、实例配置、场景、结果，附日志或截图。发版回归不会专门测你的改动，没写清楚的不合。
+- 用[PR 模板](.github/pull_request_template.md)写清改了什么、为什么。小修复一两句话就够了。涉及旧版本、已有数据或默认设置时，在「需要注意的地方」说明影响和恢复办法。没有特别要说明的可删掉这一节。
+- 先写验证结果和没测的部分，再附实际命令。改动会在实例上表现出来的，必须上机测，写明系统版本、CPU、显卡、ModAVD 和引擎版本、实例配置、场景和结果，附脱敏日志或截图。发版回归不会专门测你的改动，没写清楚的不合。
+- 引擎或窗口补丁注明源码仓库、分支和基准提交。性能优化在相同条件下交替对比几轮。涉及数据盘、升级或开关机时，报告正常操作和中断恢复的结果。
 - 对应的 issue 单独写一行 `Refs ModAVD/ModAVD#<编号>`，不写 `Fixes`、`Closes`：issue 在带着这个修复的版本发布时才关。
 - 用过 AI 的 PR，正文按任务写明实际模型名称、版本和推理强度。见[最低推理强度和填写示例](https://modavd.github.io/develop/ai#ai-pr)。
 - 用户看得见的改动，在同一个 PR 里加 `changelog.d/<名字>.<feat|fix|change|remove>.md`，写两行：先中文、再英文。
