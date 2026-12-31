@@ -1,0 +1,102 @@
+{
+  "version": "0.64.0",
+  "manager": "1.13.0",
+  "components": {
+    "bridge": "v1.0.0",
+    "community_flutter": "v0.61.1-flutterui.1",
+    "community_nuxtui": "v0.45.0-nuxtui.3",
+    "digitalis": "v1.2.6",
+    "extras": "v1.0.2",
+    "ime": "v1.1.0",
+    "installerx": "26.09",
+    "kernelsu": "v1.0.0",
+    "launcher": "v1.4.1",
+    "manager": "v1.13.0"
+  },
+  "issues": [
+    {
+      "issue": 964,
+      "prs": [
+        "ModAVDDigitalis#112",
+        "ModAVDDigitalis#18",
+        "ModAVDDigitalis#24",
+        "ModAVDDigitalis#92"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 974,
+      "prs": [
+        "ModAVDDigitalis#112",
+        "ModAVDDigitalis#94"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1005,
+      "prs": [],
+      "kind": "hold",
+      "note": "这一版没有 issue 所涉及的平台成品（platform:macos、platform:linux），保留到对应平台发出。"
+    },
+    {
+      "issue": 1008,
+      "prs": [
+        "ModAVDDigitalis#112",
+        "ModAVDDigitalis#54",
+        "ModAVDDigitalis#60"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1009,
+      "prs": [
+        "ModAVDDigitalis#100"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1045,
+      "prs": [],
+      "kind": "hold",
+      "note": "ModAVD/ModAVDKernelSU#15 不在本版组件提交 c8b9800e909769a324aac51ff9f97d3fc0c6b91f；保留到含修复的版本发出。"
+    },
+    {
+      "issue": 1056,
+      "prs": [
+        "ModAVD#1052",
+        "ModAVD#1094",
+        "ModAVD#1098",
+        "ModAVD#1099",
+        "ModAVDManager#810"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1066,
+      "prs": [
+        "ModAVD#1074",
+        "ModAVD#1094",
+        "ModAVD#1098"
+      ],
+      "kind": "close",
+      "note": ""
+    },
+    {
+      "issue": 1079,
+      "prs": [
+        "ModAVDManager#819",
+        "ModAVDManager#820",
+        "ModAVDManager#821",
+        "ModAVDManager#822",
+        "ModAVDManager#823"
+      ],
+      "kind": "close",
+      "note": ""
+    }
+  ]
+}
