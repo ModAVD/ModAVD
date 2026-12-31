@@ -1,5 +1,169 @@
 [
   {
+    "version": "v0.64.0",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "Windows 新引擎窗口支持滚轮上下映射和方向技能，按住按键用鼠标瞄准，松开施放 (#1052)",
+        "Windows 新引擎可以绑定功能键、小键盘、标点键、编辑与导航键和鼠标中键 (#1052)",
+        "Windows 新引擎的宏可按住或切换循环、限制次数或时长、重按重启，可加返回和主页步骤，也能绑定到单独的修饰键 (#1052)",
+        "Windows 新引擎可录制触摸和返回、主页操作，按实例保存，并按指定速度、次数或时长回放 (#1052)",
+        "ModAVD.exe 也能直接运行命令行命令，比如 ModAVD.exe list (ModAVD/ModAVDManager#817)",
+        "管理器可以离线编辑、合并、导出录制，复制到其他实例或转成单次宏 (ModAVD/ModAVDManager#810)"
+      ],
+      "变更": [
+        "Windows 新引擎新建实例时少重启一次，更快完成 (ModAVD/ModAVD#1079)",
+        "adb 连不上时，安卓 17 不加密的实例照样有下载盘、启动预读和联网检测 (ModAVD/ModAVDManager#823)",
+        "减少 ARM64 应用查询文件状态或打开文件时重复的路径查找 (ModAVD/ModAVDDigitalis#30)",
+        "ARM64 应用在压缩数据时，重复访问同一段内存的开销更低 (ModAVD/ModAVDDigitalis#34)",
+        "减少 ARM64 应用首次运行一段代码时的临时内存分配 (ModAVD/ModAVDDigitalis#30)",
+        "ARM64 应用在长字符串中查找字符时更快 (ModAVD/ModAVDDigitalis#34)",
+        "减少 ARM64 游戏的后台转译开销和部分 Vulkan 绘制调用的参数转换"
+      ],
+      "修复": [
+        "新引擎下更多 ASTC 贴图改用压缩格式存放，贴图多的游戏不容易占满显存 (#1074)",
+        "Windows 新引擎的实例运行中断开 adb 后，已打开的窗口仍能触摸 (ModAVD/ModAVD#1081)",
+        "ModAVD 文件夹是别的 Windows 账号建的时，新建实例和开机不再失败 (ModAVD/ModAVD#1071)",
+        "安卓 17 实例在用软件渲染时，管理器会重新给出提醒，不再每次开机都读不到显卡 (ModAVD/ModAVDManager#819)",
+        "adb 连不上时，运行中的实例不再显示正在关机，开机也不再空等五分钟 (ModAVD/ModAVD#1079)",
+        "adb 连不上时，管理器的放大预览和手机访问里仍能触摸安卓 17 实例 (ModAVD/ModAVD#1081)",
+        "释放空间不再因开机日志过多而多等五分钟。检测到磁盘变化时保留副本，取消后仍提示核对 (ModAVD/ModAVDManager#825)",
+        "开机被中断、Digitalis 偶尔没挂上或文件损坏后会自动恢复，不再轻易停在 Google 转译 (ModAVD/ModAVDManager#830)",
+        "电脑换了 adb 密钥后，安卓 17 不加密的实例重新开机就能连上，不弹授权框 (ModAVD/ModAVDManager#822)",
+        "在中文终端里查看 ModAVD.exe 的命令行帮助，不再显示乱码 (ModAVD/ModAVDManager#817)",
+        "修复 Windows 上刚关机就复制实例时，副本可能丢失部分数据的问题 (ModAVD/ModAVDManager#826)",
+        "修复少数 ARM64 应用用专门指令清零的内存没有被清零的问题 (ModAVD/ModAVD#1018)",
+        "修复部分 ARM64 应用的浮点和向量计算错误，以及半精度数据传送可能触发的非法指令 (ModAVD/ModAVDDigitalis#77)",
+        "修复《阴阳师》国服等加固过的 ARM64 应用一启动就闪退 (ModAVD/ModAVD#1047)",
+        "修复多线程 ARM64 应用派生的子进程第一次优化代码时偶尔一直卡住的问题 (ModAVD/ModAVD#964)",
+        "修复《蔚蓝档案》国服登录前一直转圈、点击没有反应的问题 (ModAVD/ModAVD#974)",
+        "ARM64 应用调用 abort 时，应用自己的崩溃处理函数现在会执行 (ModAVD/ModAVD#1018)",
+        "修复相机、图像读取回调可能闪退、收不到或串到别处的问题。(ModAVD/ModAVD#1018)",
+        "修复部分 ARM64 应用的浮点舍入、独占写入、访存地址和事件缓冲区错误。(ModAVD/ModAVD#1018)",
+        "修复部分 ARM64 应用忽略某个信号后，收到该信号时崩溃 (ModAVD/ModAVDDigitalis#108)",
+        "修复 ARM64 应用把无效指针传给部分系统调用时直接崩溃，补全 fcntl 命令 (ModAVD/ModAVDDigitalis#108)",
+        "修复 ARM64 应用处理信号、管道和文件锁时的错误，减少传入无效文件缓冲区导致的崩溃 (ModAVD/ModAVDDigitalis#78)",
+        "修复 ARM64 应用使用 Vulkan 光线追踪、设备诊断时参数丢失或闪退 (ModAVD/ModAVD#1018)",
+        "应用反复修改相邻内存页时，ARM64 热代码不再不停重新翻译、最后变慢或闪退 (ModAVD/ModAVD#1008)",
+        "修复部分 ARM64 命令行程序等待线程结束时一直卡住 (ModAVD/ModAVDDigitalis#91)",
+        "修复 ARM64 应用通过系统库抛出带格式的 Java 异常时文字错乱或闪退 (ModAVD/ModAVD#1018)",
+        "程序探测或安装系统调用过滤器时不再崩溃 (ModAVD/ModAVD#1018)",
+        "减少 ARM64 应用反复从信号处理函数里直接跳走后的卡住和崩溃 (ModAVD/ModAVD#1018)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Map wheel up and down or hold a key to aim a skill with the mouse and release to cast in the Windows Next window (#1052)",
+        "Windows Next can map function, keypad, punctuation, editing and navigation keys, plus the middle mouse button (#1052)",
+        "Windows Next macros: hold or toggle loops, count or time limits, restart on re-press, Back, Home, lone modifier keys (#1052)",
+        "Windows Next can save touches, Back and Home per instance and replay them at a chosen speed, count or duration (#1052)",
+        "ModAVD.exe runs command-line commands too, such as ModAVD.exe list (ModAVD/ModAVDManager#817)",
+        "Edit, merge and export recordings offline, copy them between instances or convert them to one-shot macros (ModAVD/ModAVDManager#810)"
+      ],
+      "Changed": [
+        "Creating an instance on the Windows new engine takes one restart less and finishes sooner (ModAVD/ModAVD#1079)",
+        "Unencrypted Android 17 instances keep the download disk, launch prefetch and connectivity check when adb cannot connect (ModAVD/ModAVDManager#823)",
+        "Avoid redundant path lookups when ARM64 apps query file metadata or open a file (ModAVD/ModAVDDigitalis#30)",
+        "ARM64 apps spend less time on repeated memory accesses during compression (ModAVD/ModAVDDigitalis#34)",
+        "Reduce temporary allocations when an ARM64 app first runs a block of code (ModAVD/ModAVDDigitalis#30)",
+        "ARM64 apps search long strings for a character faster (ModAVD/ModAVDDigitalis#34)",
+        "Reduce background translation work and argument handling for selected Vulkan calls in ARM64 games"
+      ],
+      "Fixed": [
+        "The new engine keeps more ASTC textures compressed, so texture-heavy games are less likely to fill graphics memory (#1074)",
+        "On the Windows new engine, open instance windows still take touches after adb disconnects (ModAVD/ModAVD#1081)",
+        "Instances can be created and started when another Windows account made the ModAVD folder (ModAVD/ModAVD#1071)",
+        "Android 17 instances that render in software are reported again, and the GPU is no longer read in vain on every start (ModAVD/ModAVDManager#819)",
+        "Instances adb can't reach no longer show as shutting down, and starting them no longer waits five minutes (ModAVD/ModAVD#1079)",
+        "Android 17 instances still take touches in the enlarged preview and phone access while adb cannot connect (ModAVD/ModAVD#1081)",
+        "Busy boot logs no longer delay cleanup. If ModAVD detects a disk change, it keeps the copy and warns even on cancel (ModAVD/ModAVDManager#825)",
+        "Digitalis comes back by itself after a cut-short start, a failed mount or damaged files instead of staying on Google (ModAVD/ModAVDManager#830)",
+        "Unencrypted Android 17 instances accept this PC's new adb key after a restart, without a dialog (ModAVD/ModAVDManager#822)",
+        "The command-line help of ModAVD.exe is readable in a terminal that uses a Chinese code page (ModAVD/ModAVDManager#817)",
+        "Fixed missing data in copies made on Windows immediately after shutting down an instance (ModAVD/ModAVDManager#826)",
+        "Fix memory left uncleared in the few ARM64 apps that zero it with a special instruction (ModAVD/ModAVD#1018)",
+        "Fix floating-point and vector results in ARM64 apps and illegal instruction errors on half-precision moves (ModAVD/ModAVDDigitalis#77)",
+        "Fix Onmyoji (CN) and other protected ARM64 apps crashing at startup (ModAVD/ModAVD#1047)",
+        "Fix child processes of multithreaded ARM64 apps occasionally hanging when they first optimize code (ModAVD/ModAVD#964)",
+        "Fix Blue Archive (China) spinning forever before login and not reacting to taps (ModAVD/ModAVD#974)",
+        "Run ARM64 apps' own crash handlers when they call abort (ModAVD/ModAVD#1018)",
+        "Fix crashes, missing events and mixed-up listeners in camera and image reader callbacks (ModAVD/ModAVD#1018)",
+        "Fix rounding, exclusive stores, memory offsets and event buffer corruption in some ARM64 apps (ModAVD/ModAVD#1018)",
+        "Fix a crash of some ARM64 apps when they get a signal that they have set to be ignored (ModAVD/ModAVDDigitalis#108)",
+        "Fix crashes when ARM64 apps pass bad pointers to some system calls, and complete the fcntl commands (ModAVD/ModAVDDigitalis#108)",
+        "Fix ARM64 signal handling, pipes and file locks, and prevent crashes on invalid file buffers (ModAVD/ModAVDDigitalis#78)",
+        "Fix lost arguments and crashes when ARM64 apps use Vulkan ray tracing, device diagnostics and similar features (ModAVD/ModAVD#1018)",
+        "ARM64 code next to memory an app keeps changing is no longer retranslated until the app slows down or crashes (ModAVD/ModAVD#1008)",
+        "Fix some ARM64 command-line programs hanging while they wait for a thread to finish (ModAVD/ModAVDDigitalis#91)",
+        "Fix garbled text or crashes when ARM64 apps throw formatted Java exceptions through the system library (ModAVD/ModAVD#1018)",
+        "Programs no longer crash when they probe for seccomp filters or install one through prctl (ModAVD/ModAVD#1018)",
+        "Reduce hangs and crashes when ARM64 apps often leave signal handlers by a jump (ModAVD/ModAVD#1018)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.12.0",
+        "to": "v1.13.0",
+        "items": {
+          "修复": [
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10
+          ],
+          "变更": [
+            0,
+            1
+          ],
+          "新增": [
+            4,
+            5
+          ]
+        }
+      },
+      "digitalis": {
+        "from": "v1.2.5",
+        "to": "v1.2.6",
+        "items": {
+          "修复": [
+            11,
+            12,
+            13,
+            14,
+            15,
+            16,
+            17,
+            18,
+            19,
+            20,
+            21,
+            22,
+            23,
+            24,
+            25,
+            26,
+            27
+          ],
+          "变更": [
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.63.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
