@@ -29,7 +29,8 @@
       "repo": "ModAVD/ModAVD-NuxtUI"
     },
     "community_flutter": {
-      "repo": "ModAVD/ModAVD-FlutterUI"
+      "repo": "ModAVD/ModAVD-FlutterUI",
+      "tag": "v0.61.1-flutterui.1"
     }
   },
   "sources": {
