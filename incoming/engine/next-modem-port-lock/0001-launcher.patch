@@ -1,0 +1,687 @@
+From 8c47b01f37beea432120500bc69e0358191409a2 Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 16:17:18 +0100
+Subject: [PATCH] =?UTF-8?q?launcher:=20=E5=AE=9E=E4=BE=8B=E8=BF=9E?=
+ =?UTF-8?q?=E4=B8=8D=E5=88=B0=E6=89=8B=E6=9C=BA=E4=BF=A1=E5=8F=B7=E6=A8=A1?=
+ =?UTF-8?q?=E6=8B=9F=E7=9A=84=E4=B8=A4=E4=B8=AA=E6=9C=AC=E6=9C=BA=E7=AB=AF?=
+ =?UTF-8?q?=E5=8F=A3?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+启动器给这两个端口各持一把端口锁，用法和管理器的端口相同，libslirp 不用改。其他实例也连不到。锁不上只记警告，手机信号照常。
+
+Refs ModAVD/ModAVD#956
+---
+ emulator/modem_simulator/ARCHITECTURE.md      |   3 +
+ emulator/modem_simulator/BUILD.bazel          |  39 +++
+ emulator/modem_simulator/manager_port_lock.cc | 123 ++++++++
+ emulator/modem_simulator/manager_port_lock.h  |  64 +++++
+ .../modem_simulator/manager_port_lock_test.cc | 269 ++++++++++++++++++
+ .../modem_simulator_service.cc                |  56 +++-
+ 6 files changed, 550 insertions(+), 4 deletions(-)
+ create mode 100644 emulator/modem_simulator/manager_port_lock.cc
+ create mode 100644 emulator/modem_simulator/manager_port_lock.h
+ create mode 100644 emulator/modem_simulator/manager_port_lock_test.cc
+
+diff --git a/emulator/modem_simulator/ARCHITECTURE.md b/emulator/modem_simulator/ARCHITECTURE.md
+index 1035ab2..ba27834 100644
+--- a/emulator/modem_simulator/ARCHITECTURE.md
++++ b/emulator/modem_simulator/ARCHITECTURE.md
+@@ -21,6 +21,9 @@
+ * **NVRAM:** `NvramConfig` persists modem state (e.g., phone number, carrier info) across reboots.
+ * **Channel Management:** `ChannelMonitor` uses a background thread and `select()` to multiplex multiple RIL channels and remote control connections.
+ 
++## Port Isolation
++The service listens on two random local ports. While they are open, `ManagerPortLock` (`:manager_port_lock`) holds a lock on a file named after each port in `ANDROID_EMU_SLIRP_MANAGER_PORT_DIR`, so libslirp refuses guest connections to them from any instance. The empty files stay after release, so whoever opened one to lock it next locks the file libslirp probes.
++
+ ## Dependencies
+ * **Core:** `@jsoncpp`, `@tinyxml2` (Configuration loading).
+ * **System:** `//emulator/libs/system`.
+diff --git a/emulator/modem_simulator/BUILD.bazel b/emulator/modem_simulator/BUILD.bazel
+index 7eb3985..dac3d06 100644
+--- a/emulator/modem_simulator/BUILD.bazel
++++ b/emulator/modem_simulator/BUILD.bazel
+@@ -71,6 +71,20 @@ cc_library(
+     ],
+ )
+ 
++cc_library(
++    name = "manager_port_lock",
++    srcs = ["manager_port_lock.cc"],
++    hdrs = ["manager_port_lock.h"],
++    tags = ["no-tidy"],
++    visibility = ["//visibility:private"],
++    deps = [
++        "@abseil-cpp//absl/status",
++        "@abseil-cpp//absl/status:statusor",
++        "@abseil-cpp//absl/strings",
++        "@abseil-cpp//absl/time",
++    ],
++)
++
+ cc_library(
+     name = "modem_simulator",
+     srcs = ["modem_simulator_service.cc"],
+@@ -79,12 +93,37 @@ cc_library(
+     tags = ["no-tidy"],
+     visibility = ["//visibility:public"],
+     deps = [
++        ":manager_port_lock",
+         ":modem_simulator_internal",
+         "//emulator/libs/file",
++        "//emulator/libs/system",
+         "@abseil-cpp//absl/synchronization",
+     ],
+ )
+ 
++cc_test(
++    name = "manager_port_lock_test",
++    size = "small",
++    srcs = ["manager_port_lock_test.cc"],
++    data = [
++        "files/iccprofile_for_sim0.xml",
++        "files/numeric_operator.xml",
++    ],
++    tags = ["no-tidy"],
++    deps = [
++        ":manager_port_lock",
++        ":modem_simulator",
++        "//emulator/launcher:avd",
++        "//emulator/launcher:mock_avd",
++        "//emulator/libs/system:bazel_info",
++        "//emulator/libs/system:test-headers",
++        "//emulator/libs/test:googletest_main",
++        "@abseil-cpp//absl/log:scoped_mock_log",
++        "@abseil-cpp//absl/strings",
++        "@googletest//:gtest",
++    ],
++)
++
+ cc_test(
+     name = "modem_simulator_unittest",
+     size = "small",
+diff --git a/emulator/modem_simulator/manager_port_lock.cc b/emulator/modem_simulator/manager_port_lock.cc
+new file mode 100644
+index 0000000..6b43de8
+--- /dev/null
++++ b/emulator/modem_simulator/manager_port_lock.cc
+@@ -0,0 +1,123 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "emulator/modem_simulator/manager_port_lock.h"
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN 1
++#include <windows.h>
++#undef ERROR
++#else
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++
++#include <cerrno>
++#endif
++
++#include <string>
++#include <utility>
++
++#include "absl/status/status.h"
++#include "absl/strings/str_cat.h"
++#include "absl/time/clock.h"
++#include "absl/time/time.h"
++
++namespace goldfish::modem_simulator {
++namespace {
++
++// A libslirp probe of the same file holds its shared lock only for an instant.
++// Wait that out.
++constexpr int kAttempts = 10;
++constexpr absl::Duration kRetryDelay = absl::Milliseconds(2);
++
++#ifdef _WIN32
++
++const ManagerPortLock::Handle kNoHandle = INVALID_HANDLE_VALUE;
++
++// Returns kNoHandle and sets `error` on failure.
++ManagerPortLock::Handle OpenAndLock(const std::filesystem::path& path, int& error) {
++    HANDLE handle = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                                  nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (handle == INVALID_HANDLE_VALUE) {
++        error = static_cast<int>(::GetLastError());
++        return kNoHandle;
++    }
++    OVERLAPPED first_byte{};
++    if (!::LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
++                      &first_byte)) {
++        error = static_cast<int>(::GetLastError());
++        ::CloseHandle(handle);
++        return kNoHandle;
++    }
++    return handle;
++}
++
++#else
++
++constexpr ManagerPortLock::Handle kNoHandle = -1;
++
++ManagerPortLock::Handle OpenAndLock(const std::filesystem::path& path, int& error) {
++    const int fd =
++            ::open(path.c_str(), O_RDONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0644);
++    if (fd < 0) {
++        error = errno;
++        return kNoHandle;
++    }
++    if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
++        error = errno;
++        ::close(fd);
++        return kNoHandle;
++    }
++    return fd;
++}
++
++#endif
++
++}  // namespace
++
++absl::StatusOr<ManagerPortLock> ManagerPortLock::Acquire(const std::filesystem::path& dir,
++                                                         int port) {
++    const std::filesystem::path path = dir / std::to_string(port);
++    int error = 0;
++    for (int attempt = 0; attempt < kAttempts; ++attempt) {
++        const Handle handle = OpenAndLock(path, error);
++        if (handle != kNoHandle) {
++            return ManagerPortLock(handle);
++        }
++        absl::SleepFor(kRetryDelay);
++    }
++    return absl::UnavailableError(
++            absl::StrCat("could not lock the file of port ", port, " (system error ", error, ")"));
++}
++
++ManagerPortLock::ManagerPortLock(Handle handle) : handle_(handle) {}
++
++ManagerPortLock::ManagerPortLock(ManagerPortLock&& other) noexcept
++        : handle_(std::exchange(other.handle_, kNoHandle)) {}
++
++ManagerPortLock::~ManagerPortLock() {
++    if (handle_ == kNoHandle) {
++        return;
++    }
++#ifdef _WIN32
++    // Closing alone may release the lock only some time later.
++    OVERLAPPED first_byte{};
++    ::UnlockFileEx(handle_, 0, 1, 0, &first_byte);
++    ::CloseHandle(handle_);
++#else
++    ::close(handle_);
++#endif
++}
++
++}  // namespace goldfish::modem_simulator
+diff --git a/emulator/modem_simulator/manager_port_lock.h b/emulator/modem_simulator/manager_port_lock.h
+new file mode 100644
+index 0000000..1bea49e
+--- /dev/null
++++ b/emulator/modem_simulator/manager_port_lock.h
+@@ -0,0 +1,64 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <filesystem>
++
++#include "absl/status/statusor.h"
++
++namespace goldfish::modem_simulator {
++
++/**
++ * Marks a local TCP port as off limits for the guests of every instance.
++ *
++ * libslirp refuses a local TCP connect to port N while `<dir>/N` is locked. It
++ * probes with a shared lock on the first byte (`LockFileEx` on Windows, `flock`
++ * elsewhere), so this holds an exclusive lock of the same kind on that file.
++ *
++ * Destruction releases the lock and keeps the file, as the manager does with
++ * its own: someone may already have it open to lock it next, and that lock
++ * only counts while the path still names the same file. Not thread safe.
++ */
++class ManagerPortLock {
++  public:
++#ifdef _WIN32
++    using Handle = void*;  ///< A Win32 `HANDLE`.
++#else
++    using Handle = int;  ///< A file descriptor.
++#endif
++
++    /**
++     * Creates `dir/port` if needed and locks it.
++     *
++     * @param dir Existing directory shared by all instances.
++     * @param port TCP port the caller is already listening on.
++     * @return The held lock, or `kUnavailable` if the file cannot be opened or
++     *         someone else keeps it locked.
++     */
++    static absl::StatusOr<ManagerPortLock> Acquire(const std::filesystem::path& dir, int port);
++
++    ~ManagerPortLock();
++    /** Takes over the lock of `other`, which is left holding nothing. */
++    ManagerPortLock(ManagerPortLock&& other) noexcept;
++    ManagerPortLock& operator=(ManagerPortLock&&) = delete;
++    ManagerPortLock(const ManagerPortLock&) = delete;
++    ManagerPortLock& operator=(const ManagerPortLock&) = delete;
++
++  private:
++    explicit ManagerPortLock(Handle handle);
++
++    Handle handle_;
++};
++
++}  // namespace goldfish::modem_simulator
+diff --git a/emulator/modem_simulator/manager_port_lock_test.cc b/emulator/modem_simulator/manager_port_lock_test.cc
+new file mode 100644
+index 0000000..4b9e872
+--- /dev/null
++++ b/emulator/modem_simulator/manager_port_lock_test.cc
+@@ -0,0 +1,269 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "emulator/modem_simulator/manager_port_lock.h"
++
++#ifdef _WIN32
++#define WIN32_LEAN_AND_MEAN 1
++#include <windows.h>
++#undef ERROR
++#include <fcntl.h>
++#include <io.h>
++#else
++#include <fcntl.h>
++#include <sys/file.h>
++#include <unistd.h>
++#endif
++
++#include <gmock/gmock.h>
++#include <gtest/gtest.h>
++
++#include <cerrno>
++#include <cstdio>
++#include <filesystem>
++#include <fstream>
++#include <optional>
++#include <set>
++#include <string>
++
++#include "absl/log/scoped_mock_log.h"
++#include "absl/strings/numbers.h"
++#include "android/base/bazel_info.h"
++#include "android/base/testing/test_system.h"
++#include "android/base/testing/test_temp_dir.h"
++#include "android/goldfish/mock_avd.h"
++#include "goldfish/modem_simulator/modem_simulator_service.h"
++
++namespace goldfish::modem_simulator {
++namespace {
++
++namespace fs = std::filesystem;
++using ::testing::_;
++using ::testing::HasSubstr;
++using ::testing::Return;
++using ::testing::ReturnRef;
++
++constexpr char kDirEnv[] = "ANDROID_EMU_SLIRP_MANAGER_PORT_DIR";
++
++enum class Probe { kAbsent, kFree, kLocked, kError };
++
++// The check libslirp makes in so_manager_port_locked().
++Probe ProbePort(const fs::path& dir, int port) {
++    const fs::path path = dir / std::to_string(port);
++#ifdef _WIN32
++    const int fd = ::_wopen(path.c_str(), _O_RDONLY | _O_NOINHERIT, 0);
++#else
++    const int fd = ::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0);
++#endif
++    if (fd < 0) {
++        return errno == ENOENT ? Probe::kAbsent : Probe::kError;
++    }
++#ifdef _WIN32
++    OVERLAPPED offset{};
++    const bool locked = !::LockFileEx(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)),
++                                      LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &offset);
++    ::_close(fd);
++#else
++    const bool locked = ::flock(fd, LOCK_SH | LOCK_NB) != 0;
++    ::close(fd);
++#endif
++    return locked ? Probe::kLocked : Probe::kFree;
++}
++
++// Someone who opens the file of a port, then waits to lock it exclusively.
++class Contender {
++  public:
++    Contender(const fs::path& dir, int port) {
++        const fs::path path = dir / std::to_string(port);
++#ifdef _WIN32
++        // Shares deletion, so that nothing but the owner itself keeps the file.
++        handle_ = ::CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE,
++                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
++                                OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
++        EXPECT_NE(handle_, INVALID_HANDLE_VALUE);
++#else
++        fd_ = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
++        EXPECT_GE(fd_, 0);
++#endif
++    }
++
++    ~Contender() {
++#ifdef _WIN32
++        ::CloseHandle(handle_);
++#else
++        ::close(fd_);
++#endif
++    }
++
++    Contender(const Contender&) = delete;
++    Contender& operator=(const Contender&) = delete;
++
++    bool TryLock() {
++#ifdef _WIN32
++        OVERLAPPED offset{};
++        return ::LockFileEx(handle_, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
++                            &offset);
++#else
++        return ::flock(fd_, LOCK_EX | LOCK_NB) == 0;
++#endif
++    }
++
++  private:
++#ifdef _WIN32
++    HANDLE handle_;
++#else
++    int fd_;
++#endif
++};
++
++std::set<int> PortFiles(const fs::path& dir) {
++    std::set<int> ports;
++    for (const auto& entry : fs::directory_iterator(dir)) {
++        int port = 0;
++        EXPECT_TRUE(absl::SimpleAtoi(entry.path().filename().string(), &port));
++        ports.insert(port);
++    }
++    return ports;
++}
++
++std::string Utf8(const fs::path& path) {
++    const std::u8string utf8 = path.u8string();
++    return std::string(utf8.begin(), utf8.end());
++}
++
++class ManagerPortLockTest : public ::testing::Test {
++  protected:
++    void SetUp() override {
++        root_ = temp_.Path();
++        dir_ = root_ / fs::path(u8"管理器 端口 é") / "manager ports";
++        const fs::path files =
++                fs::path(android::base::Bazel::RunfilesPath(
++                                 "goldfish+/emulator/modem_simulator/files/numeric_operator.xml"))
++                        .parent_path();
++        fs::create_directories(root_ / "avd" / "modem_simulator");
++        for (const char* name : {"numeric_operator.xml", "iccprofile_for_sim0.xml"}) {
++            fs::copy_file(files / name, root_ / "avd" / "modem_simulator" / name);
++        }
++        ON_CALL(avd_, GetContentPath()).WillByDefault(Return(root_ / "avd"));
++        images_.data_dir = root_ / "data";
++        ON_CALL(avd_, GetSystemImagePaths()).WillByDefault(ReturnRef(images_));
++    }
++
++    std::shared_ptr<ModemSimulatorService> CreateService() {
++        return ModemSimulatorService::Create(avd_, std::nullopt, "Europe/Stockholm");
++    }
++
++    // Expects the service to start anyway, with exactly one warning about the ports.
++    void ExpectUnprotectedService(const std::string& cause) {
++        absl::ScopedMockLog log;
++        EXPECT_CALL(log, Log(_, _, _)).Times(testing::AnyNumber());
++        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _, HasSubstr("modem simulator ports")))
++                .Times(0);
++        EXPECT_CALL(log, Log(absl::LogSeverity::kWarning, _,
++                             testing::AllOf(HasSubstr("modem simulator ports"), HasSubstr(cause))));
++        log.StartCapturingLogs();
++        const auto service = CreateService();
++        ASSERT_NE(service, nullptr);
++        EXPECT_GT(service->HostId(), 0);
++    }
++
++    android::base::TestSystem system_{""};
++    android::base::TestTempDir temp_{"manager_port_lock"};
++    testing::NiceMock<android::goldfish::MockAvd> avd_;
++    android::goldfish::SystemImagePaths images_;
++    fs::path root_;
++    fs::path dir_;
++};
++
++TEST_F(ManagerPortLockTest, ServiceLocksBothPortsUntilDestroyed) {
++    system_.EnvSet(kDirEnv, Utf8(dir_));
++
++    auto service = CreateService();
++    ASSERT_NE(service, nullptr);
++    int guest_port = 0;
++    const std::string endpoint = service->ChardevEndpoint();
++    ASSERT_EQ(std::sscanf(endpoint.c_str(), "port=%d", &guest_port), 1) << endpoint;
++    const int host_port = service->HostId();
++
++    EXPECT_EQ(PortFiles(dir_), (std::set<int>{host_port, guest_port}));
++    EXPECT_EQ(ProbePort(dir_, host_port), Probe::kLocked);
++    EXPECT_EQ(ProbePort(dir_, guest_port), Probe::kLocked);
++
++    service.reset();
++
++    EXPECT_EQ(ProbePort(dir_, host_port), Probe::kFree);
++    EXPECT_EQ(ProbePort(dir_, guest_port), Probe::kFree);
++}
++
++TEST_F(ManagerPortLockTest, ServiceStartsWithoutTheVariable) {
++    system_.EnvSet(kDirEnv, "");
++    ExpectUnprotectedService("is not set");
++}
++
++TEST_F(ManagerPortLockTest, ServiceStartsWhenTheDirectoryCannotBeCreated) {
++    std::ofstream(root_ / "file") << "x";
++    system_.EnvSet(kDirEnv, Utf8(root_ / "file" / "ports"));
++    ExpectUnprotectedService("could not create");
++}
++
++TEST_F(ManagerPortLockTest, HeldFileIsNotLockedAgain) {
++    fs::create_directories(dir_);
++    auto first = ManagerPortLock::Acquire(dir_, 1234);
++    ASSERT_TRUE(first.ok()) << first.status();
++
++    EXPECT_FALSE(ManagerPortLock::Acquire(dir_, 1234).ok());
++
++    EXPECT_EQ(ProbePort(dir_, 1234), Probe::kLocked);
++}
++
++TEST_F(ManagerPortLockTest, LeftOverFileIsLocked) {
++    fs::create_directories(dir_);
++    std::ofstream(dir_ / "1234").close();
++
++    auto lock = ManagerPortLock::Acquire(dir_, 1234);
++    ASSERT_TRUE(lock.ok()) << lock.status();
++
++    EXPECT_EQ(ProbePort(dir_, 1234), Probe::kLocked);
++}
++
++TEST_F(ManagerPortLockTest, WaitingContenderStillProtectsThePortAfterRelease) {
++    fs::create_directories(dir_);
++    std::optional<ManagerPortLock> owner;
++    {
++        auto lock = ManagerPortLock::Acquire(dir_, 1234);
++        ASSERT_TRUE(lock.ok()) << lock.status();
++        owner.emplace(*std::move(lock));
++    }
++    Contender contender(dir_, 1234);
++    ASSERT_FALSE(contender.TryLock());
++
++    owner.reset();
++
++    ASSERT_TRUE(contender.TryLock());
++    EXPECT_EQ(ProbePort(dir_, 1234), Probe::kLocked);
++}
++
++TEST_F(ManagerPortLockTest, MoveKeepsOneOwner) {
++    fs::create_directories(dir_);
++    std::optional<ManagerPortLock> owner;
++    {
++        auto lock = ManagerPortLock::Acquire(dir_, 1234);
++        ASSERT_TRUE(lock.ok()) << lock.status();
++        owner.emplace(*std::move(lock));
++    }
++    EXPECT_EQ(ProbePort(dir_, 1234), Probe::kLocked);
++    owner.reset();
++    EXPECT_EQ(ProbePort(dir_, 1234), Probe::kFree);
++}
++}  // namespace
++}  // namespace goldfish::modem_simulator
+diff --git a/emulator/modem_simulator/modem_simulator_service.cc b/emulator/modem_simulator/modem_simulator_service.cc
+index 2990800..027b51c 100644
+--- a/emulator/modem_simulator/modem_simulator_service.cc
++++ b/emulator/modem_simulator/modem_simulator_service.cc
+@@ -17,11 +17,17 @@
+ 
+ #include <chrono>
+ #include <filesystem>
++#include <string>
++#include <system_error>
+ #include <thread>
++#include <utility>
++#include <vector>
+ 
+ #include "absl/log/log.h"
+ #include "absl/strings/str_cat.h"
+ #include "absl/synchronization/notification.h"
++#include "android/base/system.h"
++#include "emulator/modem_simulator/manager_port_lock.h"
+ #include "goldfish/file/file.h"
+ 
+ #include "common/libs/fs/shared_buf.h"
+@@ -81,9 +87,10 @@ int GetHostId(const SharedFD& server) {
+ }
+ 
+ struct ModemSimulatorServiceImpl : public ModemSimulatorService {
+-    ModemSimulatorServiceImpl(SharedFD host_fd, SharedFD guest_fd,
+-                              std::shared_ptr<ModemSimulator> modem_simulator)
+-            : host_fd_(std::move(host_fd))
++    ModemSimulatorServiceImpl(std::vector<ManagerPortLock> port_locks, SharedFD host_fd,
++                              SharedFD guest_fd, std::shared_ptr<ModemSimulator> modem_simulator)
++            : port_locks_(std::move(port_locks))
++            , host_fd_(std::move(host_fd))
+             , guest_fd_(std::move(guest_fd))
+             , modem_simulator_(std::move(modem_simulator))
+             , host_processor_(&ModemSimulatorServiceImpl::HostProcessingLoop, this)
+@@ -141,6 +148,8 @@ struct ModemSimulatorServiceImpl : public ModemSimulatorService {
+         // Since we don't have any API at this point - do nothing.
+     }
+ 
++    // Declared before the listeners so it is destroyed after they are closed.
++    const std::vector<ManagerPortLock> port_locks_;
+     const SharedFD host_fd_;   // dunno
+     const SharedFD guest_fd_;  // this is where the guest connects to
+     const std::shared_ptr<ModemSimulator> modem_simulator_;
+@@ -179,6 +188,41 @@ void CheckModemSimulatorAvdDir(const fs::path& modem_avd_dir, const fs::path& si
+                   modem_simulator_si_dir / "etc" / "modem_simulator" / "files" / "numeric_operator.xml");
+ }
+ 
++// Keeps the guests of all instances away from our two ports. Failing to do so
++// costs only that protection, so it never fails the modem.
++std::vector<ManagerPortLock> LockPorts(int host_port, int guest_port) {
++    constexpr char kDirEnv[] = "ANDROID_EMU_SLIRP_MANAGER_PORT_DIR";
++    std::vector<ManagerPortLock> locks;
++    const std::string dir_utf8 = android::base::System::Get()->EnvGet(kDirEnv);
++    std::string problem;
++    if (dir_utf8.empty()) {
++        problem = absl::StrCat(kDirEnv, " is not set");
++    } else {
++        const fs::path dir(std::u8string(dir_utf8.begin(), dir_utf8.end()));
++        std::error_code ec;
++        fs::create_directories(dir, ec);
++        if (ec) {
++            problem = absl::StrCat("could not create '", dir_utf8, "': ", ec.message());
++        } else {
++            for (const int port : {host_port, guest_port}) {
++                auto lock = ManagerPortLock::Acquire(dir, port);
++                if (lock.ok()) {
++                    locks.push_back(*std::move(lock));
++                } else {
++                    absl::StrAppend(&problem, problem.empty() ? "" : "; ",
++                                    lock.status().message(), " in '", dir_utf8, "'");
++                }
++            }
++        }
++    }
++    if (!problem.empty()) {
++        LOG(WARNING) << "Apps in the instances can reach the modem simulator ports " << host_port
++                     << " and " << guest_port << ": " << problem
++                     << ". Cellular features are not affected.";
++    }
++    return locks;
++}
++
+ absl::StatusOr<std::shared_ptr<ModemSimulatorService>> CreateImpl(
+         const Avd& avd, const std::optional<std::filesystem::path>& icc_profile_override,
+         std::string timezone) {
+@@ -208,6 +252,9 @@ absl::StatusOr<std::shared_ptr<ModemSimulatorService>> CreateImpl(
+         return absl::InternalError("could not get the modem id");
+     }
+ 
++    // The ports are only known once listening. QEMU starts after we return.
++    std::vector<ManagerPortLock> port_locks = LockPorts(host_id, GetHostId(guest_fd));
++
+     DeviceConfig::SetBasePath(std::move(modem_simulator_avd_dir));
+     DeviceConfig::SetHostId(host_id);
+     DeviceConfig::SetUseIpv6(false);
+@@ -220,7 +267,8 @@ absl::StatusOr<std::shared_ptr<ModemSimulatorService>> CreateImpl(
+     modem_simulator->Initialize(std::make_unique<ChannelMonitor>(*modem_simulator, guest_fd));
+     modem_simulator->SetPhoneNumber("+12345550123");
+ 
+-    return std::make_shared<ModemSimulatorServiceImpl>(std::move(host_fd), std::move(guest_fd),
++    return std::make_shared<ModemSimulatorServiceImpl>(std::move(port_locks), std::move(host_fd),
++                                                       std::move(guest_fd),
+                                                        std::move(modem_simulator));
+ }
+ }  // namespace
+-- 
+2.54.0.windows.1
+
