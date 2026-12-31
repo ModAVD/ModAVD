@@ -44,7 +44,7 @@
     }
   },
   "linux-x64": {
-    "version": "0.61.2",
+    "version": "0.64.0",
     "window": {
       "repo": "ModAVD/ModAVDPrebuilts",
       "tag": "window-linux-x64-v0.61.2",
@@ -55,11 +55,11 @@
       }
     },
     "package": {
-      "repo": "ModAVD/ModAVD-FlutterUI",
-      "tag": "package-linux-x64-v0.61.2",
+      "repo": "ModAVD/ModAVD-PrismUI",
+      "tag": "package-linux-x64-v0.64.0",
       "files": {
-        "ModAVD-0.61.2-linux-x64.tar.gz": "849e3ce4edfb35c9abe88d701bd3d98aa2d2170a4c6b5d3bfb359b3ac42e6572",
-        "ModAVD-0.61.2-linux-x64-sources.tar.gz": "b03cc20a80d3b76b984586483522c5bcf8d1329270a4644ecdf3a523daa3fdc1"
+        "ModAVD-0.64.0-linux-x64.tar.gz": "bdaec317a6015e42d892301f9b1673c589e600e2ce4ae8220274c39242bb8394",
+        "ModAVD-0.64.0-linux-x64-sources.tar.gz": "f8f788c1d24d01caa0b762a8207cdaea26b9a85012442ce298bbc00457dc8de6"
       }
     }
   }
