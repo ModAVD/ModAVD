@@ -44,7 +44,7 @@
   <project name="platform/external/nasm" path="external/nasm" revision="645e4f02c622ba67eb754000cc00c9db8be31f85" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/perfetto" path="external/perfetto" revision="37518c39e3db120322359090db3d54f6ac100078" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
   <project name="platform/external/protobuf" path="external/protobuf" revision="623d88a75a0b17ad2cc4be8fa79c3b97e7384a40" upstream="emu-main-dev" dest-branch="emu-main-dev"/>
-  <project name="ModAVDQemu" path="external/qemu" revision="bd8e29340b0f7018a51e11212a5d8218c4bab37f" upstream="refs/heads/release/0.64" remote="modavd" clone-depth="1">
+  <project name="ModAVDQemu" path="external/qemu" revision="f1fb60ae3dd9e7a75922a0e01895ad86317184f1" upstream="refs/heads/release/0.64" remote="modavd" clone-depth="1">
     <copyfile src="android/vscode/emu.code-workspace" dest="emu.code-workspace"/>
     <linkfile src="toplevel.MODULE.bazel" dest="MODULE.bazel"/>
     <linkfile src="toplevel.MODULE.bazel.lock" dest="MODULE.bazel.lock"/>
