@@ -877,16 +877,18 @@ if (@(Get-ChildItem -LiteralPath $normal.LogDir -Filter 'DISK-LOW.*.txt').Count)
 
 # 4. 阶段之间变低：第一阶段跑完，第二阶段开始前就停下，不再起它。
 $between = New-PhaseBazelFixture (Join-Path $base 'watchdog-between')
+# 假 Bazel 一启动就写调用记录，阶段用时则要等客户端退出后才写入。
+$betweenDurations = [ordered]@{}
 $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
-    if ((Test-Path -LiteralPath $between.Calls) -and @(Get-Content -LiteralPath $between.Calls).Count -ge 1) { return 1.0 }
+    if ($betweenDurations.Contains('analyze')) { return 1.0 }
     return 100.0
 }
 Assert-Failure {
     Invoke-NextBazelPhases -BazelProgram $between.Fake -StartupArguments @('--fake_startup') `
         -Phases (Get-NextBuildPhases @('--config=aosp') $target) -TestArguments (Get-NextTestArguments @('--config=aosp')) `
         -LogDir $between.LogDir -WorkingDirectory $between.Root -DriveRoot 'C:\' -MinFreeGB 60 `
-        -OutputBase $between.OutputBase -UserRoot $PSHOME -Durations ([ordered]@{})
+        -OutputBase $between.OutputBase -UserRoot $PSHOME -Durations $betweenDurations
 } 'Disk is low at before 2-gen'
 $calls = @(Get-Content -LiteralPath $between.Calls)
 if ($calls.Count -ne 1) { throw "Phase 2 was started after the disk went low: $($calls -join ' / ')" }
