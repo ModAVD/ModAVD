@@ -14,8 +14,9 @@ import unittest
 from unittest import mock
 import zipfile
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PUBREL = REPO_ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(REPO_ROOT / "scripts")]
 import desktop_package as desktop
 import privacy
 
@@ -197,7 +198,7 @@ class DesktopPackage(Assets):
         repo = self.dir.parent / "repo"
         for rel in ("tools/pubrel/desktop_package.py", "tools/pubrel/release_records.py", "scripts/privacy.py", "scripts/privacy-allowlist.json"):
             (repo / rel).parent.mkdir(parents=True, exist_ok=True)
-            (repo / rel).write_bytes((HERE.parents[1] / rel).read_bytes())
+            (repo / rel).write_bytes((REPO_ROOT / rel).read_bytes())
         (repo / "ports/linux").mkdir(parents=True)
 
         def run():

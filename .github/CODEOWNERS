@@ -16,6 +16,7 @@
 
 # Release tooling, release records and checksums
 /tools/pubrel/                   @qiyinxi
+/tests/pubrel/                   @qiyinxi
 /release/                        @qiyinxi
 /manifests/                      @qiyinxi
 

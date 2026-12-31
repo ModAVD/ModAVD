@@ -41,7 +41,7 @@ If another repository sent you here: “What to change” (except the item on wo
 - Depending on what you changed, also run:
   - Patches in `incoming/`: `metadata` only checks directory names, the format and author e-mails; it does not try to apply them. Apply them yourself with `git am --keep-cr` on [the matching source repository's branch](https://modavd.github.io/en/develop/emulator), and say in the PR which commit you applied them to. The base of the Linux window patches is in [patches/README.md](patches/README.md).
   - `patches/`: `python scripts/checks.py patches --work <fresh temp dir>`, which only replays patches already taken in.
-  - `tools/pubrel/` or `scripts/`: `python -I tools/pubrel/test_release.py --work <fresh temp dir>`.
+  - `tools/pubrel/`, `tests/pubrel/`, or `scripts/`: `python -I tests/pubrel/test_release.py --work <fresh temp dir>`.
   - `ports/macos/` or `tests/macos/`: on a Mac, `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`; CI only runs `test_next_display.py` of these.
 - Follow the [PR template](.github/pull_request_template.md). Lead with what people experienced and what happens now. Skip lists of files, functions or PR steps. Omit “Things to note” when it does not apply.
 - Give results and gaps first. You can collapse commands and redacted evidence. Follow the [instance test guidance](https://modavd.github.io/en/develop/#review-and-merge). For docs, CI or tests alone, report the relevant checks.

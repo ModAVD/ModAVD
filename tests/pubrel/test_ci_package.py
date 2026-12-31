@@ -12,8 +12,9 @@ from unittest import mock
 import warnings
 import zipfile
 
-HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parents[1] / "scripts")]
+ROOT = Path(__file__).resolve().parents[2]
+PUBREL = ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(ROOT / "scripts")]
 import ci_package as ci
 import release_tools as release
 

@@ -19,9 +19,10 @@ from unittest import mock
 import urllib.error
 import zipfile
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-sys.path[:0] = [str(HERE), str(ROOT / "scripts")]
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parents[1]
+PUBREL = ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(ROOT / "scripts"), str(TESTS)]
 import release_ci as ci
 import release_on_github as flow
 import release_records
@@ -29,7 +30,7 @@ import release_tools as release
 from test_engine_sources import base_md
 
 WORKFLOW = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
-COMPONENTS = json.loads((HERE / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
+COMPONENTS = json.loads((PUBREL / "fixtures/components.resolved.fixture.json").read_text(encoding="utf-8"))
 NOTES = "ModAVD {v}\n\n- fixed\n<!-- modavd:github-only -->\nWhat's new\n"
 FILES = ("manifests/window.xml", "tools/build/window-source-lock.json", "tools/build/window-runtime-files.txt", "package/a.bat", "scripts/x.py",
          "tools/pubrel/x.py", "tools/local.ps1", flow.package.WORKFLOW, *(f".github/workflows/{name}" for name in flow.FOLLOW))
@@ -1519,6 +1520,7 @@ class Release(unittest.TestCase):
         add(branch="elsewhere")
         self.assertEqual(first(), "3", "only main counts")
         for files, run in (({"README.md": "x"}, "2"), ({"tools/pubrel/README.md": "x", "tools/pubrel/test_x.py": "x", "tools/pubrel/test-x.ps1": "x"}, "2"),
+                           ({"tests/pubrel/test_x.py": "x"}, "2"),
                            ({"scripts/x.py": "other tools"}, "3"), ({".github/workflows/package-windows.yml": "x"}, "3")):
             with self.subTest(files=files):   # main moved on between the checkout here and the start of that run
                 self.setUp()
@@ -1846,10 +1848,10 @@ class Workflow(unittest.TestCase):
         self.assertIn("\n  pull_request:\n", (ROOT / flow.CHECKS).read_text(encoding="utf-8"))
         for name in flow.FOLLOW:
             self.assertRegex((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"), r"\n  release:\n    types: \[published")
-        self.assertIn("Package-Run: $($CiPackage.run)", (HERE / "release-chain.ps1").read_text(encoding="utf-8"))
+        self.assertIn("Package-Run: $($CiPackage.run)", (PUBREL / "release-chain.ps1").read_text(encoding="utf-8"))
         self.assertEqual(flow.PACKAGE_RUN.findall("x\nPackage-Run: 12\nPackage-Run: 0\n"), ["12"])
-        self.assertIn('"Regression: pending $mark"', (HERE / "release-chain.ps1").read_text(encoding="utf-8"))
-        self.assertIn('"head=$head run=$($ci.run) attempt=$($ci.attempt)"', (HERE / "release-chain.ps1").read_text(encoding="utf-8"))
+        self.assertIn('"Regression: pending $mark"', (PUBREL / "release-chain.ps1").read_text(encoding="utf-8"))
+        self.assertIn('"head=$head run=$($ci.run) attempt=$($ci.attempt)"', (PUBREL / "release-chain.ps1").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

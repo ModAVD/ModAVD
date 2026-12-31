@@ -55,7 +55,7 @@ issue、PR、评论和提交说明用中文或英文都可以。
   - 补丁直接就是要收的样子。测试脚本不放进补丁，写在 PR 说明里或放主题目录的 `tests/` 里。
   - 只对某个平台有效的补丁，标题用平台前缀（Windows 的 `whpx:`、`file-win32:`，macOS 的 `hvf:`、`macos:`），主题名也带上平台。
   - 审过就合并，署名保留。Windows 的补丁随下一版发出；Linux、macOS 的留在 `incoming/`，等对应平台出包时收录。
-- **提交前自己跑**：至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`。改了 `tools/pubrel/` 或 `scripts/`，再跑 `python -I tools/pubrel/test_release.py --work <全新临时目录>`。`metadata` 不试着套用 `incoming/` 的补丁，提交前自己在对应的源码分支上套一遍。CI 的检查在 [.github/workflows/](.github/workflows/)：`check.yml` 每个 PR 都跑，macOS 打包和 Windows 组包按改动的路径触发。
+- **提交前自己跑**：至少跑 `python scripts/checks.py metadata` 和 `python scripts/privacy.py .`。改了 `tools/pubrel/`、`tests/pubrel/` 或 `scripts/`，再跑 `python -I tests/pubrel/test_release.py --work <全新临时目录>`。`metadata` 不试着套用 `incoming/` 的补丁，提交前自己在对应的源码分支上套一遍。CI 的检查在 [.github/workflows/](.github/workflows/)：`check.yml` 每个 PR 都跑，macOS 打包和 Windows 组包按改动的路径触发。
 - **本机路径**不写进仓库，用参数或本机配置，见 [tools/README.md](tools/README.md)。
 - **`scripts/privacy.py`** 在 ModAVD、ModAVDManager、ModAVDHostIME、ModAVDExtras、modavd.github.io 里是逐字节相同的一份，各仓库的 CI 会和这里的 `main` 比。先改这里，再原样复制过去。
 - **workflow**：第三方 action 钉到 40 位提交 SHA，不用自托管 runner，不用 `pull_request_target`。例外是 `auto_labels.yml`：它要给 fork 来的 PR 加标签，不检出、不运行 PR 里的代码。`mirrorchyan_*.yml` 由 Mirror 酱官方维护，照原样保留。

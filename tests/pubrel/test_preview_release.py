@@ -13,9 +13,9 @@ import unittest
 from unittest import mock
 import zipfile
 
-HERE = Path(__file__).resolve().parent
-ROOT = HERE.parents[1]
-sys.path[:0] = [str(HERE), str(ROOT / "scripts")]
+ROOT = Path(__file__).resolve().parents[2]
+PUBREL = ROOT / "tools/pubrel"
+sys.path[:0] = [str(PUBREL), str(ROOT / "scripts")]
 import checks
 import draft_release as draft
 import preview_release as preview

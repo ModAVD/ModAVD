@@ -10,8 +10,8 @@ import tempfile
 import unittest
 from unittest import mock
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+PUBREL = Path(__file__).resolve().parents[2] / "tools/pubrel"
+sys.path.insert(0, str(PUBREL))
 import engine_sources as sources
 
 IDENTITY = ("-c", "user.name=Somebody", "-c", "user.email=somebody@example.com", "-c", "core.autocrlf=false")

@@ -41,7 +41,7 @@
 - 按改动再跑：
   - `incoming/` 的补丁：`metadata` 只查目录名、格式和作者邮箱，不试着套用。自己在[对应源码仓库的分支](https://modavd.github.io/develop/emulator)上用 `git am --keep-cr` 套一遍，把套在哪个提交写进 PR。Linux 窗口补丁的基准见 [patches/README.md](patches/README.md)。
   - `patches/`：`python scripts/checks.py patches --work <全新临时目录>`，它只回放已收录的补丁。
-  - `tools/pubrel/` 或 `scripts/`：`python -I tools/pubrel/test_release.py --work <全新临时目录>`。
+  - `tools/pubrel/`、`tests/pubrel/` 或 `scripts/`：`python -I tests/pubrel/test_release.py --work <全新临时目录>`。
   - `ports/macos/` 或 `tests/macos/`：在 Mac 上跑 `python3 -B -I -m unittest discover -s tests/macos -p 'test_*.py'`，CI 只跑其中的 `test_next_display.py`。
 - 按[PR 模板](.github/pull_request_template.md)写。第一句说用户遇到了什么、现在有什么变化，别先列文件名、函数名或提交流程。没有特别要说明的就删掉「需要注意的地方」。
 - 先写结果和没测的部分，命令和脱敏证据可折叠。按[实机测试说明](https://modavd.github.io/develop/#review-and-merge)记录实例测试。只改文档、CI 或测试时，写相应检查结果即可。
