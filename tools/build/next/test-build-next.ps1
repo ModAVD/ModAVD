@@ -776,12 +776,20 @@ exit 0
     }
 }
 
-# 一个睡着的 pwsh，测试结束时由测试自己清理。
+# 一个睡着的 pwsh，测试结束时由测试自己清理。刚启动的进程一时还读不到程序路径，等读得到再交出去：
+# 真的服务端被结束时早就起好了。
 function Start-SleepingTestProcess([string]$Root) {
     New-Item -ItemType Directory -Path $Root -Force | Out-Null
     $scriptPath = Join-Path $Root ('sleep-' + [guid]::NewGuid().ToString('N') + '.ps1')
     [IO.File]::WriteAllText($scriptPath, "Start-Sleep -Seconds 300`n")
-    return Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $scriptPath) -PassThru -WindowStyle Hidden
+    $process = Start-Process -FilePath $pwsh -ArgumentList @('-NoProfile', '-File', $scriptPath) -PassThru -WindowStyle Hidden
+    $path = $null
+    for ($i = 0; $i -lt 600 -and -not $path; $i++) {
+        if ($i) { Start-Sleep -Milliseconds 50 }
+        try { $path = (Get-Process -Id $process.Id).Path } catch { $path = $null }
+    }
+    if (-not $path) { throw "The sleeping test process $($process.Id) did not come up." }
+    return $process
 }
 
 # 假的服务端：一个睡着的 pwsh，PID 和启动时间写进 server.pid.txt / server.starttime，
@@ -799,14 +807,13 @@ $script:DiskCheckIntervalSeconds = 1
 $script:ServerKillGraceSeconds = 1
 
 # 1. 看门狗触发：挂住的客户端被结束，服务端也被结束，后面的阶段一个都没起。
+# 客户端起来、记下自己的编号以后磁盘才变低（下面几例相同）：机器再忙，也不会在它起来之前就把它结束。
 $hang = New-PhaseBazelFixture (Join-Path $base 'watchdog-hang') -HangCommand 'build'
 $server = Start-FakeBazelServer $hang.Root
-$script:diskCalls = 0
 $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
-    $script:diskCalls++
-    if ($script:diskCalls -le 1) { return 100.0 }
-    return 1.0
+    if (Test-Path -LiteralPath $hang.ClientPid) { return 1.0 }
+    return 100.0
 }
 try {
     $stopwatch = [Diagnostics.Stopwatch]::StartNew()
@@ -891,12 +898,10 @@ $wrapperText = @'
 . '@BUILD@'
 $script:DiskCheckIntervalSeconds = 1
 $script:ServerKillGraceSeconds = 1
-$script:diskCalls = 0
 $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
-    $script:diskCalls++
-    if ($script:diskCalls -le 1) { return 100.0 }
-    return 1.0
+    if (Test-Path -LiteralPath '@ROOT@\client.pid') { return 1.0 }
+    return 100.0
 }
 Invoke-NextBazelPhases -BazelProgram '@FAKE@' -StartupArguments @('--fake_startup') `
     -Phases (Get-NextBuildPhases @('--config=aosp') '@TARGET@') -TestArguments (Get-NextTestArguments @('--config=aosp')) `
@@ -919,12 +924,10 @@ if ($calls.Count -ne 1) { throw "The watchdog failure started later phases: $($c
 $markerFail = New-PhaseBazelFixture (Join-Path $base 'watchdog-marker-fail') -HangCommand 'build'
 $server = Start-FakeBazelServer $markerFail.Root
 $defaultMarkerWriter = $script:StopMarkerWriter
-$script:diskCalls = 0
 $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
-    $script:diskCalls++
-    if ($script:diskCalls -le 1) { return 100.0 }
-    return 1.0
+    if (Test-Path -LiteralPath $markerFail.ClientPid) { return 1.0 }
+    return 100.0
 }
 $script:StopMarkerWriter = { param([string]$Path, [string]$Text) throw 'The disk is full' }
 try {
@@ -957,12 +960,10 @@ $wrapperText = @'
 . '@BUILD@'
 $script:DiskCheckIntervalSeconds = 1
 $script:ServerKillGraceSeconds = 1
-$script:diskCalls = 0
 $script:DiskFreeGBProvider = {
     param([string]$DriveRoot)
-    $script:diskCalls++
-    if ($script:diskCalls -le 1) { return 100.0 }
-    return 1.0
+    if (Test-Path -LiteralPath '@ROOT@\client.pid') { return 1.0 }
+    return 100.0
 }
 $script:StopMarkerWriter = { param([string]$Path, [string]$Text) throw 'The disk is full' }
 Invoke-NextBazelPhases -BazelProgram '@FAKE@' -StartupArguments @('--fake_startup') `
