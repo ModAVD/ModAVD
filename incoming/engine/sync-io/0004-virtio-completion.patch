@@ -1,0 +1,160 @@
+From 65606bd0675837b3db41be2c04f77cedeb734f69 Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:44:54 +0800
+Subject: [PATCH] =?UTF-8?q?virtio-blk:=20=E5=90=8C=E6=AD=A5=E6=88=90?=
+ =?UTF-8?q?=E5=8A=9F=E7=9A=84=E5=8D=95=E7=AC=94=E5=86=99=E5=85=A5=E5=92=8C?=
+ =?UTF-8?q?=E5=88=B7=E7=9B=98=E5=8F=AF=E5=B0=B1=E5=9C=B0=E5=AE=8C=E6=88=90?=
+ =?UTF-8?q?=E9=80=9A=E7=9F=A5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+保留已有异步接口。仅允许交出请求所有权的调用方接收同步成功回调。失败、挂起、其他在途请求和录制回放仍走原路径。
+---
+ block/block-backend.c             | 51 ++++++++++++++++++++++++++++---
+ hw/block/virtio-blk.c             | 10 ++++--
+ include/system/block-backend-io.h | 10 ++++++
+ 3 files changed, 64 insertions(+), 7 deletions(-)
+
+diff --git a/block/block-backend.c b/block/block-backend.c
+index 37ba7e9..efa3d2d 100644
+--- a/block/block-backend.c
++++ b/block/block-backend.c
+@@ -1596,11 +1596,12 @@ static void blk_aio_complete_bh(void *opaque)
+     blk_aio_complete(acb);
+ }
+ 
+-static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+-                                int64_t bytes,
+-                                void *iobuf, CoroutineEntry co_entry,
+-                                BdrvRequestFlags flags,
+-                                BlockCompletionFunc *cb, void *opaque)
++static BlockAIOCB *blk_aio_prwv_common(BlockBackend *blk, int64_t offset,
++                                       int64_t bytes, void *iobuf,
++                                       CoroutineEntry co_entry,
++                                       BdrvRequestFlags flags,
++                                       BlockCompletionFunc *cb, void *opaque,
++                                       bool inline_success)
+ {
+     BlkAioEmAIOCB *acb;
+     Coroutine *co;
+@@ -1621,6 +1622,18 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+     aio_co_enter(qemu_get_current_aio_context(), co);
+ 
+     acb->has_returned = true;
++    /*
++     * A caller that relinquishes ownership may consume a synchronous
++     * success in this dispatch. Keep the ordinary path if other I/O is
++     * outstanding, the coroutine yielded, the operation failed, or we
++     * are recording or replaying.
++     */
++    if (inline_success && acb->rwco.ret == 0 &&
++        qatomic_read(&blk->in_flight) == 1 &&
++        replay_mode == REPLAY_MODE_NONE && !qemu_in_coroutine()) {
++        blk_aio_complete(acb);
++        return NULL;
++    }
+     if (acb->rwco.ret != NOT_DONE) {
+         replay_bh_schedule_oneshot_event(qemu_get_current_aio_context(),
+                                          blk_aio_complete_bh, acb);
+@@ -1629,6 +1642,16 @@ static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
+     return &acb->common;
+ }
+ 
++static BlockAIOCB *blk_aio_prwv(BlockBackend *blk, int64_t offset,
++                                int64_t bytes,
++                                void *iobuf, CoroutineEntry co_entry,
++                                BdrvRequestFlags flags,
++                                BlockCompletionFunc *cb, void *opaque)
++{
++    return blk_aio_prwv_common(blk, offset, bytes, iobuf, co_entry, flags,
++                               cb, opaque, false);
++}
++
+ static void coroutine_fn blk_aio_read_entry(void *opaque)
+ {
+     BlkAioEmAIOCB *acb = opaque;
+@@ -1743,6 +1766,16 @@ BlockAIOCB *blk_aio_pwritev(BlockBackend *blk, int64_t offset,
+                         blk_aio_write_entry, flags, cb, opaque);
+ }
+ 
++void blk_aio_pwritev_maybe_inline(BlockBackend *blk, int64_t offset,
++                                  QEMUIOVector *qiov, BdrvRequestFlags flags,
++                                  BlockCompletionFunc *cb, void *opaque)
++{
++    IO_CODE();
++    assert((uint64_t)qiov->size <= INT64_MAX);
++    blk_aio_prwv_common(blk, offset, qiov->size, qiov, blk_aio_write_entry,
++                        flags, cb, opaque, true);
++}
++
+ void blk_aio_cancel(BlockAIOCB *acb)
+ {
+     GLOBAL_STATE_CODE();
+@@ -1881,6 +1914,14 @@ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
+     return blk_aio_prwv(blk, 0, 0, NULL, blk_aio_flush_entry, 0, cb, opaque);
+ }
+ 
++void blk_aio_flush_maybe_inline(BlockBackend *blk, BlockCompletionFunc *cb,
++                                void *opaque)
++{
++    IO_CODE();
++    blk_aio_prwv_common(blk, 0, 0, NULL, blk_aio_flush_entry, 0,
++                        cb, opaque, true);
++}
++
+ int coroutine_fn blk_co_flush(BlockBackend *blk)
+ {
+     int ret;
+diff --git a/hw/block/virtio-blk.c b/hw/block/virtio-blk.c
+index 6b92066..a01d934 100644
+--- a/hw/block/virtio-blk.c
++++ b/hw/block/virtio-blk.c
+@@ -260,7 +260,12 @@ static inline void submit_requests(VirtIOBlock *s, MultiReqBuffer *mrb,
+         flags |= BDRV_REQ_REGISTERED_BUF;
+     }
+ 
+-    if (is_write) {
++    if (is_write && mrb->num_reqs == 1) {
++        /* The only request may be freed as part of submission. */
++        blk_aio_pwritev_maybe_inline(blk, sector_num << BDRV_SECTOR_BITS,
++                                     qiov, flags, virtio_blk_rw_complete,
++                                     mrb->reqs[start]);
++    } else if (is_write) {
+         blk_aio_pwritev(blk, sector_num << BDRV_SECTOR_BITS, qiov,
+                         flags, virtio_blk_rw_complete,
+                         mrb->reqs[start]);
+@@ -353,7 +358,8 @@ static void virtio_blk_handle_flush(VirtIOBlockReq *req, MultiReqBuffer *mrb)
+     if (mrb->is_write && mrb->num_reqs > 0) {
+         virtio_blk_submit_multireq(s, mrb);
+     }
+-    blk_aio_flush(s->blk, virtio_blk_flush_complete, req);
++    /* The completion owns req and may free it before we return. */
++    blk_aio_flush_maybe_inline(s->blk, virtio_blk_flush_complete, req);
+ }
+ 
+ static bool virtio_blk_sect_range_ok(VirtIOBlock *dev,
+diff --git a/include/system/block-backend-io.h b/include/system/block-backend-io.h
+index fd84723..431eff1 100644
+--- a/include/system/block-backend-io.h
++++ b/include/system/block-backend-io.h
+@@ -53,6 +53,16 @@ BlockAIOCB *blk_aio_pwritev(BlockBackend *blk, int64_t offset,
+                             BlockCompletionFunc *cb, void *opaque);
+ BlockAIOCB *blk_aio_flush(BlockBackend *blk,
+                           BlockCompletionFunc *cb, void *opaque);
++/*
++ * Like blk_aio_pwritev() and blk_aio_flush(), but cb may run before
++ * return on success. No cancellation handle. Transfer ownership of
++ * opaque on entry.
++ */
++void blk_aio_pwritev_maybe_inline(BlockBackend *blk, int64_t offset,
++                                  QEMUIOVector *qiov, BdrvRequestFlags flags,
++                                  BlockCompletionFunc *cb, void *opaque);
++void blk_aio_flush_maybe_inline(BlockBackend *blk, BlockCompletionFunc *cb,
++                                void *opaque);
+ BlockAIOCB *blk_aio_zone_report(BlockBackend *blk, int64_t offset,
+                                 unsigned int *nr_zones,
+                                 BlockZoneDescriptor *zones,
+-- 
+2.56.1
+

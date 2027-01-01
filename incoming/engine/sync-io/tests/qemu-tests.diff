@@ -1,0 +1,214 @@
+diff --git a/tests/qtest/virtio-blk-test.c b/tests/qtest/virtio-blk-test.c
+index 98c906e..90dbbe7 100644
+--- a/tests/qtest/virtio-blk-test.c
++++ b/tests/qtest/virtio-blk-test.c
+@@ -785,6 +785,89 @@ static void *virtio_blk_test_setup(GString *cmd_line, void *arg)
+     return arg;
+ }
+ 
++static void run_sync_flush(QVirtioDevice *dev, QGuestAllocator *alloc,
++                           bool inject_error)
++{
++    QTestState *qts = global_qtest;
++    QVirtQueue *vq;
++    uint64_t features = qvirtio_get_features(dev);
++    char buf[512] = { 0x55, 0x2a };
++
++    features &= ~(QVIRTIO_F_BAD_FEATURE |
++                  (1u << VIRTIO_RING_F_INDIRECT_DESC) |
++                  (1u << VIRTIO_RING_F_EVENT_IDX) |
++                  (1u << VIRTIO_BLK_F_SCSI));
++    g_assert_true(features & (1u << VIRTIO_BLK_F_FLUSH));
++    qvirtio_set_features(dev, features);
++    vq = qvirtqueue_setup(dev, alloc, 0);
++    qvirtio_set_driver_ok(dev);
++
++    /* A real write, FLUSH, retry, then repeated clean FLUSH and readback. */
++    for (unsigned i = 0; i <= 12; i++) {
++        bool read = i == 12;
++        QVirtioBlkReq req = {
++            .type = !i ? VIRTIO_BLK_T_OUT :
++                    read ? VIRTIO_BLK_T_IN : VIRTIO_BLK_T_FLUSH,
++            .data = buf,
++        };
++        unsigned len = (!i || read) ? sizeof(buf) : 0;
++        uint64_t addr;
++        uint32_t head;
++        uint8_t expected = inject_error && i == 1 ?
++                           VIRTIO_BLK_S_IOERR : VIRTIO_BLK_S_OK;
++
++        if (read) {
++            memset(buf, 0, sizeof(buf));
++        }
++        addr = virtio_blk_request(alloc, dev, &req, len);
++        head = qvirtqueue_add(qts, vq, addr, 16, false, true);
++        if (len) {
++            qvirtqueue_add(qts, vq, addr + 16, len, read, true);
++        }
++        qvirtqueue_add(qts, vq, addr + 16 + len, 1, true, false);
++        qvirtqueue_kick(qts, dev, vq, head);
++        qvirtio_wait_used_elem(qts, dev, vq, head, NULL,
++                               QVIRTIO_BLK_TIMEOUT_US);
++        g_assert_cmpint(readb(addr + 16 + len), ==, expected);
++        if (read) {
++            g_assert_cmpint(readb(addr + 16), ==, 0x55);
++            g_assert_cmpint(readb(addr + 17), ==, 0x2a);
++        }
++        guest_free(alloc, addr);
++    }
++
++    qvirtqueue_cleanup(dev->bus, vq, alloc);
++}
++
++static void sync_flush(void *obj, void *data, QGuestAllocator *alloc)
++{
++    QVirtioBlk *blk = obj;
++
++    run_sync_flush(blk->vdev, alloc, false);
++}
++
++static void sync_error(void *obj, void *data, QGuestAllocator *alloc)
++{
++    QVirtioBlk *blk = obj;
++
++    run_sync_flush(blk->vdev, alloc, true);
++}
++
++static void *setup_flush_error(GString *cmd_line, void *arg)
++{
++    char *path = drive_create();
++
++    g_string_append_printf(cmd_line,
++        " -drive if=none,id=drive0,format=raw,werror=report,"
++        "cache.no-flush=off,file.driver=blkdebug,file.image.driver=file,"
++        "file.image.filename=%s,file.inject-error.0.event=flush_to_disk,"
++        "file.inject-error.0.iotype=flush,file.inject-error.0.once=on,"
++        "file.inject-error.0.errno=5,file.inject-error.0.immediately=%s ",
++        path, arg ? "on" : "off");
++    return arg;
++}
++
++
+ static void register_virtio_blk_test(void)
+ {
+     QOSGraphTestOptions opts = {
+@@ -802,6 +885,11 @@ static void register_virtio_blk_test(void)
+     qos_add_test("nxvirtq", "virtio-blk-pci",
+                       test_nonexistent_virtqueue, &opts);
+     qos_add_test("hotplug", "virtio-blk-pci", pci_hotplug, &opts);
++    qos_add_test("sync-flush", "virtio-blk", sync_flush, &opts);
++    opts.before = setup_flush_error;
++    qos_add_test("flush-fail-async", "virtio-blk", sync_error, &opts);
++    opts.arg = GINT_TO_POINTER(1);
++    qos_add_test("flush-fail-immediate", "virtio-blk", sync_error, &opts);
+ }
+ 
+ libqos_init(register_virtio_blk_test);
+diff --git a/tests/unit/test-thread-pool.c b/tests/unit/test-thread-pool.c
+index 1e2f05f..1449d5b 100644
+--- a/tests/unit/test-thread-pool.c
++++ b/tests/unit/test-thread-pool.c
+@@ -231,6 +231,92 @@ static void test_cancel_async(void)
+     do_test_cancel(false);
+ }
+ 
++typedef struct {
++    int completed;
++    int expected;
++    int target;
++    bool nested;
++} NestedPoolTest;
++
++static int nested_job(void *opaque)
++{
++    return -EIO;
++}
++
++static void nested_complete(void *opaque, int ret)
++{
++    NestedPoolTest *t = opaque;
++
++    g_assert_cmpint(ret, ==, -EIO);
++    t->completed++;
++    g_assert_cmpint(t->completed, <=, t->target);
++    if (!t->nested) {
++        t->nested = true;
++        if (t->expected == 1) {
++            thread_pool_submit_aio(nested_job, NULL, nested_complete, t);
++        }
++        /* Re-enter the event loop from the callback. */
++        while (t->completed < t->target) {
++            aio_poll(ctx, true);
++        }
++    }
++}
++
++static void test_nested(unsigned n)
++{
++    NestedPoolTest t = { .expected = n, .target = MAX(n, 2) };
++
++    for (unsigned i = 0; i < n; i++) {
++        thread_pool_submit_aio(nested_job, NULL, nested_complete, &t);
++    }
++    while (t.completed < t.target) {
++        aio_poll(ctx, true);
++    }
++    g_assert_true(t.nested);
++    g_assert_cmpint(t.completed, ==, t.target);
++}
++
++static void test_nested_single(void)
++{
++    test_nested(1);
++}
++
++static void test_nested_peers(void)
++{
++    test_nested(96);
++}
++
++static void test_pool_resize(void)
++{
++    for (int i = 0; i < 8; i++) {
++        aio_context_set_thread_pool_params(ctx, 8, 12, &error_abort);
++        test_submit_many();
++        aio_context_set_thread_pool_params(ctx, 0, 1, &error_abort);
++        test_nested_peers();
++        test_submit_many();
++    }
++    aio_context_set_thread_pool_params(ctx, 0, 64, &error_abort);
++}
++
++static void test_pool_teardown(void)
++{
++    /* Destroy with pending, starting and idle workers. */
++    for (int i = 0; i < 18; i++) {
++        AioContext *other = aio_context_new(&error_abort);
++
++        aio_context_set_thread_pool_params(other, 8, 8, &error_abort);
++        aio_get_thread_pool(other);
++        if (i % 3) {
++            aio_bh_poll(other);
++        }
++        if (i % 3 == 2) {
++            g_usleep(3000);
++        }
++        aio_context_unref(other);
++    }
++}
++
++
+ int main(int argc, char **argv)
+ {
+     qemu_init_main_loop(&error_abort);
+@@ -244,5 +330,10 @@ int main(int argc, char **argv)
+     g_test_add_func("/thread-pool/cancel", test_cancel);
+     g_test_add_func("/thread-pool/cancel-async", test_cancel_async);
+ 
++    g_test_add_func("/thread-pool/nested-single", test_nested_single);
++    g_test_add_func("/thread-pool/nested-peers", test_nested_peers);
++    g_test_add_func("/thread-pool/resize-loaded", test_pool_resize);
++    g_test_add_func("/thread-pool/teardown", test_pool_teardown);
++
+     return g_test_run();
+ }

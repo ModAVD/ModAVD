@@ -1,0 +1,93 @@
+From 150b81ed08cf6d9c7f2c94cd27926edd964d5d3e Mon Sep 17 00:00:00 2001
+From: 3265204 <193852119+3265204@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:44:54 +0800
+Subject: [PATCH] =?UTF-8?q?file-posix:=20=E8=AE=A9=E7=8B=AC=E7=AB=8B=20I/O?=
+ =?UTF-8?q?=20=E7=BA=BF=E7=A8=8B=E7=9B=B4=E6=8E=A5=E5=A4=84=E7=90=86?=
+ =?UTF-8?q?=E7=9F=AD=E7=BC=93=E5=86=B2=E5=86=99=E5=85=A5?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+主循环、直接 I/O 和刷盘沿用原路径。短写仍通过原写入函数，遇到长延迟或错误时，在当前文件上暂时恢复线程池分派。
+---
+ block/file-posix.c | 43 ++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/block/file-posix.c b/block/file-posix.c
+index e49b13d..4a9c5dc 100644
+--- a/block/file-posix.c
++++ b/block/file-posix.c
+@@ -26,6 +26,8 @@
+ #include "qapi/error.h"
+ #include "qemu/cutils.h"
+ #include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ #include "block/block-io.h"
+ #include "block/block_int.h"
+ #include "qemu/module.h"
+@@ -162,6 +164,7 @@ typedef struct BDRVRawState {
+     int type;
+     int open_flags;
+     size_t buf_align;
++    uint32_t last_slow_write_ms;
+ 
+     /* The current permissions. */
+     uint64_t perm;
+@@ -2553,6 +2556,42 @@ static inline bool raw_check_linux_aio(BDRVRawState *s)
+ }
+ #endif
+ 
++/*
++ * On a disk IOThread, the round trip to a worker can cost more than
++ * a short buffered write. Never run it on a vCPU or the main loop.
++ * A slow write can block this IOThread: back off for a quarter second
++ * after one takes 64 us. This is a scheduling hint only. The normal
++ * write helper retains short-write/error handling, and flushes stay
++ * on the original path.
++ */
++static bool try_short_write(BlockDriverState *bs, int type, int64_t bytes,
++                            RawPosixAIOData *acb, int *result)
++{
++    BDRVRawState *s = bs->opaque;
++    AioContext *ctx = qemu_get_current_aio_context();
++    int64_t start;
++    int64_t end;
++
++    if (type != QEMU_AIO_WRITE || bytes <= 0 || bytes > 32 * 1024 ||
++        bs->drv != &bdrv_file || (bs->open_flags & BDRV_O_NOCACHE) ||
++        !ctx || ctx == qemu_get_aio_context() || bql_locked()) {
++        return false;
++    }
++
++    start = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    if ((uint32_t)(start / SCALE_MS -
++                   qatomic_read(&s->last_slow_write_ms)) < 250) {
++        return false;
++    }
++
++    *result = handle_aiocb_rw(acb);
++    end = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++    if (*result < 0 || end - start >= 64 * SCALE_US) {
++        qatomic_set(&s->last_slow_write_ms, (uint32_t)(end / SCALE_MS));
++    }
++    return true;
++}
++
+ static int coroutine_fn GRAPH_RDLOCK
+ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
+            QEMUIOVector *qiov, int type, int flags)
+@@ -2611,7 +2650,9 @@ raw_co_prw(BlockDriverState *bs, int64_t *offset_ptr, uint64_t bytes,
+     };
+ 
+     assert(qiov->size == bytes);
+-    ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
++    if (!try_short_write(bs, type, bytes, &acb, &ret)) {
++        ret = raw_thread_pool_submit(handle_aiocb_rw, &acb);
++    }
+     if (ret == 0 && (flags & BDRV_REQ_FUA)) {
+         /* TODO Use pwritev2() instead if it's available */
+         ret = bdrv_co_flush(bs);
+-- 
+2.56.1
+
