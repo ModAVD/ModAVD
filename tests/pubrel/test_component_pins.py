@@ -285,9 +285,7 @@ class Pins(unittest.TestCase):
 
     def test_strict_override_and_resolved_tables(self):
         policy = pins.load_pins()
-        # Components are the latest release unless one is held back on purpose. FlutterUI 1.0.0 is a client of its own,
-        # without the ModAVD.exe the full package needs (ModAVD/ModAVD#1108).
-        self.assertEqual({name for name, pin in policy["components"].items() if "tag" in pin}, {"community_flutter"})
+        self.assertTrue(all("tag" not in pin for pin in policy["components"].values()))
         for field in ("https://wrong.example/foo", "ModAVD/Other"):
             policy["components"]["manager"]["repo"] = field
             with self.assertRaisesRegex(ValueError, "repository"):
