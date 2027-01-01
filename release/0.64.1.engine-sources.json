@@ -1,0 +1,406 @@
+{
+  "build": "0.64.0",
+  "artifact_sha256": "084fbd7f04ca8bdf39594bb3be3b33d9a3ccae2077bed2eb6364dc6abeb96919",
+  "tag": "v0.64.0",
+  "commit": "e7fa6d3a6ae05905af8746e8a343143f79caee9d",
+  "series": [
+    {
+      "base": "e5796de409e8e612fa969f313ceabb4a9ea61d93",
+      "dir": "engine/goldfish/17124834",
+      "head": "1ff6cc1c014f4c9adb458b0144f29e7b691e1d18",
+      "repo": "hardware/generic/goldfish",
+      "upstream": "platform/hardware/generic/goldfish",
+      "count": 39,
+      "platforms": [
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ]
+      ],
+      "tree": "051f6634c296664f3aae2541ef284bfbc105904d"
+    },
+    {
+      "base": "e5999e05bcf002fbb49efe65942849d55b71488a",
+      "dir": "engine/qemu/17124834",
+      "head": "32e1eba0ac9f34776fec8699693e5ff01d35c7e4",
+      "repo": "third_party/qemu",
+      "upstream": "platform/external/qemu",
+      "count": 23,
+      "platforms": [
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ]
+      ],
+      "tree": "1a3168b6b9398210282681e61b3c95762939bf06"
+    },
+    {
+      "base": "5c1c8f9ab5ee9e3fb1a92ab1827f4a1aeb379942",
+      "dir": "engine/gfxstream/17124834",
+      "head": "563399b8c839d651d7f8055b67cbce6135ba90db",
+      "repo": "hardware/google/gfxstream",
+      "upstream": "platform/hardware/google/gfxstream",
+      "count": 50,
+      "platforms": [
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "windows"
+        ]
+      ],
+      "tree": "3c3bdcc18d6281b4cf890247fc08562d841c7e74"
+    },
+    {
+      "base": "aca0267c92fed933999178c601435759e69c027e",
+      "dir": "engine/libslirp/17124834",
+      "head": "9adefb3d1b4a5da6309b2d2f687d4f6b131da6f2",
+      "repo": "third_party/libslirp",
+      "upstream": "trusty/external/qemu-libslirp",
+      "count": 6,
+      "platforms": [
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ],
+        [
+          "windows"
+        ],
+        [
+          "all"
+        ]
+      ],
+      "tree": "f24033ecdba3317c2365dd6b81a094614d6287df"
+    }
+  ]
+}

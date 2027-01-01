@@ -1,5 +1,105 @@
 [
   {
+    "version": "v0.64.1",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "新增": [
+        "「应用」页面可将应用发送到桌面，双击即开机并打开 (ModAVD/ModAVD#1013)",
+        "实例窗口在电脑上打开时，手机和放大预览也能输入文字。(ModAVD/ModAVD#1133)",
+        "从已关机的 MuMu 和雷电导入游戏时优先直接读取磁盘，无法离线读取时自动开机并连接 ADB (ModAVD/ModAVDManager#828)",
+        "自动化工具在安卓 17 实例里可以输入中文等任意文字。(ModAVD/ModAVD#1133)",
+        "自动化工具和手机可以在实例窗口打开时输入文字，任意语言。(ModAVD/ModAVD#1133)"
+      ],
+      "修复": [
+        "Windows 多开时，修复偶尔把其他实例使用的处理器核心读成空的问题 (ModAVD/ModAVDManager#837)",
+        "Windows 开机时不再把临时使用的时钟源误报为实例变慢 (ModAVD/ModAVDManager#838)",
+        "Windows 问题包会收集所选实例的窗口日志末尾，方便排查窗口意外退出 (ModAVD/ModAVDManager#842)",
+        "镜像不支持续传且还没发送文件内容就断开时，下一个镜像仍可从原断点续传 (ModAVD/ModAVDManager#843)",
+        "取消新建时，管理器会在确认最后一台实例关机后尝试停止本目录空闲的私有 ADB 服务 (ModAVD/ModAVDManager#841)",
+        "控制台回复分段到达时，截图库现在能正确识别模拟器的按键支持 (ModAVD/ModAVDExtras#61)",
+        "模拟器给出异常的画面尺寸时，截图库返回错误，不再让调用它的程序崩溃 (ModAVD/ModAVDExtras#61)",
+        "输入很长的非 UTF-8 文字时，截图库不再卡住 (ModAVD/ModAVDExtras#61)",
+        "用模拟器键盘输入长文字时更不容易丢字，输入会比以前慢 (ModAVD/ModAVDExtras#64)",
+        "模拟器拒绝输入时，日志不再记下输入的文字 (ModAVD/ModAVDExtras#61)",
+        "模拟器控制台拒绝认证时，按键和输入文字如实返回错误，不再报成不支持 (ModAVD/ModAVDExtras#61)",
+        "Windows 上模拟器退出的瞬间正好在点击，不再让调用它的程序崩溃 (ModAVD/ModAVDExtras#61)"
+      ]
+    },
+    "changes_en": {
+      "New": [
+        "Apps can be sent to the Windows desktop: the shortcut starts the instance and opens the app (ModAVD/ModAVD#1013)",
+        "Phones and the enlarged preview can also type while the instance window is open on the computer (ModAVD/ModAVD#1133)",
+        "Game imports read stopped MuMu and LDPlayer disks first, then start the source and use ADB if needed (ModAVD/ModAVDManager#828)",
+        "Automation tools can type Chinese and any other text on Android 17 instances (ModAVD/ModAVD#1133)",
+        "Automation tools and phones can type text in any language while the instance window is open (ModAVD/ModAVD#1133)"
+      ],
+      "Fixed": [
+        "Fix an occasional empty CPU affinity mask when reading other instances on Windows (ModAVD/ModAVDManager#837)",
+        "On Windows, a temporary clock source during startup no longer triggers a false slowdown warning (ModAVD/ModAVDManager#838)",
+        "Windows diagnostics now include the end of each selected instance's window log to help investigate unexpected exits (ModAVD/ModAVDManager#842)",
+        "If a mirror ignores a resume request and disconnects before sending data, the next mirror can still resume (ModAVD/ModAVDManager#843)",
+        "Canceling creation of the last instance now lets the manager stop its idle private ADB server after shutdown (ModAVD/ModAVDManager#841)",
+        "Key support is now detected correctly when a console reply arrives in several packets (ModAVD/ModAVDExtras#61)",
+        "A damaged frame size from the emulator now returns an error instead of crashing the calling program (ModAVD/ModAVDExtras#61)",
+        "Sending a long text that is not valid UTF-8 no longer hangs the library (ModAVD/ModAVDExtras#61)",
+        "Long text typed on the emulator keyboard is much less likely to lose characters; typing is slower (ModAVD/ModAVDExtras#64)",
+        "The log no longer contains typed text when the emulator refuses it (ModAVD/ModAVDExtras#61)",
+        "Keys and text now return an error when the emulator console refuses the token, not \"unsupported\" (ModAVD/ModAVDExtras#61)",
+        "On Windows, a touch at the moment the emulator exits no longer can crash the calling program (ModAVD/ModAVDExtras#61)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.13.0",
+        "to": "v1.14.0",
+        "items": {
+          "新增": [
+            0,
+            1,
+            2
+          ],
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4
+          ]
+        }
+      },
+      "extras": {
+        "from": "v1.0.2",
+        "to": "v1.1.0",
+        "items": {
+          "新增": [
+            3
+          ],
+          "修复": [
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11
+          ]
+        }
+      },
+      "ime": {
+        "from": "v1.1.0",
+        "to": "v1.2.0",
+        "items": {
+          "新增": [
+            4
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.64.0",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
