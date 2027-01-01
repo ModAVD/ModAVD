@@ -1,5 +1,56 @@
 [
   {
+    "version": "v0.64.2",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "修复": [
+        "修正 ARM64 浮点数转整数的异常标志和半精度转宽的特殊值 (ModAVD/ModAVD#1018)",
+        "修复部分 ARM64 应用计算倒数和比较浮点数时的结果或异常标志错误 (ModAVD/ModAVD#1018)",
+        "修复部分 ARM64 标量运算达到饱和时没有设置累计饱和标志的问题 (ModAVD/ModAVDDigitalis#115)",
+        "修复部分 ARM64 应用找不到 WebView 支持库初始化入口的问题 (ModAVD/ModAVD#1018)",
+        "减少 ARM64 应用读写信号处理方式、查询文件信息时的系统调用 (ModAVD/ModAVD#1065)",
+        "修复部分多线程游戏和应用偶尔把同一把锁分给两个线程，导致卡死或崩溃 (ModAVD/ModAVD#1092)",
+        "修复 ARM64 应用忽略 abort、或由别处触发时仍会直接退出 (ModAVD/ModAVD#1018)"
+      ]
+    },
+    "changes_en": {
+      "Fixed": [
+        "Fix ARM64 exception flags for float-to-integer conversions and special values when widening half-precision numbers (ModAVD/ModAVD#1018)",
+        "Fixed incorrect results or flags in reciprocal calculations and floating-point comparisons in some ARM64 apps (ModAVD/ModAVD#1018)",
+        "Fix missing cumulative saturation flags after some scalar ARM64 operations (ModAVD/ModAVDDigitalis#115)",
+        "Fix a missing WebView support library initialization entry point for ARM64 apps (ModAVD/ModAVD#1018)",
+        "Save system calls when ARM64 apps read or set signal actions or get file status (ModAVD/ModAVD#1065)",
+        "Fixed rare hangs and crashes in multithreaded games and apps where two threads could be given the same lock (ModAVD/ModAVD#1092)",
+        "Fix ARM64 apps that still quit when they ignore an abort or another thread sends it (ModAVD/ModAVD#1018)"
+      ]
+    },
+    "component_updates": {
+      "digitalis": {
+        "from": "v1.2.6",
+        "to": "v1.2.7",
+        "items": {
+          "修复": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6
+          ]
+        }
+      },
+      "community_flutter": {
+        "from": "v0.61.1-flutterui.1",
+        "to": "v1.0.1",
+        "items": {}
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.64.1",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
