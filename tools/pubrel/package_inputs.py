@@ -31,7 +31,7 @@ REPO = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(REPO / "scripts")]
 import checks
 import next_source_closure as next_sources
-from release_records import WINDOWS, platform_package, release_files
+from release_records import UNVERSIONED, WINDOWS, platform_package, release_files
 from release_tools import package_name, parse_sums, read_sums, window_archive_version
 import window_source
 
@@ -49,7 +49,8 @@ class PlatformVersionMismatch(ValueError):
 
 def load_pins(raw, version, platform):
     """The registered groups of `platform`. For Windows the registered version may be an earlier one: what is not built
-    again is not registered again. Another platform names in its section the one version it is for."""
+    again is not registered again. Another platform names in its section the one version it is for. Without one its package goes
+    into the next release, which puts its version in; the version of such a section is UNVERSIONED."""
     data = json.loads(raw, object_pairs_hook=checks.strict_json_pairs)
     if not isinstance(data, dict) or data.get("schema") != 1:
         raise ValueError("package-inputs.json: unknown schema")
@@ -65,7 +66,9 @@ def load_pins(raw, version, platform):
         if not isinstance(parts, dict):
             raise ValueError(f"package-inputs.json has no {platform} section")
         parts = dict(parts)
-        if (registered := parts.pop("version", None)) != version:
+        if parts.get("version") == UNVERSIONED:
+            raise ValueError(f"package-inputs.json: leave the version of {platform} out instead of writing {UNVERSIONED}")
+        if (registered := parts.pop("version", UNVERSIONED)) != version:
             raise PlatformVersionMismatch(
                 f"package-inputs.json: {platform} is for {registered!r}, not {version}; register this version's files first")
         if not parts or not all(re.fullmatch(r"[a-z][a-z0-9-]*", name) for name in parts):

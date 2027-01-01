@@ -39,7 +39,7 @@ SUMS = "SHA256SUMS.txt"
 RECORDS = (OWNER, "snapshot.json", SUMS, "release-assets.json", "release-notes.md", "removed-files.txt", "patches/BASE.md",
            "patches/series.json", f"source/{SUMS}", "source/SOURCES.txt", BUILT_FROM, "logs/incoming.json", "logs/patch-dirs.json",
            "logs/patch-series.json", "logs/privacy.json", "logs/verify-zip.json")
-MORE_RECORDS = ("logs/*", "patches/**/*", "source/engine-sources.json", "source/manifest-*.xml")
+MORE_RECORDS = ("logs/*", "patches/**/*", "source/engine-sources.json", "source/manifest-*.xml", "platforms/*.json")
 
 
 def records_name(version):
@@ -263,6 +263,10 @@ def record_command(args):
     touched them since: hash what is uploaded now, and take the manifests out of these very files."""
     package, target, version = args.package, args.records, args.version
     files, _ = recorded_files(version, release.load(package / "release-assets.json"), (package / SUMS).read_text(encoding="utf-8"))
+    stamped = {name: entry for path in package.glob("platforms/*.json") for name, entry in release.load(path)["files"].items()}
+    for name, entry in stamped.items():
+        if (package / name).stat().st_size != entry["bytes"] or release.sha(package / name) != entry["sha256"]:
+            raise ValueError(f"{name} is not the file that platforms/ has the record of")
     for name, (size, digest) in files.items():
         if (package / name).stat().st_size != size or release.sha(package / name) != digest:
             raise ValueError(f"{name} is not the file that {SUMS} lists")
@@ -277,7 +281,7 @@ def record_command(args):
             write_new(target / name, stream)
     check_records(target, version)
     size = sum(p.stat().st_size for p in target.rglob("*") if p.is_file())
-    print(f"Records of {version}: {size:,} bytes; {len(files)} files to upload have the recorded hashes")
+    print(f"Records of {version}: {size:,} bytes; {len(files) + len(stamped)} files to upload have the recorded hashes")
 
 
 def package_command(args):

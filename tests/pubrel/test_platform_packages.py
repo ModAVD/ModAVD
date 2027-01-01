@@ -24,6 +24,11 @@ def package(platform, digit="1", version=VERSION):
                                             "files": {name: digit * 64 for name in names}}}
 
 
+def unversioned(platform, digit="1"):
+    """The section of a package that goes into whatever release is next"""
+    return {"package": {**package(platform, digit, records.UNVERSIONED)["package"], "tag": f"package-{platform}-1"}}
+
+
 def table(**sections):
     return json.dumps({"schema": 1, "version": "1.2.3", **{k.replace("_", "-"): v for k, v in sections.items()}})
 
@@ -47,6 +52,14 @@ class Registrations(unittest.TestCase):
         broken["package"]["files"].popitem()
         with self.assertRaisesRegex(ValueError, "needs exactly"):
             self.changed(table(linux_x64=broken))
+
+    def test_a_package_without_a_version_is_checked_as_0_0_0(self):
+        now = table(linux_x64=unversioned("linux-x64"))
+        self.assertEqual(platforms.changed(now), [{"platform": "linux-x64", "version": "0.0.0"}])
+        self.assertEqual(platforms.changed(now, now), [])
+        for before in (table(linux_x64=unversioned("linux-x64", "2")), table(linux_x64=package("linux-x64"))):
+            self.assertEqual(self.changed(now, before), ["linux-x64"])
+        self.assertEqual(self.changed(table(linux_x64={"window": {}})), [])
 
 
 class Record(unittest.TestCase):
@@ -95,22 +108,25 @@ class Record(unittest.TestCase):
         return {"name": name, "status": status, "conclusion": conclusion, "html_url": "https://github.com/job"}
 
     def api(self, path):
-        if path == f"repos/ModAVD/ModAVDPrebuilts/releases/tags/package-linux-x64-v{VERSION}":
+        if path in (f"repos/ModAVD/ModAVDPrebuilts/releases/tags/package-linux-x64-{tag}" for tag in (f"v{VERSION}", "1")):
             return self.release
         if path.startswith("repos/ModAVD/ModAVD/actions/workflows/desktop-package.yml/runs?branch=main"):
             return {"workflow_runs": self.runs}
         return {"jobs": self.jobs[int(path.split("/runs/")[1].split("/")[0])]}
 
-    def record(self, *options, version=VERSION):
-        printed, target = io.StringIO(), self.dir / "record.json"
-        target.unlink(missing_ok=True)
-        argv = ["platform_packages.py", "record", "--version", version, "--output", str(target), *(options or ("--platform", "linux-x64"))]
+    def command(self, *args):
+        printed = io.StringIO()
         with (mock.patch.object(platforms.ci, "api", self.api), mock.patch.object(platforms, "REPO_ROOT", self.repo),
-              mock.patch.object(platforms.inputs, "PINS", self.repo / platforms.TABLE), mock.patch.object(sys, "argv", argv),
+              mock.patch.object(platforms.inputs, "PINS", self.repo / platforms.TABLE), mock.patch.object(sys, "argv", ["platform_packages.py", *args]),
               contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed)):
-            code = platforms.main()
+            return platforms.main(), printed.getvalue()
+
+    def record(self, *options, version=VERSION):
+        target = self.dir / "record.json"
+        target.unlink(missing_ok=True)
+        code, text = self.command("record", "--version", version, "--output", str(target), *(options or ("--platform", "linux-x64")))
         self.assertEqual(code == 0, target.is_file())
-        return code, json.loads(target.read_text(encoding="utf-8")) if code == 0 else printed.getvalue()
+        return code, json.loads(target.read_text(encoding="utf-8")) if code == 0 else text
 
     def refused(self, message, **options):
         code, text = self.record(**options)
@@ -165,6 +181,95 @@ class Record(unittest.TestCase):
         self.refused("is for '1.2.3', not 1.2.5", version="1.2.5")
         self.commit(table(linux_x64={"version": VERSION, "window": self.linux["package"]}))
         self.refused("no finished package for linux-x64")
+
+    def register_unversioned(self, digit="1"):
+        """Registered on main and checked there"""
+        self.pin = unversioned("linux-x64", digit)["package"]
+        self.runs = [self.run_of(self.commit(table(linux_x64={"package": self.pin})), 3)]
+        self.jobs[3] = [self.job("linux-x64 0.0.0")]
+        self.release = {"draft": False, "assets": [{"name": n, "size": 5, "digest": f"sha256:{d}"} for n, d in self.pin["files"].items()]}
+
+    def released(self, version, registered=None, platform="linux-x64"):
+        """Publish `version` with a package of the platform: one that was given its version, one that had it, or none (platform=None)"""
+        assets = {f"ModAVD-{version}-win-x64.zip": {"bytes": 1, "sha256": "0" * 64, "platform": "win-x64", "full": False}}
+        if platform:
+            assets[f"ModAVD-{version}-{platform}.tar.gz"] = {"platform": platform, "full": False, **({"registered": registered} if registered else {})}
+        path = self.repo / f"release/{version}.assets.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps(assets), encoding="utf-8")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", version)
+        self.git("tag", f"v{version}")
+
+    def test_a_registration_without_a_version_names_no_files_of_the_release_yet(self):
+        self.register_unversioned()
+        for version in (VERSION, "1.9.0"):
+            self.assertEqual(self.record(version=version), (0, {"platform": "linux-x64", "registered": self.pin}))
+        self.jobs[3] = [self.job("linux-x64 0.0.0", conclusion="failure")]
+        self.refused("did not pass")
+        self.register_unversioned("2")   # the check was of the one before
+        self.runs = [self.run_of(self.git("rev-parse", "HEAD~1"), 3)]
+        self.refused("linux-x64 0.0.0 package was never checked on main")
+
+    def test_the_same_package_goes_out_once(self):
+        self.register_unversioned()
+        first = self.pin
+        carried = lambda version=VERSION: self.command("carried", "--version", version, "--platform", "linux-x64")
+        self.assertEqual(carried(), (0, "\n"))
+        self.git("tag", "v1.1.0")   # a release that keeps its records as attachments
+        self.released("1.1.1", first, "macos-arm64")
+        self.assertEqual(carried(), (0, "\n"))
+        self.released("1.2.0", first)
+        self.released("1.2.1", platform=None)
+        self.assertEqual(carried(), (0, "v1.2.0\n"))   # also when a release without the platform came after it
+        self.assertEqual(carried("1.2.0"), (0, "\n"))   # only what came before counts
+        moved = {**first, "tag": "elsewhere"}
+        self.commit(table(linux_x64={"package": moved}))
+        self.assertEqual(carried(), (0, "v1.2.0\n"))   # the same files
+        self.register_unversioned("2")
+        self.assertEqual(carried(), (0, "\n"))
+        self.released("1.2.2", self.pin)
+        self.commit(table(linux_x64={"package": first}))
+        self.assertEqual(carried(), (0, "\n"))   # back to the one before
+        self.released("1.2.3")   # one with the version in it
+        self.register_unversioned("2")
+        self.assertEqual(carried("1.2.4"), (0, "\n"))
+
+    def test_every_waiting_package_gets_the_version(self):
+        self.register_unversioned()
+        mac = unversioned("macos-arm64")["package"]
+        self.commit(table(linux_x64={"package": self.pin}, macos_arm64={"package": mac}))
+        taken, output = [], self.dir / "out"
+        output.mkdir()
+
+        def download(parts, root):
+            taken.append(parts["package"])
+            (root / "package").mkdir()
+
+        def stamp(version, source, target):
+            self.assertEqual(source.name, "package")
+            platform = "macos-arm64" if taken[-1] == mac else "linux-x64"
+            target.mkdir()
+            files = {}
+            for name in package(platform, version=version)["package"]["files"]:
+                (target / name).write_bytes(name.encode())
+                files[name] = {"bytes": len(name), "sha256": "5" * 64}
+            return {"platform": platform, "components": {"manager": "1.13.0"}, "files": files}
+
+        def run():
+            with mock.patch.object(platforms.inputs, "download", download), mock.patch.object(platforms.desktop, "stamp", stamp):
+                return self.command("stamp", "--version", VERSION, "--output", str(output))
+        self.released("1.2.0", self.pin)
+        code, text = run()
+        self.assertEqual((code, taken), (0, [mac]), text)
+        self.assertIn(f"linux-x64: v1.2.0 had this package already, {VERSION} goes without one", text)
+        names = list(package("macos-arm64")["package"]["files"])
+        self.assertEqual({p.relative_to(output).as_posix() for p in output.rglob("*") if p.is_file()}, {*names, "platforms/macos-arm64.json"})
+        self.assertEqual(json.loads((output / "platforms/macos-arm64.json").read_text(encoding="utf-8")), {
+            "platform": "macos-arm64", "components": {"manager": "1.13.0"}, "files": {n: {"bytes": len(n), "sha256": "5" * 64} for n in names}, "registered": mac})
+        taken.clear()
+        self.commit(table(linux_x64=package("linux-x64"), macos_arm64={"window": {}}))
+        self.assertEqual((run()[0], taken), (0, []))   # nothing waits: those with a version are left alone
 
     def test_the_announcement_text_must_be_there(self):
         self.port_notes.side_effect = ValueError("ports/linux/RELEASE-NOTES.md is missing")

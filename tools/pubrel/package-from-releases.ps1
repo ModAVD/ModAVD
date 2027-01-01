@@ -12,6 +12,9 @@ GitHub Actions 的 package-windows.yml 跑它，本机也能跑。不发布、�
 
 隐私扫描只用公开规则：包是用已经公开的 Release 和提交拼的。release-chain.ps1 -PackageRun 接收在 GitHub 上拼的包，
 它靠 logs\built-from.json 知道这份包是哪个提交、哪份工具拼的。
+
+登记表里没写版本、以前没带过的 Linux、macOS 包，在这里盖上 -Version，文件放在成品旁边，记录是 platforms\<平台>.json。
+两次盖出来的压缩包哈希可能不同：一版只盖这一次，发版记录、草稿和公开都用这几个文件。-Rebuild 时不盖。
 #>
 [CmdletBinding()]
 param(
@@ -94,3 +97,8 @@ $from = [ordered]@{
     run_id = "$env:GITHUB_RUN_ID"; run_attempt = "$env:GITHUB_RUN_ATTEMPT"
 }
 [IO.File]::WriteAllText((Join-Path $built[0].FullName 'logs\built-from.json'), ($from | ConvertTo-Json))
+if (-not $Rebuild) {
+    Invoke-Checked '给登记时没写版本的平台包盖上版本' {
+        & $Python -B -I -X utf8 (Join-Path $PSScriptRoot 'platform_packages.py') stamp --version $Version --output $built[0].FullName
+    }
+}

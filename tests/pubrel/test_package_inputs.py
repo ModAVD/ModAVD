@@ -86,6 +86,20 @@ class Pins(unittest.TestCase):
         package = {"repo": "ModAVD/ModAVDPrebuilts", "tag": "package-linux-x64-v1.2.3", "files": {n: "0" * 64 for n in names}}
         return pins(version="1.0.0", **{"linux-x64": {"version": version, "package": package, **groups}})
 
+    def test_section_without_a_version(self):
+        """Its files have no version in their names, and it is no section of any release."""
+        data = self.linux()
+        del data["linux-x64"]["version"]
+        with self.assertRaisesRegex(ValueError, "needs exactly ModAVD-linux-x64.tar.gz and ModAVD-linux-x64-sources.tar.gz"):
+            inputs.load_pins(json.dumps(data), "0.0.0", "linux-x64")
+        files = data["linux-x64"]["package"]["files"] = {"ModAVD-linux-x64.tar.gz": "0" * 64, "ModAVD-linux-x64-sources.tar.gz": "0" * 64}
+        self.assertEqual(inputs.load_pins(json.dumps(data), "0.0.0", "linux-x64")[1]["package"]["files"], files)
+        with self.assertRaises(inputs.PlatformVersionMismatch):
+            inputs.load_pins(json.dumps(data), "1.2.3", "linux-x64")
+        data["linux-x64"]["version"] = "0.0.0"
+        with self.assertRaisesRegex(ValueError, "leave the version of linux-x64 out"):
+            inputs.load_pins(json.dumps(data), "0.0.0", "linux-x64")
+
     def test_linux_section_is_for_one_version(self):
         entry = {"repo": "ModAVD/ModAVD-FlutterUI", "tag": "v1.0.0", "files": {"ui.tar.gz": "1" * 64}}
         _, parts = inputs.load_pins(json.dumps(self.linux(flutterui=entry)), "1.2.3", "linux-x64")

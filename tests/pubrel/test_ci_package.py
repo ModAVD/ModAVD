@@ -228,6 +228,17 @@ class Artifact(unittest.TestCase):
         ci.restore(path, output, VERSION, BUILD)
         return output
 
+    def test_packages_that_got_their_version_in_the_run(self):
+        """Their records go along; the files are hashed once more like the others. They are no ZIPs of the Windows kind."""
+        name = f"ModAVD-{VERSION}-linux-x64.tar.gz"
+        about = json.dumps({"platform": "linux-x64", "files": {name: {"bytes": 5, "sha256": sha(b"linux")}}}).encode()
+        records = read(self.record({**output(), name: b"linux", "platforms/linux-x64.json": about}))
+        self.assertEqual((records["platforms/linux-x64.json"], name in records), (about, False))
+        self.assertEqual(read(self.restore(records))["platforms/linux-x64.json"], about)
+        for other in (b"linus", b"linux "):
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, f"{name} is not the file that platforms/"):
+                self.record({**output(), name: other, "platforms/linux-x64.json": about})
+
     def record(self, files):
         folder = tempfile.mkdtemp(dir=self.dir)
         package = write(Path(folder) / "package", files)

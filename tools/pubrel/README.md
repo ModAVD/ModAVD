@@ -43,7 +43,7 @@ Windows 新引擎默认取 `ModAVD/ModAVDDigitalis` 最新正式 Release，要�
 
 引擎和窗口编好后，用 [`publish-prebuilt.ps1`](#在哪台电脑上编怎么上传) 传到 [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) 的 Release，再在 [`config/package-inputs.json`](config/package-inputs.json) 登记 tag 和每个文件的 SHA-256。没重编的不用重新登记，后面的版本接着用旧 tag。之后拼 Windows 整包不需要本机源码树，发版链也按这份登记表取引擎、窗口和共享文件，不用给路径：
 
-- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；标准包、full 包、源码包和记录各是一个 artifact，留 30 天。发版链用 `-PackageRun` [接收记录](#接着用-github-上拼好的包)。
+- **GitHub Actions**：手动触发 [`package-windows.yml`](../../.github/workflows/package-windows.yml)，填整包版本和发版分支上的提交（更新内容要已经汇总好）。它只有读权限，不建 Release；标准包、full 包、源码包和记录各是一个 artifact，留 30 天。登记时[没写版本号](#不写版本号)的 Linux、macOS 包也在这次运行里盖上版本，每个文件一个 artifact。发版链用 `-PackageRun` [接收记录](#接着用-github-上拼好的包)。
 - **本机**：`package-from-releases.ps1 -Version <版本> -Content <提交> -WorkRoot <空目录>`，做的事相同。重拼已发布的版本来比对时加 `-Rebuild`，工作流里是勾选 `compare`。
 
 各样输入从哪来：
@@ -150,7 +150,7 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 ### 在 GitHub 上建草稿
 
-发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的，建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发) 和维护者的发布脚本会替你触发、等它跑完。
+发版 PR 合进 `release/<X>.<Y>` 以后，手动触发 [`release-draft.yml`](../../.github/workflows/release-draft.yml)，填版本、发版提交（发版 PR 的合并提交）和 `package-windows.yml` 的运行号。它从那次运行取 Windows 的包和源码包，从登记表里的 Release 取 Linux、macOS 的（登记时没写版本号的也在那次运行里），建一份草稿，不用谁先下载再传回去。[release.yml](../../RELEASING.md#在-github-上发) 和维护者的发布脚本会替你触发、等它跑完。
 
 - 放哪些文件、每个多大、哈希和发布说明，都以发版提交上的 `release/<版本>.*` 为准；取来的文件有一个对不上就不建。这个提交必须在受保护的发版分支的历史里。
 - 版本已经有草稿或 Release 就停，不改已有的。建到一半失败的，把草稿删掉再跑。
@@ -159,9 +159,9 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 ## Linux 和 macOS 整包
 
-Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告和发布后的核对。发版链不下载它们，只记大小、哈希和从哪个 Release 取。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：`version` 等于这一版、又登记了 `package`，就带；否则这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
+Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告和发布后的核对。发版链不下载它们，只记大小、哈希和从哪个 Release 取。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：登记了 `package`、[没写 `version`](#不写版本号)的，没带过就带；写了的，`version` 等于这一版才带。这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
 
-做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。没赶上这一版不用补，把 `version` 写成下一版，跟着下一版发。
+做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。一般不写版本号，做好就登记，下一个在 GitHub 上拼 Windows 包的版本会自动带上。写了 `version` 又没赶上的，要按下一版重新打包。
 
 ### 交什么
 
@@ -176,6 +176,30 @@ Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` �
 - **macOS 整包**：就是 [`ports/macos/release.py`](../../ports/macos/release.py) 生成的更新归档，管理器按这个文件名找更新（见 [macOS 发行指南](../../docs/macos/RELEASE.md)）。文件直接放在 ZIP 根目录，带 Unix 权限。根目录的 `modavd-update-manifest.json` 里 `format` 是 `modavd-macos-update-v1`，`platform` 是 `macos-arm64`，`version` 是 `X.Y.Z`（不带 v），`files` 逐个列出包里的文件，`units` 列出更新时整个替换的目录和文件，至少有 `sdk/emulator`、`ModAVD.app`、`tools`、`modavd-manifest.json`；包里的 `modavd-manifest.json` 写同样的版本和平台。用 ad-hoc 签名就可以交，不要求 Developer ID 和公证（见 ModAVD/ModAVD#30）：`release.py` 不加 `--distribution`，第一次打开怎么放行写进公告片段。
 - **源码包**：对应的源码，两个平台都是 tar.gz。
 - **公告片段**：公告里这个平台那一段，写怎么安装、要另外准备什么。中文在前，英文在后，不超过 2000 字，标题只用四级和以下，不写 HTML 注释和哈希。先合进 main，发版时原样放进公告。
+
+### 不写版本号
+
+包做好就登记，下一个在 GitHub 上拼 Windows 包的版本会自动带上，不用猜它是几。和写版本号的只差这几处：
+
+- 登记表那一节不写 `version`。Linux 的两个文件叫 `ModAVD-linux-x64.tar.gz`、`ModAVD-linux-x64-sources.tar.gz`，macOS 的叫 `ModAVD-macos-arm64.zip`、`ModAVD-macos-arm64-sources.tar.gz`。
+- 包里该写整包版本的地方写 `0.0.0`，只能在这些地方：Linux 的最外层目录 `ModAVD-0.0.0-linux-x64/`、`README.md`、`README.en.md`、`modavd-manifest.json`；macOS 的 `README.zh-CN.txt`、`modavd-manifest.json`、`PACKAGE-MANIFEST.json`、`modavd-update-manifest.json`。打包脚本照常跑，版本号给 `0.0.0`，最后给两个文件改名。自查会找出写在别处的；程序里的不查，不要把整包版本编进程序。
+- 签过名的文件改不了。macOS 包要用官方管理器组件打（`ports/macos/package.py --manager-component`），`Info.plist` 里是管理器自己的版本。从源码编管理器的包把整包版本写进了 `Info.plist`，登记时就会被拒。
+- `modavd-manifest.json` 的 `components` 里要有管理器的版本（`manager` 的 `version`），带 Digitalis 的也写上（`digitalis` 的 `version`）。发版工具把它们写进公告，因为可能比 Windows 包里的旧。
+- 下面自查、取输入的命令里，`--version` 给 `0.0.0`。
+- 公告片段里不写整包版本号。源码包发版时只改文件名，里面也不要写。
+
+发版时怎么做：
+
+- 拼 Windows 包的那次运行（`package-windows.yml`）下载登记的包，把 `0.0.0` 换成这一版，重算清单里变了的条目，重新打包，再按这一版自查一遍。两次打出来的压缩包哈希可能不同，所以一版只盖这一次，发版记录、校验表、草稿和公开后的核对用的都是这几个文件。
+- 同一个包只发一次。`release/<版本>.assets.json` 的 `registered` 记着那一版的包是用哪两个登记的文件做的。最近一个带这个平台的版本用的就是现在登记的这两个，就不再带，预检写明是哪一版带过。重新打了包、换了登记，下一版又会带上。
+- 只有在 GitHub 上拼 Windows 包的版本盖得上。在本机打包的、发版记录挂附件的和[不带 Windows 的版本](../../RELEASING.md#不带-windows-的版本)都不带它，预检写明原因。要带，就按那一版重新打包，写上 `version` 登记。
+- 等回归的版本，发版 PR 做好以后再换登记不影响它，新包归下一版。
+
+想先看看盖出来是什么样，在本机跑：
+
+```sh
+python3 -I tools/pubrel/platform_packages.py stamp --version X.Y.Z --assets <目录> --output <已有的目录>
+```
 
 ### 自查
 
@@ -228,7 +252,16 @@ python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 
 然后：
 
 1. Release 的 tag 用 `package-<平台>-vX.Y.Z`。先建草稿，两个文件传齐、核过哈希再发布，不标 Latest。放在主仓时标成 Pre-release，免得应用内更新提前看到它。
-2. 在自己那一节加上 `package`，`version` 写要跟着发的整包版本，开 PR。介绍这个包的 `changelog.d` 说明也放进来：
+2. 在自己那一节加上 `package`，开 PR。介绍这个包的 `changelog.d` 说明也放进来。[不写版本号](#不写版本号)的，tag 里的版本换成日期这类自己分得清的编号：
+
+   ```json
+   "linux-x64": {
+     "package": {"repo": "ModAVD/ModAVD-PrismUI", "tag": "package-linux-x64-20270102", "files": {
+       "ModAVD-linux-x64.tar.gz": "<SHA-256>", "ModAVD-linux-x64-sources.tar.gz": "<SHA-256>"}}
+   }
+   ```
+
+   只给某一版的，`version` 写那个整包版本：
 
    ```json
    "macos-arm64": {
@@ -239,7 +272,7 @@ python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 
    ```
 
 3. PR 上和合进 main 以后，[`desktop-package.yml`](../../.github/workflows/desktop-package.yml) 各跑一次：下载登记的两个文件，核哈希，跑自查。发版链只收在 main 上通过的，没通过就停；要再核一遍，在 main 上手动触发它。
-4. 发这一版时就会带上。大小和摘要取自 GitHub 的 Release 接口，要和登记的一样。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。文件名里有整包版本，改跟下一版发时要按新版本重打。
+4. 发这一版时就会带上。大小和摘要取自 GitHub 的 Release 接口，要和登记的一样。重打了包就换 tag 重新登记；登记的 Release 不能再改附件。文件名里有整包版本的，改跟下一版发时要按新版本重打。
 
 某一版不带某个平台时，只和它有关的改动（`ports/linux/`、`tests/linux/` 或 `ports/macos/`、`tests/macos/`，以及登记表里它那一节；同一个改动里的文档、`.github/` 和 `tests/contracts/` 不影响判断）的更新说明会自动扣下，留给下一个带它的版本。这是按加入说明的那个提交改了哪些文件判断的，所以说明要和它讲的改动放在同一个 PR，也别和其他平台的改动混在一起：两个平台都改了的，只要带其中一个就会公布。
 

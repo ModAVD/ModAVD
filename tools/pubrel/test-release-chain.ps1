@@ -39,7 +39,7 @@ $wanted = @('Invoke-Tool', 'Initialize-ReleaseComponents', 'Read-ReleaseComponen
     'Sync-PackageAfterMerge', 'Restore-PackageDirs', 'Undo-PackageDirs', 'Test-Ancestor', 'Resolve-NextOnlyIncomingHolds', 'Get-IncomingIssueRefs',
     'Invoke-Replay', 'Invoke-ReplayCheckout', 'Invoke-ReplayAm', 'Stop-ReplayAm', 'Open-ReleasePr', 'Fetch-ReleaseBranch',
     'Confirm-WindowRegistration', 'Get-NextSeriesKey', 'Get-CiPackage', 'Assert-CiTools', 'Assert-CiContent', 'Assert-CiPatchRecords', 'Import-CiPackage', 'Invoke-PrivacyScan',
-    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
+    'Sync-PlatformPackages', 'Read-InputTable', 'Assert-RegisteredInputs', 'Get-CarriedTag', 'Get-PlatformPlan', 'Get-PlatformAssets', 'Get-PrRules', 'Get-PlatformIssues',
     'Save-PreviousComponents', 'Assert-WithoutWindows', 'Confirm-WindowReleaseWorktree', 'Get-ReusedEngineSource', 'Invoke-WithReleaseToken', 'Invoke-GhChange', 'Initialize-Unattended', 'Get-Fork', 'Get-ToolChanges', 'Get-PushedHead', 'Q', 'Parse-Sums', 'Get-RegressionText', 'Get-EngineSourcesOnGitHub', 'Copy-PreviousRecords')
 foreach ($f in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -in $wanted }, $true)) {
     . ([scriptblock]::Create($f.Extent.Text))
@@ -1407,6 +1407,29 @@ Write-Host '== Registered inputs and platforms'
         Check ((@(Show-Plan) -join '|') -cmatch $c[1]) $c[2]
     }
 
+    # 登记时没写版本的包：以前没带过才带，而且只有在 GitHub 上拼包的版本带得了
+    & {
+        $ToolRoot = 'tools'; $Repository = 'checkout'; $had = @{ tag = '' }; $asked = [Collections.Generic.List[string]]::new()
+        $Python = { $asked.Add("$($args[5..($args.Count - 1)])"); $global:LASTEXITCODE = [int]($had.tag -ceq 'fails'); $had.tag }
+        $OnGitHub = $true
+        Save-Table @{ 'linux-x64' = @{ package = $package }; 'macos-arm64' = $macReady }
+        Check ((@(Show-Plan) -join '|') -cmatch '^linux-x64 True 带，取自 ModAVD/ModAVDPrebuilts package-linux-x64-v0\.60\.0，登记时没写版本，拼包时盖上 0\.60\.0\|macos-arm64 True ' -and
+            ($asked -join '|') -ceq 'carried --version 0.60.0 --platform linux-x64 --repository checkout') 'a package without a version joins; one with a version is not asked about'
+        $had.tag = 'v0.59.2'
+        Check ((@(Show-Plan) -join '|') -cmatch '^linux-x64 False 不带（登记的包 v0\.59\.2 已经带过，没有换过）\|macos-arm64 True ') 'what a release had already stays out, and the plan says which one'
+        $had.tag = 'fails'
+        Check-Throws { Get-PlatformPlan } '查不出 linux-x64 登记的包以前带过没有' 'not knowing stops the chain'
+        $had.tag = ''
+        foreach ($c in @(@{ OnGitHub = $false }, 'assembled on this computer'), @(@{ WithoutWindows = $true }, 'without Windows'), @(@{ Route = @{ Attachments = $true } }, 'with its records as attachments')) {
+            & {
+                foreach ($name in $c[0].Keys) { Set-Variable -Name $name -Value $c[0][$name] }
+                Check (@(Show-Plan)[0] -cmatch '^linux-x64 False 不带（登记时没写版本，只有在 GitHub 上拼 Windows 包的版本盖得上.*写上 version 登记') "a release $($c[1]) cannot put the version in, and the plan says what to do"
+            }
+        }
+        Save-Table @{ 'linux-x64' = @{ window = $package } }
+        Check (@(Show-Plan)[0] -cmatch '^linux-x64 False 不带（还没有登记打好的包）') 'inputs alone, without a version'
+    }
+
     # 只取登记的包的记录，不下载包；试包只看目录
     & {
         $ToolRoot = 'tools'; $asked = [Collections.Generic.List[string]]::new(); $bad = @{ platform = 'none' }
@@ -1621,7 +1644,7 @@ Write-Host '== Preflight of the main flow'
             Check ($seen.Contains('without windows')) "a release with $p alone is checked before the plan ends"
             $platforms[$p] = $false
         }
-        Check-Throws { Run-Preflight -Until plan } '一个平台都不带' 'and needs another platform'
+        Check-Throws { Run-Preflight -Until plan } '一个平台都不带，没有可发的。linux-x64：text；macos-arm64：text' 'and needs another platform; the reasons are in the message'
     }
     Remove-Variable -Scope Script -Name PreflightState
 }

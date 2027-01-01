@@ -2,8 +2,8 @@
 
 What goes in is decided by the records that the merged release PR left on release/<X.Y>: names, sizes, hashes and the text.
 The Windows packages come from a run of package-windows.yml, those of other platforms from the release registered in
-config/package-inputs.json. Nothing out of a package is run. Publishing the draft stays with the maintainer's script,
-which compares it with the same records once more.
+config/package-inputs.json, or from the same run when they were registered without a version. Nothing out of a package is run.
+Publishing the draft stays with the maintainer's script, which compares it with the same records once more.
 """
 import argparse
 import hashlib
@@ -58,7 +58,12 @@ def no_release(version):
                          "delete the draft first, a published one stays as it is")
 
 
-def take_windows(run_id, files, folder):
+def from_run(packages, assets):
+    """Those of `packages` that the packaging run made: the Windows ones, and any that it gave the version of the release"""
+    return [p for p in packages if p["platform"] == records.WINDOWS or "registered" in assets[p["file"]]]
+
+
+def take_made(run_id, files, folder):
     """The files {name: (bytes, sha256)} out of the artifacts of the packaging run, one artifact each."""
     if not re.fullmatch(r"[1-9][0-9]*", run_id):
         raise ValueError("The Windows packages need the number of the package-windows.yml run")
@@ -137,14 +142,14 @@ def main():
         check_commit(version, commit)
         no_release(version)
         notes = read_record(version, commit, "md")
-        files, packages = ci.recorded_files(version, json.loads(read_record(version, commit, "assets.json")),
-                                            read_record(version, commit, SUMS), f"release/{version}.")
+        assets = json.loads(read_record(version, commit, "assets.json"))
+        files, packages = ci.recorded_files(version, assets, read_record(version, commit, SUMS), f"release/{version}.")
         folder.mkdir(parents=True)
-        windows = [p for p in packages if p["platform"] == records.WINDOWS]
-        if windows:
-            take_windows(args.run, {name: files[name] for name in records.release_files(version, windows)}, folder)
+        assembled = from_run(packages, assets)
+        if assembled:
+            take_made(args.run, {name: files[name] for name in records.release_files(version, assembled)}, folder)
         for package in packages:
-            if package["platform"] != records.WINDOWS:
+            if package not in assembled:
                 take_platform(version, package["platform"], inputs.PINS.read_text(encoding="utf-8"), folder)
         check_files(files, folder)
         sums, wanted = upload_list(files)

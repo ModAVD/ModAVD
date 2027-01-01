@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -159,6 +160,25 @@ class Draft(unittest.TestCase):
         code, text = self.draft(github, run="")
         self.assertEqual(code, 0, text)
         self.assertEqual(set(github.stored), {*LINUX, "SHA256SUMS.txt"})
+
+    def test_a_package_that_got_its_version_in_the_run_comes_from_the_run(self):
+        """Whatever is registered by now: it can be the package for the next release."""
+        package = next(iter(LINUX))
+        github = GitHub({**WINDOWS, **LINUX}, {**WINDOWS, **LINUX})
+        github.assets[package]["registered"] = {}
+        code, text = self.draft(github, registered={n: b"the next one" for n in LINUX})
+        self.assertEqual(code, 0, text)
+        self.assertEqual({n: d for n, d in github.stored.items() if n != "SHA256SUMS.txt"}, {**WINDOWS, **LINUX})
+        github = GitHub({**WINDOWS, **LINUX}, WINDOWS)
+        github.assets[package]["registered"] = {}
+        self.refused(github, f"has no {package} with the recorded SHA-256")
+
+    def test_the_run_keeps_every_file_under_the_name_that_is_looked_for(self):
+        """One artifact for each file, called like it without the extension"""
+        workflow = (ROOT / ".github/workflows/package-windows.yml").read_text(encoding="utf-8").replace("${{ steps.pick.outputs.version }}", VERSION)
+        kept = dict(re.findall(r"^ +name: (ModAVD-\S+)\n +path: \$\{\{ steps\.records\.outputs\.package \}\}/(\S+)$", workflow, re.M))
+        packages = records.release_packages(VERSION) + [records.platform_package(VERSION, p) for p in records.EXTENSIONS if p != records.WINDOWS]
+        self.assertEqual(kept, {Path(name).stem: name for name in records.release_files(VERSION, packages)})
 
     def test_only_the_history_of_the_protected_release_branch_counts(self):
         for protected, compared in ((True, "diverged"), (True, "behind"), (False, "ahead")):

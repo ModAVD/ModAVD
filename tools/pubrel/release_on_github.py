@@ -532,10 +532,19 @@ def community_files(table):
     return found
 
 
-def approved(content, base, table):
+def platform_records(work):
+    """{platform: {repo, tag, files}} of the registered Linux and macOS packages that release-chain.ps1 takes in"""
+    found = {}
+    for platform in release.load(work / "inputs.json")["platforms"]:
+        record = release.load(work / "platforms" / f"{platform}.json")
+        found[platform] = record.get("registered") or {"repo": record["repo"], "tag": record["tag"], "files": {n: e["sha256"] for n, e in record["files"].items()}}
+    return found
+
+
+def approved(content, base, table, platforms):
     """What `agree` compares"""
     return {"content": content, "base": base, "components": {r["repo"]: r["tag"] for r in table.values()},
-            "latest": {r["repo"]: r["latest"] for r in table.values() if "latest" in r}, "community": community_files(table)}
+            "latest": {r["repo"]: r["latest"] for r in table.values() if "latest" in r}, "community": community_files(table), "platforms": platforms}
 
 
 def some(names, limit=30):
@@ -612,7 +621,7 @@ def show_command(args, gh, _):
         checkout, about = work / "ModAVD", release.load(work / "inputs.json")
         base = base_of(checkout, version)
         table = pins.component_resolution(SimpleNamespace(resolved_components=work / "components.resolved.json"), version)["components"]
-        plan = {"version": version, **approved(content, base, table)}
+        plan = {"version": version, **approved(content, base, table, platform_records(work))}
         entry = release.load(checkout / "tools/pubrel/config/changelog.json")[0]
         held = {repo: names for repo, names in release.load(checkout / "tools/pubrel/config/changelog-held.json").get(f"v{version}", {}).items()
                 if not repo.startswith("_") and names}
@@ -629,7 +638,11 @@ def show_command(args, gh, _):
             newer = newer_components(table)
             lines += ["", f"组件{'和 issue 名单' if settled else ''}沿用上次推到 `{prep_of(version)}` 的。要换就关掉它的发版 PR、删掉这条分支，再点一次 Run workflow。",
                       *([f"- **{n} 已经有 {new}，这一版带的还是 {old}**" for n, old, new in newer])]
-        lines += [*([f"- 带 {'、'.join(about['platforms'])} 的包"] if about["platforms"] else []),
+        for platform, record in plan["platforms"].items():
+            stamped = release.release_records.platform_package(version, platform)["file"] not in record["files"]
+            lines += [f"- 带 {platform} 的包，取自 {record['repo']} {record['tag']}{f'，登记时没写版本，拼包时盖上 {version}' if stamped else ''}：",
+                      *(f"  - `{name}`：`{digest}`" for name, digest in record["files"].items())]
+        lines += [
                   "", "社区界面的附件（只进 full 包，批准的就是这一份）：", "", *(f"- {repo}：`{digest}`" for repo, digest in plan["community"].items()),
                   "", f"### {line_of(version)} 从 {tag} 以来的提交", "", f"现在的头 `{base}`，[全部改动]({compare_link(tag, base)})。", "", *(commits or ["- 没有"]),
                   "", f"### 改了的随包文件：{len(about['files'])} 个", "", *(some(about["files"]) or ["- 没有"]),
@@ -697,7 +710,7 @@ def agree_command(args, gh, _):
         return
     checkout = Path(args.work) / "ModAVD"
     table = pins.component_resolution(SimpleNamespace(resolved_components=Path(args.work) / "components.resolved.json"), args.version)["components"]
-    now = approved(git(checkout, "rev-parse", "HEAD").stdout.strip(), base_of(checkout, args.version), table)
+    now = approved(git(checkout, "rev-parse", "HEAD").stdout.strip(), base_of(checkout, args.version), table, platform_records(Path(args.work)))
     if all(plan[key] == value for key, value in now.items()):
         print(f"和批准时看到的一样：{now['content']}")
         return
@@ -707,6 +720,7 @@ def agree_command(args, gh, _):
     why = [f"{repo} 从 {old} 变成 {new}" for repo, old, new in changed("components")]
     why += [f"{repo} 钉在 {now['components'].get(repo)}，它的最新版从 {old or '（没记）'} 变成 {new or '（没记）'}" for repo, old, new in changed("latest")]
     why += [f"{repo} 的附件被换过：{old} 变成 {new}" for repo, old, new in changed("community") if plan["components"].get(repo) == now["components"].get(repo)]
+    why += [f"{platform} 的包{'这次不带了' if new is None else '现在要带' if old is None else '换了登记'}" for platform, old, new in changed("platforms")]
     why += [f"{line_of(args.version)} 从 {plan['base'][:12]} 前进到 {now['base'][:12]}"] * (now["base"] != plan["base"])
     raise ValueError(f"和批准时看到的不一样了：{'；'.join(why) or '更新内容或扣下的说明变了'}。还什么都没推。{AGAIN}，看过新的内容再批准")
 
@@ -873,32 +887,44 @@ def on_top(gh, version, head):
         raise ValueError(f"{line_of(version)} 在做这一版的时候进了提交：关掉发版 PR、删掉 {prep_of(version)}。{AGAIN}，会重新做")
 
 
-def check_window_package(version, run, listed, wanted):
-    """Compare the packaging run's own records with the approved commit, independently of both lines in the PR."""
+def check_window_package(version, run, listed, wanted, assembled):
+    """Compare the packaging run's own records with the approved commit, independently of both lines in the PR. `assembled`: the files
+    that are from this run."""
     artifact = package.check_run(run, listed, package.records_name(version))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "records.zip"
         package.download(artifact, path)
         try:
-            with package.artifact_files(path) as files, files[draft.SUMS]() as stream:
-                sums = release.parse_sums(stream.read().decode("utf-8"), draft.SUMS)
+            with package.artifact_files(path) as files:
+                with files[draft.SUMS]() as stream:
+                    sums = release.parse_sums(stream.read().decode("utf-8"), draft.SUMS)
+                for name in (name for name in files if name.startswith("platforms/")):
+                    with files[name]() as stream:
+                        sums |= {made: entry["sha256"] for made, entry in json.loads(stream.read())["files"].items()}
         except zipfile.BadZipFile as exc:
             raise ValueError(f"读不了拼包运行 {run['id']} 的记录：{exc}") from None
-    windows = release.release_records.release_packages(version)
-    for name in release.release_records.release_files(version, windows):
+    for name in assembled:
         if sums.get(name) != wanted[name][1]:
             raise ValueError(f"拼包运行 {run['id']} 的 {name} 和发版 PR 里的 SHA-256 不同。核对 Package-Run 和 Regression，改回原来的运行。{AGAIN}")
 
 
-def check_platforms(gh, version, wanted):
-    """The draft will take only the other platforms in this release, using the then-current registration on main."""
+def assembled_files(gh, version, commit):
+    """The files of this release that the packaging run made: those for Windows, and the packages that it gave their version"""
+    assets = json.loads(gh.file_bytes(REPO, f"release/{version}.assets.json", commit))
+    made = draft.from_run(release.release_records.recorded_packages(version, assets), assets)
+    return release.release_records.release_files(version, made)
+
+
+def check_platforms(gh, version, wanted, assembled):
+    """The draft will take only the other platforms in this release, using the then-current registration on main. What is `assembled`
+    does not come from there any more: a package for the next release may be registered already."""
     records = release.release_records
     raw = None
     for platform in records.EXTENSIONS:
         if platform == records.WINDOWS:
             continue
         item = records.platform_package(version, platform)
-        if item["file"] not in wanted:
+        if item["file"] not in wanted or item["file"] in assembled:
             continue
         if raw is None:
             raw = gh.file_bytes(REPO, "tools/pubrel/config/package-inputs.json", "main")
@@ -915,7 +941,7 @@ def check_platforms(gh, version, wanted):
 
 
 def check_before_merge(gh, version, pull, number, attempt, tested=True):
-    """Check the release inputs and return a tested window's files for the last check against main."""
+    """Check the release inputs and return a tested window's files, and those of its packaging run, for the last check against main."""
     head = pull["head"]["sha"]
     _, wanted, components, _ = records(gh, version, head)
     check_components(gh, components)
@@ -926,13 +952,13 @@ def check_before_merge(gh, version, pull, number, attempt, tested=True):
     if str(run["run_attempt"]) != str(attempt):
         raise ValueError(f"有人在拼包的运行 {number} 上点了 Re-run，现在是第 {run['run_attempt']} 次。关掉发版 PR #{pull['number']}、删掉 {prep_of(version)}。{AGAIN}，会重新做")
     listed = gh.get(f"{ACTIONS}/runs/{int(number)}/artifacts?per_page=100")["artifacts"]
-    for name in wanted:
-        if name != draft.SUMS and name in release.release_records.release_files(version, release.release_records.release_packages(version)):
-            package.check_run(run, listed, Path(name).stem)
+    assembled = assembled_files(gh, version, head)
+    for name in assembled:
+        package.check_run(run, listed, Path(name).stem)
     if tested and to_test(gh, version, head):
         tested_plan(pull, number, attempt)
-        check_window_package(version, run, listed, wanted)
-        return wanted
+        check_window_package(version, run, listed, wanted, assembled)
+        return wanted, assembled
 
 
 def checks_command(args, gh, _):
@@ -985,7 +1011,7 @@ def merge_command(args, gh, write):
         if not window_files:
             return on_top(gh, args.version, head)
         # The PR body and the registrations on main can still change while waiting for GitHub to decide mergeability.
-        check_platforms(gh, args.version, window_files)
+        check_platforms(gh, args.version, *window_files)
         run = gh.get(f"{ACTIONS}/runs/{int(args.run)}")
         latest = checked_pull(gh, args.version, head)
         now = tested_plan(latest, args.run, str(run["run_attempt"]))
@@ -1033,7 +1059,7 @@ def draft_command(args, gh, write):
     except ValueError as exc:
         first = f"先找管理员删掉 v{version} 这个还没公开的 tag，再" if gh.ref_commit(REPO, f"tags/v{version}") else ""
         raise ValueError(f"{exc}\n留下了建了一半的草稿就把它删掉。Linux 或 macOS 包和源码的哈希对不上，先核对 main 的 package-inputs.json，恢复原登记后重试，不要删拼包运行。"
-                         f"只有确认 Windows 的包或源码在原运行里找不到了，才{first}把拼包的运行 {package_run(pull)} 整个删掉："
+                         f"只有确认 Windows 的包或源码、或者拼包时才盖上版本的包在原运行里找不到了，才{first}把拼包的运行 {package_run(pull)} 整个删掉："
                          f"会重新拼、再开一个发版 PR。{AGAIN}") from None
 
 

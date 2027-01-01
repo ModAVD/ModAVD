@@ -17,6 +17,9 @@ WINDOWS = "win-x64"
 # The package of every platform a release may carry, by extension. Those other than Windows are built elsewhere, by ports/<port>/,
 # and taken in: desktop_package.py checks them. Another platform needs its check there and in the maintainer's publish script.
 EXTENSIONS = {WINDOWS: ".zip", "linux-x64": ".tar.gz", "macos-arm64": ".zip"}
+# The version inside a Linux or macOS package that is registered without one. Its file names have none at all. The run that
+# assembles a release puts the release's version in (desktop_package.stamp). No release can have this number.
+UNVERSIONED = "0.0.0"
 
 
 def port(platform):
@@ -35,7 +38,11 @@ def platform_package(version, platform):
     """The one package of a platform other than Windows. It is built elsewhere and only taken in here."""
     if platform == WINDOWS or platform not in EXTENSIONS:
         raise ValueError(f"No single package for platform {platform!r}")
-    return {"file": f"ModAVD-{version}-{platform}{EXTENSIONS[platform]}", "platform": platform, "full": False}
+    return {"file": file_stem(version, platform) + EXTENSIONS[platform], "platform": platform, "full": False}
+
+
+def file_stem(version, platform):
+    return f"ModAVD-{platform}" if version == UNVERSIONED else f"ModAVD-{version}-{platform}"
 
 
 def has_windows(packages):
@@ -45,7 +52,7 @@ def has_windows(packages):
 def source_files(version, packages):
     """The source bundles that go with `packages`: one for the Windows packages, one for each other platform."""
     return [f"ModAVD-{version}-sources.zip"] * has_windows(packages) + [
-        f"ModAVD-{version}-{p['platform']}-sources.tar.gz" for p in packages if p["platform"] != WINDOWS]
+        f"{file_stem(version, p['platform'])}-sources.tar.gz" for p in packages if p["platform"] != WINDOWS]
 
 
 def release_files(version, packages):
