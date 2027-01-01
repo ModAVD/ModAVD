@@ -1,0 +1,65 @@
+From f7665ee719d74bf8160e9c7b3cd76c2bbff48f0a Mon Sep 17 00:00:00 2001
+From: jinghero <44921326+jinghero@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:47:10 +0800
+Subject: [PATCH] =?UTF-8?q?windows:=20=E5=90=AF=E5=8A=A8=E5=99=A8=E6=8A=8A?=
+ =?UTF-8?q?=E5=AE=9E=E4=BE=8B=E7=9A=84=E6=98=BE=E5=AD=98=E4=BF=9D=E6=8A=A4?=
+ =?UTF-8?q?=E5=BC=80=E5=85=B3=E4=BC=A0=E7=BB=99=E5=BC=95=E6=93=8E?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+只转发明确的开关值。没有设置时沿用引擎默认行为。
+
+Refs ModAVD/ModAVD#1075
+---
+ .../launch_qemu/env_passthrough_device.cc     |  2 ++
+ .../env_passthrough_device_test.cc            | 20 +++++++++++++++++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device.cc b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+index dc6d013d..099a0be4 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device.cc
+@@ -110,6 +110,8 @@ absl::flat_hash_map<std::string, std::string> EnvPassthroughDevice::getQemuEnv(
+     if (mode == "0" || mode == "2" || mode == "3") env.emplace("ANDROID_EMU_VK_ASTC_BC3", mode);
+     const std::string stats = sys->EnvGet("ANDROID_EMU_VK_ASTC_BC3_STATS");
+     if (stats == "0" || stats == "1") env.emplace("ANDROID_EMU_VK_ASTC_BC3_STATS", stats);
++    const std::string guard = sys->EnvGet("ANDROID_EMU_VK_VRAM_GUARD");
++    if (guard == "0" || guard == "1") env.emplace("ANDROID_EMU_VK_VRAM_GUARD", guard);
+     for (const char* name : {"ANDROID_EMU_READBUF_KEEP_LARGE", "ANDROID_EMU_BUMPPOOL_KEEP_LARGE",
+                              "ANDROID_EMU_THREAD_STACK_COMMIT", "ANDROID_EMU_GFX_MEM_STATS"}) {
+         if (std::string value = sys->EnvGet(name); value == "1") env.emplace(name, std::move(value));
+diff --git a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+index 9be4977c..b4ae8f71 100644
+--- a/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
++++ b/emulator/launcher/launch_qemu/env_passthrough_device_test.cc
+@@ -187,6 +187,26 @@ TEST(EnvPassthroughDeviceTest, ForwardsWindowsAstcOptionsButNotLegacyModeOne) {
+     EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
+ }
+ 
++TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitWindowsVramGuardValues) {
++    base::TestSystem sys("");
++    FakeEmulator emu;
++    EnvPassthroughDevice dev;
++    EXPECT_OK(dev.initialize(emu.config()));
++    constexpr auto key = "ANDROID_EMU_VK_VRAM_GUARD";
++    for (const char* value : {"", "00", "auto", "off", "1foo"}) {
++        sys.EnvSet(key, value);
++        EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++    }
++    for (const char* value : {"0", "1"}) {
++        sys.EnvSet(key, value);
++#ifdef _WIN32
++        EXPECT_THAT(dev.getQemuEnv(emu.config()), UnorderedElementsAre(Pair(key, value)));
++#else
++        EXPECT_THAT(dev.getQemuEnv(emu.config()), IsEmpty());
++#endif
++    }
++}
++
+ TEST(EnvPassthroughDeviceTest, ForwardsOnlyExplicitLargeAllocationOptOuts) {
+     base::TestSystem sys("");
+     FakeEmulator emu;
+-- 
+2.56.1.windows.2
+
