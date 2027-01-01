@@ -1,4 +1,9 @@
 {
+  "v0.64.1": {
+    "ModAVDHostIME": [
+      "next-peer.feat.md"
+    ]
+  },
   "v0.64.0": {
     "ModAVD": [
       "781-windows-two-packages.change.md",
