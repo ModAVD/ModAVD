@@ -12,7 +12,7 @@
 
 1. 要带的组件先发好 Release，要带的随包改动先进 `release/<X>.<Y>`。不想随这一版关的 issue，先去掉它的 `0-pending-release`。
 2. 打开 [Release 工作流](https://github.com/ModAVD/ModAVD/actions/workflows/release.yml)，点 Run workflow，分支留 `main`。版本号留空就是下一版：登记表里有为下一个 Y 编的引擎，就是第二位加一；没有就是第三位加一。
-3. 打开刚出来的那次运行，等第一个任务跑完（十分钟左右），**把下面的摘要读一遍**：版本号、每个组件从哪版到哪版、发版分支上的提交、改了的随包文件、中英更新内容、扣下的说明、会关的 issue。
+3. 打开刚出来的那次运行，等第一个任务跑完（十分钟左右），**把下面的摘要读一遍**：版本号、每个组件从哪版到哪版、带哪些 Linux 和 macOS 包、发版分支上的提交、改了的随包文件、中英更新内容、扣下的说明、会关的 issue。
 4. 没问题就点 Review deployments，勾 `release`，点 Approve and deploy。只要批准这一次。批准等于放行摘要里的内容，也放行这次运行那个提交上的发版代码。批准前又有组件出了新版、分支又进了提交，它会停下，要重新点一次、看新的内容。issue 名单在开发版 PR 时再定一次，可能和摘要里的不同。
 5. 等它跑完，一般一个多小时。摘要写着发了哪些文件、关了哪些 issue。
 
@@ -27,7 +27,7 @@
 - 发版 PR 不要自己合。已经合了也能接着做，前提是它的 CI 全绿。
 - 组件在推了 `release-prep/<版本>` 以后就定了，issue 名单在开了发版 PR 以后定，再点还是那一份；组件之后出了新版的会在摘要里标出来。要换，就关掉发版 PR、删掉 `release-prep/<版本>`，再点一次。
 - 发版 PR 已经合了、还没建 tag 的，要换组件或者 CI 真修不好：把拼包的那次运行（Package for Windows）整个删掉，再点一次，会重新选组件、重新做；已经建了草稿的，先把草稿也删掉。要修的先在 `release/<X>.<Y>` 上修好。
-- 说 `release-prep/<版本>` 接不上了：推过以后，发版分支或 `main` 上的发版工具变了。关掉发版 PR、删掉那条分支，再点一次。
+- 说 `release-prep/<版本>` 接不上了：推过以后，发版分支或 `main` 上的发版工具（登记表也算）变了。关掉发版 PR、删掉那条分支，再点一次。
 - 拼包的那次运行（Package for Windows）不要点 Re-run：重拼出来的 ZIP 哈希不一样。CI 或 Mirror 酱偶发失败的，可以在它们自己的运行里点 Re-run failed jobs。
 - 说 `release-prep/<版本>` 上有别的提交：看一眼是谁推的。没用就关掉它的 PR、删掉那条分支，再点一次。
 - 说草稿不对：删掉草稿，再点一次。tag 已经建了、拼包的文件又没了的，先找管理员删掉这个还没公开的 tag，再删拼包的运行。
@@ -56,7 +56,7 @@
 
 没写结果就点，第一个任务会停下，写明该怎么补。回归结果只对应这次的 PR 头和拼包运行。回归没过，或发版 PR 做好后有人在拼包运行上点了 Re-run，关掉发版 PR、删掉 `release-prep/<版本>`，处理好后从头做并重新回归。不要把 `attempt` 改成重跑的次数。没等回归就合了 PR 的，补上那一行才能接着发。批准后换了回归链接，或等着合并时 PR 被别人合了，都需要重新核对和批准。已经公开的版本并回 `main` 时不再要求这一行。
 
-合并前会核对拼包运行的记录和发版 PR 中的文件哈希。带 Linux 或 macOS 包时，还会核对 `main` 上 `tools/pubrel/config/package-inputs.json` 里相应的包和源码。如果等回归或建草稿时登记变了，先核对并恢复原登记，用同一个版本号重试。保留 Windows 拼包运行。
+合并前会核对拼包运行的记录和发版 PR 中的文件哈希。登记时[没写版本号](tools/pubrel/README.md#不写版本号)的 Linux、macOS 包也在拼包运行里，一起核对，不再看登记。写了版本号的，核对 `main` 上 `tools/pubrel/config/package-inputs.json` 里相应的包和源码。如果等回归或建草稿时登记变了，先核对并恢复原登记，用同一个版本号重试。保留 Windows 拼包运行。
 
 `core-contributors` 点得了 Run workflow，但批准不了，没批准就只有第一个任务，它只能读。
 
@@ -132,7 +132,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
 
 走发版 PR 的版本可以在 GitHub 上打包，本机不再打一次：先加 `-Until changelog` 跑，照打印的两条命令推提交、触发 `package-windows.yml`，跑完去掉它、加 `-PackageRun <运行号>` 接着往下。本机只下载记录，回归要测的标准包照它打印的命令单独下。核对什么、哪些版本走不了，见[接着用 GitHub 上拼好的包](tools/pubrel/README.md#接着用-github-上拼好的包)。
 
-这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
+这一版带不带 Linux、macOS，看登记表里 `linux-x64`、`macos-arm64` 两节，预检会逐个写明。[没写版本号](tools/pubrel/README.md#不写版本号)的包没带过就带，由 GitHub 上的拼包运行盖上版本，在本机打包的版本带不了。不带的平台，只和它有关的更新说明自动扣下，留给下一个带它的版本。带的时候，发版链看不出那个平台的包里有没有某个修复，issue 的修复 PR 都只改 Linux 或 macOS 时会在 `issues` 阶段停下：核对后写进 `-IssuesFile`，写明 `Note`、不写 `Prs`。由谁打包、怎么登记见 [Linux 和 macOS 整包](tools/pubrel/README.md#linux-和-macos-整包)。
 
 issue 仅标注 `platform:linux` / `platform:macos`、且本版没有任何对应平台成品时，自动生成 `hold` 并保留 `0-pending-release`；显式 `-IssuesFile` 仍优先。
 
@@ -162,6 +162,7 @@ pwsh -NoProfile -File tools/pubrel/release-chain.ps1 -Build 0.53 -Version <X.Y.Z
   -Note <这一版带来什么> -NoteEn <英文> [-IssuesFile <要关的 issue>]
 ```
 
+- 登记表里要写着这一版的 `version`。没写版本号的包要靠拼 Windows 包的那次运行盖上，这样的版本没有，预检会停下。
 - 版本号只能加第三位，发版分支从上一版到现在不能有进包改动。还没发的 Windows 修复和它们的更新说明因此不会被这一版用掉。
 - 发版记录挂在 Release 附件上，tag 打在发版分支原来的提交上，组件表照抄上一版。
 - 发布时不标 Latest：旧管理器只看 Latest，会查不到更新包。Mirror 酱的两个工作流会跳过它。发布时跑的是 tag 上的工作流，所以从 0.59 及以前的发版线上不能这样发，发版链会停。

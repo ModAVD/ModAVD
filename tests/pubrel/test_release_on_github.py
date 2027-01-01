@@ -61,6 +61,7 @@ class Hub:
         self.bare, self.pulls, self.runs, self.releases, self.sent = bare, [], [], [], []
         self.ci, self.follow, self.draft_ok, self.returns_id = "success", "success", True, False
         self.change_draft = self.race = self.tagging = self.publishing = lambda _: None
+        self.more_files = []   # of the packaging run, besides those for Windows
         self.closed_issues, self.community = set(), "sha256:" + "c" * 64
         self.unseen, self.asked = 0, {}   # how often a new run cannot be read yet
 
@@ -156,7 +157,7 @@ class Client(flow.GitHub):
             if run.get("deleted"):
                 raise ci.NotFound(path)
             version = run["display_title"].split()[3]
-            names = [Path(n).stem for n in release_records.release_files(version, release_records.release_packages(version))]
+            names = [Path(n).stem for n in (*release_records.release_files(version, release_records.release_packages(version)), *hub.more_files)]
             return {"artifacts": [{"name": n, "id": run["id"], "created_at": "2027-01-01T10:09:00Z", "expired": run.get("expired", False),
                                    "digest": "sha256:" + "0" * 64} for n in (*names, f"ModAVD-{version}-records")]}
         if path == "releases/9" and self.token == "app":
@@ -248,6 +249,7 @@ class Release(unittest.TestCase):
         self.hub.releases = [{"id": 1, "tag_name": "v1.2.0", "draft": False}]
         self.manager, self.latest, self.files, self.change = COMPONENTS["components"]["manager"]["tag"], None, ["a"], "修好了 (#5)"
         self.version, self.line, self.previous, self.new_window = "1.2.1", "1.2", "v1.2.0", {}
+        self.platforms = {}   # {platform: what release-chain.ps1 recorded about its package}
         clock = itertools.count(0, 60)   # a minute passes each time somebody looks
         for patcher in (mock.patch.object(Client, "hub", self.hub), mock.patch.object(flow, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: next(clock))),
                         mock.patch.object(flow.release, "prepare_history", self.history),
@@ -329,7 +331,9 @@ class Release(unittest.TestCase):
         if self.latest:
             table["components"]["ime"]["latest"] = self.latest
         release.save(self.work / "components.resolved.json", table)
-        release.save(self.work / "inputs.json", {"components": [["ModAVD/ModAVDManager", "v1.0.0", self.manager]], "files": self.files, "platforms": [],
+        for platform, record in self.platforms.items():
+            release.save(self.work / f"platforms/{platform}.json", {"platform": platform, **record})
+        release.save(self.work / "inputs.json", {"components": [["ModAVD/ModAVDManager", "v1.0.0", self.manager]], "files": self.files, "platforms": list(self.platforms),
                                                  "engine": "e" * 64, "window": "1.2.0", **self.new_window})
         release.save(self.work / "issues.planned.json", [{"Issue": 7, "Prs": ["ModAVD#5"], "Kind": "close", "Note": ""},
                                                          {"Issue": 8, "Prs": [], "Kind": "hold", "Note": "later"}])
@@ -567,6 +571,15 @@ class Release(unittest.TestCase):
             self.setUp()
             self.latest = "v7.0.0"
             self.go(between=between, agree=f"和批准时看到的不一样了：{why}.*还什么都没推")
+            self.assertEqual(self.hub.sent, [])
+        pin = lambda digit, tag="package-linux-x64-1": {"repo": "ModAVD/Port", "tag": tag, "files": {"ModAVD-linux-x64.tar.gz": digit * 64}}
+        versioned = {**pin("3"), "files": {"ModAVD-1.2.1-linux-x64.tar.gz": {"bytes": 5, "sha256": "3" * 64}}}
+        for first, then, why in (({"registered": pin("1")}, {"registered": pin("2")}, "换了登记"), ({"registered": pin("1")}, {"registered": pin("1", "moved")}, "换了登记"),
+                                 ({"registered": pin("1")}, None, "这次不带了"), (None, {"registered": pin("1")}, "现在要带"),
+                                 (versioned, {**versioned, "files": {"ModAVD-1.2.1-linux-x64.tar.gz": {"bytes": 5, "sha256": "4" * 64}}}, "换了登记")):
+            self.setUp()
+            self.platforms = {"linux-x64": first} if first else {}
+            self.go(between=lambda: setattr(self, "platforms", {"linux-x64": then} if then else {}), agree=f"linux-x64 的包{why}.*还什么都没推")
             self.assertEqual(self.hub.sent, [])
         self.setUp()
         self.go(until="pull-request")
@@ -1205,6 +1218,53 @@ class Release(unittest.TestCase):
                     files[name] = digest
         self.move("main", {path: json.dumps(pins)})
         self.merge()
+
+    def linux_from_the_run(self):
+        """A Linux package that was registered without a version, in the records of the release and in those of the packaging run"""
+        version, real = self.version, self.record_files
+        package = release_records.platform_package(version, "linux-x64")
+        self.hub.more_files = release_records.release_files(version, [package])
+
+        def record_files(version, run="1", platforms=()):
+            made = real(version, run, ("linux-x64",))
+            assets = json.loads(made[f"release/{version}.assets.json"])
+            assets[package["file"]]["registered"] = {"repo": "ModAVD/Port", "tag": "v1", "files": {}}
+            return made | {f"release/{version}.assets.json": json.dumps(assets)}
+
+        def download(artifact, target):
+            files = flow.package.recorded_files(version, *(f(record_files(version, str(artifact["id"]))[f"release/{version}.{n}"]) for f, n in (
+                (json.loads, "assets.json"), (str, "SHA256SUMS.txt"))))[0]
+            linux = {n: {"bytes": size, "sha256": self.linux_hash or digest} for n, (size, digest) in files.items() if n in self.hub.more_files}
+            with zipfile.ZipFile(target, "w") as archive:
+                archive.writestr(flow.package.SUMS, "".join(f"{digest}  {n}\n" for n, (_, digest) in files.items() if n not in linux))
+                archive.writestr("platforms/linux-x64.json", json.dumps({"files": linux}))
+        self.linux_hash = ""
+        for patcher in (mock.patch.object(self, "record_files", record_files), mock.patch.object(flow.package, "download", download)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_a_package_from_the_run_does_not_need_its_registration_any_more(self):
+        """The next package may be registered while this release waits for its test."""
+        self.rebuild()
+        self.linux_from_the_run()
+        self.platforms = {"linux-x64": {"registered": {"repo": "ModAVD/Port", "tag": "v1", "files": {"ModAVD-linux-x64.tar.gz": "1" * 64}}}}
+        _, plan = self.plan()
+        self.assertEqual(json.loads(plan)["platforms"], {"linux-x64": self.platforms["linux-x64"]["registered"]})
+        self.assertIn(f"- 带 linux-x64 的包，取自 ModAVD/Port v1，登记时没写版本，拼包时盖上 1.2.1：\n  - `ModAVD-linux-x64.tar.gz`：`{'1' * 64}`\n", self.summary())
+        self.go()
+        self.result()
+        self.move("main", {"tools/pubrel/config/package-inputs.json": "{}"})
+        self.linux_hash = "f" * 64
+        self.go("1.2.1", merge="拼包运行 1 的 ModAVD-1.2.1-linux-x64.tar.gz 和发版 PR 里的 SHA-256 不同")
+        self.nothing_released()
+        self.linux_hash = ""
+        self.check_released(self.go("1.2.1"))
+
+    def test_the_run_must_still_have_the_package_that_it_made(self):
+        self.linux_from_the_run()
+        self.hub.more_files.pop()
+        self.go(merge="has 0 artifacts named ModAVD-1.2.1-linux-x64-sources.tar")
+        self.assertFalse(self.hub.pulls[0]["merged_at"])
 
     def test_published_window_without_regression_can_merge_back(self):
         self.rebuild()

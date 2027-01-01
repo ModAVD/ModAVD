@@ -5661,6 +5661,11 @@ def release_assets(out):
     return [Path(out) / name for name in release_records.release_files(data["version"], data["packages"])]
 
 
+# What release-assets.json also has about a package that got its version in the packaging run (platform_packages.py stamp): the files
+# it was made from, as they are registered, and the versions of its components.
+MADE_FROM = ("registered", "components")
+
+
 def save_checksums(out, assets):
     """SHA256SUMS.txt and release-assets.json from {file name: its size and hash}, packages and source bundles first."""
     data = load(Path(out) / "snapshot.json")
@@ -5668,7 +5673,7 @@ def save_checksums(out, assets):
     (Path(out) / "SHA256SUMS.txt").write_text("".join(f"{assets[n]['sha256']}  {n}\n" for n in sorted(names)), encoding="utf-8")
     # release_records.recorded_packages reads the package list back from here
     packages = {p["file"]: {"platform": p["platform"], "full": p["full"]} for p in data["packages"]}
-    save(Path(out) / "release-assets.json", {n: {"bytes": r["bytes"], "sha256": r["sha256"], **packages.get(n, {})}
+    save(Path(out) / "release-assets.json", {n: {"bytes": r["bytes"], "sha256": r["sha256"], **packages.get(n, {}), **{k: r[k] for k in MADE_FROM if k in r}}
                                              for n, r in assets.items()})
 
 
@@ -5916,14 +5921,19 @@ def notes_budget_command(args):
           + ("" if args.sdk else "; upstream version assumed 99.99.99 (pass --sdk for the real one)"))
 
 
-def platform_notes(version, packages):
-    """The part of the announcement for each platform other than Windows, which its port writes itself."""
+def platform_notes(version, packages, records):
+    """The part of the announcement for each platform other than Windows, which its port writes itself. A package that was registered
+    without a version can have older components than the Windows ones, so their versions come first."""
     import desktop_package as desktop
     text, others = "", [p for p in packages if p["platform"] != release_records.WINDOWS]
     for package in others:
         title = desktop.PLATFORMS[package["platform"]]["title"]
         name, (sources,) = title.split()[0], release_records.source_files(version, [package])
-        text += f"\n### {title}\n\n{desktop.release_notes(package['platform'])}\n\n"
+        text += f"\n### {title}\n\n"
+        if found := records[package["file"]].get("components"):
+            text += "这个包里的" + "，".join(f"{zh}是 {found[key]}" for key, zh in (("manager", "管理器"), ("digitalis", "Digitalis ")) if key in found) + "。\n"
+            text += "This package has " + " and ".join(f"{en} {found[key]}" for key, en in (("manager", "Manager"), ("digitalis", "Digitalis")) if key in found) + ".\n\n"
+        text += f"{desktop.release_notes(package['platform'])}\n\n"
         if release_records.has_windows(packages):
             last = package is others[-1]
             text += (f"{name} 包的源码在 `{sources}`{'；本页其余的包内容和源码说明针对 Windows 的包' if last else ''}。\n"
@@ -5951,7 +5961,7 @@ def notes(args):
     source_sizes = [r["bytes"] for name, r in records.items() if name not in files]
     fields = {**text_fields(version, number, data["upstream"], args.changelog, log=log),
               "PACKAGE_ROWS": "\n".join(f"| `{n}` | {records[n]['bytes']:,} 字节 | `{records[n]['sha256']}` |" for n in files),
-              "PLATFORM_NOTES": platform_notes(version, data["packages"]),
+              "PLATFORM_NOTES": platform_notes(version, data["packages"], records),
               "SOURCE_COUNT": str(len(source_sizes)), "SOURCE_BYTES": f"{sum(source_sizes):,}"}
     text = render_notes(fields, windows=windows)
     (out / "release-notes.md").write_text(text, encoding="utf-8")
@@ -5963,7 +5973,8 @@ def notes(args):
 def platforms(args):
     """Put the records of other platforms' finished packages (platform_packages.py, one --platform-record for each) into this
     release's, and take out those of an earlier run; then write the checksums and the announcement anew. The packages
-    themselves stay where they were published, and the Windows ones are not touched."""
+    themselves stay where they were published, and the Windows ones are not touched. One that was registered without a version
+    is among the files of the packaging run, and its record with the other ones of that run."""
     out = Path(args.output)
     data, assets = load(out / "snapshot.json"), load(out / "release-assets.json")
     version, windows = data["version"], [p for p in data["packages"] if p["platform"] == release_records.WINDOWS]
@@ -5971,13 +5982,20 @@ def platforms(args):
     for path in args.platform_record or []:
         record = load(path)
         package = release_records.platform_package(version, record["platform"])
+        if "files" not in record:
+            made = out / "platforms" / f"{record['platform']}.json"
+            if not made.is_file() or load(made)["registered"] != record["registered"]:
+                raise ValueError(f"The packaging run did not put the version into the {record['platform']} package that is registered now. Assemble "
+                                 "the packages again on GitHub, or register the package with its version")
+            record = load(made)
         if package in packages:
             raise ValueError(f"--platform-record has two records for {package['platform']}")
         if set(record["files"]) != set(release_records.release_files(version, [package])):
             raise ValueError(f"{path} is not the record of {package['file']} and its sources")
         packages.append(package)
         others.update(record["files"])
-        origins[package["platform"]] = {k: record[k] for k in ("repo", "tag")}
+        others[package["file"]] = {**others[package["file"]], **{k: record[k] for k in MADE_FROM if k in record}}
+        origins[package["platform"]] = {k: record.get("registered", record)[k] for k in ("repo", "tag")}
     packages.sort(key=lambda p: list(release_records.EXTENSIONS).index(p["platform"]))
     if not packages:
         raise ValueError("A release without a Windows package needs --platform-record")

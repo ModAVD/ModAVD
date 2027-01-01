@@ -1310,6 +1310,34 @@ class ReleaseChecks(unittest.TestCase):
                     release.platforms(args)
             self.assertEqual(state(), windows)
 
+    def test_linux_package_that_got_its_version_in_the_packaging_run(self):
+        """What is taken in names the registration only. The files, and the components to announce, are in the records of the run."""
+        out, (record,), args = self.platform_output(True)
+        made = release.load(record)
+        registered = {"repo": made.pop("repo"), "tag": made.pop("tag"), "files": {"ModAVD-linux-x64.tar.gz": "1" * 64, "ModAVD-linux-x64-sources.tar.gz": "2" * 64}}
+        made |= {"registered": registered, "components": {"manager": "1.13.0", "digitalis": "1.2.6"}}
+        release.save(record, {"platform": "linux-x64", "registered": registered})
+        with self.port_notes():
+            for there in (None, {**made, "registered": {**registered, "files": {}}}):   # not assembled there, or from another registration
+                if there:
+                    release.save(out / "platforms/linux-x64.json", there)
+                with self.assertRaisesRegex(ValueError, "did not put the version into the linux-x64 package that is registered now"):
+                    release.platforms(args)
+            release.save(out / "platforms/linux-x64.json", made)
+            release.platforms(args)
+            release.platforms(args)
+            name = "ModAVD-0.33.0-linux-x64.tar.gz"
+            assets = release.load(out / "release-assets.json")
+            self.assertEqual(assets[name], {**made["files"][name], "platform": "linux-x64", "full": False, "registered": registered, "components": made["components"]})
+            self.assertEqual(set(assets["ModAVD-0.33.0-linux-x64-sources.tar.gz"]), {"bytes", "sha256"})
+            self.assertEqual(release.release_records.recorded_packages("0.33.0", assets)[2]["file"], name)
+            self.assertEqual(release.load(out / "logs/platforms.json"), {"linux-x64": {k: registered[k] for k in ("repo", "tag")}})
+            text = (out / "release-notes.md").read_text(encoding="utf-8")
+            self.assertIn("### Linux x64\n\n这个包里的管理器是 1.13.0，Digitalis 是 1.2.6。\nThis package has Manager 1.13.0 and Digitalis 1.2.6.\n\n解压后运行", text)
+            release.save(out / "platforms/linux-x64.json", {**made, "components": {"manager": "1.13.0"}})
+            release.platforms(args)
+            self.assertIn("这个包里的管理器是 1.13.0。\nThis package has Manager 1.13.0.\n\n解压后运行", (out / "release-notes.md").read_text(encoding="utf-8"))
+
     def test_every_combination_of_platforms(self):
         """Windows with neither, either or both of the others: the table, the checksums, the records and the announcement
         follow, and what is not in this release is gone from its records."""

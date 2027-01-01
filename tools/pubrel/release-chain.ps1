@@ -8,7 +8,8 @@ release-chain.ps1：按本轮解析出的组件 Release 组装整包，准备 Mo
   续跑时复用本轮组件解析结果，并校验工具、构建输入和候选包；不会编译组件、改组件版本或发组件。
 
   引擎、窗口和共享文件按 config\package-inputs.json 登记的 Release 下载，不用给路径。Linux、macOS 的包也看这份登记表：
-  每个平台一节，登记的版本和这一版相同就带，否则不带。
+  每个平台一节，登记的版本和这一版相同就带，否则不带。没写版本的，上次没带过就带，由拼包的那次运行盖上这一版的版本号，
+  所以只有在 GitHub 上拼包的版本带得了。
 
   不在本机打包，用 GitHub 上拼好的：先跑到 -Until changelog，照最后打印的两条命令推分支、触发 package-windows.yml，
   跑完用同一条命令加 -PackageRun <运行号> 接着往下。只下载那次运行的记录，整包留在 GitHub 上；回归要测的包照打印的命令单独下。
@@ -468,6 +469,12 @@ function Assert-RegisteredInputs {
         }
     }
 }
+# 登记时没写版本的包，以前哪一版带过同一份；没带过是空的
+function Get-CarriedTag([string]$platform) {
+    $tag = & $Python -B -I -X utf8 (Join-Path $ToolRoot 'platform_packages.py') carried --version $Version --platform $platform --repository $Repository
+    if ($LASTEXITCODE) { Stop-Chain "查不出 $platform 登记的包以前带过没有（原因见上面）" }
+    "$tag".Trim()
+}
 # Windows 以外的平台，这一版带哪些：登记表里每个平台一行，写明带不带、从哪里取。给了目录就只看目录
 function Get-PlatformPlan {
     if ($DesktopAssets) {
@@ -482,13 +489,23 @@ function Get-PlatformPlan {
     $table = Read-InputTable
     foreach ($platform in @($table.Keys | Where-Object { $_ -cne 'win-x64' -and $table[$_] -is [Collections.IDictionary] } | Sort-Object)) {
         $entry = $table[$platform]
-        $included = $entry.version -ceq $Version -and [bool]$entry.package
-        $text = if ($included) { "带，取自 $($entry.package.repo) $($entry.package.tag)" }
-            elseif ($entry.version -cne $Version) { "不带（登记表里是 $($entry.version)）" } else { '不带（还没有登记打好的包）' }
+        if ($entry.package -and -not $entry.Contains('version')) {
+            # 版本号只在拼包的那次运行里盖一次，草稿也从那里取
+            $before = Get-CarriedTag $platform
+            $included = -not $before -and $OnGitHub -and -not $WithoutWindows -and -not $Route.Attachments
+            $text = if ($included) { "带，取自 $($entry.package.repo) $($entry.package.tag)，登记时没写版本，拼包时盖上 $Version" }
+                elseif ($before) { "不带（登记的包 $before 已经带过，没有换过）" }
+                else { '不带（登记时没写版本，只有在 GitHub 上拼 Windows 包的版本盖得上；这一版要带，就按它重新打包，写上 version 登记）' }
+        } else {
+            $included = $entry.version -ceq $Version -and [bool]$entry.package
+            $text = if ($included) { "带，取自 $($entry.package.repo) $($entry.package.tag)" }
+                elseif ($entry.Contains('version') -and $entry.version -cne $Version) { "不带（登记表里是 $($entry.version)）" } else { '不带（还没有登记打好的包）' }
+        }
         [pscustomobject]@{ Platform = $platform; Folder = ''; Included = $included; Text = $text }
     }
 }
-# 别的平台的包不下载：大小和哈希由 GitHub 说，内容在登记时由 desktop-package.yml 核过。返回：平台 -> 它的记录
+# 别的平台的包不下载：大小和哈希由 GitHub 说，内容在登记时由 desktop-package.yml 核过。返回：平台 -> 它的记录。
+# 登记时没写版本的，这里只记登记，盖好版本的文件在拼包的那次运行里，记录跟着它的别的记录来（platforms\<平台>.json）
 function Get-PlatformAssets([object[]]$plan) {
     $assets = [ordered]@{}
     foreach ($p in $plan | Where-Object Included) {
@@ -2323,7 +2340,7 @@ try {
     $platformPlan = @(Get-PlatformPlan)
     Note "平台：win-x64：$(if ($WithoutWindows) { '不带' } else { '带（标准包、full 包）' })；$(if ($platformPlan) { @($platformPlan | ForEach-Object { "$($_.Platform)：$($_.Text)" }) -join '；' } else { '登记表里没有别的平台' })"
     if ($WithoutWindows) {
-        if (-not @($platformPlan | Where-Object Included).Count) { Stop-Chain '一个平台都不带，没有可发的' }
+        if (-not @($platformPlan | Where-Object Included).Count) { Stop-Chain "一个平台都不带，没有可发的。$(@($platformPlan | ForEach-Object { "$($_.Platform)：$($_.Text)" }) -join '；')" }
         Assert-WithoutWindows
     }
     if ($Until -eq 'plan') { return }

@@ -1,7 +1,8 @@
 # Checks a finished Linux or macOS package when a pull request or main registers it in tools/pubrel/config/package-inputs.json:
 # downloads the registered files, holds them against the registered hashes and runs desktop_package.py on them. A release
 # only takes in a package whose job on main passed, and does not download it again (tools/pubrel/platform_packages.py
-# finds the job by its name). Run it by hand on main to check every registered package once more.
+# finds the job by its name). A package that is registered without a version is checked as 0.0.0, the one it has inside.
+# Run it by hand on main to check every registered package once more.
 name: Linux and macOS packages
 run-name: Linux and macOS packages ${{ github.event_name == 'pull_request' && format('of PR {0}', github.event.pull_request.number) || github.sha }}
 

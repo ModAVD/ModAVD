@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import plistlib
 import stat
 import subprocess
 import sys
@@ -211,6 +212,101 @@ class DesktopPackage(Assets):
         done = run()
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout.splitlines(), [f"{hashlib.sha256((self.dir / n).read_bytes()).hexdigest()}  {n}" for n in (PACKAGE, SOURCES)])
+
+
+class Unversioned(Assets):
+    """Registered without a version: the release that takes the package puts its own in."""
+    ROOT, PACKAGE, SOURCES = "ModAVD-0.0.0-linux-x64", "ModAVD-linux-x64.tar.gz", "ModAVD-linux-x64-sources.tar.gz"
+    TEXTS = {"README.md": "# ModAVD 0.0.0 \u00b7 Linux x64\n0.0.0.0 1.0.0.0 v0.0.0-20240101\n".encode(), "README.en.md": b"no version\n"}
+    COMPONENTS = {"manager": {"version": "1.13.0", "files": {}}, "digitalis": {"version": "1.2.6"}, "kernelsu": {"version": "3.3.2"}}
+
+    def setUp(self):
+        super().setUp()
+        self.write()
+
+    def write(self, *more, texts=None, files=None, **manifest):
+        texts = self.TEXTS | (texts or {})
+        listed = {name: {"size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "more": 1} for name, data in texts.items()}
+        data = {"version": "0.0.0", "platform": "linux-x64", "components": self.COMPONENTS, "files": listed if files is None else files, **manifest}
+        # A program can have 0.0.0 for any reason.
+        pack(self.dir / self.PACKAGE, [folder(self.ROOT), *(file(f"{self.ROOT}/{name}", raw) for name, raw in texts.items()),
+                                       file(f"{self.ROOT}/modavd-manifest.json", json.dumps(data).encode()), file(f"{self.ROOT}/modavd", b"\x7fELF\0 0.0.0 \0"),
+                                       folder(f"{self.ROOT}/lib"), file(f"{self.ROOT}/lib/a.so.1"), link(f"{self.ROOT}/lib/a.so", "a.so.1"),
+                                       file(f"{self.ROOT}/lib/{'long' * 30}"), *more])   # its path is in a header of its own
+        pack(self.dir / self.SOURCES, [file("src/main.go")])
+
+    def check(self, version="0.0.0"):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return desktop.check(version, self.dir, self.notes)
+
+    def stamp(self, version="1.2.3", name="made"):
+        target = self.dir.parent / name
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return target, desktop.stamp(version, self.dir, target, self.notes)
+
+    @staticmethod
+    def read(path):
+        with tarfile.open(path) as tar:
+            return {m.name: (m.type, m.mode, m.mtime, m.linkname, tar.extractfile(m).read() if m.isfile() else None) for m in tar}
+
+    def test_names_have_no_version(self):
+        self.assertEqual(set(self.check()), {self.PACKAGE, self.SOURCES})
+        with self.assertRaisesRegex(ValueError, "must hold exactly"):
+            self.check("1.2.3")
+        (self.dir / self.PACKAGE).rename(self.dir / "ModAVD-0.0.0-linux-x64.tar.gz")
+        self.refuse("must hold exactly ModAVD-linux-x64.tar.gz and ModAVD-linux-x64-sources.tar.gz")
+
+    def test_a_release_puts_its_version_in(self):
+        target, about = self.stamp()
+        self.assertEqual(about, {"platform": "linux-x64", "components": {"manager": "1.13.0", "digitalis": "1.2.6"}, "files": {
+            n: {"bytes": (target / n).stat().st_size, "sha256": hashlib.sha256((target / n).read_bytes()).hexdigest()} for n in (PACKAGE, SOURCES)}})
+        self.assertEqual((target / SOURCES).read_bytes(), (self.dir / self.SOURCES).read_bytes())
+        old, new = self.read(self.dir / self.PACKAGE), self.read(target / PACKAGE)
+        self.assertEqual([n.replace(self.ROOT, ROOT, 1) for n in old], list(new))
+        changed = {n.partition("/")[2] for n in old if old[n] != new[n.replace(self.ROOT, ROOT, 1)]}
+        self.assertEqual(changed, {"README.md", "modavd-manifest.json"})
+        readme = new[f"{ROOT}/README.md"][4]
+        self.assertEqual(readme, self.TEXTS["README.md"].replace(b"ModAVD 0.0.0", b"ModAVD 1.2.3"))
+        before, after = (json.loads(c[f"{r}/modavd-manifest.json"][4]) for c, r in ((old, self.ROOT), (new, ROOT)))
+        self.assertEqual(after, {**before, "version": "1.2.3", "files": {**before["files"], "README.md": {
+            "size": len(readme), "sha256": hashlib.sha256(readme).hexdigest(), "more": 1}}})
+        self.assertEqual(self.stamp(name="again")[1], about)   # nothing in it depends on the time
+
+    def test_the_version_may_not_be_anywhere_else(self):
+        """Found out when it is registered, not when it is released."""
+        for entry in (file(f"{self.ROOT}/about.json", b'{"v": "0.0.0"}'), file(f"{self.ROOT}/a/ModAVD-0.0.0.desktop"), link(f"{self.ROOT}/l", "../ModAVD-0.0.0-linux-x64/modavd"),
+                      file(f"{self.ROOT}/SHA256SUMS", hashlib.sha256(self.TEXTS["README.md"]).hexdigest().encode() + b"  README.md")):
+            self.write(entry)
+            with self.subTest(name=entry[0].name):
+                self.refuse(f"{entry[0].name.partition('/')[2]} would still say 0.0.0")
+        self.write(inputs={"package": "0.0.0"})
+        self.refuse("modavd-manifest.json would still say 0.0.0")
+        self.write(files={"README.md": "one without a size"})
+        self.check()
+        self.write(files={"README.md": {"size": 1, "sha256": "0" * 64}})
+        self.refuse("modavd-manifest.json does not list README.md as it is")
+        self.write(files=[hashlib.sha256(self.TEXTS["README.md"]).hexdigest()])
+        self.refuse("modavd-manifest.json would still")
+        self.write(version="1.2.3")
+        self.refuse("must say {'version': '0.0.0'")
+
+    def test_the_privacy_scan_opens_the_same_archives(self):
+        """It knows them by names with a version."""
+        home = b"-I/home/packager/src/x.h"
+        with mock.patch.object(desktop.os.path, "expanduser", return_value="/home/packager"):
+            self.check()
+            pack(self.dir / self.SOURCES, [file("src/window.tar", DesktopPackage.tar(file("config.log", home)))])
+            self.refuse("privacy scan found 1 files.*window.tar!config.log")
+            self.write(file(f"{self.ROOT}/modavd-gui", b"\0" + home + b"\0"))
+            self.refuse("privacy scan found 1 files.*!ModAVD-0.0.0-linux-x64/modavd-gui")
+
+    def test_the_announcement_needs_the_version_of_the_manager(self):
+        for components in ({}, None, {"digitalis": {"version": "1.2.6"}}, {"manager": {"version": "main"}}, {"manager": {}}, {"manager": "1.13.0"}):
+            self.write(components=components)
+            with self.subTest(components=components):
+                self.refuse("must have the version of the manager in components")
+        self.write(components={"manager": {"version": "1.13.0"}})
+        self.assertEqual(self.stamp()[1]["components"], {"manager": "1.13.0"})
 
 
 REGULAR, LINK = stat.S_IFREG | 0o644, stat.S_IFLNK | 0o755
@@ -435,6 +531,59 @@ class MacPackage(Assets):
                 (self.notes.parent / "ports" / folder).mkdir(parents=True)
                 (self.notes.parent / "ports" / folder / "RELEASE-NOTES.md").write_text(f"{folder} 的说明\n", encoding="utf-8")
                 self.assertEqual(desktop.release_notes(platform), f"{folder} 的说明")
+
+
+class UnversionedMac(Assets):
+    """The same for macOS. The manager comes from its official component, so the version of the package is in no signed file."""
+    PLIST = "ModAVD.app/Contents/Info.plist"
+    FILES, UNITS, record, write = MacPackage.FILES, MacPackage.UNITS, staticmethod(MacPackage.record), MacPackage.write
+
+    def setUp(self):
+        super().setUp()
+        self.pack()
+        pack(self.dir / "ModAVD-macos-arm64-sources.tar.gz", [file("src/main.go")])
+
+    def pack(self, more={}, inventory={}, **options):
+        plist = plistlib.dumps({"CFBundleVersion": "1.13.0", "CFBundleShortVersionString": "1.13.0"})
+        manifest = json.dumps({"schema": 1, "version": "0.0.0", "build": "1.2.0", "platform": "macos-arm64", "components": {"manager": {"version": "1.13.0"}}}).encode()
+        listed = {"modavd-manifest.json": {"mode": 0o644, "type": "file", "bytes": len(manifest), "sha256": hashlib.sha256(manifest).hexdigest()}}
+        files = {"modavd-manifest.json": (REGULAR, manifest), self.PLIST: (REGULAR, plist), "README.zh-CN.txt": (REGULAR, b"ModAVD macOS ARM64\n"),
+                 "PACKAGE-MANIFEST.json": (REGULAR, json.dumps({"schema": 3, "version": "0.0.0", "files": listed, **inventory}).encode()), **more}
+        self.write(files, manifest={"version": "0.0.0", "units": [*self.UNITS, "README.zh-CN.txt", "PACKAGE-MANIFEST.json"]}, path=self.dir / "ModAVD-macos-arm64.zip", **options)
+
+    def check(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return desktop.check("0.0.0", self.dir, self.notes)
+
+    def test_a_release_puts_its_version_in(self):
+        self.check()
+        target = self.dir.parent / "made"
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            about = desktop.stamp("1.2.3", self.dir, target, self.notes)   # its own check holds every file against the updater's list
+        self.assertEqual((set(about["files"]), about["components"]), ({MAC, MAC_SOURCES}, {"manager": "1.13.0"}))
+        with zipfile.ZipFile(self.dir / "ModAVD-macos-arm64.zip") as old, zipfile.ZipFile(target / MAC) as new:
+            kept = lambda i: (i.filename, i.external_attr, i.create_system, i.date_time, i.compress_type)
+            self.assertEqual([kept(i) for i in old.infolist()], [kept(i) for i in new.infolist()])
+            self.assertEqual({n for n in old.namelist() if old.read(n) != new.read(n)}, {"modavd-manifest.json", "PACKAGE-MANIFEST.json", "modavd-update-manifest.json"})
+            self.assertEqual(new.read("ModAVD.app/Contents/Frameworks/Qt.framework/Qt"), b"Versions/Current/Qt")
+            installed, inventory, update = (json.loads(new.read(n)) for n in ("modavd-manifest.json", "PACKAGE-MANIFEST.json", "modavd-update-manifest.json"))
+            raw = new.read("modavd-manifest.json")
+            self.assertEqual([m["version"] for m in (installed, inventory, update)], ["1.2.3"] * 3)
+            self.assertEqual(inventory["files"]["modavd-manifest.json"], {"mode": 0o644, "type": "file", "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+            self.assertEqual(update["files"]["tools/modavd"]["xattrs"], {"com.apple.cs.CodeDirectory": "AA=="})
+
+    def test_a_signed_file_with_the_version_is_refused_when_it_is_registered(self):
+        """As a manager that was built from source has it"""
+        for style in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+            self.pack({self.PLIST: (REGULAR, plistlib.dumps({"CFBundleVersion": "0.0.0", "A": bytes(40)}, fmt=style))})
+            with self.subTest(style=style):
+                self.refuse(r"ModAVD.app/Contents/Info.plist would still say 0.0.0 .*Nothing signed can be changed: .*--manager-component")
+        self.pack(inventory={"manager": {"version": "0.0.0"}})
+        self.refuse("PACKAGE-MANIFEST.json would still say 0.0.0")
+        self.pack({"tools/netsimd": (stat.S_IFREG | 0o755, b"\0 0.0.0 \0")})
+        self.check()
+        self.pack({"tools/netsimd": (stat.S_IFREG | 0o755, b"\0/Users/someone/src/x.h\0")})
+        self.refuse("privacy scan found 1 files.*!tools/netsimd .home-path")
 
 
 if __name__ == "__main__":

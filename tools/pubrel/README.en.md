@@ -41,7 +41,7 @@ Windows Next packages use the latest stable `ModAVD/ModAVDDigitalis` release unl
 
 Build the engine and the window, upload them to a release of [ModAVDPrebuilts](https://github.com/ModAVD/ModAVDPrebuilts) with [`publish-prebuilt.ps1`](#where-to-build-and-uploading-the-result), then register the tag and the SHA-256 of each file in [`config/package-inputs.json`](config/package-inputs.json). What is not built again is not registered again; later versions go on using the old tag. After that, the Windows package is assembled without a local source tree, and the release chain takes the engine, the window and the shared files from the same table, without paths on its command line:
 
-- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The standard package, the full package, the source bundle and the records are one artifact each, kept for 30 days. The release chain [takes in the records](#continuing-with-a-package-from-github) with `-PackageRun`.
+- **GitHub Actions**: start [`package-windows.yml`](../../.github/workflows/package-windows.yml) by hand with the package version and a commit of the release branch whose release notes are already collected. It has read access only and creates no release. The standard package, the full package, the source bundle and the records are one artifact each, kept for 30 days. Linux and macOS packages that are registered [without a version](#without-a-version) get theirs in this run too, one artifact for each file. The release chain [takes in the records](#continuing-with-a-package-from-github) with `-PackageRun`.
 - **Locally**: `package-from-releases.ps1 -Version <version> -Content <commit> -WorkRoot <empty folder>` does the same. Add `-Rebuild` to assemble a published version again for comparison; in the workflow, tick `compare`.
 
 Where each input comes from:
@@ -148,7 +148,7 @@ On the maintainer's computer `release-chain.ps1` uses its own replay instead.
 
 ### Making the draft on GitHub
 
-After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the release commit (the merge commit of the release PR) and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases, and makes a draft, so nobody has to download the files and upload them again. [release.yml](../../RELEASING.en.md#releasing-on-github) and the maintainer's publish script start it and wait for it.
+After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml`](../../.github/workflows/release-draft.yml) by hand with the version, the release commit (the merge commit of the release PR) and the number of the `package-windows.yml` run. It takes the Windows packages and their sources from that run, those of Linux and macOS from the registered releases (or from the same run when they were registered without a version), and makes a draft, so nobody has to download the files and upload them again. [release.yml](../../RELEASING.en.md#releasing-on-github) and the maintainer's publish script start it and wait for it.
 
 - The files, their sizes and hashes and the release notes are those of `release/<version>.*` at the release commit. If one file does not match, no draft is made. The commit has to be in the history of the protected release branch.
 - If the version already has a draft or a release, it stops and changes nothing. If it fails halfway, delete the draft and run it again.
@@ -157,9 +157,9 @@ After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml
 
 ## Linux and macOS packages
 
-The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement and checks after publishing. The release chain does not download them; it records their sizes, their hashes and the release they come from. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): when its `version` is this release's and a `package` is registered, it is included; otherwise it is not, and the other platforms are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
+The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement and checks after publishing. The release chain does not download them; it records their sizes, their hashes and the release they come from. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): a registered `package` [without a `version`](#without-a-version) is included unless an earlier release had it; one with a `version` only in that release. When a platform is not included, the others are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
 
-What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). If it is too late for this version, nothing has to be made up for: put the next version in `version` and it goes out with that one.
+What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). Usually you write no version: register the package when it is done, and the next release takes it along. One with a `version` that came too late has to be built again for the next version.
 
 ### What to hand over
 
@@ -174,6 +174,30 @@ A folder with exactly two files, one folder for each platform:
 - **macOS package**: the update archive that [`ports/macos/release.py`](../../ports/macos/release.py) makes. The manager looks for updates under this file name (see the [macOS release guide](../../docs/macos/RELEASE.md)). The files are at the root of the ZIP, with Unix permissions. In `modavd-update-manifest.json` at the root, `format` is `modavd-macos-update-v1`, `platform` is `macos-arm64`, `version` is `X.Y.Z` (no v), `files` lists every file of the package, and `units` the folders and files that an update replaces as a whole: at least `sdk/emulator`, `ModAVD.app`, `tools` and `modavd-manifest.json`. The `modavd-manifest.json` in the package has the same version and platform. Ad-hoc signatures are enough; Developer ID and notarization are not required (see ModAVD/ModAVD#30). Run `release.py` without `--distribution`, and say in the announcement text how to allow the app when it is opened for the first time.
 - **Sources**: the corresponding source, a tar.gz for both platforms.
 - **Announcement text**: this platform's part of the announcement, with how to install the package and what else is needed. Chinese first, then English, at most 2000 characters, headings of level 4 or below, no HTML comments and no hashes. Get it into main first; it goes into the announcement unchanged.
+
+### Without a version
+
+Register the package when it is done and the next release takes it along, whatever its number will be. Only this is different:
+
+- The section of the table has no `version`. The files for Linux are called `ModAVD-linux-x64.tar.gz` and `ModAVD-linux-x64-sources.tar.gz`, those for macOS `ModAVD-macos-arm64.zip` and `ModAVD-macos-arm64-sources.tar.gz`.
+- Where the package would have the ModAVD version, it says `0.0.0`. That may only be here: for Linux the outermost folder `ModAVD-0.0.0-linux-x64/`, `README.md`, `README.en.md` and `modavd-manifest.json`; for macOS `README.zh-CN.txt`, `modavd-manifest.json`, `PACKAGE-MANIFEST.json` and `modavd-update-manifest.json`. Run the packaging script as usual with the version `0.0.0`, then rename the two files. The check finds it in other places, but does not look into programs: do not compile the ModAVD version into them.
+- Signed files cannot be changed. Make the macOS package with the official manager component (`ports/macos/package.py --manager-component`), whose `Info.plist` has the manager's own version. With a manager built from source, `Info.plist` has the ModAVD version, and the package is refused when it is registered.
+- `components` in `modavd-manifest.json` needs the version of the manager (`version` of `manager`), and that of Digitalis if it is in the package (`version` of `digitalis`). The release tools put them into the announcement, because they can be older than those in the Windows package.
+- Give `--version 0.0.0` to the commands below that check the package and fetch the inputs.
+- The announcement text does not name the ModAVD version. The sources only get another file name in the release, so do not write it in there either.
+
+What the release does:
+
+- The run that assembles the Windows packages (`package-windows.yml`) downloads the registered package, replaces `0.0.0` with its version, corrects the entries of the manifests that change, packs it again and checks it as that version. Packing twice can give other hashes, so this happens once in a release: its records, the checksums, the draft and the checks after publishing are all about these files.
+- The same package goes out once. `registered` in `release/<version>.assets.json` says which two registered files the package of that release was made from. When the last release with this platform was made from the ones that are registered now, the next release goes without, and the preflight says which one had it. Build and register another package, and the next release has it.
+- Only a release whose Windows packages are assembled on GitHub can do this. One that is packaged locally, has its records as attachments or [has no Windows](../../RELEASING.en.md#a-version-without-windows) goes without the package, and the preflight says why. To have it in there, build it for that version and register it with its `version`.
+- A release that waits for its test is not affected by a registration after its release PR is made. That package is for the next one.
+
+To see the result first, run this locally:
+
+```sh
+python3 -I tools/pubrel/platform_packages.py stamp --version X.Y.Z --assets <folder> --output <existing folder>
+```
 
 ### Check it yourself
 
@@ -226,7 +250,16 @@ Whoever builds the package decides where. Both ways start with the check above a
 Then:
 
 1. Tag the release `package-<platform>-vX.Y.Z`. Make a draft first, publish it when both files are uploaded and their hashes are right, and do not mark it as latest. In the main repository, mark it as a pre-release so that the in-app update does not see it early.
-2. Add `package` to your section, set `version` to the ModAVD version it goes with, and open a pull request. The `changelog.d` note that announces the package belongs in it too:
+2. Add `package` to your section and open a pull request. The `changelog.d` note that announces the package belongs in it too. [Without a version](#without-a-version), the tag has something else that tells your packages apart, such as the date:
+
+   ```json
+   "linux-x64": {
+     "package": {"repo": "ModAVD/ModAVD-PrismUI", "tag": "package-linux-x64-20270102", "files": {
+       "ModAVD-linux-x64.tar.gz": "<SHA-256>", "ModAVD-linux-x64-sources.tar.gz": "<SHA-256>"}}
+   }
+   ```
+
+   For one release only, set `version` to that ModAVD version:
 
    ```json
    "macos-arm64": {
@@ -237,7 +270,7 @@ Then:
    ```
 
 3. [`desktop-package.yml`](../../.github/workflows/desktop-package.yml) runs on the pull request and again on main: it downloads the two registered files, compares their hashes and runs the check. The release chain only takes a package that passed on main and stops otherwise; start the workflow by hand on main to check once more.
-4. That version is then released with the package. Sizes and digests come from the GitHub API and must be the registered ones. For another build, use another tag and register it again; the files of a registered release must not change. The file names have the ModAVD version in them, so a package that moves to the next version is built again for it.
+4. That version is then released with the package. Sizes and digests come from the GitHub API and must be the registered ones. For another build, use another tag and register it again; the files of a registered release must not change. When the file names have the ModAVD version in them, a package that moves to the next version is built again for it.
 
 In a version without the package of a platform, the notes of changes that concern only that platform (`ports/linux/` and `tests/linux/`, or `ports/macos/` and `tests/macos/`, and its section of the table; documentation, `.github/` and `tests/contracts/` in the same change make no difference) are held back for the next version that has it. This goes by the files changed in the commit that added the note, so put a note in the same pull request as its change, and do not mix in changes for other platforms: a note for both platforms is announced as soon as one of them is in.
 

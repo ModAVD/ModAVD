@@ -10,6 +10,8 @@ Checked: both files are regular and read to their end, every path in them is saf
 manifest names this version and platform, ports/<linux or macos>/RELEASE-NOTES.md can go into the announcement, and the
 privacy scan finds nothing. Home folders count as private here: any in the package, in the sources (upstream files name
 many) only the one of the user who runs this, so run it where the package was built.
+A package that is registered without a version is named ModAVD-linux-x64.tar.gz and so on, without X.Y.Z. Inside it says 0.0.0
+wherever a version belongs; --version 0.0.0 checks it. The release that takes it puts its own version in (stamp).
 Linux: everything is below ModAVD-X.Y.Z-linux-x64/, with modavd-manifest.json in it.
 macOS: the update archive of ports/macos/release.py. The files are at the root, with Unix permissions, and
 modavd-update-manifest.json lists every one of them as it is and the units that the updater replaces. Entries, paths, links
@@ -20,11 +22,13 @@ import argparse
 import contextlib
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import posixpath
 import re
+import shutil
 import stat
 import sys
 import tarfile
@@ -35,7 +39,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
 sys.path[:0] = [str(HERE), str(REPO / "scripts")]
 import privacy
-from release_records import EXTENSIONS, platform_package, port, release_files
+from release_records import UNVERSIONED, platform_package, port, release_files
 
 # title: the heading in the announcement. home: home folders, except those that name nobody.
 PLATFORMS = {
@@ -61,6 +65,10 @@ MAX_MANIFEST = 16 * 1024 ** 2
 MAX_NOTES = 2000
 MAX_LINK = 4096
 VERSION = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+# The only files that get the version of a release. In this order: a manifest may list the ones before it.
+STAMPED = ("README.md", "README.en.md", "README.zh-CN.txt", MANIFEST, "PACKAGE-MANIFEST.json", MACOS_MANIFEST)
+# UNVERSIONED as a version of its own, not as a part of 0.0.0.0 or v0.0.0-20240101 (a Go module).
+PLACEHOLDER = re.compile(rb"(?<![0-9.])" + re.escape(UNVERSIONED).encode() + rb"(?!\.?[0-9]|-[0-9])")
 
 
 def member_path(member, folder, where):
@@ -275,12 +283,14 @@ def scan(path, home):
     """The privacy scan of one of the files, with home folders matching `home` as one more rule. Not one of the scanner's
     own: Windows packages have reviewed upstream files that name some."""
     public = privacy.PUBLIC_RULES
+    # It opens these archives by their names, and only with a version in them.
+    name = path.name if re.match("ModAVD-[0-9]", path.name) else path.name.replace("ModAVD-", f"ModAVD-{UNVERSIONED}-", 1)
     try:
         if home:
             privacy.PUBLIC_RULES = {**public, "home-path": (home, ["/home/", "/Users/"])}
         privacy.use_rules(privacy.PRIVATE_RULES_FILE)
         with contextlib.redirect_stdout(sys.stderr):   # its progress; stdout has the hashes only
-            return privacy.scan_files([(path, path.name)], REPO / "scripts/privacy-allowlist.json")["failures"]
+            return privacy.scan_files([(path, name)], REPO / "scripts/privacy-allowlist.json")["failures"]
     finally:
         privacy.PUBLIC_RULES = public
         privacy.use_rules(privacy.PRIVATE_RULES_FILE)
@@ -290,6 +300,122 @@ def own_home(pattern):
     """The home folder of whoever runs this, as a pattern; None when it names nobody."""
     home = os.path.expanduser("~").rstrip("/") + "/"
     return re.escape(home) if home.isascii() and re.fullmatch(pattern, home) else None
+
+
+def root_folder(version, platform):
+    """What everything in the package is below; the macOS one has its files at the root."""
+    return "" if platform == "macos-arm64" else f"ModAVD-{version}-{platform}"
+
+
+def members(path, root):
+    """(path below `root`, opener) of every file and link of a checked package. The content of a link is its target."""
+    if path.name.endswith(".zip"):
+        with zipfile.ZipFile(path) as archive:
+            for info in archive.infolist():
+                if not info.is_dir():
+                    yield info.filename, lambda info=info: archive.open(info)
+        return
+    with tarfile.open(path, "r|gz") as archive:
+        for member in archive:
+            if not member.isdir():
+                name = member_path(member.name, False, path.name).removeprefix(root + "/")
+                yield name, lambda member=member: io.BytesIO(member.linkname.encode()) if member.issym() else archive.extractfile(member)
+
+
+def stamped_contents(path, platform, version):
+    """{path in the package: new content} that turns the package without a version at `path` into the one of `version`, and the versions
+    of the components to announce. Refused when something else in it would have to change as well. Programs are not looked at: 0.0.0 is
+    in many of them for other reasons."""
+    root, sha = root_folder(UNVERSIONED, platform), lambda raw: hashlib.sha256(raw).hexdigest()
+    old = {}
+    for name, opener in members(path, root):
+        if name in STAMPED:
+            with opener() as stream:
+                old[name] = stream.read()
+    made = {}
+    for name in (name for name in STAMPED if name in old):
+        if not name.endswith(".json"):
+            made[name] = PLACEHOLDER.sub(version.encode(), old[name])
+            continue
+        data = check_manifest(old[name], name, {"version": UNVERSIONED}, path.name)
+        files = data.get("files", {})
+        for changed, raw in made.items():
+            entry = files.get(changed) if isinstance(files, dict) else None
+            if isinstance(entry, dict):
+                size = "bytes" if "bytes" in entry else "size"
+                if (entry.get(size), entry.get("sha256")) != (len(old[changed]), sha(old[changed])):
+                    raise ValueError(f"{path.name}: {name} does not list {changed} as it is")
+                entry.update({size: len(raw), "sha256": sha(raw)})
+        data["version"] = version
+        made[name] = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    left = re.compile(b"|".join([PLACEHOLDER.pattern, *(sha(raw).encode() for name, raw in old.items() if raw != made[name])]))
+    wrong = []
+    for name, opener in members(path, root):
+        raw = made.get(name)
+        if raw is None:
+            with opener() as stream:
+                raw = stream.read(1 << 20)
+                program = b"\0" in raw and not name.endswith("/Info.plist")
+                raw = b"" if program else raw + stream.read()
+        if left.search(name.encode()) or left.search(raw):
+            wrong.append(name)
+    if wrong:
+        raise ValueError(f"{path.name}: {', '.join(wrong[:20])} would still say {UNVERSIONED} in a release, or have the SHA-256 of a file that changes with "
+                         f"the version. Only {', '.join(STAMPED)} may. Nothing signed can be changed: a macOS package has to take the manager from "
+                         "its official component (ports/macos/package.py --manager-component), whose Info.plist has the manager's own version")
+    return made, announced(json.loads(made[MANIFEST]), path.name)
+
+
+def announced(manifest, where):
+    """{component: version} that the announcement names. They can be older than those of the Windows packages in the same release."""
+    listed = manifest.get("components")
+    found = {name: listed[name].get("version") for name in ("manager", "digitalis") if isinstance(listed, dict) and isinstance(listed.get(name), dict)}
+    if "manager" not in found or not all(re.fullmatch(VERSION, str(version)) for version in found.values()):
+        raise ValueError(f"{where}: {MANIFEST} must have the version of the manager in components, for the announcement: {found}")
+    return found
+
+
+def stamp_tar(source, target, old_root, new_root, made):
+    with (tarfile.open(source, "r|gz") as old, target.open("wb") as raw, gzip.GzipFile("", "wb", 6, raw, mtime=0) as packed,
+          tarfile.open(fileobj=packed, mode="w") as new):
+        for member in old:
+            name = member_path(member.name, member.isdir(), source.name)
+            if name is None:
+                continue
+            name = name.removeprefix(old_root)   # /README.md, or nothing for the folder itself
+            entry = tarfile.TarInfo(new_root + name)
+            entry.type = tarfile.REGTYPE if member.isfile() else member.type
+            entry.mode, entry.mtime, entry.linkname = member.mode, member.mtime, member.linkname
+            content = made.get(name[1:])
+            entry.size = member.size if content is None else len(content)
+            new.addfile(entry, None if not member.isfile() else old.extractfile(member) if content is None else io.BytesIO(content))
+
+
+def stamp_zip(source, target, made):
+    with zipfile.ZipFile(source) as old, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as new:
+        for info in old.infolist():
+            entry, content = zipfile.ZipInfo(info.filename, info.date_time), made.get(info.filename)
+            entry.create_system, entry.external_attr, entry.compress_type = info.create_system, info.external_attr, info.compress_type
+            entry.file_size = info.file_size if content is None else len(content)
+            with old.open(info) if content is None else io.BytesIO(content) as stream, new.open(entry, "w") as out:
+                shutil.copyfileobj(stream, out, 1 << 20)
+
+
+def stamp(version, source, target, notes=None):
+    """Make the two files of `version` in the new folder `target` out of those without a version in `source`, and check them like any
+    others. The sources only get another name. Returns what a release records about them. zlib does not pack alike on every machine:
+    do this once for a release, and hand on these very files."""
+    source, target, platform = Path(source), Path(target), platform_of(UNVERSIONED, source)
+    (old, old_sources), (new, new_sources) = (release_files(v, [platform_package(v, platform)]) for v in (UNVERSIONED, version))
+    made, components = stamped_contents(source / old, platform, version)
+    target.mkdir()
+    if platform == "macos-arm64":
+        stamp_zip(source / old, target / new, made)
+    else:
+        stamp_tar(source / old, target / new, root_folder(UNVERSIONED, platform), root_folder(version, platform), made)
+    shutil.copyfile(source / old_sources, target / new_sources)
+    return {"platform": platform, "components": components, "files": {
+        name: {"bytes": (target / name).stat().st_size, "sha256": digest} for name, digest in check(version, target, notes).items()}}
 
 
 def platform_of(version, directory):
@@ -321,9 +447,11 @@ def check(version, directory, notes=None):
     if platform == "macos-arm64":
         check_macos_package(directory / package, version)
     else:
-        manifest = check_archive(directory / package, package.removesuffix(EXTENSIONS[platform]))
+        manifest = check_archive(directory / package, root_folder(version, platform))
         check_manifest(manifest, MANIFEST, {"version": version, "platform": platform}, package)
     check_archive(directory / sources)
+    if version == UNVERSIONED:
+        stamped_contents(directory / package, platform, "1.0.0")   # any version: a release must be able to do the same
     release_notes(platform, notes)
     home = PLATFORMS[platform]["home"]
     if failures := scan(directory / package, home) + scan(directory / sources, own_home(home)):
@@ -334,7 +462,7 @@ def check(version, directory, notes=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--version", required=True)
+    parser.add_argument("--version", required=True, help=f"{UNVERSIONED} for a package without a version")
     parser.add_argument("--assets", required=True, type=Path, help="folder with exactly the package and its sources")
     args = parser.parse_args()
     try:
