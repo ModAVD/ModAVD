@@ -161,7 +161,7 @@ python -B -I tools/pubrel/ci_package.py package --version <版本> --run <运行
 
 Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` 打好，发版工具只接收：放进同一份草稿、校验表、公告和发布后的核对。发版链不下载它们，只记大小、哈希和从哪个 Release 取。每版带不带，看 [`config/package-inputs.json`](config/package-inputs.json) 里各平台自己的一节（`linux-x64`、`macos-arm64`）：登记了 `package`、[没写 `version`](#不写版本号)的，没带过就带；写了的，`version` 等于这一版才带。这一版不带，其余平台照常发。两个平台互不影响，可以只带一个。发版链的预检会逐个写明带不带、从哪里取。改登记表自己那一节就够，不用改这里的脚本。
 
-做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。一般不写版本号，做好就登记，下一次发版自动带上。写了 `version` 又没赶上的，要按下一版重新打包。
+做包的人从头到尾要做的：[取输入](#取输入)、写好公告片段、打包、[自查](#自查)、[发到 Release 并登记](#出包和登记)。一般不写版本号，做好就登记，下一个在 GitHub 上拼 Windows 包的版本会自动带上。写了 `version` 又没赶上的，要按下一版重新打包。
 
 ### 交什么
 
@@ -179,7 +179,7 @@ Linux x64 的包由 `ports/linux/` 打好，macOS arm64 的由 `ports/macos/` �
 
 ### 不写版本号
 
-包做好就登记，下一次发版自动带上，不用猜下一版是几。和写版本号的只差这几处：
+包做好就登记，下一个在 GitHub 上拼 Windows 包的版本会自动带上，不用猜它是几。和写版本号的只差这几处：
 
 - 登记表那一节不写 `version`。Linux 的两个文件叫 `ModAVD-linux-x64.tar.gz`、`ModAVD-linux-x64-sources.tar.gz`，macOS 的叫 `ModAVD-macos-arm64.zip`、`ModAVD-macos-arm64-sources.tar.gz`。
 - 包里该写整包版本的地方写 `0.0.0`，只能在这些地方：Linux 的最外层目录 `ModAVD-0.0.0-linux-x64/`、`README.md`、`README.en.md`、`modavd-manifest.json`；macOS 的 `README.zh-CN.txt`、`modavd-manifest.json`、`PACKAGE-MANIFEST.json`、`modavd-update-manifest.json`。打包脚本照常跑，版本号给 `0.0.0`，最后给两个文件改名。自查会找出写在别处的；程序里的不查，不要把整包版本编进程序。

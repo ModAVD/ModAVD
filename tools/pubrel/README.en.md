@@ -159,7 +159,7 @@ After the release PR is merged into `release/<X>.<Y>`, start [`release-draft.yml
 
 The Linux x64 package is built by `ports/linux/`, the macOS arm64 one by `ports/macos/`. The release tools only take them in: into the same draft, checksums, announcement and checks after publishing. The release chain does not download them; it records their sizes, their hashes and the release they come from. Whether a release has one depends on that platform's own section of [`config/package-inputs.json`](config/package-inputs.json) (`linux-x64`, `macos-arm64`): a registered `package` [without a `version`](#without-a-version) is included unless an earlier release had it; one with a `version` only in that release. When a platform is not included, the others are released as usual. The two do not depend on each other, and a release can have just one. The preflight of the release chain says for each whether it is in and where the package comes from. Changing your own section is enough; the scripts here stay as they are.
 
-What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). Usually you write no version: register the package when it is done, and the next release takes it along. One with a `version` that came too late has to be built again for the next version.
+What whoever builds a package does, from start to end: [fetch the inputs](#fetch-the-inputs), write the announcement text, build, [check it](#check-it-yourself), and [publish and register it](#build-and-register). Usually you write no version: register the package when it is done, and the next release whose Windows packages are assembled on GitHub takes it along. One with a `version` that came too late has to be built again for the next version.
 
 ### What to hand over
 
@@ -177,7 +177,7 @@ A folder with exactly two files, one folder for each platform:
 
 ### Without a version
 
-Register the package when it is done and the next release takes it along, whatever its number will be. Only this is different:
+Register the package when it is done, and the next release whose Windows packages are assembled on GitHub takes it along, whatever its number will be. Only this is different:
 
 - The section of the table has no `version`. The files for Linux are called `ModAVD-linux-x64.tar.gz` and `ModAVD-linux-x64-sources.tar.gz`, those for macOS `ModAVD-macos-arm64.zip` and `ModAVD-macos-arm64-sources.tar.gz`.
 - Where the package would have the ModAVD version, it says `0.0.0`. That may only be here: for Linux the outermost folder `ModAVD-0.0.0-linux-x64/`, `README.md`, `README.en.md` and `modavd-manifest.json`; for macOS `README.zh-CN.txt`, `modavd-manifest.json`, `PACKAGE-MANIFEST.json` and `modavd-update-manifest.json`. Run the packaging script as usual with the version `0.0.0`, then rename the two files. The check finds it in other places, but does not look into programs: do not compile the ModAVD version into them.
