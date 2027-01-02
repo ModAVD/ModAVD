@@ -1,0 +1,620 @@
+From c35f80a49b6fcb4a580d04baec3a9a14c54a5d74 Mon Sep 17 00:00:00 2001
+From: Ji Mao Cai <44921326+jinghero@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 04:24:59 +0800
+Subject: [PATCH] =?UTF-8?q?=E8=AE=A9=20Windows=20=E6=96=B0=E5=BC=95?=
+ =?UTF-8?q?=E6=93=8E=E5=9C=A8=E9=A6=96=E6=AC=A1=E6=98=A0=E5=B0=84=E6=97=B6?=
+ =?UTF-8?q?=E6=8F=90=E4=BA=A4=E5=AE=A2=E4=BD=93=E5=86=85=E5=AD=98?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+启用实验后，WHPX 在映射前提交这段地址需要的内存。客体交回空闲页时仍按原有方式回收物理页，已拿到的提交额度保留到退出。
+
+为设备读写准备好跨块的缓冲区。快照和转储前先提交整段主存。调试命令写文件前先检查提交额度，导出单段物理主存只准备要读的范围。
+
+默认关闭。只有启用按块映射且程序旁有 modavd-lazy-ram.enabled 时才会使用。
+
+Refs ModAVD/ModAVD#254
+Refs ModAVD/ModAVD#940
+---
+ dump/dump.c                 |   8 ++
+ hw/virtio/virtio-balloon.c  |  17 ++-
+ include/qemu/osdep.h        |   8 +-
+ migration/ram.c             |  14 +++
+ system/cpus.c               |  53 +++++++++
+ system/physmem.c            |  21 +++-
+ target/i386/whpx/whpx-all.c |  50 +++++++-
+ util/oslib-win32.c          | 231 +++++++++++++++++++++++++++++++++++-
+ 8 files changed, 390 insertions(+), 12 deletions(-)
+
+diff --git a/dump/dump.c b/dump/dump.c
+index 05cf8e9..79a53d4 100644
+--- a/dump/dump.c
++++ b/dump/dump.c
+@@ -2156,6 +2156,14 @@ void qmp_dump_guest_memory(bool paging, const char *protocol,
+         return;
+     }
+ 
++#ifdef _WIN32
++    /* Raw dump writers can pass guest memory to the kernel directly. */
++    if (!qemu_win32_lazy_pin()) {
++        error_setg(errp, "Cannot commit WHPX RAM for memory dump");
++        return;
++    }
++#endif
++
+     if (strstart(protocol, "fd:", &p)) {
+         fd = monitor_get_fd(monitor_cur(), p, errp);
+         if (fd == -1) {
+diff --git a/hw/virtio/virtio-balloon.c b/hw/virtio/virtio-balloon.c
+index 6cb5093..bce8689 100644
+--- a/hw/virtio/virtio-balloon.c
++++ b/hw/virtio/virtio-balloon.c
+@@ -636,7 +636,22 @@ static void virtio_balloon_handle_report(VirtIODevice *vdev, VirtQueue *vq)
+     }
+ #endif
+ 
+-    while ((elem = virtqueue_pop(vq, sizeof(VirtQueueElement)))) {
++    for (;;) {
++#ifdef _WIN32
++        /* The report contains free addresses, not a DMA payload. */
++        if (unlikely(qemu_win32_lazy_enabled)) {
++            qemu_win32_lazy_reporting(true);
++        }
++#endif
++        elem = virtqueue_pop(vq, sizeof(VirtQueueElement));
++#ifdef _WIN32
++        if (unlikely(qemu_win32_lazy_enabled)) {
++            qemu_win32_lazy_reporting(false);
++        }
++#endif
++        if (!elem) {
++            break;
++        }
+         unsigned int i;
+ #ifdef _WIN32
+         g_autofree Win32BalloonReport *job = NULL;
+diff --git a/include/qemu/osdep.h b/include/qemu/osdep.h
+index cd59971..c3842b4 100644
+--- a/include/qemu/osdep.h
++++ b/include/qemu/osdep.h
+@@ -548,7 +548,13 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+                           bool noreserve);
+ void qemu_anon_ram_free(void *ptr, size_t size);
+ #ifdef _WIN32
+-/* Reported private pages only: neither zero fill nor decommit is implied. */
++/* Experimental, enabled only after x86 WHPX initializes successfully. */
++extern bool qemu_win32_lazy_enabled;
++void *qemu_win32_lazy_alloc(size_t size, uint64_t *align);
++bool qemu_win32_lazy_prepare(void *addr, size_t len);
++void qemu_win32_lazy_ensure(void *addr, size_t len);
++void qemu_win32_lazy_reporting(bool active);
++bool qemu_win32_lazy_pin(void);
+ bool qemu_win32_trim_reported_pages(void *addr, size_t size, bool preserve);
+ #endif
+ int qemu_shm_alloc(size_t size, Error **errp);
+diff --git a/migration/ram.c b/migration/ram.c
+index 35a4126..e045aa0 100644
+--- a/migration/ram.c
++++ b/migration/ram.c
+@@ -3520,6 +3520,13 @@ static int ram_save_setup(QEMUFile *f, void *opaque, Error **errp)
+     RAMBlock *block;
+     int ret, max_hg_page_size;
+ 
++#ifdef _WIN32
++    if (!qemu_win32_lazy_pin()) {
++        error_setg(errp, "Cannot commit WHPX RAM for migration");
++        return -ENOMEM;
++    }
++#endif
++
+     assert(!migration_in_colo_state());
+ 
+     if (ram_init_all(rsp, errp) != 0) {
+@@ -4166,6 +4173,13 @@ void colo_release_ram_cache(void)
+  */
+ static int ram_load_setup(QEMUFile *f, void *opaque, Error **errp)
+ {
++#ifdef _WIN32
++    if (!qemu_win32_lazy_pin()) {
++        error_setg(errp, "Cannot commit WHPX RAM for migration");
++        return -ENOMEM;
++    }
++#endif
++
+     xbzrle_load_setup();
+     ramblock_recv_map_init();
+ 
+diff --git a/system/cpus.c b/system/cpus.c
+index 076fd35..f56bbd9 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -44,6 +44,10 @@
+ #include "system/runstate.h"
+ #include "system/cpu-timers.h"
+ #include "system/whpx.h"
++#ifdef _WIN32
++#include "system/address-spaces.h"
++#include "system/ramblock.h"
++#endif
+ #include "hw/core/boards.h"
+ #include "hw/core/hw-error.h"
+ #include "trace.h"
+@@ -865,6 +869,13 @@ void qmp_memsave(uint64_t addr, uint64_t size, const char *filename,
+         return;
+     }
+ 
++#ifdef _WIN32
++    if (size && !qemu_win32_lazy_pin()) {
++        error_setg(errp, "Cannot commit WHPX RAM for memory save");
++        return;
++    }
++#endif
++
+     f = fopen(filename, "wb");
+     if (!f) {
+         error_setg_file_open(errp, errno, filename);
+@@ -893,6 +904,41 @@ exit:
+     fclose(f);
+ }
+ 
++#ifdef _WIN32
++/* Physical reads of ordinary pc.ram need only the selected bytes. Aliases
++ * that cross sections and virtual debug reads can touch other RAM too. */
++static bool win32_prepare_pmemsave(uint64_t addr, uint64_t size)
++{
++    MemoryRegionSection section;
++    RAMBlock *block;
++    bool ok;
++
++    if (!qemu_win32_lazy_enabled || !size) {
++        return true;
++    }
++    if (size - 1 > UINT64_MAX - addr) {
++        return qemu_win32_lazy_pin();
++    }
++    section = memory_region_find(get_system_memory(), addr, size);
++    if (!section.mr) {
++        return qemu_win32_lazy_pin();
++    }
++    block = section.mr->ram_block;
++    if (section.mr == current_machine->ram &&
++        section.offset_within_address_space == addr &&
++        int128_eq(section.size, int128_make64(size)) &&
++        offset_in_ramblock(block, section.offset_within_region) &&
++        size <= block->used_length - section.offset_within_region) {
++        ok = qemu_win32_lazy_prepare(
++            ramblock_ptr(block, section.offset_within_region), size);
++    } else {
++        ok = qemu_win32_lazy_pin();
++    }
++    memory_region_unref(section.mr);
++    return ok;
++}
++#endif
++
+ void qmp_pmemsave(uint64_t addr, uint64_t size, const char *filename,
+                   Error **errp)
+ {
+@@ -900,6 +946,13 @@ void qmp_pmemsave(uint64_t addr, uint64_t size, const char *filename,
+     uint64_t l;
+     uint8_t buf[1024];
+ 
++#ifdef _WIN32
++    if (!win32_prepare_pmemsave(addr, size)) {
++        error_setg(errp, "Cannot commit WHPX RAM for memory save");
++        return;
++    }
++#endif
++
+     f = fopen(filename, "wb");
+     if (!f) {
+         error_setg_file_open(errp, errno, filename);
+diff --git a/system/physmem.c b/system/physmem.c
+index 70f4d61..034a337 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -2157,9 +2157,19 @@ static void ram_block_add(RAMBlock *new_block, Error **errp)
+                 goto out_unlock;
+             }
+         } else {
+-            new_block->host = qemu_anon_ram_alloc(new_block->max_length,
+-                                                  &new_block->mr->align,
+-                                                  shared, noreserve);
++#ifdef _WIN32
++            if (qemu_win32_lazy_enabled && !shared && !noreserve &&
++                !(new_block->flags & ~(RAM_MIGRATABLE | RAM_RESIZEABLE)) &&
++                !strcmp(memory_region_name(new_block->mr), "pc.ram")) {
++                new_block->host = qemu_win32_lazy_alloc(new_block->max_length,
++                                                        &new_block->mr->align);
++            }
++#endif
++            if (!new_block->host) {
++                new_block->host = qemu_anon_ram_alloc(new_block->max_length,
++                                                      &new_block->mr->align,
++                                                      shared, noreserve);
++            }
+             if (!new_block->host) {
+                 error_setg_errno(errp, errno,
+                                  "cannot set up guest memory '%s'",
+@@ -2736,6 +2746,11 @@ static void *qemu_ram_ptr_length(RAMBlock *block, ram_addr_t addr,
+                                     1, lock, is_write);
+     }
+ 
++#ifdef _WIN32
++    if (unlikely(qemu_win32_lazy_enabled)) {
++        qemu_win32_lazy_ensure(ramblock_ptr(block, addr), len ? len : 1);
++    }
++#endif
+     return ramblock_ptr(block, addr);
+ }
+ 
+diff --git a/target/i386/whpx/whpx-all.c b/target/i386/whpx/whpx-all.c
+index 8f6a800..62047de 100644
+--- a/target/i386/whpx/whpx-all.c
++++ b/target/i386/whpx/whpx-all.c
+@@ -1738,10 +1738,17 @@ static bool whpx_ram_touched(hwaddr pa) {
+         /* Another vCPU may have been faster. */
+         if (!test_bit(block, ram->mapped)) {
+             range = whpx_ram_block(ram, block);
+-            hr = whp_dispatch.WHvMapGpaRange(
+-                whpx_global.partition, ram->host + (range.GuestAddress - ram->pa),
+-                range.GuestAddress, range.SizeInBytes,
+-                WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute);
++            uint8_t *host = ram->host + (range.GuestAddress - ram->pa);
++            /* Never wait for the page file while holding whpx_ram_lock.
++             * Skip mapping on failure and take the normal unlocked retry. */
++            if (qemu_win32_lazy_enabled &&
++                !qemu_win32_lazy_prepare(host, range.SizeInBytes)) {
++                hr = E_OUTOFMEMORY;
++            } else {
++                hr = whp_dispatch.WHvMapGpaRange(
++                    whpx_global.partition, host, range.GuestAddress, range.SizeInBytes,
++                    WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite | WHvMapGpaRangeFlagExecute);
++            }
+             if (SUCCEEDED(hr)) {
+                 set_bit(block, ram->mapped);
+                 mapped = true;
+@@ -1784,7 +1791,7 @@ void whpx_ram_given_back(void* host, size_t size) {
+     ReleaseSRWLockExclusive(&whpx_ram_lock);
+ }
+ 
+-static bool whpx_map_on_touch(const MemoryRegion* mr) {
++static bool whpx_can_map_on_touch(void) {
+     static int enabled = -1;
+ 
+     if (enabled < 0) {
+@@ -1792,7 +1799,11 @@ static bool whpx_map_on_touch(const MemoryRegion* mr) {
+ 
+         enabled = whp_dispatch.WHvAdviseGpaRange && (!env || strcmp(env, "0"));
+     }
+-    return enabled && mr == current_machine->ram;
++    return enabled;
++}
++
++static bool whpx_map_on_touch(const MemoryRegion* mr) {
++    return whpx_can_map_on_touch() && mr == current_machine->ram;
+ }
+ 
+ static void whpx_ram_add(hwaddr pa, uint64_t size, void* host) {
+@@ -1842,6 +1853,9 @@ static void whpx_update_mapping(hwaddr start_pa, ram_addr_t size, void* host_va,
+     */
+ 
+     if (add) {
++        if (qemu_win32_lazy_enabled) {
++            qemu_win32_lazy_ensure(host_va, size);
++        }
+         hr = whp_dispatch.WHvMapGpaRange(whpx->partition,
+                                          host_va,
+                                          start_pa,
+@@ -2201,6 +2215,29 @@ static void whpx_set_kernel_irqchip(Object* obj, Visitor* v, const char* name, v
+     }
+ }
+ 
++/* The Next launcher passes a fixed set of environment variables. Keep the
++ * experiment local to one installation, independent of the working directory. */
++static bool whpx_lazy_ram_requested(void)
++{
++    static const wchar_t marker[] = L"modavd-lazy-ram.enabled";
++    g_autofree wchar_t *path = g_new(wchar_t, 32768);
++    DWORD len = GetModuleFileNameW(NULL, path, 32768);
++    wchar_t *name;
++    DWORD attrs;
++
++    if (!len || len >= 32768) {
++        return false;
++    }
++    name = wcsrchr(path, L'\\');
++    if (!name || name + 1 - path > 32768 - ARRAY_SIZE(marker)) {
++        return false;
++    }
++    memcpy(name + 1, marker, sizeof(marker));
++    attrs = GetFileAttributesW(path);
++    return attrs != INVALID_FILE_ATTRIBUTES &&
++           !(attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
++}
++
+ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+     struct whpx_state* whpx;
+     int ret;
+@@ -2396,6 +2433,7 @@ static int whpx_accel_init(AccelState* as, MachineState* ms) {
+     fprintf(stderr, "WHPX: guest APIC mode: %s\n",
+             whpx_x2apic ? "x2APIC" : whpx_irqchip_in_kernel() ? "xAPIC" : "in QEMU");
+ 
++    qemu_win32_lazy_enabled = whpx_lazy_ram_requested() && whpx_can_map_on_touch();
+     whpx_memory_init();
+ 
+     if (whp_dispatch.WHvSuspendPartitionTime) {
+diff --git a/util/oslib-win32.c b/util/oslib-win32.c
+index ad57481..2f66d6a 100644
+--- a/util/oslib-win32.c
++++ b/util/oslib-win32.c
+@@ -33,6 +33,7 @@
+ #include "trace.h"
+ #include "qemu/sockets.h"
+ #include "qemu/cutils.h"
++#include "qemu/atomic.h"
+ #include "qemu/error-report.h"
+ #include <malloc.h>
+ 
+@@ -44,6 +45,208 @@ static int get_allocation_granularity(void)
+     return system_info.dwAllocationGranularity;
+ }
+ 
++/*
++ * Windows x86 WHPX only. Committed units stay backed until teardown.
++ * Match the guest's reporting order (2 MiB). Unit zero contains the low
++ * read-only firmware aliases and always stays committed.
++ */
++#define LAZY_UNIT (2 * 1024 * 1024)
++static struct {
++    SRWLOCK lock;
++    uint8_t *base;
++    size_t size;
++    bool *present;
++    bool pinned;
++    void *handler;
++    void *reserve;
++} lazy_ram;
++
++bool qemu_win32_lazy_enabled;
++static __thread bool lazy_reporting;
++
++static bool lazy_contains(const void *addr)
++{
++    return lazy_ram.base &&
++           (uintptr_t)addr - (uintptr_t)lazy_ram.base < lazy_ram.size;
++}
++
++static bool lazy_commit(size_t unit, bool host)
++{
++    bool ok;
++
++    AcquireSRWLockExclusive(&lazy_ram.lock);
++    ok = qatomic_read(&lazy_ram.present[unit]);
++    if (!ok) {
++        void *addr = lazy_ram.base + unit * LAZY_UNIT;
++
++        ok = VirtualAlloc(addr, LAZY_UNIT, MEM_COMMIT, PAGE_READWRITE) != NULL;
++        if (!ok && host && lazy_ram.reserve) {
++            /* Prefer making progress on DMA if the system is low on commit. */
++            VirtualFree(lazy_ram.reserve, 0, MEM_RELEASE);
++            lazy_ram.reserve = NULL;
++            ok = VirtualAlloc(addr, LAZY_UNIT, MEM_COMMIT, PAGE_READWRITE) != NULL;
++        }
++        if (ok) {
++            qatomic_store_release(&lazy_ram.present[unit], true);
++        }
++    }
++    ReleaseSRWLockExclusive(&lazy_ram.lock);
++    return ok;
++}
++
++/* A cached CPU pointer can bypass the DMA mapper. Never swallow execute
++ * faults, protection faults or repeated failures at a committed address. */
++static LONG CALLBACK lazy_exception(EXCEPTION_POINTERS *info)
++{
++    const EXCEPTION_RECORD *rec = info->ExceptionRecord;
++    static __thread void *last;
++    static __thread uint64_t when;
++    uint8_t *addr;
++    MEMORY_BASIC_INFORMATION mbi;
++
++    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
++        rec->NumberParameters < 2 || rec->ExceptionInformation[0] > 1) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    addr = (uint8_t *)rec->ExceptionInformation[1];
++    if (!lazy_contains(addr) ||
++        !VirtualQuery(addr, &mbi, sizeof(mbi)) ||
++        (mbi.State != MEM_RESERVE &&
++         (mbi.Protect != PAGE_READWRITE ||
++          (last == addr && GetTickCount64() - when < 1000))) ||
++        !lazy_commit((addr - lazy_ram.base) / LAZY_UNIT, true)) {
++        return EXCEPTION_CONTINUE_SEARCH;
++    }
++    last = addr;
++    when = GetTickCount64();
++    return EXCEPTION_CONTINUE_EXECUTION;
++}
++
++void *qemu_win32_lazy_alloc(size_t size, uint64_t *align)
++{
++    uint8_t *base;
++
++    if (lazy_ram.base || size < 2 * LAZY_UNIT || size % LAZY_UNIT) {
++        return NULL;
++    }
++    base = VirtualAlloc(NULL, size, MEM_RESERVE, PAGE_READWRITE);
++    if (!base) {
++        return NULL;
++    }
++    lazy_ram.handler = AddVectoredExceptionHandler(1, lazy_exception);
++    if (!lazy_ram.handler ||
++        !VirtualAlloc(base, LAZY_UNIT, MEM_COMMIT, PAGE_READWRITE)) {
++        if (lazy_ram.handler) {
++            RemoveVectoredExceptionHandler(lazy_ram.handler);
++        }
++        VirtualFree(base, 0, MEM_RELEASE);
++        return NULL;
++    }
++    lazy_ram.reserve = VirtualAlloc(NULL, 16 * LAZY_UNIT, MEM_COMMIT,
++                                    PAGE_READWRITE);
++    lazy_ram.present = g_new0(bool, size / LAZY_UNIT);
++    lazy_ram.present[0] = true;
++    lazy_ram.size = size;
++    lazy_ram.pinned = false;
++    lazy_ram.base = base;
++    *align = MAX(get_allocation_granularity(), getpagesize());
++    fprintf(stderr, "WHPX: lazy RAM active, %zu MiB reserved\n", size >> 20);
++    return base;
++}
++
++/* WHPX has already unmapped the RAMBlock and drained its report worker. */
++static void lazy_release(void *ptr)
++{
++    if (ptr && ptr == lazy_ram.base) {
++        lazy_ram.base = NULL;
++        RemoveVectoredExceptionHandler(lazy_ram.handler);
++        if (lazy_ram.reserve) {
++            VirtualFree(lazy_ram.reserve, 0, MEM_RELEASE);
++        }
++        g_free(lazy_ram.present);
++    }
++}
++
++void qemu_win32_lazy_reporting(bool active)
++{
++    lazy_reporting = active;
++}
++
++/* The physical mapping may be clipped by the PCI hole or cross more than
++ * one host unit. Prepare all of it before mapping; never sleep here. */
++bool qemu_win32_lazy_prepare(void *addr, size_t len)
++{
++    if (!lazy_contains(addr) || !len) {
++        return true;
++    }
++    size_t offset = (uint8_t *)addr - lazy_ram.base;
++    if (len > lazy_ram.size - offset) {
++        return false;
++    }
++    size_t last = (offset + len - 1) / LAZY_UNIT;
++    for (size_t i = offset / LAZY_UNIT; i <= last; i++) {
++        if (!qatomic_load_acquire(&lazy_ram.present[i]) && !lazy_commit(i, false)) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* Kernel I/O cannot use the exception handler. Back the whole DMA buffer
++ * before returning it, except for the report itself (addresses only). */
++void qemu_win32_lazy_ensure(void *addr, size_t len)
++{
++    size_t start, end;
++
++    if (!lazy_contains(addr) || !len || lazy_reporting) {
++        return;
++    }
++    start = (uint8_t *)addr - lazy_ram.base;
++    end = start + MIN(len, lazy_ram.size - start);
++    for (size_t i = start / LAZY_UNIT; i <= (end - 1) / LAZY_UNIT; i++) {
++        if (qatomic_load_acquire(&lazy_ram.present[i])) {
++            continue;
++        }
++        if (!lazy_commit(i, true)) {
++            /* Kernel I/O requires committed pages. Release the allocator lock
++             * between attempts. This may wait for another process to free
++             * memory or for the Windows page file to grow. */
++            error_report("WHPX: waiting for host memory for a DMA buffer");
++            do {
++                Sleep(50);
++            } while (!lazy_commit(i, true));
++            info_report("WHPX: DMA memory available again");
++        }
++    }
++}
++
++/* Snapshot and dump I/O can pass RAM directly to the kernel. Complete
++ * all outstanding commitments and keep them until guest RAM is freed. */
++bool qemu_win32_lazy_pin(void)
++{
++    bool ok = true;
++
++    if (lazy_ram.base) {
++        AcquireSRWLockExclusive(&lazy_ram.lock);
++        if (!lazy_ram.pinned) {
++            ok = VirtualAlloc(lazy_ram.base, lazy_ram.size, MEM_COMMIT,
++                              PAGE_READWRITE) != NULL;
++            if (ok) {
++                lazy_ram.pinned = true;
++                if (lazy_ram.reserve) {
++                    VirtualFree(lazy_ram.reserve, 0, MEM_RELEASE);
++                    lazy_ram.reserve = NULL;
++                }
++                for (size_t i = 0; i < lazy_ram.size / LAZY_UNIT; i++) {
++                    qatomic_store_release(&lazy_ram.present[i], true);
++                }
++            }
++        }
++        ReleaseSRWLockExclusive(&lazy_ram.lock);
++    }
++    return ok;
++}
++
+ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+                           bool noreserve)
+ {
+@@ -70,6 +273,7 @@ void *qemu_anon_ram_alloc(size_t size, uint64_t *align, bool shared,
+ void qemu_anon_ram_free(void *ptr, size_t size)
+ {
+     trace_qemu_anon_ram_free(ptr, size);
++    lazy_release(ptr);
+     if (ptr) {
+         VirtualFree(ptr, 0, MEM_RELEASE);
+     }
+@@ -83,7 +287,7 @@ void qemu_anon_ram_free(void *ptr, size_t size)
+  * to the page file, and VirtualUnlock takes the pages out of the working set.
+  * DiscardVirtualMemory does both, but needs several milliseconds for 2 MiB.
+  */
+-bool qemu_win32_trim_reported_pages(void *addr, size_t size, bool preserve)
++static bool win32_trim_committed(void *addr, size_t size, bool preserve)
+ {
+     if (!preserve && !VirtualAlloc(addr, size, MEM_RESET, PAGE_READWRITE)) {
+         warn_report_once("balloon: MEM_RESET failed (%lu)",
+@@ -103,6 +307,31 @@ bool qemu_win32_trim_reported_pages(void *addr, size_t size, bool preserve)
+     return false;
+ }
+ 
++/* Only return pages already backed by this process. A never-touched
++ * reservation has no physical pages. Keep commitment monotonic even after
++ * the guest returns a block: cached DMA and kernel pointers stay valid. */
++bool qemu_win32_trim_reported_pages(void *addr, size_t size, bool preserve)
++{
++    if (!lazy_contains(addr) || !size) {
++        return win32_trim_committed(addr, size, preserve);
++    }
++    size_t offset = (uint8_t *)addr - lazy_ram.base;
++    if (size > lazy_ram.size - offset) {
++        return false;
++    }
++    size_t end = offset + size;
++    bool ok = true;
++    while (offset < end) {
++        size_t i = offset / LAZY_UNIT;
++        size_t n = MIN(end - offset, LAZY_UNIT - offset % LAZY_UNIT);
++        if (qatomic_load_acquire(&lazy_ram.present[i])) {
++            ok &= win32_trim_committed(lazy_ram.base + offset, n, preserve);
++        }
++        offset += n;
++    }
++    return ok;
++}
++
+ #ifndef _POSIX_THREAD_SAFE_FUNCTIONS
+ /* FIXME: add proper locking */
+ struct tm *gmtime_r(const time_t *timep, struct tm *result)
+-- 
+2.56.1.windows.2
+
