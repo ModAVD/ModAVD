@@ -359,6 +359,47 @@ class Pins(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not an eligible published Release"):
                 pins.resolve_records(policy, ["kernelsu"])
 
+    def test_community_interface_falls_back_to_the_newest_release_that_fits(self):
+        name, repo = "community_flutter", "ModAVD/ModAVD-FlutterUI"
+        published = [{"tag_name": tag, "prerelease": "-" in tag} for tag in
+                     ("v0.61.1-flutterui.1", "v1.0.1", "v1.0.2", "v1.1.0", "package-linux-x64-v0.64.0")] + [{"tag_name": "v2.0.0", "draft": True}]
+        asked = []
+
+        def misfit(bad):
+            def answer(key, pin):
+                asked.append(pin["tag"])
+                self.assertEqual((key, pin["repo"]), (name, repo))
+                return bad.get(pin["tag"], "")
+            return answer
+        self.assertEqual(pins.usable_community(name, repo, published, misfit({})), {"repo": repo, "tag": "v1.1.0"})
+        self.assertEqual(asked, ["v1.1.0"])   # nothing older is downloaded when the latest fits
+        asked.clear()
+        self.assertEqual(pins.usable_community(name, repo, published, misfit({"v1.1.0": "lacks ModAVD.exe", "v1.0.2": "no LICENSE"})),
+                         {"repo": repo, "tag": "v1.0.1", "latest": "v1.1.0", "unusable": "lacks ModAVD.exe"})
+        self.assertEqual(asked, ["v1.1.0", "v1.0.2", "v1.0.1"])
+        with self.assertRaisesRegex(ValueError, "none of its 4 releases can go into the full package; the latest: broken"):
+            pins.usable_community(name, repo, published, lambda *_: "broken")
+        with self.assertRaisesRegex(ValueError, "API unavailable"):   # not knowing is no reason to take an older one
+            pins.usable_community(name, repo, published, mock.Mock(side_effect=ValueError("API unavailable")))
+
+    def test_resolve_asks_only_about_community_interfaces_that_are_not_fixed(self):
+        policy, tags = pins.load_pins(), {name: pin["tag"] for name, pin in self.data["components"].items()}
+        policy["components"]["community_nuxtui"]["tag"] = tags["community_nuxtui"]
+        by_repo = {pin["repo"]: [{"tag_name": tags[name]}] for name, pin in policy["components"].items()}
+        by_repo["ModAVD/ModAVD-FlutterUI"].append({"tag_name": "v99.0.0"})
+        misfit = mock.Mock(side_effect=lambda name, pin: "other layout" if pin["tag"] == "v99.0.0" else "")
+        with mock.patch.object(pins, "release_list", side_effect=by_repo.__getitem__), mock.patch.object(pins, "published_assets"), \
+                mock.patch.object(pins, "manager_platforms"), mock.patch.object(pins, "github_tag_commit", return_value="a" * 40):
+            got = pins.resolve(policy, "1.0.0", misfit)["components"]
+        self.assertEqual(set(got), set(pins.REPOSITORIES))
+        self.assertEqual([call.args[0] for call in misfit.call_args_list], ["community_flutter"] * 2)
+        self.assertEqual(got["community_flutter"], {"repo": "ModAVD/ModAVD-FlutterUI", "tag": tags["community_flutter"], "commit": "a" * 40,
+                                                    "latest": "v99.0.0", "unusable": "other layout"})
+        self.assertNotIn("unusable", got["community_nuxtui"])
+        self.data["components"]["manager"].update(latest="v99.0.0", unusable="x")
+        with self.assertRaisesRegex(ValueError, "only a community interface"):
+            pins.parse_resolved(self.data)
+
     def test_resolution_reused_until_explicit_refresh(self):
         path = self.root / pins.RESOLVED_NAME
         args = SimpleNamespace(output=path, build="0.53.0", version="1.0.0", repository=None,
@@ -580,11 +621,11 @@ class Pins(unittest.TestCase):
             source.assert_not_called()
         with mock.patch.object(pins, "release_list", side_effect=ValueError("API unavailable")):
             with self.assertRaisesRegex(ValueError, "^API unavailable$"):
-                pins.resolve(pins.load_pins(), "1.0.0")
+                pins.resolve(pins.load_pins(), "1.0.0", None)
         with mock.patch.object(pins, "release_list", return_value=[{"tag_name": "v0.54.1"}]), \
                 mock.patch.object(pins, "published_assets", return_value=set()):
             with self.assertRaisesRegex(ValueError, "lacks ModAVDManager-0.54.1-win-x64.zip"):
-                pins.resolve(pins.load_pins(), "1.0.0")
+                pins.resolve(pins.load_pins(), "1.0.0", None)
 
     def test_release_notes_component_section_and_machine_comment(self):
         zh, en, kind = "主仓修复", "Product fix", "修复"

@@ -917,7 +917,9 @@ def resolve_components_command(args):
         if args.offline_components:
             raise ValueError("Offline component resolution needs a saved table or --components-dir")
         policy = pins.load_pins()
-        data = pins.resolve(policy, version)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".community-", dir=path.parent) as cache:
+            data = pins.resolve(policy, version, lambda name, pin: community_misfit(cache, name, pin))
     for number in sorted(set(getattr(args, "required_manager_pr", None) or [])):
         if number < 1:
             raise ValueError(f"Invalid required manager PR number: {number}")
@@ -1627,6 +1629,21 @@ def community_release(key, zip_path, tag):
         raise ValueError(f"{path.name}: file/directory collision")
     return {"repo": f"ModAVD/{pins.REPOSITORIES[key]}", "tag": tag, "zip": path.name, "zip_sha256": sha(path),
             "files": dict(sorted(files.items()))}
+
+
+def community_misfit(root, key, pin):
+    """Why this release of a community interface cannot go into the full package, or "". Downloads it below `root`; when that fails
+    it raises, and nothing is said about the package."""
+    repo, tag = pin["repo"], pin["tag"]
+    name = pins.required_names(key, tag)[0]
+    if name not in pins.published_assets(repo, tag):
+        return f"no {name}"
+    path = pins.ensure_assets(root, key, pin)[name]
+    try:
+        community_release(key, path, tag)
+    except (ValueError, zipfile.BadZipFile) as exc:
+        return str(exc)
+    return ""
 
 
 def community_parts(own):

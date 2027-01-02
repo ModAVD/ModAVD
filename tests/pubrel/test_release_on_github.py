@@ -247,7 +247,7 @@ class Release(unittest.TestCase):
         git(self.repo, "remote", "add", "origin", str(bare))
         self.hub = Hub(bare)
         self.hub.releases = [{"id": 1, "tag_name": "v1.2.0", "draft": False}]
-        self.manager, self.latest, self.files, self.change = COMPONENTS["components"]["manager"]["tag"], None, ["a"], "修好了 (#5)"
+        self.manager, self.latest, self.unusable, self.files, self.change = COMPONENTS["components"]["manager"]["tag"], None, None, ["a"], "修好了 (#5)"
         self.version, self.line, self.previous, self.new_window = "1.2.1", "1.2", "v1.2.0", {}
         self.platforms = {}   # {platform: what release-chain.ps1 recorded about its package}
         clock = itertools.count(0, 60)   # a minute passes each time somebody looks
@@ -330,6 +330,8 @@ class Release(unittest.TestCase):
         table["components"]["manager"]["tag"] = self.manager
         if self.latest:
             table["components"]["ime"]["latest"] = self.latest
+        if self.unusable:
+            table["components"]["community_flutter"].update(latest="v99.0.0", unusable=self.unusable)
         release.save(self.work / "components.resolved.json", table)
         for platform, record in self.platforms.items():
             release.save(self.work / f"platforms/{platform}.json", {"platform": platform, **record})
@@ -515,6 +517,14 @@ class Release(unittest.TestCase):
             self.assertNotIn(part, text)
         self.assertEqual(json.loads(plan)["components"]["ModAVD/ModAVDManager"], "v9.0.0")
 
+    def test_the_summary_says_when_a_community_interface_stays_behind(self):
+        self.unusable = "a.zip lacks <b>ModAVD.exe</b>"
+        self.plan()
+        text, tag = self.summary(), COMPONENTS["components"]["community_flutter"]["tag"]
+        self.assertIn(f"- **ModAVD/ModAVD-FlutterUI 用 {tag}，最新的 v99.0.0 放不进 full 包**：", text)
+        self.assertNotIn("<b>", text)
+        self.assertNotIn("ModAVD-FlutterUI 钉在", text)
+
     def test_the_summary_says_how_far_an_earlier_run_got(self):
         for place, where, left in (("push", "推过 `release-prep/1.2.1`", "拼包"), ("pull-request", "发版 PR [#1]", "等 CI、合并"), ("merge", "合了，还没公开", "建草稿"),
                                    ("publish", "已经公开，还没并回 main", "并回 main → 等关 issue"), ("merge-back", "也并回了 main", "等关 issue")):
@@ -567,7 +577,7 @@ class Release(unittest.TestCase):
             self.latest = "v7.1.0"
         for between, why in ((newer, "ModAVD/ModAVDManager 从 v1.0.0 变成 v9.0.0"), (self.move, "release/1.2 从 .* 前进到 "),
                              (replaced, "ModAVD/ModAVD-FlutterUI 的附件被换过：sha256:c+ 变成 sha256:d+；ModAVD/ModAVD-NuxtUI 的附件被换过"),
-                             (pinned, "ModAVD/ModAVDHostIME 钉在 v.*，它的最新版从 v7.0.0 变成 v7.1.0")):
+                             (pinned, "ModAVD/ModAVDHostIME 用的是 v.*，它的最新版从 v7.0.0 变成 v7.1.0")):
             self.setUp()
             self.latest = "v7.0.0"
             self.go(between=between, agree=f"和批准时看到的不一样了：{why}.*还什么都没推")

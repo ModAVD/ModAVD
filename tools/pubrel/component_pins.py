@@ -133,9 +133,11 @@ def parse_resolved(data, version=None, *, historical=False):
     if not isinstance(actual, str) or not VERSION.fullmatch("v" + actual) or (version is not None and actual != version):
         raise ValueError(f"Resolved component table is for {actual!r}, expected {version or 'X.Y.Z'}")
     for name, record in data["components"].items():
-        if (set(record) - {"repo", "tag", "commit", "latest"} or not isinstance(record.get("commit"), str)
+        if (set(record) - {"repo", "tag", "commit", "latest", "unusable"} or not isinstance(record.get("commit"), str)
                 or not COMMIT.fullmatch(record["commit"])):
             raise ValueError(f"Resolved component table: invalid fields or tag commit for {name}")
+        if "unusable" in record and (name not in COMMUNITY or "latest" not in record or not isinstance(record["unusable"], str)):
+            raise ValueError(f"Resolved component table: only a community interface can have an unusable latest release, not {name}")
         tag_key(name, record.get("tag"))
         if "latest" in record:
             tag_key(name, record["latest"])
@@ -199,23 +201,45 @@ def resolve_records(policy, names):
     return selected
 
 
+def usable_community(name, repo, published, misfit):
+    """The newest release of a community interface that can go into the full package, as its record. They change their packages
+    when they like, and that must not hold up ModAVD: an older one goes in again. misfit(name, pin) says why one cannot go in,
+    or ""; it raises when it cannot tell, for example without a network."""
+    tags = sorted({tag for release in published if (tag := eligible_tag(name, release))}, key=lambda tag: (tag_key(name, tag), tag), reverse=True)
+    why = ""
+    for tag in tags:
+        reason = misfit(name, {"repo": repo, "tag": tag})
+        if not reason:
+            return {"repo": repo, "tag": tag, **({"latest": tags[0], "unusable": why} if why else {})}
+        print(f"{repo} {tag}: 放不进 full 包：{reason}")
+        why = why or reason
+    raise ValueError(f"{repo}: none of its {len(tags)} releases can go into the full package; the latest: {why}")
+
+
 def freeze_commits(records):
     return {name: {**record, "commit": github_tag_commit(record["repo"], record["tag"])}
             for name, record in records.items()}
 
 
-def resolve(policy, version):
+def resolve(policy, version, misfit):
+    """misfit: see usable_community. One that is fixed in components.json is taken as it is."""
     manager = resolve_records(policy, ("manager",))
     pin = manager["manager"]
     manager_platforms(pin["tag"], published_assets(pin["repo"], pin["tag"]))
-    records = {**manager, **resolve_records(policy, (n for n in REPOSITORIES if n != "manager"))}
+    chosen = [n for n in COMMUNITY if not policy["components"][n].get("tag")]
+    records = {**manager, **resolve_records(policy, (n for n in REPOSITORIES if n != "manager" and n not in chosen))}
+    for name in chosen:
+        repo = policy["components"][name]["repo"]
+        records[name] = usable_community(name, repo, release_list(repo), misfit)
     return parse_resolved({"schema": 1, "version": version, "components": freeze_commits(records),
                            "sources": policy["sources"]}, version)
 
 
 def report_overrides(records):
     for record in records.values():
-        if "latest" in record:
+        if "unusable" in record:
+            print(f"{record['repo']}: 用 {record['tag']}，最新的 {record['latest']} 放不进 full 包")
+        elif "latest" in record:
             print(f"{record['repo']}: 固定在 {record['tag']}，最新是 {record['latest']}")
 
 

@@ -22,6 +22,8 @@
 
 如需暂缓某个组件，在 [`config/components.json`](config/components.json) 的组件条目下加 `"tag": "vX.Y.Z"`（InstallerX、社区界面使用各自标签）。没有 `tag` 就取最新；有则校验指定的 Release，同时记录「固定在 X，最新是 Y」。整包发版不回写这份配置。
 
+没有 `tag` 的社区界面，选的是放得进 full 包的最新一版：先下载最新那版，按拼包时的要求核一遍，少了文件、换了格式或附件改了名，就往前找上一个能用的。批准页写明用的是哪一版、最新那版为什么放不进去，解析表里记在 `unusable`。下载失败不算放不进去，照样停下。所有版本都放不进去也停下。
+
 ```powershell
 python -I tools/pubrel/release_tools.py resolve-components --version <整包版本> --output <工作目录>/components.resolved.json
 python -I tools/pubrel/release_tools.py fetch-components --resolved-components <工作目录>/components.resolved.json --component-cache <缓存目录> [--next-engine <Next ZIP>]
