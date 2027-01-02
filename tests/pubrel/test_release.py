@@ -168,6 +168,26 @@ def synthetic_window_source_baseline(root):
     return fixture, baseline, source, lock
 
 
+class PullRequestAuthors(unittest.TestCase):
+    def test_login_bot_and_failures(self):
+        def asked(answer):
+            out = io.StringIO()
+            with mock.patch.object(release.pins, "run", **answer) as run, contextlib.redirect_stdout(out):
+                login = release.pull_request_author("ModAVD/ModAVDManager", 168)
+            run.assert_called_once_with("gh", "api", "--hostname", "github.com", "repos/ModAVD/ModAVDManager/pulls/168")
+            return login, out.getvalue()
+        user = lambda login, kind="User": {"return_value": json.dumps({"user": {"login": login, "type": kind}})}
+        self.assertEqual(asked(user("some-one")), ("some-one", ""))
+        self.assertEqual(asked(user("dependabot[bot]", "Bot")), (None, ""))
+        self.assertEqual(asked(user("old--name")), (None, ""))
+        # a deleted account, no network, no gh, no answer: the release goes on without the name
+        for answer in ({"return_value": '{"user": null}'}, {"return_value": "not json"}, {"side_effect": ValueError("gh failed (1)")},
+                       {"side_effect": FileNotFoundError("gh")}, {"side_effect": subprocess.TimeoutExpired("gh", 240)}):
+            login, said = asked(answer)
+            self.assertIsNone(login)
+            self.assertIn("WARNING: ModAVD/ModAVDManager#168", said)
+
+
 class ReleaseChecks(unittest.TestCase):
     def folder(self):
         p = WORK / self._testMethodName
@@ -5916,6 +5936,16 @@ if (-not $stage) { throw 'No release Step 4' }
                                   "Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168)"),
                                  ("变更", "没起名的实例显示 emu-N", "An instance without a name shows as emu-N (#5)"),
                                  ("新增", "双击托盘图标隐藏或显示管理器窗口 (#188)", "Double-click the tray icon to hide or show the manager (#188)")])
+        # with the authors: whoever opened the pull request that added the file, also when the line names an issue (#188 is
+        # one, its pull request is #170); in the English line only; nobody for a direct commit
+        asked = []
+        credited, _ = release.new_fragments(mgr, "HEAD", "ModAVD/ModAVDManager",
+                                            author=lambda number: asked.append(number) or {168: "some-one"}.get(number))
+        self.assertEqual(asked, [168, 170])
+        self.assertEqual([zh for _, zh, _ in credited], [zh for _, zh, _ in items])
+        self.assertEqual([en for _, _, en in credited],
+                         ["Starting no longer hangs after raising the resolution (ModAVD/ModAVDManager#168, @some-one)",
+                          items[1][2], items[2][2]])
         self.assertEqual(release.commits_without_fragment(mgr, since, head),
                          ["补上英文 (#172)", "test: 慢的机器上不再偶尔失败 (#171)"])
         self.assertEqual(checks.check_fragments(mgr), 4)

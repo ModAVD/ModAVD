@@ -60,6 +60,7 @@ $arguments = @('changelog-collect', '--build', $Build, '--version', $Version, '-
     '--repository', $Repository)
 if ($History) { $arguments += @('--history', $History) }
 if ($ComponentsDir) { $arguments += @('--components-dir', $ComponentsDir) }
+else { $arguments += '--credit-authors' } # 英文条目写上 PR 作者，要联网查；-ComponentsDir 是离线准备，不查
 if ($ComponentCache) { $arguments += @('--component-cache', $ComponentCache) }
 if ($ResolvedComponents) { $arguments += @('--resolved-components', $ResolvedComponents) }
 if (-not ($ComponentsDir -or $ComponentCache)) {

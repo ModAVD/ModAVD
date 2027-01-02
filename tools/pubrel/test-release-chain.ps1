@@ -2625,6 +2625,7 @@ Write-Host '== collect-changelog.ps1 -Hold / -Unhold'
     $sent = if (Test-Path -LiteralPath (Join-Path $case 'args.txt')) { [IO.File]::ReadAllText((Join-Path $case 'args.txt')) } else { '' }
     Check ($sent.Contains('--hold ModAVD:a.fix.md --hold ModAVDManager:b.fix.md') -and
         $sent.Contains('--unhold ModAVDManager:576-next-keymap-live.fix.md')) "collect-changelog.ps1 splits a comma-joined -Hold / -Unhold into one --hold / --unhold each ($($sent.Trim()))"
+    Check $sent.Contains('--credit-authors') "collect-changelog.ps1 names the pull request authors when it is online ($($sent.Trim()))"
 }
 
 # ================= Invoke-ReplayWindow（只编窗口时窗口自己的补丁组，ModAVD#576）
