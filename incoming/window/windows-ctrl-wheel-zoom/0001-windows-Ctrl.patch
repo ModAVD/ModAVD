@@ -1,0 +1,1011 @@
+From ee3a8eb40588f9af1c02f82b471a0805aa4bf2ad Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 19:22:57 +0100
+Subject: [PATCH] =?UTF-8?q?windows:=20=E6=8C=89=E4=BD=8F=20Ctrl=20?=
+ =?UTF-8?q?=E6=BB=9A=E6=BB=9A=E8=BD=AE=E6=97=B6=E7=94=A8=E4=B8=A4=E6=A0=B9?=
+ =?UTF-8?q?=E6=89=8B=E6=8C=87=E7=BC=A9=E6=94=BE?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+只有鼠标键盘时没有办法双指缩放。上游的「按住 Ctrl 拖动」一按 Ctrl
+就冒出触点和连线，默认是关的（ModAVD#340）。
+
+按住 Ctrl 滚滚轮时，在鼠标两边按下两根手指，向上滚张开，向下滚合拢。
+手指沿着过鼠标的直线移动，鼠标指着的内容不动；靠近边缘时两根手指都
+落在画面里。走到头还在滚就抬起重新按下接着缩放。停止滚动、松开 Ctrl、
+窗口失去焦点、转屏或按下鼠标时两根手指一起抬起。
+
+代替滚轮的那根手指（ModAVD#862）先抬起再换成两根。两根手指登记成一块
+单独的触摸屏的触点，凡是会收回触摸屏触点的地方也会收回它们。按键方案
+绑了 Ctrl + 滚轮的照旧先执行方案。
+
+手指怎么走在 wheel-pinch.h，不依赖窗口系统，有单元测试。
+
+Refs ModAVD/ModAVD#1160
+---
+ .../android/skin/qt/emulator-qt-window.cpp    | 136 ++++++-
+ .../src/android/skin/qt/emulator-qt-window.h  |   7 +
+ .../modules/aemu-ui-window/CMakeLists.txt     |   1 +
+ .../include/android/wheel-pinch.h             | 327 +++++++++++++++
+ .../test/android/wheel-pinch_unittest.cpp     | 380 ++++++++++++++++++
+ 5 files changed, 846 insertions(+), 5 deletions(-)
+ create mode 100644 android/android-ui/modules/aemu-ui-window/include/android/wheel-pinch.h
+ create mode 100644 android/android-ui/modules/aemu-ui-window/test/android/wheel-pinch_unittest.cpp
+
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+index bec527da..b48d6576 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.cpp
+@@ -1116,6 +1116,15 @@ EmulatorQtWindow::EmulatorQtWindow(QWidget* parent)
+     connect(&mWheelFingerTimer, &QTimer::timeout, this, [this] {
+         moveWheelFinger(mWheelFinger.step(mWheelClock.nsecsElapsed() / 1e6));
+     });
++    mWheelPinchTimer.setTimerType(Qt::PreciseTimer);
++    mWheelPinchTimer.setInterval(android::WheelPinch::kStepMs);
++    connect(&mWheelPinchTimer, &QTimer::timeout, this, [this] {
++        // The release of Ctrl can go to a key binding or an input method.
++        if (!QGuiApplication::queryKeyboardModifiers().testFlag(Qt::ControlModifier)) {
++            mWheelPinch.finish();
++        }
++        moveWheelPinch(mWheelPinch.step(mWheelClock.nsecsElapsed() / 1e6));
++    });
+     mHeldMouseTimer.setTimerType(Qt::PreciseTimer);
+     mHeldMouseTimer.setSingleShot(true);
+     connect(&mHeldMouseTimer, &QTimer::timeout, this, [this] {
+@@ -1889,8 +1898,9 @@ void EmulatorQtWindow::releaseMouse() {
+ #endif  // __APPLE__
+ 
+ void EmulatorQtWindow::mouseMoveEvent(QMouseEvent* event) {
+-    // Without a button this would lift the finger that scrolls for the wheel.
+-    if (mWheelFinger.inUse() && !mHeldMouseTimer.isActive()) {
++    // Without a button this would lift the finger that scrolls for the wheel, and
++    // comes between the two that zoom for it.
++    if ((mWheelFinger.inUse() && !mHeldMouseTimer.isActive()) || mWheelPinch.inUse()) {
+         return;
+     }
+ 
+@@ -2060,6 +2070,9 @@ void EmulatorQtWindow::mousePressEvent(QMouseEvent* event) {
+     // Pen long press generates synthesized mouse events,
+     // which need to be filtered out
+     if (event->source() == Qt::MouseEventNotSynthesized) {
++        if (mWheelPinch.inUse()) {
++            liftWheelFinger();
++        }
+         if (mWheelFinger.inUse() && !mHeldMouseTimer.isActive()) {
+             const double rest = mWheelFinger.halt(mWheelClock.nsecsElapsed() / 1e6);
+             if (rest > 0) {
+@@ -3122,7 +3135,7 @@ void EmulatorQtWindow::handleTouchPoints(const QTouchEvent& touch,
+         auto phase = ModavdKeymap::Touch::Move;
+         switch (elem.state()) {
+             case QEventPoint::Pressed:
+-                // Together with the wheel's finger it would be a pinch.
++                // Together with the wheel's fingers it would be another gesture.
+                 liftWheelFinger();
+                 type = kEventTouchBegin;
+                 phase = ModavdKeymap::Touch::Down;
+@@ -3373,6 +3386,7 @@ void EmulatorQtWindow::slot_clearInstance() {
+     mDecoupledExitPolicy->markClosed();
+     mEngineExitTimer.stop();
+     mWheelFingerTimer.stop();
++    mWheelPinchTimer.stop();
+     mHeldMouseTimer.stop();
+     if (mEngineExitCleanup) {
+         auto cleanup = std::move(mEngineExitCleanup);
+@@ -6119,6 +6133,10 @@ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
+             (!mFishtankView || mFishtankView->contains(pos)) &&
+ #endif
+             mKeymap->wheelInput(modavdWheelDelta(event->angleDelta(), state), mods, pos)) {
++            // Only one direction may be bound, and the other one zoom.
++            if (mWheelPinch.inUse()) {
++                liftWheelFinger();
++            }
+             event->accept();
+             return;
+         }
+@@ -6209,7 +6227,14 @@ void EmulatorQtWindow::wheelEvent(QWheelEvent* event) {
+                event->buttons() == Qt::NoButton) {
+         // With a button held the mouse is a finger already.
+         if (!mHeldMouseTimer.isActive()) {
+-            turnWheelFinger(*event);
++            constexpr Qt::KeyboardModifiers kHeld = Qt::ShiftModifier | Qt::ControlModifier |
++                                                    Qt::AltModifier | Qt::MetaModifier;
++            // Another window has the keyboard: its Ctrl is not for this one.
++            if ((event->modifiers() & kHeld) == Qt::ControlModifier && isActiveWindow()) {
++                turnWheelPinch(*event);
++            } else {
++                turnWheelFinger(*event);
++            }
+         }
+     }
+ }
+@@ -6227,7 +6252,7 @@ void EmulatorQtWindow::turnWheelFinger(const QWheelEvent& event) {
+     const double dot = double(picture.height()) / guest.height();
+     // Android ignores 8 dp. The finger goes by whole pixels, here and there.
+     const double slop = 9 * (density > 0 ? density : 160) / 160.0 * dot + dot + 1;
+-    if (mWheelPicture != picture) {
++    if (mWheelPicture != picture || mWheelPinch.inUse()) {
+         liftWheelFinger();
+         mWheelPicture = picture;
+     }
+@@ -6249,6 +6274,9 @@ void EmulatorQtWindow::liftWheelFinger() {
+     if (mWheelFinger.inUse()) {
+         moveWheelFinger(mWheelFinger.lift(mWheelClock.nsecsElapsed() / 1e6));
+     }
++    if (mWheelPinch.inUse()) {
++        moveWheelPinch(mWheelPinch.lift(mWheelClock.nsecsElapsed() / 1e6));
++    }
+ }
+ 
+ void EmulatorQtWindow::moveWheelFinger(const android::WheelFinger::Events& events) {
+@@ -6267,6 +6295,104 @@ void EmulatorQtWindow::moveWheelFinger(const android::WheelFinger::Events& event
+     }
+ }
+ 
++void EmulatorQtWindow::turnWheelPinch(const QWheelEvent& event) {
++    const QRect picture = keymapContentRect();
++    const QSize guest = keymapGuestSize();
++    if (picture.isEmpty() || guest.isEmpty()) {
++        return;
++    }
++    if (mWheelPicture != picture || mWheelFinger.inUse()) {
++        liftWheelFinger();
++        mWheelPicture = picture;
++    }
++    if (!mWheelPinch.inUse()) {
++        mWheelClock.start();
++    }
++    const int density = getConsoleAgents()->settings->hw()->hw_lcd_density;
++    const double dot = double(picture.height()) / guest.height();
++    const double inch = (density > 0 ? density : 160) * dot;
++    const double dp = inch / 160;
++    const double side = std::min(picture.width(), picture.height());
++    // Android ignores 8 dp of each finger, and a pinch with less than 27 mm
++    // between them. They go by whole pixels, here and there.
++    const double rounding = dot + 1;
++    mWheelPinch.turn(event.angleDelta().y() / 120.0,
++                     {event.position().x(), event.position().y()},
++                     {double(picture.left()), double(picture.top()),
++                      double(picture.right()), double(picture.bottom()),
++                      9 * dp + rounding, 28 / 25.4 * inch + 2 * rounding,
++                      std::clamp(32 * dp, 0.05 * side, 0.12 * side)},
++                     mWheelClock.nsecsElapsed() / 1e6);
++    if (mWheelPinch.inUse() && !mWheelPinchTimer.isActive()) {
++        mWheelPinchTimer.start();
++        moveWheelPinch(mWheelPinch.step(mWheelClock.nsecsElapsed() / 1e6));
++    }
++}
++
++void EmulatorQtWindow::moveWheelPinch(const android::WheelPinch::Events& events) {
++    using Do = android::WheelPinch::Do;
++    using Touch = ModavdNativeContacts::Touch;
++    // They count as the fingers of a touch screen of their own, so whatever
++    // takes those away takes them away too.
++    const auto contact = [this](int finger, Touch phase, QPointF pos) -> std::optional<int> {
++        const auto device = reinterpret_cast<quintptr>(&mWheelPinch);
++        if (mKeymap) {
++            return mKeymap->nativeTouch(device, finger, phase, pos);
++        }
++#ifdef _WIN32
++        if (mFishtankView) {
++            return mFishtankView->unmapped.touch(device, finger, phase, pos);
++        }
++#endif
++        return 16 + finger;
++    };
++    const auto queue = [this](SkinEventType type, int id, QPoint pos, bool more) {
++        const QPoint global = mapToGlobal(pos);
++        auto event = createSkinEvent(type);
++        auto& p = event.u.multi_touch_point;
++        p.id = id;
++        p.x = pos.x();
++        p.y = pos.y();
++        p.x_global = global.x();
++        p.y_global = global.y();
++        p.pressure = type == kEventTouchEnd ? 0 : MTS_PRESSURE_RANGE_MAX / 2;
++        p.touch_minor = p.touch_major = 4;
++        p.display_id = 0;
++        p.skip_sync = more;
++        queueSkinEvent(std::move(event));
++    };
++    for (const auto& event : events) {
++        const Touch phase = event.what == Do::Down ? Touch::Down
++                            : event.what == Do::Up ? Touch::Up
++                                                   : Touch::Move;
++        QPoint pos[2];
++        std::optional<int> id[2];
++        for (int i = 0; i < 2; ++i) {
++            pos[i] = QPointF(event.fingers[i].x, event.fingers[i].y).toPoint();
++            id[i] = contact(i, phase, pos[i]);
++        }
++        if (phase != Touch::Up && !(id[0] && id[1])) {
++            // No room for them, or they are gone already. Not one without the
++            // other.
++            for (int i = 0; i < 2; ++i) {
++                if (id[i] && contact(i, Touch::Up, pos[i]) && phase == Touch::Move) {
++                    queue(kEventTouchEnd, *id[i], pos[i], false);
++                }
++            }
++            mWheelPinch = {};
++            break;
++        }
++        const auto type = phase == Touch::Down ? kEventTouchBegin
++                          : phase == Touch::Up ? kEventTouchEnd
++                                               : kEventTouchUpdate;
++        if (id[0]) queue(type, *id[0], pos[0], id[1].has_value());
++        if (id[1]) queue(type, *id[1], pos[1], false);
++    }
++    if (!mWheelPinch.inUse()) {
++        mWheelPinchTimer.stop();
++    }
++}
++
+ void EmulatorQtWindow::trackpadAggregateTimeout() {
+     if (android::featurecontrol::isEnabled(
+                 android::featurecontrol::VirtioDualModeMouse)) {
+diff --git a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+index 61bcfa74..092f45c1 100644
+--- a/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
++++ b/android/android-ui/modules/aemu-ui-qt/src/android/skin/qt/emulator-qt-window.h
+@@ -21,6 +21,7 @@
+ #include "android/emulation/control/ScreenCapturer.h"
+ #include "android/lean-window-frame.h"
+ #include "android/wheel-finger.h"
++#include "android/wheel-pinch.h"
+ #include "android/metrics/PeriodicReporter.h"
+ #include "android/settings-agent.h"
+ #include "android/skin/event-queue.h"
+@@ -384,6 +385,10 @@ public:
+     // For a guest without a wheel: scrolls with a finger instead.
+     void turnWheelFinger(const QWheelEvent& event);
+     void moveWheelFinger(const android::WheelFinger::Events& events);
++    // And with Ctrl held, zooms with two.
++    void turnWheelPinch(const QWheelEvent& event);
++    void moveWheelPinch(const android::WheelPinch::Events& events);
++    // Whatever the wheel holds down, one finger or two.
+     void liftWheelFinger();
+     void sendMouseEvent(SkinEventType type, SkinMouseButtonType button,
+                         const QPointF& pos, const QPointF& globalPos);
+@@ -972,6 +977,8 @@ private:
+     double mWheelFingerX = 0;
+     QElapsedTimer mWheelClock;
+     QTimer mWheelFingerTimer;
++    android::WheelPinch mWheelPinch;  // Never together with mWheelFinger.
++    QTimer mWheelPinchTimer;
+     struct HeldMouse {
+         SkinEventType type;
+         SkinMouseButtonType button;
+diff --git a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+index 18b345fc..5faae767 100644
+--- a/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
++++ b/android/android-ui/modules/aemu-ui-window/CMakeLists.txt
+@@ -18,6 +18,7 @@ android_add_test(
+       android/lean-window-frame_unittest.cpp
+       android/window-seen_unittest.cpp
+       android/wheel-finger_unittest.cpp
++      android/wheel-pinch_unittest.cpp
+   DEPS aemu-ui-lean-window gmock_main)
+ 
+ # ModAVD#64: the safe shutdown, without a windowing system either: the lean
+diff --git a/android/android-ui/modules/aemu-ui-window/include/android/wheel-pinch.h b/android/android-ui/modules/aemu-ui-window/include/android/wheel-pinch.h
+new file mode 100644
+index 00000000..c0798cbb
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/include/android/wheel-pinch.h
+@@ -0,0 +1,327 @@
++// Copyright 2027 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <vector>
++
++namespace android {
++
++// Zooms Android with two fingers as the mouse wheel asks for it while Ctrl is
++// held (ModAVD#1160).
++//
++//  - The fingers lie opposite each other around the pointer and move along
++//    straight lines through it, so what is under the pointer stays there. Near
++//    an edge both lie on the free side of the pointer, on lines through it too.
++//  - As long as the wheel turns, they stay down and follow evenly. When they
++//    cannot go further apart or together they are put down anew and go on.
++//  - Android ignores the first few pixels and two fingers that are too close,
++//    so each time they begin with those pixels and never come that close.
++//  - Two fingers that did not move are a tap, which zooms out in some apps.
++//    So they are never lifted before they have moved.
++//
++// Lengths are in window pixels, times in milliseconds.
++class WheelPinch {
++public:
++    struct Point {
++        double x;
++        double y;
++    };
++    enum class Do { Down, Move, Up };
++    // Both fingers do the same at the same time.
++    struct Event {
++        Do what;
++        Point fingers[2];
++    };
++    using Events = std::vector<Event>;
++
++    // step() wants to be called about this often while the fingers are in use.
++    static constexpr int kStepMs = 8;
++    // One click of the wheel makes things that much larger or smaller.
++    static constexpr double kClick = 1.25;
++
++    // The picture, the pixels that Android ignores of each finger, how far
++    // apart it wants them at least, and what to keep free at the edges, where a
++    // finger means something to Android itself.
++    // It has to stay the same as long as the fingers are in use.
++    struct Screen {
++        double left;
++        double top;
++        double right;
++        double bottom;
++        double slop;
++        double span;
++        double margin;
++    };
++
++    // The wheel turned by |clicks|, up is positive; the pointer is at |at|.
++    void turn(double clicks, Point at, const Screen& screen, double now) {
++        if (clicks == 0 || std::min(screen.right - screen.left,
++                                    screen.bottom - screen.top) <=
++                                   20 * screen.slop) {
++            return;
++        }
++        if (!mInUse) {
++            mInUse = true;
++            mScreen = screen;
++        }
++        mPointer = at;
++        mTurnedAt = now;
++        mFinishing = false;
++        const double way = clicks * std::log(kClick);
++        // Turned back: at once, not after the rest of the way.
++        mLeft = mLeft * way < 0 ? way : mLeft + way;
++        // A wheel that spins freely is not followed for long after it stopped.
++        const double most = kMostClicks * std::log(kClick);
++        mLeft = std::clamp(mLeft, -most, most);
++    }
++
++    // What the fingers do now.
++    Events step(double now) {
++        Events events;
++        if (!mInUse) {
++            return events;
++        }
++        if (!mDown) {
++            putDown(events, now);
++            return events;
++        }
++        if (mFresh) {
++            // Android takes a move that comes together with the fingers for the
++            // place they were put down at.
++            if (now - mMovedAt >= kStillMs) {
++                leave(events, now);
++            }
++            return events;
++        }
++        if (mStarting) {
++            // The app begins with what it sees next: not too much at once.
++            if (now - mMovedAt < kStartMs) {
++                return events;
++            }
++            mStarting = false;
++            mLast = now - kStepMs;
++        }
++        const double passed = std::max(0.0, now - mLast);
++        mLast = now;
++        if (mLeft == 0) {
++            if (now - std::max(mMovedAt, mTurnedAt) >=
++                (mFinishing ? kStoppedMs : kRestMs)) {
++                return lift(now);
++            }
++            return events;
++        }
++        if (!mFinishing &&
++            std::hypot(mPointer.x - mCentre.x, mPointer.y - mCentre.y) >
++                    kStray * mScreen.slop) {
++            events.push_back(event(Do::Up));
++            putDown(events, now);
++            return events;
++        }
++        // Most of the way at once, the rest ever slower, but not for ever.
++        double go = std::max(std::abs(mLeft) * -std::expm1(-passed / kFollowMs),
++                             passed / kSlowestMs);
++        if (mFinishing || go > std::abs(mLeft)) {
++            go = std::abs(mLeft);
++        }
++        const double room =
++                std::max(0.0, mLeft > 0 ? std::log(mFarthest / mApart)
++                                        : std::log(mApart / mNearest));
++        const double way = std::copysign(1.0, mLeft);
++        if (go <= room) {
++            mApart *= std::exp(way * go);
++            mLeft = go == std::abs(mLeft) ? 0 : mLeft - way * go;
++            move(events, now);
++            return events;
++        }
++        if (room > 0) {
++            mApart = way > 0 ? mFarthest : mNearest;
++            move(events, now);
++        }
++        mLeft -= way * room;
++        if (mFinishing || std::abs(mLeft) < kTooLittle) {
++            mLeft = 0;  // Not worth putting them down anew.
++            return events;
++        }
++        events.push_back(event(Do::Up));
++        putDown(events, now);
++        return events;
++    }
++
++    // Ctrl is released: the fingers go as far as they can at once and are lifted
++    // a moment later. Lifted while they move, Android would let the page fly on.
++    void finish() { mFinishing = true; }
++
++    // The fingers go, and at once.
++    Events lift(double now) {
++        Events events;
++        if (mDown) {
++            if (mFresh) {
++                leave(events, now);
++            } else if (now - mMovedAt >= kLooksBackMs) {
++                // Chrome goes by the speed before the fingers stopped, unless
++                // they move once more after that.
++                const double little = std::max(1.0, mScreen.slop / 8) /
++                                      (length(mPlan.offset) + length(mPlan.half));
++                mApart += mApart < mFarthest ? little : -little;
++                move(events, now);
++            }
++            events.push_back(event(Do::Up));
++        }
++        *this = {};
++        return events;
++    }
++
++    bool inUse() const { return mInUse; }
++
++private:
++    // Where the fingers are: for each axis
++    //   pointer + apart * (offset -+ half)
++    // with |apart| from 1 to |reach|. The pointer is where all lines meet.
++    struct Plan {
++        Point offset;
++        Point half;
++        double reach;
++        double cost;
++    };
++
++    static double length(Point p) { return std::hypot(p.x, p.y); }
++
++    // The axis the fingers are on: the pointer is at |p|, they may be from |a| to
++    // |b|. On a small screen they begin closer than Android wants them rather
++    // than not at all.
++    void along(double p, double a, double b, double* offset, double* half,
++               double* reach) const {
++        const double free = std::min(p - a, b - p);
++        const double other = std::max(p - a, b - p);
++        const double spread = kSpread * std::min(mScreen.right - mScreen.left,
++                                                 mScreen.bottom - mScreen.top);
++        *half = std::min(mScreen.span / 2, (b - a) / 2 / kLeast);
++        *reach = std::max(kLeast, spread / *half);
++        if (free >= *half * kLeast) {
++            *offset = 0;
++            *reach = std::min(*reach, free / *half);
++            return;
++        }
++        // To the side with room, as little as will do.
++        *reach = kLeast;
++        const double back = free > 0 ? free / kLeast : free;
++        *half = std::min(*half, (other / kLeast + back) / 2);
++        *offset = p - a < b - p ? *half - back : back - *half;
++    }
++
++    static double aside(double p, double a, double b) {
++        return std::clamp(p, a, b) - p;
++    }
++
++    Plan plan(bool upright) const {
++        const double a[2] = {mScreen.left + mScreen.margin,
++                             mScreen.top + mScreen.margin};
++        const double b[2] = {mScreen.right - mScreen.margin,
++                             mScreen.bottom - mScreen.margin};
++        const double p[2] = {mPointer.x, mPointer.y};
++        const int i = upright ? 1 : 0;
++        double offset[2];
++        double half;
++        Plan plan;
++        along(p[i], a[i], b[i], &offset[i], &half, &plan.reach);
++        offset[1 - i] = aside(p[1 - i], a[1 - i], b[1 - i]);
++        plan.offset = {offset[0], offset[1]};
++        plan.half = upright ? Point{0, half} : Point{half, 0};
++        plan.cost = length(plan.offset) + 100 * (mScreen.span / 2 - half);
++        return plan;
++    }
++
++    void putDown(Events& events, double now) {
++        const Plan level = plan(false);
++        const Plan upright = plan(true);
++        mPlan = upright.cost < level.cost ? upright : level;
++        mCentre = mPointer;
++        mNearest = 1;
++        mFarthest = std::max(mPlan.reach, 1.0);
++        mApart = mLeft < 0 ? mFarthest : mNearest;
++        mDown = mFresh = true;
++        mMovedAt = now;
++        events.push_back(event(Do::Down));
++    }
++
++    // The pixels that Android ignores.
++    void leave(Events& events, double now) {
++        // The wheel may have turned back in the meantime, but there is only room
++        // on one side.
++        const double by = mScreen.slop / length(mPlan.half);
++        mApart += mApart > mNearest ? -by : by;
++        mFresh = false;
++        mStarting = true;
++        move(events, now);
++    }
++
++    void move(Events& events, double now) {
++        mMovedAt = now;
++        events.push_back(event(Do::Move));
++    }
++
++    Event event(Do what) const {
++        const auto at = [this](double side) {
++            return Point{mCentre.x + mApart * (mPlan.offset.x + side * mPlan.half.x),
++                         mCentre.y + mApart * (mPlan.offset.y + side * mPlan.half.y)};
++        };
++        return {what, {at(-1), at(1)}};
++    }
++
++    // How far apart they go at least, as a multiple of where they begin; and
++    // otherwise, from the middle between them and as a part of the picture's
++    // short side. Further out they would get to what an app has at its edges.
++    static constexpr double kLeast = 1.9;
++    static constexpr double kSpread = 0.35;
++    static constexpr double kMostClicks = 8;
++    // How far the pointer may stray before the fingers follow it, as a multiple
++    // of what Android ignores.
++    static constexpr double kStray = 3;
++    // The fingers lie still that long before they move, and again after the
++    // pixels that Android ignores: one frame and a bit.
++    static constexpr double kStillMs = 15;
++    static constexpr double kStartMs = 24;
++    // How closely they follow the wheel: after this time a third of the way is
++    // left. The slowest they go: e times as far apart in this time.
++    static constexpr double kFollowMs = 45;
++    static constexpr double kSlowestMs = 2000;
++    // Without a move for this time a finger has stopped for Android; and the
++    // same with some more for the way there.
++    static constexpr double kLooksBackMs = 40;
++    static constexpr double kStoppedMs = 48;
++    // How long they wait for the wheel to turn on.
++    static constexpr double kRestMs = 200;
++    static constexpr double kTooLittle = 0.02;
++
++    Screen mScreen = {};
++    Plan mPlan = {};
++    Point mPointer = {};
++    Point mCentre = {};  // Where it was when they were put down.
++    double mLeft = 0;    // The way still to go, as the logarithm.
++    double mApart = 1;
++    double mNearest = 1;
++    double mFarthest = 1;
++    double mLast = 0;
++    double mMovedAt = 0;
++    double mTurnedAt = 0;
++    bool mInUse = false;
++    bool mDown = false;
++    bool mFresh = false;     // Down, but not moved yet.
++    bool mStarting = false;  // Moved by what Android ignores, and no more.
++    bool mFinishing = false;
++};
++
++}  // namespace android
+diff --git a/android/android-ui/modules/aemu-ui-window/test/android/wheel-pinch_unittest.cpp b/android/android-ui/modules/aemu-ui-window/test/android/wheel-pinch_unittest.cpp
+new file mode 100644
+index 00000000..e6b99acd
+--- /dev/null
++++ b/android/android-ui/modules/aemu-ui-window/test/android/wheel-pinch_unittest.cpp
+@@ -0,0 +1,380 @@
++// Copyright 2027 qiyinxi
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "android/wheel-pinch.h"
++
++#include <gtest/gtest.h>
++
++#include <algorithm>
++#include <cmath>
++#include <random>
++#include <vector>
++
++using android::WheelPinch;
++using Do = WheelPinch::Do;
++using Point = WheelPinch::Point;
++
++namespace {
++
++// 1920 x 1080 at 320 dpi, one window pixel for each of Android's.
++constexpr double kSlop = 20;
++constexpr double kSpan = 357;
++constexpr WheelPinch::Screen kWide = {0, 0, 1919, 1079, kSlop, kSpan, 64};
++constexpr WheelPinch::Screen kTall = {0, 0, 1079, 1919, kSlop, kSpan, 64};
++constexpr Point kMiddle = {960, 540};
++
++// An app that zooms as Android's do: not for the first pixels of a pinch, not
++// with fingers that are too close, and around the point between them, which it
++// follows too.
++struct App {
++    WheelPinch pinch;
++    WheelPinch::Screen screen = kWide;
++    Point pointer = kMiddle;
++    double now = 1000;
++    double zoom = 1;
++    Point under = {};  // What was under the pointer at first, where it is now.
++    bool down = false;
++    bool zooming = false;
++    bool moved = false;
++    double first = 0;
++    double last = 0;
++    Point middle = {};
++    double downAt = 0;
++    double movedAt = 0;
++    double upAt = 0;
++    int pinches = 0;
++    int taps = 0;
++    int lost = 0;
++    int tooClose = 0;
++    std::vector<WheelPinch::Event> all;
++
++    void at(Point p) { pointer = under = p; }
++    static double span(const WheelPinch::Event& e) {
++        return std::hypot(e.fingers[0].x - e.fingers[1].x,
++                          e.fingers[0].y - e.fingers[1].y);
++    }
++    static Point between(const WheelPinch::Event& e) {
++        return {(e.fingers[0].x + e.fingers[1].x) / 2,
++                (e.fingers[0].y + e.fingers[1].y) / 2};
++    }
++    void take(const WheelPinch::Events& events) {
++        for (const auto& event : events) {
++            all.push_back(event);
++            const double edge = screen.margin - 3;
++            for (const Point& p : event.fingers) {
++                EXPECT_GE(p.x, screen.left + edge);
++                EXPECT_LE(p.x, screen.right - edge);
++                EXPECT_GE(p.y, screen.top + edge);
++                EXPECT_LE(p.y, screen.bottom - edge);
++            }
++            switch (event.what) {
++                case Do::Down:
++                    EXPECT_FALSE(down);
++                    down = true;
++                    zooming = moved = false;
++                    first = last = span(event);
++                    middle = between(event);
++                    downAt = now;
++                    ++pinches;
++                    break;
++                case Do::Move: {
++                    EXPECT_TRUE(down);
++                    lost += now <= downAt;  // Only lift() without a wait.
++                    movedAt = now;
++                    const double apart = span(event);
++                    const Point to = between(event);
++                    tooClose += apart < screen.span - 1;
++                    moved |= std::abs(apart - first) >= 2 * screen.slop - 0.01;
++                    if (zooming) {
++                        const double by = apart / last;
++                        zoom *= by;
++                        under = {to.x + (under.x - middle.x) * by,
++                                 to.y + (under.y - middle.y) * by};
++                    }
++                    zooming |= moved;
++                    last = apart;
++                    middle = to;
++                    break;
++                }
++                case Do::Up:
++                    EXPECT_TRUE(down);
++                    down = false;
++                    upAt = now;
++                    taps += !moved;
++                    break;
++            }
++        }
++    }
++    void turn(double clicks) {
++        pinch.turn(clicks, pointer, screen, now);
++        take(pinch.step(now));
++    }
++    void run(double ms, double every = 8) {
++        for (const double end = now + ms; now < end;) {
++            now += every;
++            take(pinch.step(now));
++        }
++    }
++    void finish() {
++        run(1500);
++        EXPECT_FALSE(pinch.inUse());
++        EXPECT_FALSE(down);
++        EXPECT_EQ(lost, 0);
++        EXPECT_EQ(taps, 0);
++    }
++};
++
++double clicks(const App& app) {
++    return std::log(app.zoom) / std::log(WheelPinch::kClick);
++}
++
++TEST(WheelPinch, UpZoomsInAndDownZoomsOut) {
++    for (double way : {1.0, -1.0}) {
++        App app;
++        app.turn(way);
++        EXPECT_TRUE(app.down);
++        app.finish();
++        EXPECT_NEAR(clicks(app), way, 0.1);
++        EXPECT_EQ(app.pinches, 1);
++        EXPECT_EQ(app.tooClose, 0);
++        ASSERT_GE(app.all.size(), 4u);
++        EXPECT_EQ(app.all.front().what, Do::Down);
++        EXPECT_EQ(app.all.back().what, Do::Up);
++        const double begin = App::span(app.all.front());
++        const double end = App::span(app.all.back());
++        EXPECT_GT((end - begin) * way, 2 * kSlop);
++    }
++}
++
++TEST(WheelPinch, ThePointerIsInTheMiddleIfThereIsRoom) {
++    for (Point p : {kMiddle, Point{500, 400}, Point{1500, 700}}) {
++        for (double way : {1.0, -1.0}) {
++            App app;
++            app.at(p);
++            app.turn(3 * way);
++            app.finish();
++            for (const auto& event : app.all) {
++                EXPECT_NEAR(App::between(event).x, p.x, 0.01);
++                EXPECT_NEAR(App::between(event).y, p.y, 0.01);
++            }
++        }
++    }
++}
++
++TEST(WheelPinch, WhatIsUnderThePointerStaysThereEverywhere) {
++    for (const auto& screen : {kWide, kTall}) {
++        for (double x = 0; x <= screen.right; x += screen.right / 12) {
++            for (double y = 0; y <= screen.bottom; y += screen.bottom / 12) {
++                for (double way : {1.0, -1.0}) {
++                    App app;
++                    app.screen = screen;
++                    app.at({x, y});
++                    for (int i = 0; i < 6; ++i) {
++                        app.turn(way);
++                        app.run(60);
++                    }
++                    app.finish();
++                    EXPECT_NEAR(clicks(app), 6 * way, 0.5) << x << ' ' << y;
++                    EXPECT_NEAR(app.under.x, x, 1) << x << ' ' << y;
++                    EXPECT_NEAR(app.under.y, y, 1) << x << ' ' << y;
++                    EXPECT_EQ(app.tooClose, 0) << x << ' ' << y;
++                }
++            }
++        }
++    }
++}
++
++TEST(WheelPinch, GoesOnWhenTheFingersCannot) {
++    for (double way : {1.0, -1.0}) {
++        App app;
++        for (int i = 0; i < 20; ++i) {
++            app.turn(way);
++            app.run(50);
++        }
++        app.finish();
++        EXPECT_NEAR(clicks(app), 20 * way, 1);
++        EXPECT_GT(app.pinches, 3);
++        EXPECT_LT(app.pinches, 14);
++    }
++}
++
++TEST(WheelPinch, KeepsTheFingersDownWhileTheWheelTurns) {
++    App app;
++    for (int i = 0; i < 8; ++i) {
++        app.turn(0.25);
++        app.run(150);
++        EXPECT_TRUE(app.down);
++    }
++    EXPECT_EQ(app.pinches, 1);
++    app.finish();
++}
++
++TEST(WheelPinch, LetsGoSoonAfterTheWheelStops) {
++    App app;
++    app.turn(1);
++    app.run(600);
++    EXPECT_FALSE(app.pinch.inUse());
++    EXPECT_FALSE(app.down);
++}
++
++TEST(WheelPinch, LetsGoAtOnceWithoutCtrl) {
++    for (double held : {0.0, 8.0, 16.0, 40.0, 100.0, 200.0}) {
++        App app;
++        app.turn(1);
++        app.run(held);
++        app.pinch.finish();
++        const double from = app.now;
++        app.run(1000);
++        EXPECT_FALSE(app.down);
++        EXPECT_LE(app.upAt - from, 120) << held;
++        EXPECT_NEAR(clicks(app), 1, 0.1) << held;
++        EXPECT_EQ(app.taps + app.lost, 0);
++    }
++    App far;  // However much there is left.
++    far.turn(8);
++    far.run(40);
++    far.pinch.finish();
++    const double from = far.now;
++    far.run(1000);
++    EXPECT_FALSE(far.down);
++    EXPECT_LE(far.upAt - from, 120);
++}
++
++TEST(WheelPinch, GoesOnWithCtrlAgain) {
++    App app;
++    app.turn(1);
++    app.run(48);
++    app.pinch.finish();
++    app.run(16);
++    app.turn(1);
++    app.run(150);
++    EXPECT_TRUE(app.down);
++    app.finish();
++    EXPECT_NEAR(clicks(app), 2, 0.2);
++}
++
++TEST(WheelPinch, TurnsBackAtOnce) {
++    App app;
++    app.turn(6);
++    app.run(64);
++    const double before = app.zoom;
++    app.turn(-1);
++    app.finish();
++    EXPECT_LT(app.zoom, before);
++}
++
++TEST(WheelPinch, TurnsBackBeforeTheFingersHaveMoved) {
++    for (double way : {1.0, -1.0}) {
++        App app;
++        app.turn(way);
++        app.turn(-2 * way);
++        app.finish();
++        EXPECT_NEAR(clicks(app), -2 * way, 0.3);
++    }
++}
++
++TEST(WheelPinch, FollowsThePointerButNotATremble) {
++    App app;
++    app.turn(0.5);
++    app.run(64);
++    app.pointer.x += 10;
++    app.turn(0.5);
++    app.run(64);
++    EXPECT_EQ(app.pinches, 1);
++    app.pointer.x += 200;
++    app.turn(1);
++    app.run(64);
++    EXPECT_EQ(app.pinches, 2);
++    EXPECT_NEAR(app.middle.x, app.pointer.x, 0.01);
++    app.finish();
++}
++
++TEST(WheelPinch, IsNeverATapWhenItIsTakenAway) {
++    for (double after = 0; after < 400; after += 8) {
++        App app;
++        app.turn(-1);
++        app.run(after);
++        app.take(app.pinch.lift(app.now));
++        EXPECT_FALSE(app.down);
++        EXPECT_FALSE(app.pinch.inUse());
++        EXPECT_EQ(app.taps, 0) << after;
++        EXPECT_TRUE(app.pinch.step(app.now + 8).empty());
++    }
++}
++
++TEST(WheelPinch, StopsSoonAfterAWheelThatSpinsFreely) {
++    App app;
++    for (int i = 0; i < 100; ++i) {
++        app.turn(5);
++        app.run(8);
++    }
++    app.run(1000);
++    EXPECT_FALSE(app.pinch.inUse());
++}
++
++TEST(WheelPinch, SmallOrEmptyScreensAndNothingToDo) {
++    WheelPinch pinch;
++    EXPECT_TRUE(pinch.step(0).empty());
++    EXPECT_TRUE(pinch.lift(0).empty());
++    pinch.turn(0, kMiddle, kWide, 0);
++    EXPECT_FALSE(pinch.inUse());
++    pinch.turn(1, {5, 5}, {0, 0, 10, 10, kSlop, kSpan, 1}, 0);
++    EXPECT_FALSE(pinch.inUse());
++    pinch.turn(1, {0, 0}, {}, 0);
++    EXPECT_FALSE(pinch.inUse());
++    pinch.finish();
++    EXPECT_TRUE(pinch.step(8).empty());
++
++    // Where Android wants the fingers further apart than the screen allows.
++    App app;
++    app.screen = {0, 0, 500, 400, kSlop, 600, 40};
++    for (double x = 0; x <= 500; x += 50) {
++        for (double y = 0; y <= 400; y += 50) {
++            app.at({x, y});
++            app.turn(2);
++            app.finish();
++        }
++    }
++}
++
++TEST(WheelPinch, SurvivesAnything) {
++    std::mt19937 random(1160);
++    const auto any = [&random](double from, double to) {
++        return std::uniform_real_distribution<double>(from, to)(random);
++    };
++    for (int round = 0; round < 300; ++round) {
++        App app;
++        app.screen = {any(-50, 50),   any(-50, 50),  any(500, 2600),
++                      any(500, 2600), any(5, 22),    any(100, 900),
++                      any(10, 50)};
++        for (int i = 0; i < 60; ++i) {
++            app.at({any(app.screen.left, app.screen.right),
++                    any(app.screen.top, app.screen.bottom)});
++            switch (int(any(0, 6))) {
++                case 0:
++                    app.take(app.pinch.lift(app.now));
++                    break;
++                case 1:
++                    app.pinch.finish();
++                    break;
++                default:
++                    app.turn(any(-6, 6));
++            }
++            app.run(any(0, 300), any(1, 60));
++        }
++        app.lost = 0;
++        app.finish();
++    }
++}
++
++}  // namespace
+-- 
+2.56.1.windows.2
+
