@@ -1,5 +1,42 @@
 [
   {
+    "version": "v0.64.3",
+    "build": "0.53.0",
+    "min_automas": "5.9.0-beta.1",
+    "changes": {
+      "变更": [
+        "分辨率可以直接选 720×1280 这类竖的尺寸，不再单独设方向，原有竖屏实例自动换过来 (ModAVD/ModAVDManager#849)"
+      ],
+      "修复": [
+        "Windows 新引擎竖屏实例：自动化工具的专用截图不再横躺，点击位置也对 (ModAVD/ModAVDManager#849)"
+      ]
+    },
+    "changes_en": {
+      "Changed": [
+        "Choose tall resolutions such as 720 × 1280 directly. Existing portrait instances change over by themselves (ModAVD/ModAVDManager#849)"
+      ],
+      "Fixed": [
+        "Portrait instances on Windows: automation tools capture an upright picture and tap the right place (ModAVD/ModAVDManager#849)"
+      ]
+    },
+    "component_updates": {
+      "manager": {
+        "from": "v1.14.0",
+        "to": "v1.14.1",
+        "items": {
+          "变更": [
+            0
+          ],
+          "修复": [
+            0
+          ]
+        }
+      }
+    },
+    "min_updater": "0.54.0",
+    "next_only": true
+  },
+  {
     "version": "v0.64.2",
     "build": "0.53.0",
     "min_automas": "5.9.0-beta.1",
