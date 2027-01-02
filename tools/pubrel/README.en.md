@@ -22,6 +22,8 @@ Stage one selects the newest eligible published Release by version from each com
 
 To temporarily hold a component back, add its `"tag": "vX.Y.Z"` (use the component's own tag format) in [`config/components.json`](config/components.json). Without a tag the tool selects the newest; for an override it verifies the selected Release and reports the held and latest tags. The release PR does not write the selection back to this policy file.
 
+For a community UI without a tag the tool takes the newest release that can go into the full package. It downloads the latest one and holds it against what packaging needs. When files are missing, the layout is different or the attachment has another name, it goes back to the newest one that fits. The approval page says which one that is and why the latest cannot go in; the component table has the reason in `unusable`. A failed download is not such a reason and still stops the release, and so does a UI with no release that fits.
+
 ```powershell
 python -I tools/pubrel/release_tools.py resolve-components --version <bundle-version> --output <work>/components.resolved.json
 python -I tools/pubrel/release_tools.py fetch-components --resolved-components <work>/components.resolved.json --component-cache <cache> [--next-engine <Next ZIP>]

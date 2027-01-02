@@ -633,7 +633,8 @@ def show_command(args, gh, _):
         lines += [f"上一版 {tag}。{''.join(kept)}**{built_again(about.get('engine_before'), about.get('window_before'), version)}，要上机回归**。" if waits else
                   f"上一版 {tag}。引擎沿用 `{about['engine'][:12]}`，窗口沿用 {about['window']} 的，补丁不变，所以不上机回归。", "",
                   "### 组件", "", *([f"- {n}：{old or '（新）'} → {new}" for n, old, new in about["components"]] or ["- 没换"]),
-                  *(f"- {r['repo']} 钉在 {r['tag']}，最新是 {r['latest']}" for r in table.values() if r.get("latest", r["tag"]) != r["tag"])]
+                  *(f"- **{r['repo']} 用 {r['tag']}，最新的 {r['latest']} 放不进 full 包**：{ci.md(r['unusable'])}" if "unusable" in r else
+                    f"- {r['repo']} 钉在 {r['tag']}，最新是 {r['latest']}" for r in table.values() if r.get("latest", r["tag"]) != r["tag"])]
         if (work / "components.pushed.json").is_file():
             newer = newer_components(table)
             lines += ["", f"组件{'和 issue 名单' if settled else ''}沿用上次推到 `{prep_of(version)}` 的。要换就关掉它的发版 PR、删掉这条分支，再点一次 Run workflow。",
@@ -718,7 +719,7 @@ def agree_command(args, gh, _):
     def changed(key):
         return [(repo, plan[key].get(repo), now[key].get(repo)) for repo in sorted(plan[key].keys() | now[key].keys()) if plan[key].get(repo) != now[key].get(repo)]
     why = [f"{repo} 从 {old} 变成 {new}" for repo, old, new in changed("components")]
-    why += [f"{repo} 钉在 {now['components'].get(repo)}，它的最新版从 {old or '（没记）'} 变成 {new or '（没记）'}" for repo, old, new in changed("latest")]
+    why += [f"{repo} 用的是 {now['components'].get(repo)}，它的最新版从 {old or '（没记）'} 变成 {new or '（没记）'}" for repo, old, new in changed("latest")]
     why += [f"{repo} 的附件被换过：{old} 变成 {new}" for repo, old, new in changed("community") if plan["components"].get(repo) == now["components"].get(repo)]
     why += [f"{platform} 的包{'这次不带了' if new is None else '现在要带' if old is None else '换了登记'}" for platform, old, new in changed("platforms")]
     why += [f"{line_of(args.version)} 从 {plan['base'][:12]} 前进到 {now['base'][:12]}"] * (now["base"] != plan["base"])

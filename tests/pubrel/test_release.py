@@ -4225,6 +4225,28 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expected ModAVD-NuxtUI-0.53.0-win-x64.zip"):
             release.community_release("community_nuxtui", path, "v0.53.0")
 
+    def test_community_misfit_tells_a_wrong_package_from_a_failed_download(self):
+        key, tag = "community_flutter", "v1.0.0"
+        pin, name = {"repo": "ModAVD/ModAVD-FlutterUI", "tag": tag}, "ModAVD-FlutterUI-1.0.0-win-x64.zip"
+        root = self.folder()
+        with mock.patch.object(release.pins, "published_assets", return_value={name}) as listed, mock.patch.object(release.pins, "ensure_assets") as got:
+            for i, (extra, why) in enumerate((({}, ""), ({"ModAVD.exe": None}, f"{name} lacks ModAVD.exe"))):
+                got.return_value = {name: self.community_zip(root / str(i), key, tag, extra)}
+                self.assertEqual(release.community_misfit(root, key, pin), why)
+            (root / "broken.zip").write_bytes(b"not a zip")
+            got.return_value = {name: root / "broken.zip"}
+            self.assertIn("expected " + name, release.community_misfit(root, key, pin))
+            (root / name).write_bytes(b"not a zip")
+            got.return_value = {name: root / name}
+            self.assertIn("not a zip file", release.community_misfit(root, key, pin))
+            got.side_effect = ValueError("gh failed (1): timeout")
+            with self.assertRaisesRegex(ValueError, "timeout"):
+                release.community_misfit(root, key, pin)
+            got.reset_mock()
+            listed.return_value = {"ModAVD-PrismUI-1.0.0-win-x64.zip"}
+            self.assertEqual(release.community_misfit(root, key, pin), f"no {name}")
+            got.assert_not_called()
+
     def test_only_registered_community_files_are_staged(self):
         """tools/modavd.exe stays ModAVD's own, modavd-manager.json and LICENSE stay out, and nothing is written into the
         standard package's folder."""
