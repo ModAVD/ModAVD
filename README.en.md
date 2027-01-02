@@ -88,3 +88,19 @@ Each component is developed and released in its own repository. This repository 
 - The `crash` folder in a problem report contains local paths and your Windows user name. Do not attach it to a public issue. Send the full report with crash dumps by e-mail to qiyinxi@foxmail.com.
 - The emulator does not upload usage statistics or crash reports to Google. The manager sends anonymous usage statistics by default; you can turn that off under **Settings → General**. See [Privacy](https://modavd.github.io/en/guide/privacy).
 - Community: QQ user group 1075218579 and developer group 333980661 (mostly in Chinese), [Discord](https://discord.gg/jauZQgGBH2), [Discussions](https://github.com/ModAVD/ModAVD/discussions). Donations: [Afdian](https://ifdian.net/a/qiyinxi).
+
+## Acknowledgements
+
+ModAVD is built on these open-source projects. Thank you to their authors:
+
+- Engine and window: Google's [Android Emulator](https://android.googlesource.com/platform/external/qemu) and [gfxstream](https://github.com/google/gfxstream), plus [QEMU](https://www.qemu.org/) and [libslirp](https://gitlab.freedesktop.org/slirp/libslirp).
+- Bundled components: [Digitalis](https://github.com/DigitalisX64) (ARM64 translation), [KernelSU](https://github.com/tiann/KernelSU), [InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived) and [android-app-list](https://github.com/alexeygrigorev/android-app-list) (the app list launcher is based on it).
+
+The other projects we use are listed in [THIRD_PARTY.md](THIRD_PARTY.md) (in Chinese).
+
+Thank you also to everyone who takes part:
+
+- Everyone who has contributed code and documentation, listed on GitHub's contributor pages: [main repository](https://github.com/ModAVD/ModAVD/graphs/contributors), [manager](https://github.com/ModAVD/ModAVDManager/graphs/contributors), [Digitalis](https://github.com/ModAVD/ModAVDDigitalis/graphs/contributors), [docs site](https://github.com/ModAVD/modavd.github.io/graphs/contributors).
+- The authors of the community UIs: [wess09](https://github.com/wess09) and [3265204](https://github.com/3265204) (FlutterUI), [ClozyA](https://github.com/ClozyA) (NuxtUI), [TrivialHe](https://github.com/TrivialHe) (Mac-UI).
+- [jinghero](https://github.com/jinghero), who reviews pull requests.
+- Everyone who files issues, sends problem reports, helps with testing or donates.
