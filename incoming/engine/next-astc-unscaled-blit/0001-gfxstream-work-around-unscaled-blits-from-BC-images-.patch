@@ -1,0 +1,589 @@
+From 03265bb44c2e680edc167dba6a69040f24aef90d Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:27:22 +0100
+Subject: [PATCH] gfxstream: work around unscaled blits from BC images on AMD
+
+If the two sides of a vkCmdBlitImage have the same size and the source has
+a BC format, AMD's Windows driver copies instead, and takes the size in
+blocks for the one in texels. Only 1/16 of the area is written. The guest
+runs into this since ASTC images are stored as BC7: for it, these are
+ordinary ASTC images that it may blit from.
+
+Blits that scale or mirror work. So split unscaled ones into strips that
+are 1 texel wide or high, and mirror each of them across that texel, which
+changes nothing about the result. This also covers the case where both
+sides are mirrored, which makes the driver lose the device. Only for
+images that are stored as BC3 or BC7, and only on AMD GPUs.
+
+AstcErrorColorTest has found this on a real GPU. Its block with 16
+different texels gets a tolerance there, because BC7 is lossy.
+
+Bug: ModAVD/ModAVD#1156
+---
+ .../emulated_textures/astc_bc3_policy.h       | 45 +++++++++
+ .../astc_bc3_policy_unittest.cpp              | 75 ++++++++++++++
+ .../AstcErrorColor_integrationtest.cpp        | 28 +++++-
+ host/vulkan/testing/VkDecoderTestDispatch.h   |  8 +-
+ host/vulkan/vk_decoder.cpp                    | 17 ++--
+ host/vulkan/vk_decoder_global_state.cpp       | 99 +++++++++++++++++++
+ host/vulkan/vk_decoder_global_state.h         | 10 ++
+ .../vk_decoder_global_state_unittest.cpp      | 62 ++++++++++++
+ host/vulkan/vk_sub_decoder.cpp                | 14 ++-
+ 9 files changed, 338 insertions(+), 20 deletions(-)
+
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy.h b/host/vulkan/emulated_textures/astc_bc3_policy.h
+index f4e74f7..be19f09 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy.h
++++ b/host/vulkan/emulated_textures/astc_bc3_policy.h
+@@ -227,6 +227,51 @@ inline uint32_t astcBc3BaseGroupZ(uint32_t width, uint32_t height, VkExtent2D bl
+     return (width - 1) % block.width | ((height - 1) % block.height) << 4;
+ }
+ 
++// MAS local (ModAVD/ModAVD#1156): AMD's Windows driver runs vkCmdBlitImage from a BC image as a
++// copy if the source and the destination have the same size, and then uses the size in blocks as if
++// it was in texels: only 1/16 of the area is written. With a negative width and height on both
++// sides it even loses the device. Blits that scale or mirror are fine.
++// So this splits such a region into strips with a width or height of 1 texel, and mirrors only the
++// source of each across its width. That changes nothing about the result, but the two sizes differ
++// in their sign. Other regions are added to `result` as they are.
++// `Region`: VkImageBlit or VkImageBlit2.
++template <class Region>
++void addBlitWithoutSameSize(const Region& region, std::vector<Region>* result) {
++    const VkOffset3D *src = region.srcOffsets, *dst = region.dstOffsets;
++    const int64_t width = int64_t{src[1].x} - src[0].x, height = int64_t{src[1].y} - src[0].y;
++    const int64_t columns = width < 0 ? -width : width, rows = height < 0 ? -height : height;
++    // Larger images aren't transcoded, see kAstcBc7MaxTexels. Nothing has checked the numbers that
++    // the guest sends, so don't depend on it.
++    constexpr int64_t kMaxStrips = 8192;
++    const bool isSameSize =
++        width == int64_t{dst[1].x} - dst[0].x && height == int64_t{dst[1].y} - dst[0].y;
++    const int64_t strips = std::min(columns, rows);
++    if (!isSameSize || strips == 0 || strips > kMaxStrips) {
++        result->push_back(region);
++        return;
++    }
++
++    const int32_t srcX = std::min(src[0].x, src[1].x), srcY = std::min(src[0].y, src[1].y);
++    const int32_t dstX = std::min(dst[0].x, dst[1].x), dstY = std::min(dst[0].y, dst[1].y);
++    const auto w = static_cast<int32_t>(columns), h = static_cast<int32_t>(rows);
++    result->reserve(result->size() + strips);
++    for (int32_t i = 0; i < strips; ++i) {
++        Region strip = region;
++        if (columns <= rows) {
++            strip.srcOffsets[0] = {srcX + i + 1, srcY, src[0].z};
++            strip.srcOffsets[1] = {srcX + i, srcY + h, src[1].z};
++            strip.dstOffsets[0] = {dstX + i, dstY, dst[0].z};
++            strip.dstOffsets[1] = {dstX + i + 1, dstY + h, dst[1].z};
++        } else {
++            strip.srcOffsets[0] = {srcX, srcY + i + 1, src[0].z};
++            strip.srcOffsets[1] = {srcX + w, srcY + i, src[1].z};
++            strip.dstOffsets[0] = {dstX, dstY + i, dst[0].z};
++            strip.dstOffsets[1] = {dstX + w, dstY + i + 1, dst[1].z};
++        }
++        result->push_back(strip);
++    }
++}
++
+ // The formats that the images transcoded in `mode` are stored in.
+ std::vector<VkFormat> astcBc3OutputFormats(AstcBc3Mode mode);
+ 
+diff --git a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+index 482acdb..7d78130 100644
+--- a/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
++++ b/host/vulkan/emulated_textures/astc_bc3_policy_unittest.cpp
+@@ -22,6 +22,7 @@
+ #include <chrono>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
+ #include <iterator>
+ #include <map>
+ #include <set>
+@@ -314,6 +315,80 @@ TEST(AstcBc3Policy, TilesOfAnAreaCoverTheWorkGroupsThatReadIt) {
+     }
+ }
+ 
++template <class Region>
++std::vector<Region> withoutSameSize(const Region& region) {
++    std::vector<Region> result;
++    addBlitWithoutSameSize(region, &result);
++    return result;
++}
++
++// Returns which source texel each destination texel gets, like the blit equations say.
++using Texel = std::pair<int, int>;
++std::map<Texel, Texel> runBlits(const std::vector<VkImageBlit>& regions) {
++    std::map<Texel, Texel> result;
++    for (const VkImageBlit& r : regions) {
++        const VkOffset3D *s = r.srcOffsets, *d = r.dstOffsets;
++        const auto source = [](int texel, int d0, int d1, int s0, int s1) {
++            return static_cast<int>(
++                std::floor((texel + 0.5 - d0) * (s1 - s0) / double(d1 - d0) + s0));
++        };
++        for (int y = std::min(d[0].y, d[1].y); y < std::max(d[0].y, d[1].y); ++y) {
++            for (int x = std::min(d[0].x, d[1].x); x < std::max(d[0].x, d[1].x); ++x) {
++                const bool isNew =
++                    result
++                        .try_emplace({x, y}, source(x, d[0].x, d[1].x, s[0].x, s[1].x),
++                                     source(y, d[0].y, d[1].y, s[0].y, s[1].y))
++                        .second;
++                EXPECT_TRUE(isNew) << x << "," << y;
++            }
++        }
++    }
++    return result;
++}
++
++TEST(AstcBc3Policy, BlitsWithoutSameSizeGiveTheSameResult) {
++    const std::vector<VkImageBlit> regions = {
++        {.srcOffsets = {{0, 0, 0}, {24, 4, 1}}, .dstOffsets = {{0, 0, 0}, {24, 4, 1}}},
++        {.srcOffsets = {{8, 4, 0}, {13, 40, 1}}, .dstOffsets = {{1, 2, 0}, {6, 38, 1}}},
++        {.srcOffsets = {{0, 0, 0}, {1, 1, 1}}, .dstOffsets = {{7, 7, 0}, {8, 8, 1}}},
++        {.srcOffsets = {{0, 0, 0}, {16, 16, 1}}, .dstOffsets = {{3, 3, 0}, {19, 19, 1}}},
++        // Mirrored on both sides, which is the same as not mirrored
++        {.srcOffsets = {{20, 0, 0}, {4, 8, 1}}, .dstOffsets = {{16, 0, 0}, {0, 8, 1}}},
++        {.srcOffsets = {{20, 12, 0}, {4, 4, 1}}, .dstOffsets = {{16, 8, 0}, {0, 0, 1}}},
++    };
++    for (const VkImageBlit& region : regions) {
++        const std::vector<VkImageBlit> strips = withoutSameSize(region);
++        for (const VkImageBlit& s : strips) {
++            const bool sameWidth = s.srcOffsets[1].x - s.srcOffsets[0].x ==
++                                   s.dstOffsets[1].x - s.dstOffsets[0].x;
++            const bool sameHeight = s.srcOffsets[1].y - s.srcOffsets[0].y ==
++                                    s.dstOffsets[1].y - s.dstOffsets[0].y;
++            EXPECT_FALSE(sameWidth && sameHeight);
++            EXPECT_EQ(1, s.srcOffsets[1].z - s.srcOffsets[0].z);
++        }
++        EXPECT_EQ(runBlits({region}), runBlits(strips));
++    }
++    EXPECT_EQ(4u, withoutSameSize(regions[0]).size());
++    EXPECT_EQ(5u, withoutSameSize(regions[1]).size());
++}
++
++TEST(AstcBc3Policy, OtherBlitsStayAsTheyAre) {
++    const std::vector<VkImageBlit2> regions = {
++        {.srcOffsets = {{0, 0, 0}, {64, 64, 1}}, .dstOffsets = {{0, 0, 0}, {32, 32, 1}}},
++        {.srcOffsets = {{0, 0, 0}, {64, 64, 1}}, .dstOffsets = {{64, 0, 0}, {0, 64, 1}}},
++        {.srcOffsets = {{0, 0, 0}, {64, 64, 1}}, .dstOffsets = {{0, 0, 0}, {64, 32, 1}}},
++        // Not valid. This must not add billions of strips or overflow.
++        {.srcOffsets = {{0, 0, 0}, {0, 64, 1}}, .dstOffsets = {{0, 0, 0}, {0, 64, 1}}},
++        {.srcOffsets = {{INT32_MIN, INT32_MIN, 0}, {INT32_MAX, INT32_MAX, 1}},
++         .dstOffsets = {{INT32_MIN, INT32_MIN, 0}, {INT32_MAX, INT32_MAX, 1}}},
++    };
++    for (const VkImageBlit2& region : regions) {
++        const std::vector<VkImageBlit2> result = withoutSameSize(region);
++        ASSERT_EQ(1u, result.size());
++        EXPECT_EQ(0, std::memcmp(&region, &result[0], sizeof(region)));
++    }
++}
++
+ TEST(AstcBc3Policy, MipEdgesClampToActualTexelBounds) {
+     for (const auto& f : allAstcFormats()) {
+         for (auto size : {1u, 2u, 3u, 4u, 5u, 7u, 11u, 63u, 65u, 257u}) {
+diff --git a/host/vulkan/emulated_textures/testing/AstcErrorColor_integrationtest.cpp b/host/vulkan/emulated_textures/testing/AstcErrorColor_integrationtest.cpp
+index f735414..9c12120 100644
+--- a/host/vulkan/emulated_textures/testing/AstcErrorColor_integrationtest.cpp
++++ b/host/vulkan/emulated_textures/testing/AstcErrorColor_integrationtest.cpp
+@@ -17,11 +17,14 @@
+ 
+ #include <gtest/gtest.h>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <vector>
+ 
++#include "emulated_textures/gpu_decompression_pipeline.h"
+ #include "vulkan/testing/VulkanTestHelper.h"
+ 
+ namespace gfxstream {
+@@ -46,6 +49,8 @@ struct TestBlock {
+     const char* description;
+     std::array<uint8_t, 16> data;
+     Texels expected;
++    // How far each channel may be off if the image is stored as BC3 or BC7.
++    int bcTolerance = 0;
+ };
+ 
+ // A block needs at least ceil(13 * n / 5) bits for n color endpoint values.
+@@ -59,7 +64,8 @@ constexpr TestBlock kTestBlocks[] = {
+       0x0f},
+      {0xfffedbac, 0x4c744ec2, 0x97503585, 0x009966ff, 0xffffe1b0, 0x87583a92, 0x97503585,
+       0x089563f9, 0xffffe3b1, 0x8f54388c, 0xb3432c6f, 0xffffe4b2, 0xffffe3b1, 0x686745ac,
+-      0xf324183c, 0xffffe4b2}},
++      0xf324183c, 0xffffe4b2},
++     20},
+     {"13 bits for 8 values", {0x53, 0x84, 0xab, 0x2a}, kErrorColor},
+     {"1 bit for 4 values", {0x53, 0x0c}, kErrorColor},
+     {"-1 bits for 4 values, the dual plane selector overlaps with the header",
+@@ -71,6 +77,18 @@ constexpr TestBlock kTestBlocks[] = {
+ };
+ constexpr uint32_t kNumBlocks = std::size(kTestBlocks);
+ 
++int maxDifference(const Texels& a, const Texels& b) {
++    int result = 0;
++    for (size_t i = 0; i < a.size(); ++i) {
++        for (int shift = 0; shift < 32; shift += 8) {
++            const int difference = static_cast<int>(a[i] >> shift & 0xff) -
++                                   static_cast<int>(b[i] >> shift & 0xff);
++            result = std::max(result, std::abs(difference));
++        }
++    }
++    return result;
++}
++
+ class AstcErrorColorTest : public ::testing::Test {
+    protected:
+     struct Image {
+@@ -186,7 +204,13 @@ TEST_F(AstcErrorColorTest, TooFewBitsForColorEndpoints) {
+             const uint32_t x = i * kBlockSize + t % kBlockSize, y = t / kBlockSize;
+             actual[t] = decoded[y * extent.width + x];
+         }
+-        EXPECT_EQ(actual, kTestBlocks[i].expected) << kTestBlocks[i].description;
++        const bool isBc = GpuDecompressionPipelineManager::astcBc3Mode() != AstcBc3Mode::Off;
++        if (isBc && kTestBlocks[i].bcTolerance > 0) {
++            EXPECT_LE(maxDifference(actual, kTestBlocks[i].expected), kTestBlocks[i].bcTolerance)
++                << kTestBlocks[i].description;
++        } else {
++            EXPECT_EQ(actual, kTestBlocks[i].expected) << kTestBlocks[i].description;
++        }
+     }
+ 
+     destroyImage(astc);
+diff --git a/host/vulkan/testing/VkDecoderTestDispatch.h b/host/vulkan/testing/VkDecoderTestDispatch.h
+index 80a7815..8cb19c2 100644
+--- a/host/vulkan/testing/VkDecoderTestDispatch.h
++++ b/host/vulkan/testing/VkDecoderTestDispatch.h
+@@ -106,10 +106,10 @@ class VkDecoderTestDispatch {
+                         VkImageLayout srcImageLayout, VkImage dstImage,
+                         VkImageLayout dstImageLayout, uint32_t regionCount,
+                         const VkImageBlit* pRegions, VkFilter filter) {
+-        return mVk->vkCmdBlitImage(unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer)),
+-                                   unbox_VkImage(Boxed<VkImage>(srcImage)), srcImageLayout,
+-                                   unbox_VkImage(Boxed<VkImage>(dstImage)), dstImageLayout,
+-                                   regionCount, pRegions, filter);
++        mDgs->on_vkCmdBlitImage(mBp, kInvalidSnapshotApiCallHandle, commandBuffer,
++                                unbox_VkImage(Boxed<VkImage>(srcImage)), srcImageLayout,
++                                unbox_VkImage(Boxed<VkImage>(dstImage)), dstImageLayout,
++                                regionCount, pRegions, filter);
+     }
+     void vkCmdCopyBufferToImage(VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
+                                 VkImageLayout dstImageLayout, uint32_t regionCount,
+diff --git a/host/vulkan/vk_decoder.cpp b/host/vulkan/vk_decoder.cpp
+index db38cb5..f92f0e0 100644
+--- a/host/vulkan/vk_decoder.cpp
++++ b/host/vulkan/vk_decoder.cpp
+@@ -6805,8 +6805,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 VkFilter filter;
+                 // Begin non wrapped dispatchable handle unboxing for commandBuffer;
+                 commandBuffer = readStreamHandle<VkCommandBuffer>(readStreamPtrPtr);
+-                auto unboxed_commandBuffer =
+-                    unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 auto vk = dispatch_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 // End manual dispatchable handle unboxing for commandBuffer;
+                 srcImage = unbox_VkImage(
+@@ -6832,8 +6830,9 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                         (unsigned long long)pRegions, (unsigned long long)filter);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage(unboxed_commandBuffer, srcImage, srcImageLayout, dstImage,
+-                                       dstImageLayout, regionCount, pRegions, filter);
++                    m_state->on_vkCmdBlitImage(&m_pool, snapshotApiCallHandle, commandBuffer,
++                                               srcImage, srcImageLayout, dstImage, dstImageLayout,
++                                               regionCount, pRegions, filter);
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -10231,8 +10230,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 const VkBlitImageInfo2* pBlitImageInfo;
+                 // Begin non wrapped dispatchable handle unboxing for commandBuffer;
+                 commandBuffer = readStreamHandle<VkCommandBuffer>(readStreamPtrPtr);
+-                auto unboxed_commandBuffer =
+-                    unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 auto vk = dispatch_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 // End manual dispatchable handle unboxing for commandBuffer;
+                 vkReadStream->alloc((void**)&pBlitImageInfo, sizeof(const VkBlitImageInfo2));
+@@ -10248,7 +10245,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                                    (unsigned long long)pBlitImageInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage2(unboxed_commandBuffer, pBlitImageInfo);
++                    m_state->on_vkCmdBlitImage2(&m_pool, snapshotApiCallHandle, commandBuffer,
++                                                pBlitImageInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+@@ -15715,8 +15713,6 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                 const VkBlitImageInfo2* pBlitImageInfo;
+                 // Begin non wrapped dispatchable handle unboxing for commandBuffer;
+                 commandBuffer = readStreamHandle<VkCommandBuffer>(readStreamPtrPtr);
+-                auto unboxed_commandBuffer =
+-                    unbox_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 auto vk = dispatch_VkCommandBuffer(Boxed<VkCommandBuffer>(commandBuffer));
+                 // End manual dispatchable handle unboxing for commandBuffer;
+                 vkReadStream->alloc((void**)&pBlitImageInfo, sizeof(const VkBlitImageInfo2));
+@@ -15732,7 +15728,8 @@ size_t VkDecoder::Impl::decode(void* buf, size_t len, IOStream* ioStream,
+                                    (unsigned long long)pBlitImageInfo);
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage2KHR(unboxed_commandBuffer, pBlitImageInfo);
++                    m_state->on_vkCmdBlitImage2KHR(&m_pool, snapshotApiCallHandle, commandBuffer,
++                                                   pBlitImageInfo);
+                 }
+                 vkStream->unsetHandleMapping();
+                 if (m_snapshotsEnabled) {
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 104a601..a42c1fb 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -7341,6 +7341,77 @@ class VkDecoderGlobalState::Impl {
+                                     copied);
+     }
+ 
++    // Whether blits from this image need addBlitWithoutSameSize().
++    bool needsBlitWorkaroundLocked(VkImage srcImage) REQUIRES(mMutex) {
++        constexpr uint32_t kVendorAmd = 0x1002;
++        const auto* imageInfo = gfxstream::base::find(mImageInfo, srcImage);
++        if (!imageInfo || !imageInfo->compressInfo ||
++            !imageInfo->compressInfo->astcBc3Decision().transcoded()) {
++            return false;
++        }
++        const auto* deviceInfo = gfxstream::base::find(mDeviceInfo, imageInfo->device);
++        if (!deviceInfo) return false;
++        const auto* physicalDeviceInfo =
++            gfxstream::base::find(mPhysdevInfo, deviceInfo->physicalDevice);
++        return physicalDeviceInfo && physicalDeviceInfo->props.vendorID == kVendorAmd;
++    }
++
++    void on_vkCmdBlitImage(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
++                           Boxed<VkCommandBuffer> boxed_commandBuffer, VkImage srcImage,
++                           VkImageLayout srcImageLayout, VkImage dstImage,
++                           VkImageLayout dstImageLayout, uint32_t regionCount,
++                           const VkImageBlit* pRegions, VkFilter filter) {
++        auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
++        auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
++
++        std::vector<VkImageBlit> regions;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (needsBlitWorkaroundLocked(srcImage)) {
++                for (uint32_t i = 0; i < regionCount; ++i) {
++                    addBlitWithoutSameSize(pRegions[i], &regions);
++                }
++                regionCount = static_cast<uint32_t>(regions.size());
++                pRegions = regions.data();
++            }
++        }
++        vk->vkCmdBlitImage(commandBuffer, srcImage, srcImageLayout, dstImage, dstImageLayout,
++                           regionCount, pRegions, filter);
++    }
++
++    void on_vkCmdBlitImage2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
++                            Boxed<VkCommandBuffer> boxed_commandBuffer,
++                            const VkBlitImageInfo2* pBlitImageInfo) {
++        cmdBlitImage2(boxed_commandBuffer, pBlitImageInfo, &VulkanDispatch::vkCmdBlitImage2);
++    }
++
++    void on_vkCmdBlitImage2KHR(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
++                               Boxed<VkCommandBuffer> boxed_commandBuffer,
++                               const VkBlitImageInfo2* pBlitImageInfo) {
++        cmdBlitImage2(boxed_commandBuffer, pBlitImageInfo, &VulkanDispatch::vkCmdBlitImage2KHR);
++    }
++
++    void cmdBlitImage2(Boxed<VkCommandBuffer> boxed_commandBuffer,
++                       const VkBlitImageInfo2* pBlitImageInfo,
++                       PFN_vkCmdBlitImage2 VulkanDispatch::*blit) {
++        auto commandBuffer = unbox_VkCommandBuffer(boxed_commandBuffer);
++        auto vk = dispatch_VkCommandBuffer(boxed_commandBuffer);
++
++        VkBlitImageInfo2 info = *pBlitImageInfo;
++        std::vector<VkImageBlit2> regions;
++        {
++            std::lock_guard<std::mutex> lock(mMutex);
++            if (needsBlitWorkaroundLocked(info.srcImage)) {
++                for (uint32_t i = 0; i < info.regionCount; ++i) {
++                    addBlitWithoutSameSize(info.pRegions[i], &regions);
++                }
++                info.regionCount = static_cast<uint32_t>(regions.size());
++                info.pRegions = regions.data();
++            }
++        }
++        (vk->*blit)(commandBuffer, &info);
++    }
++
+     void on_vkCmdCopyImageToBuffer(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle,
+                                    Boxed<VkCommandBuffer> boxed_commandBuffer, VkImage srcImage,
+                                    VkImageLayout srcImageLayout, VkBuffer dstBuffer,
+@@ -16248,6 +16319,34 @@ void VkDecoderGlobalState::on_vkCmdCopyImage(gfxstream::base::BumpPool* pool,
+     mImpl->on_vkCmdCopyImage(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer), srcImage, srcImageLayout, dstImage,
+                              dstImageLayout, regionCount, pRegions);
+ }
++
++void VkDecoderGlobalState::on_vkCmdBlitImage(gfxstream::base::BumpPool* pool,
++                                             VkSnapshotApiCallHandle apiCallHandle,
++                                             VkCommandBuffer commandBuffer, VkImage srcImage,
++                                             VkImageLayout srcImageLayout, VkImage dstImage,
++                                             VkImageLayout dstImageLayout, uint32_t regionCount,
++                                             const VkImageBlit* pRegions, VkFilter filter) {
++    mImpl->on_vkCmdBlitImage(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer), srcImage,
++                             srcImageLayout, dstImage, dstImageLayout, regionCount, pRegions,
++                             filter);
++}
++
++void VkDecoderGlobalState::on_vkCmdBlitImage2(gfxstream::base::BumpPool* pool,
++                                              VkSnapshotApiCallHandle apiCallHandle,
++                                              VkCommandBuffer commandBuffer,
++                                              const VkBlitImageInfo2* pBlitImageInfo) {
++    mImpl->on_vkCmdBlitImage2(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer),
++                              pBlitImageInfo);
++}
++
++void VkDecoderGlobalState::on_vkCmdBlitImage2KHR(gfxstream::base::BumpPool* pool,
++                                                 VkSnapshotApiCallHandle apiCallHandle,
++                                                 VkCommandBuffer commandBuffer,
++                                                 const VkBlitImageInfo2* pBlitImageInfo) {
++    mImpl->on_vkCmdBlitImage2KHR(pool, apiCallHandle, Boxed<VkCommandBuffer>(commandBuffer),
++                                 pBlitImageInfo);
++}
++
+ void VkDecoderGlobalState::on_vkCmdCopyImageToBuffer(gfxstream::base::BumpPool* pool,
+                                                      VkSnapshotApiCallHandle apiCallHandle,
+                                                      VkCommandBuffer commandBuffer,
+diff --git a/host/vulkan/vk_decoder_global_state.h b/host/vulkan/vk_decoder_global_state.h
+index 07f221d..0b5d292 100644
+--- a/host/vulkan/vk_decoder_global_state.h
++++ b/host/vulkan/vk_decoder_global_state.h
+@@ -450,6 +450,16 @@ class VkDecoderGlobalState {
+                            VkImageLayout srcImageLayout, VkImage dstImage,
+                            VkImageLayout dstImageLayout, uint32_t regionCount,
+                            const VkImageCopy* pRegions);
++    void on_vkCmdBlitImage(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
++                           VkCommandBuffer commandBuffer, VkImage srcImage,
++                           VkImageLayout srcImageLayout, VkImage dstImage,
++                           VkImageLayout dstImageLayout, uint32_t regionCount,
++                           const VkImageBlit* pRegions, VkFilter filter);
++    void on_vkCmdBlitImage2(gfxstream::base::BumpPool* pool, VkSnapshotApiCallHandle apiCallHandle,
++                            VkCommandBuffer commandBuffer, const VkBlitImageInfo2* pBlitImageInfo);
++    void on_vkCmdBlitImage2KHR(gfxstream::base::BumpPool* pool,
++                               VkSnapshotApiCallHandle apiCallHandle, VkCommandBuffer commandBuffer,
++                               const VkBlitImageInfo2* pBlitImageInfo);
+     void on_vkCmdCopyImageToBuffer(gfxstream::base::BumpPool* pool,
+                                    VkSnapshotApiCallHandle apiCallHandle,
+                                    VkCommandBuffer commandBuffer, VkImage srcImage,
+diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
+index 64bf5c7..64ecbab 100644
+--- a/host/vulkan/vk_decoder_global_state_unittest.cpp
++++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
+@@ -5262,6 +5262,68 @@ TEST_F(VkDecoderGlobalStateAstcCopyTest, ComputeStateOfTheGuestIsRestored) {
+     }
+ }
+ 
++// Which driver this runs on depends on the host, so only the sum of the areas is known.
++TEST_F(VkDecoderGlobalStateAstcCopyTest, AllBlitCommandsReachTheDriver) {
++    static std::vector<int> areas;
++    static VkFilter lastFilter;
++    areas.clear();
++    const auto area = [](const auto& region) {
++        const VkOffset3D* d = region.dstOffsets;
++        return std::abs((d[1].x - d[0].x) * (d[1].y - d[0].y));
++    };
++    static const auto blit2 = [area](const VkBlitImageInfo2* info) {
++        int sum = 0;
++        for (uint32_t i = 0; i < info->regionCount; ++i) sum += area(info->pRegions[i]);
++        areas.push_back(sum);
++        lastFilter = info->filter;
++    };
++    VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
++    vk->vkCmdBlitImage = [](VkCommandBuffer, VkImage, VkImageLayout, VkImage, VkImageLayout,
++                            uint32_t count, const VkImageBlit* regions, VkFilter filter) {
++        int sum = 0;
++        for (uint32_t i = 0; i < count; ++i) {
++            const VkOffset3D* d = regions[i].dstOffsets;
++            sum += std::abs((d[1].x - d[0].x) * (d[1].y - d[0].y));
++        }
++        areas.push_back(sum);
++        lastFilter = filter;
++    };
++    vk->vkCmdBlitImage2 = [](VkCommandBuffer, const VkBlitImageInfo2* info) { blit2(info); };
++    vk->vkCmdBlitImage2KHR = [](VkCommandBuffer, const VkBlitImageInfo2* info) { blit2(info); };
++
++    const VkImage image = createFilledImage(64, 40);
++    const auto dst = newHandle<VkImage>();
++    constexpr VkImageSubresourceLayers layers = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                                 .layerCount = 1};
++    const VkImageBlit regions[2] = {
++        {layers, {{0, 0, 0}, {64, 40, 1}}, layers, {{0, 0, 0}, {64, 40, 1}}},
++        {layers, {{0, 0, 0}, {64, 40, 1}}, layers, {{0, 0, 0}, {32, 20, 1}}}};
++    VkImageBlit2 regions2[2];
++    for (int i = 0; i < 2; ++i) {
++        regions2[i] = {.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2,
++                       .srcSubresource = layers,
++                       .srcOffsets = {regions[i].srcOffsets[0], regions[i].srcOffsets[1]},
++                       .dstSubresource = layers,
++                       .dstOffsets = {regions[i].dstOffsets[0], regions[i].dstOffsets[1]}};
++    }
++    const VkBlitImageInfo2 info = {.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2,
++                                   .srcImage = image,
++                                   .srcImageLayout = kCopySrc,
++                                   .dstImage = dst,
++                                   .dstImageLayout = kCopyDst,
++                                   .regionCount = 2,
++                                   .pRegions = regions2,
++                                   .filter = VK_FILTER_LINEAR};
++    const VkCommandBuffer commandBuffer = begin();
++    mState->on_vkCmdBlitImage(&mPool, kInvalidSnapshotApiCallHandle, commandBuffer, image, kCopySrc,
++                              dst, kCopyDst, 2, regions, VK_FILTER_NEAREST);
++    EXPECT_EQ(VK_FILTER_NEAREST, lastFilter);
++    mState->on_vkCmdBlitImage2(&mPool, kInvalidSnapshotApiCallHandle, commandBuffer, &info);
++    mState->on_vkCmdBlitImage2KHR(&mPool, kInvalidSnapshotApiCallHandle, commandBuffer, &info);
++    EXPECT_EQ(VK_FILTER_LINEAR, lastFilter);
++    EXPECT_EQ((std::vector<int>{3200, 3200, 3200}), areas);
++}
++
+ // submit() checks the image each time.
+ TEST_F(VkDecoderGlobalStateAstcCopyTest, RandomCopiesInRandomOrder) {
+     std::mt19937 random(1076);
+diff --git a/host/vulkan/vk_sub_decoder.cpp b/host/vulkan/vk_sub_decoder.cpp
+index 0738ecf..481123c 100644
+--- a/host/vulkan/vk_sub_decoder.cpp
++++ b/host/vulkan/vk_sub_decoder.cpp
+@@ -1269,8 +1269,10 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                 }
+                 readStreamBytes(readStreamPtrPtr, &filter, sizeof(VkFilter));
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage((VkCommandBuffer)dispatchHandle, srcImage, srcImageLayout,
+-                                       dstImage, dstImageLayout, regionCount, pRegions, filter);
++                    this->on_vkCmdBlitImage(pool, snapshotApiCallHandle,
++                                            Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle),
++                                            srcImage, srcImageLayout, dstImage, dstImageLayout,
++                                            regionCount, pRegions, filter);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdBlitImage(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -1924,7 +1926,9 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                                                       (VkBlitImageInfo2*)(pBlitImageInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage2((VkCommandBuffer)dispatchHandle, pBlitImageInfo);
++                    this->on_vkCmdBlitImage2(pool, snapshotApiCallHandle,
++                                             Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle),
++                                             pBlitImageInfo);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdBlitImage2(pool, snapshotApiCallHandle, nullptr, 0,
+@@ -3225,7 +3229,9 @@ size_t subDecode(VulkanMemReadingStream* readStream, VulkanDispatch* vk,
+                                                       (VkBlitImageInfo2*)(pBlitImageInfo));
+                 }
+                 if (CC_LIKELY(vk)) {
+-                    vk->vkCmdBlitImage2KHR((VkCommandBuffer)dispatchHandle, pBlitImageInfo);
++                    this->on_vkCmdBlitImage2KHR(
++                        pool, snapshotApiCallHandle,
++                        Boxed<VkCommandBuffer>::fromRaw(boxed_dispatchHandle), pBlitImageInfo);
+                 }
+                 if (snapshotsEnabled()) {
+                     this->snapshot()->vkCmdBlitImage2KHR(pool, snapshotApiCallHandle, nullptr, 0,
+-- 
+2.56.1.windows.2
+
