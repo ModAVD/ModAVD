@@ -5,6 +5,7 @@ checks.py and privacy.py are the ones in scripts/ of this repository, the same f
 import argparse
 import csv
 import datetime
+import functools
 import hashlib
 import http.client
 import io
@@ -754,13 +755,29 @@ def fragment_add_history(commit, name):
     return ("--follow", "--find-renames", "--diff-filter=A", commit, "--", f"{checks.FRAGMENT_DIR}/{name}")
 
 
+def pull_request_author(repo, number):
+    """The GitHub login of whoever opened pull request `number` of `repo`, None for a bot. Asked of GitHub: the squash commit
+    often has an e-mail address that names nobody. A release does not stop for a missing credit: None with a warning then."""
+    try:
+        user = json.loads(pins.run("gh", "api", "--hostname", "github.com", f"repos/{repo}/pulls/{number}"))["user"]
+        login, bot = user["login"], user["type"] == "Bot"
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as e:
+        print(f"WARNING: {repo}#{number}: 查不到 PR 作者，公告里不写 / author not found, left out of the notes: {e}")
+        return None
+    # the notes take no "--" (checks.check_changes)
+    return None if bot or "--" in login else login
+
+
 def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, *, keep_incoming=(),
-                  hold_next_bridge=False, auto_held=None, previous_pin=..., platforms=None):
+                  hold_next_bridge=False, auto_held=None, previous_pin=..., platforms=None, author=None):
     """([(category, Chinese item, English item), ...] by file name, the previous release's tag or None) for the
     changelog.d files `commit` (released as `version`, None when not known) has and the previous release
     (previous_release) did not have. The items are the file's two lines; a line that names no issue or pull request
     itself gets the reference of the Chinese line, or else the pull request whose squash merge added the file, as
     `(<prefix>#N)`.
+    author (pull request number -> GitHub login or None): credit whoever opened the pull request that added the file, in the
+    reference of the English line, `(<prefix>#N, @login)`. Only GitHub shows that line; the Chinese one also goes to
+    MirrorChyan and AUTO-MAS, where a login says nothing, and into the length-limited machine line.
     A file the previous release had is not announced again, so a later change takes a new name: one whose Chinese line
     differs from then is refused, like a file that is not a valid fragment. Its English line may be added or changed
     (files released when they had only the Chinese line got one later).
@@ -815,17 +832,17 @@ def new_fragments(repo, commit, prefix, version=None, held=None, hold_for=None, 
             bad.append(str(e))
             continue
         ref = checks.FRAGMENT_REF.search(zh)
+        added_by = PR_SUFFIX.search(git(repo, "log", "-1", "--format=%s", *history)) if author or not ref else None
         if ref:
             ref = ref[0].strip()
-        else:
-            subject = git(repo, "log", "-1", "--format=%s", *history)
-            added_by = PR_SUFFIX.search(subject)
-            if added_by:
-                ref = f"({prefix}#{added_by[1]})"
-                zh += " " + ref
+        elif added_by:
+            ref = f"({prefix}#{added_by[1]})"
+            zh += " " + ref
         if ref and not checks.FRAGMENT_REF.search(en):
             # the English notes write references with ASCII parentheses
             en += " " + ref.replace("（", "(").replace("）", ")")
+        if author and added_by and (login := author(int(added_by[1]))):
+            en = f"{en[:-1]}, @{login})"
         items.append((category, zh, en))
     if bad:
         raise ValueError(f"{repo}: " + "; ".join(bad))
@@ -1101,6 +1118,7 @@ def collect_command(args):
     changes, seen, updates = {}, {}, {}
     sources = collect_sources(args, version, before_tag)
     by_repo = {repo: name for name, repo in pins.REPOSITORIES.items()}
+    author = functools.cache(pull_request_author) if getattr(args, "credit_authors", False) else None
     for name, repo, commit, prefix, released_as, previous_pin in sources:
         mine = {t: v[name] for t, v in held.items() if name in v} if name == "ModAVD" else {}
         if name != "ModAVD" and previous_pin and name in held.get(before_tag, {}):
@@ -1134,7 +1152,8 @@ def collect_command(args):
                                      keep_incoming=keep if name == "ModAVD" else (),
                                      hold_next_bridge=name == "ModAVD" and getattr(args, "no_next_bridge", False),
                                      auto_held=automatic, previous_pin=previous_pin,
-                                     platforms=getattr(args, "platforms", None) if name == "ModAVD" and "none" not in given else None)
+                                     platforms=getattr(args, "platforms", None) if name == "ModAVD" and "none" not in given else None,
+                                     author=functools.partial(author, prefix or RELEASE_REPO) if author else None)
         if name == "ModAVD" and automatic:
             holding[name] = sorted(set(holding.get(name, [])) | automatic)
         if holding.get(name):
@@ -6327,6 +6346,8 @@ def main():
     parser.add_argument("--note", action="append", default=[])
     # changelog-collect: the English of each --note, in the same order
     parser.add_argument("--note-en", action="append", default=[])
+    parser.add_argument("--credit-authors", action="store_true",
+                        help="changelog-collect: name the author of each item's pull request in the English notes (asks GitHub)")
     # changelog-collect: <repository>:<changelog.d file> this release holds back (ModAVD#354); "none" clears; repeatable
     parser.add_argument("--hold", action="append", default=[])
     # changelog-collect: <repository>:<changelog.d file> the previous release held that this one announces after all

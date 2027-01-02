@@ -288,7 +288,7 @@ python3 -I tools/pubrel/package_inputs.py --version X.Y.Z --platform <linux-x64 
   - `ModAVD-<版本>-win-x64-full.zip`：标准包原样加上社区界面，只在 GitHub。两个包的 `modavd-manifest.json` 逐字节相同，不登记社区界面。
 - full 包在核对过的标准包副本上追加文件做成。追加的文件在输出目录的 `release/ModAVD-<版本>-win-x64-full/`，只有登记过的那几样和 `LICENSES/ModAVD-community-NOTICE.txt`。`verify-zip` 核对：标准包里没有社区界面的任何痕迹，full 包去掉这些文件后和标准包逐文件相同，这些文件的哈希等于选定的 Release。
 - 加一款社区界面：在 [`component_pins.py`](component_pins.py) 的 `COMMUNITY` 加一项，在 [`config/components.json`](config/components.json) 加上仓库，写一份 `config/notice-community-<名字>.txt`（许可证和源码位置）。它的 Release 要有 `<仓库名>-<版本>-win-x64.zip`，里面带 NOTICE 和 AGPL-3.0 全文的 LICENSE。
-- `collect-changelog.ps1` 比较前后两版整包的组件版本。公告将变化的组件及其 changelog 条目统一放在末尾的「组件更新」，机读注释仍包含全部条目。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
+- `collect-changelog.ps1` 比较前后两版整包的组件版本。公告将变化的组件及其 changelog 条目统一放在末尾的「组件更新」，机读注释仍包含全部条目。英文条目的行尾写上 PR 作者的 GitHub 用户名，联网查；查不到只警告、不写，带 `-ComponentsDir` 离线准备时不查。手动扣下的说明会继承，需带出时明确传 `-Unhold <仓库>:<文件>`。
 - 只有 InstallerX 或社区仓库引用的 issue 不会自动关闭。补上能证明修复随包发出的自有 PR 或提交引用；修复只在外部仓库时，人工核实后关闭。
 - `release-chain.ps1 -Until package` 先解析、汇总再组装，可按 `replay`、`issues`、`release-commit`、`pr` 继续生成发版文件与 PR。改了本轮组件解析结果或其他组包输入须重新组装。
 - `-DryRun` 无远端写操作，并不阻止查官方版本、下载已发布附件或只读查询工单。离线准备使用 `-NoFetch -ComponentsDir ... -Until package`，还要给齐引擎、窗口和共享文件的路径，不给就会联网下载登记的成品（约 1.7 GB，下过的不重下）。仅 Next 对正式过渡版的现有只读验证仍然执行。
