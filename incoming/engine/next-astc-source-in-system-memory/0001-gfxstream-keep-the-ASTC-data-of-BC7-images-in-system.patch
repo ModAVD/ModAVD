@@ -1,0 +1,1060 @@
+From 1742a98d30101ead9d33ffb5cc9252b90e7b18dc Mon Sep 17 00:00:00 2001
+From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 15:18:22 +0100
+Subject: [PATCH] gfxstream: keep the ASTC data of BC7 images in system memory
+
+An ASTC image that is stored as BC3 or BC7 keeps the blocks that the guest
+has uploaded next to the output image, because the guest can copy them out
+of the image again. With 6x6 blocks they are 30 % of the graphics memory of
+such a texture, with 4x4 blocks half of it.
+
+Bind these compressed mipmaps to memory that gfxstream allocates from a heap
+that isn't device-local. The guest then only has to bind memory for the
+output image. Uploads, copies, barriers and the transcoder use the same
+images as before.
+
+Small textures share blocks of 16 MiB, since drivers may limit the number
+of allocations. If there is no suitable memory type, or not enough memory,
+an image is laid out like before.
+
+On a discrete GPU this moves the data to system memory instead of saving it.
+
+Bug: ModAVD/ModAVD#1154
+---
+ host/vulkan/emulated_textures/BUILD.bazel     |   3 +
+ .../compressed_image_info.cpp                 |  40 +++
+ .../emulated_textures/compressed_image_info.h |  15 ++
+ .../compressed_source_heap.cpp                | 181 ++++++++++++++
+ .../compressed_source_heap.h                  | 102 ++++++++
+ .../compressed_source_heap_unittest.cpp       | 194 +++++++++++++++
+ .../gpu_decompression_pipeline.cpp            |   9 +
+ .../gpu_decompression_pipeline.h              |  11 +-
+ .../AstcPartialUpdate_integrationtest.cpp     |  37 +++
+ host/vulkan/vk_decoder_global_state.cpp       |   2 +
+ .../vk_decoder_global_state_unittest.cpp      | 230 ++++++++++++++++++
+ 11 files changed, 823 insertions(+), 1 deletion(-)
+ create mode 100644 host/vulkan/emulated_textures/compressed_source_heap.cpp
+ create mode 100644 host/vulkan/emulated_textures/compressed_source_heap.h
+ create mode 100644 host/vulkan/emulated_textures/compressed_source_heap_unittest.cpp
+
+diff --git a/host/vulkan/emulated_textures/BUILD.bazel b/host/vulkan/emulated_textures/BUILD.bazel
+index e8c7970..30df4bf 100644
+--- a/host/vulkan/emulated_textures/BUILD.bazel
++++ b/host/vulkan/emulated_textures/BUILD.bazel
+@@ -18,6 +18,7 @@ cc_library(
+         "astc_bc3_policy.cpp",
+         "astc_texture.cpp",
+         "compressed_image_info.cpp",
++        "compressed_source_heap.cpp",
+         "gpu_decompression_pipeline.cpp",
+         "shaders/decompression_shaders.h",
+     ],
+@@ -26,6 +27,7 @@ cc_library(
+         "astc_bc3_stats.h",
+         "astc_texture.h",
+         "compressed_image_info.h",
++        "compressed_source_heap.h",
+         "gpu_decompression_pipeline.h",
+     ],
+     copts = GFXSTREAM_HOST_COPTS,
+@@ -49,6 +51,7 @@ cc_test(
+     name = "modavd_astc_policy_tests",
+     srcs = [
+         "astc_bc3_policy_unittest.cpp",
++        "compressed_source_heap_unittest.cpp",
+         "shaders/decompression_shaders.h",
+         "testing/astc_to_bc7_reference.h",
+         "testing/bc7_split_vectors.h",
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.cpp b/host/vulkan/emulated_textures/compressed_image_info.cpp
+index ab8017e..cc7e25e 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.cpp
++++ b/host/vulkan/emulated_textures/compressed_image_info.cpp
+@@ -428,6 +428,9 @@ VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+         checkValidAlignment(mipmapsMemReqs[i].alignment);
+     }
+ 
++    // Then the guest only needs memory for the output image.
++    if (const auto result = bindCompressedMipmapsToSystemMemory(vk, mipmapsMemReqs)) return *result;
++
+     for (const auto& r : mipmapsMemReqs) {
+         // What we want here is the least common multiple of all the alignments. However, since
+         // alignments are always powers of 2, the lcm is simply the largest value.
+@@ -452,6 +455,38 @@ VkResult CompressedImageInfo::createCompressedMipmapImages(VulkanDispatch* vk,
+     return VK_SUCCESS;
+ }
+ 
++std::optional<VkResult> CompressedImageInfo::bindCompressedMipmapsToSystemMemory(
++    VulkanDispatch* vk, const std::vector<VkMemoryRequirements>& requirements) {
++    CompressedSourceHeap* heap =
++        mPipelineManager ? mPipelineManager->compressedSourceHeap() : nullptr;
++    if (!heap || !mAstcBc3.transcoded()) return std::nullopt;
++
++    VkMemoryRequirements total = {.size = 0, .alignment = 1, .memoryTypeBits = ~0u};
++    std::vector<VkDeviceSize> offsets;
++    offsets.reserve(requirements.size());
++    for (const VkMemoryRequirements& r : requirements) {
++        // All alignments are powers of 2.
++        total.alignment = std::max(total.alignment, r.alignment);
++        total.memoryTypeBits &= r.memoryTypeBits;
++        offsets.push_back(nextAlignedOffset(total.size, r.alignment));
++        total.size = offsets.back() + r.size;
++    }
++    mSystemMemory = heap->allocate(total);
++    if (!mSystemMemory) return std::nullopt;
++    for (size_t i = 0; i < offsets.size(); ++i) {
++        const VkResult result = vk->vkBindImageMemory(mDevice, mCompressedMipmaps[i],
++                                                      mSystemMemory->memory,
++                                                      mSystemMemory->offset + offsets[i]);
++        if (result == VK_SUCCESS) continue;
++        // The other mipmaps can't be bound a second time, so there is no way back. destroy()
++        // releases the memory.
++        GFXSTREAM_ERROR("Failed to bind compressed mip %zu to system memory: %d", i,
++                        static_cast<int>(result));
++        return result;
++    }
++    return VK_SUCCESS;
++}
++
+ void CompressedImageInfo::countInAstcBc3Stats(VulkanDispatch* vk) {
+     if (!astcBc3StatsEnabled() || !isAstc() || mAstcBc3Stats.counted() ||
+         mOutputImage == VK_NULL_HANDLE) return;
+@@ -688,6 +723,7 @@ VkMemoryRequirements CompressedImageInfo::getMemoryRequirements() const {
+ 
+ VkResult CompressedImageInfo::bindCompressedMipmapsMemory(VulkanDispatch* vk, VkDeviceMemory memory,
+                                                           VkDeviceSize memoryOffset) {
++    if (mSystemMemory) return VK_SUCCESS;
+     VkResult result = VK_SUCCESS;
+     for (size_t i = 0; i < mCompressedMipmaps.size(); i++) {
+         VkResult res = vk->vkBindImageMemory(mDevice, mCompressedMipmaps[i], memory,
+@@ -829,6 +865,10 @@ void CompressedImageInfo::destroy(VulkanDispatch* vk) {
+         vk->vkDestroyImageView(mDevice, imageView, nullptr);
+     }
+     vk->vkDestroyImage(mDevice, mOutputImage, nullptr);
++    if (mSystemMemory) {
++        mPipelineManager->compressedSourceHeap()->free(*mSystemMemory);
++        mSystemMemory.reset();
++    }
+ }
+ 
+ std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(
+diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
+index e5315f0..0c8cf73 100644
+--- a/host/vulkan/emulated_textures/compressed_image_info.h
++++ b/host/vulkan/emulated_textures/compressed_image_info.h
+@@ -19,6 +19,7 @@
+ #include <cstdint>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <unordered_map>
+ #include <utility>
+@@ -26,6 +27,7 @@
+ 
+ #include "emulated_textures/astc_bc3_stats.h"
+ #include "emulated_textures/astc_texture.h"
++#include "emulated_textures/compressed_source_heap.h"
+ #include "emulated_textures/gpu_decompression_pipeline.h"
+ #include "goldfish_vk_dispatch.h"
+ 
+@@ -156,8 +158,11 @@ class CompressedImageInfo {
+     void decompressOnCpu(VkCommandBuffer commandBuffer, uint8_t* srcAstcData, size_t astcDataSize,
+                          const VkCopyBufferToImageInfo2* pCopyBufferToImageInfo, const VkDecoderContext& context);
+ 
++    // What the guest has to bind to the image. Doesn't include the compressed mipmaps if they are
++    // in system memory.
+     VkMemoryRequirements getMemoryRequirements() const;
+ 
++    // No-op if the compressed mipmaps are in system memory: they have been bound already.
+     VkResult bindCompressedMipmapsMemory(VulkanDispatch* vk, VkDeviceMemory memory,
+                                          VkDeviceSize memoryOffset);
+ 
+@@ -202,6 +207,12 @@ class CompressedImageInfo {
+     }
+ 
+    private:
++    // Binds the compressed mipmaps to system memory, if this image is transcoded and there is
++    // enough of it. Otherwise returns nothing, and none of them is bound. `requirements`: the ones
++    // of each mipmap.
++    std::optional<VkResult> bindCompressedMipmapsToSystemMemory(
++        VulkanDispatch* vk, const std::vector<VkMemoryRequirements>& requirements);
++
+     struct SubresourceViewKey {
+         uint32_t mipLevel;
+         uint32_t baseLayer;
+@@ -284,6 +295,10 @@ class CompressedImageInfo {
+     // The memory offset that we will use for each compressed mipmap.
+     std::vector<VkDeviceSize> mMipmapOffsets;
+ 
++    // The system memory of the compressed mipmaps. If there is none, they are in the memory that
++    // the guest binds to the image, behind the output image.
++    std::optional<CompressedSourceHeap::Allocation> mSystemMemory;
++
+     VkMemoryRequirements mMemoryRequirements;
+ 
+     // Used to perform CPU decompression of ASTC textures. Null for non-ASTC images.
+diff --git a/host/vulkan/emulated_textures/compressed_source_heap.cpp b/host/vulkan/emulated_textures/compressed_source_heap.cpp
+new file mode 100644
+index 0000000..e23d886
+--- /dev/null
++++ b/host/vulkan/emulated_textures/compressed_source_heap.cpp
+@@ -0,0 +1,181 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#include "compressed_source_heap.h"
++
++#include <algorithm>
++#include <cinttypes>
++#include <iterator>
++
++#include "astc_bc3_stats.h"
++#include "gfxstream/common/logging.h"
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++CompressedSourceHeap::CompressedSourceHeap(VulkanDispatch* vk, VkDevice device,
++                                           const VkPhysicalDeviceMemoryProperties& memoryProperties)
++    : mVk(vk), mDevice(device), mMemoryProperties(memoryProperties) {}
++
++CompressedSourceHeap::~CompressedSourceHeap() {
++    if (!mBlocks.empty()) {
++        GFXSTREAM_WARNING("Resource leak: CompressedSourceHeap is destroyed with %u blocks",
++                          mUsage.blocks);
++    }
++}
++
++void CompressedSourceHeap::clear() {
++    std::lock_guard<std::mutex> lock(mMutex);
++    if (mUsage.allocations) {
++        GFXSTREAM_WARNING("%u compressed textures still have system memory", mUsage.allocations);
++    }
++    while (!mBlocks.empty()) releaseBlock(mBlocks.begin());
++    mUsage = {};
++}
++
++// static
++std::optional<uint32_t> CompressedSourceHeap::chooseMemoryType(
++    const VkPhysicalDeviceMemoryProperties& memoryProperties, uint32_t memoryTypeBits) {
++    // Types with any other property need a feature or have a special purpose.
++    constexpr VkMemoryPropertyFlags kAllowed = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
++                                               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
++                                               VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++    std::optional<uint32_t> best;
++    for (uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
++        const VkMemoryType& type = memoryProperties.memoryTypes[i];
++        const VkMemoryHeapFlags heapFlags = memoryProperties.memoryHeaps[type.heapIndex].flags;
++        if (!(memoryTypeBits & (1u << i)) || (type.propertyFlags & ~kAllowed) ||
++            (heapFlags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) {
++            continue;
++        }
++        // The CPU never maps this memory. Cached memory is the last choice, because the GPU has to
++        // snoop the caches of the CPU to read it. HOST_CACHED is the highest of these bits.
++        if (!best || type.propertyFlags < memoryProperties.memoryTypes[*best].propertyFlags) {
++            best = i;
++        }
++    }
++    return best;
++}
++
++std::optional<CompressedSourceHeap::Allocation> CompressedSourceHeap::allocate(
++    const VkMemoryRequirements& requirements) {
++    const auto memoryType = chooseMemoryType(mMemoryProperties, requirements.memoryTypeBits);
++    if (!memoryType || requirements.size == 0) return std::nullopt;
++    const VkDeviceSize alignment = std::max<VkDeviceSize>(requirements.alignment, 1);
++
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto take = [&](Block& block) -> std::optional<Allocation> {
++        for (auto it = block.free.begin(); it != block.free.end(); ++it) {
++            const VkDeviceSize start = it->first, end = it->first + it->second;
++            const VkDeviceSize offset = (start + alignment - 1) / alignment * alignment;
++            if (offset > end || end - offset < requirements.size) continue;
++            block.free.erase(it);
++            if (offset > start) block.free[start] = offset - start;
++            const VkDeviceSize newEnd = offset + requirements.size;
++            if (newEnd < end) block.free[newEnd] = end - newEnd;
++            ++mUsage.allocations;
++            mUsage.usedBytes += requirements.size;
++            return Allocation{block.memory, offset, requirements.size, &block};
++        }
++        return std::nullopt;
++    };
++
++    for (Block& block : mBlocks) {
++        if (block.memoryType != *memoryType) continue;
++        if (auto allocation = take(block)) return allocation;
++    }
++
++    // Large images get a block of their own, which is as large as they are.
++    const VkMemoryAllocateInfo allocateInfo = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .allocationSize =
++            requirements.size > kBlockSize / 2 ? requirements.size : VkDeviceSize{kBlockSize},
++        .memoryTypeIndex = *memoryType,
++    };
++    Block block = {.size = allocateInfo.allocationSize, .memoryType = *memoryType};
++    const VkResult result = mVk->vkAllocateMemory(mDevice, &allocateInfo, nullptr, &block.memory);
++    if (result != VK_SUCCESS) {
++        if (!mFailureLogged) {
++            mFailureLogged = true;
++            GFXSTREAM_WARNING("No system memory for compressed textures: %d, %" PRIu64 " bytes",
++                              result, static_cast<uint64_t>(allocateInfo.allocationSize));
++        }
++        return std::nullopt;
++    }
++    block.free[0] = block.size;
++    ++mUsage.blocks;
++    mUsage.allocatedBytes += block.size;
++    mBlocks.push_back(std::move(block));
++    auto allocation = take(mBlocks.back());
++    logUsage();
++    return allocation;
++}
++
++void CompressedSourceHeap::free(const Allocation& allocation) {
++    if (!allocation.block) return;
++    std::lock_guard<std::mutex> lock(mMutex);
++    auto& free = allocation.block->free;
++    auto it = free.emplace(allocation.offset, allocation.size).first;
++    if (const auto next = std::next(it);
++        next != free.end() && it->first + it->second == next->first) {
++        it->second += next->second;
++        free.erase(next);
++    }
++    if (it != free.begin()) {
++        const auto previous = std::prev(it);
++        if (previous->first + previous->second == it->first) {
++            previous->second += it->second;
++            free.erase(it);
++        }
++    }
++    --mUsage.allocations;
++    mUsage.usedBytes -= allocation.size;
++
++    if (!allocation.block->isEmpty()) return;
++    // Keep one empty block, so that a game that replaces one texture at a time doesn't allocate
++    // and free it each time.
++    const bool isShared = allocation.block->size == kBlockSize;
++    const bool hasSpare = std::any_of(mBlocks.begin(), mBlocks.end(), [&](const Block& block) {
++        return &block != allocation.block && block.size == kBlockSize && block.isEmpty();
++    });
++    if (isShared && !hasSpare) return;
++    releaseBlock(std::find_if(mBlocks.begin(), mBlocks.end(), [&](const Block& block) {
++        return &block == allocation.block;
++    }));
++    logUsage();
++}
++
++CompressedSourceHeap::Usage CompressedSourceHeap::usage() const {
++    std::lock_guard<std::mutex> lock(mMutex);
++    return mUsage;
++}
++
++void CompressedSourceHeap::releaseBlock(std::list<Block>::iterator block) {
++    mVk->vkFreeMemory(mDevice, block->memory, nullptr);
++    --mUsage.blocks;
++    mUsage.allocatedBytes -= block->size;
++    mBlocks.erase(block);
++}
++
++void CompressedSourceHeap::logUsage() const {
++    if (!astcBc3StatsEnabled()) return;
++    GFXSTREAM_WARNING("MAS: compressed textures in system memory: blocks=%u/%" PRIu64
++                      " used=%u/%" PRIu64,
++                      mUsage.blocks, static_cast<uint64_t>(mUsage.allocatedBytes),
++                      mUsage.allocations, static_cast<uint64_t>(mUsage.usedBytes));
++}
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/compressed_source_heap.h b/host/vulkan/emulated_textures/compressed_source_heap.h
+new file mode 100644
+index 0000000..5d237cc
+--- /dev/null
++++ b/host/vulkan/emulated_textures/compressed_source_heap.h
+@@ -0,0 +1,102 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include <cstdint>
++#include <list>
++#include <map>
++#include <mutex>
++#include <optional>
++
++#include "goldfish_vk_dispatch.h"
++#include "vulkan/vulkan.h"
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++
++// MAS local (ModAVD/ModAVD#1154): memory outside of the device-local heaps for the compressed
++// mipmaps of the images of a VkDevice that are stored as BC3 or BC7. The guest can still copy them,
++// and the transcoder reads them, but only the output images use graphics memory.
++//
++// There can be thousands of small textures and drivers may limit the number of allocations, so this
++// cuts them out of larger blocks. Only for images with optimal tiling, so bufferImageGranularity
++// doesn't matter.
++// Thread-safety: all methods can be called from any thread.
++class CompressedSourceHeap {
++   public:
++    static constexpr VkDeviceSize kBlockSize = 16 * 1024 * 1024;
++
++    struct Block;
++    struct Allocation {
++        VkDeviceMemory memory = VK_NULL_HANDLE;
++        VkDeviceSize offset = 0;
++        VkDeviceSize size = 0;
++        Block* block = nullptr;
++    };
++    struct Usage {
++        uint32_t blocks = 0;
++        uint32_t allocations = 0;
++        VkDeviceSize allocatedBytes = 0;
++        VkDeviceSize usedBytes = 0;
++    };
++
++    CompressedSourceHeap(VulkanDispatch* vk, VkDevice device,
++                         const VkPhysicalDeviceMemoryProperties& memoryProperties);
++    // Doesn't release anything, see clear().
++    ~CompressedSourceHeap();
++    CompressedSourceHeap(const CompressedSourceHeap&) = delete;
++    CompressedSourceHeap& operator=(const CompressedSourceHeap&) = delete;
++
++    // The best memory type of `memoryTypeBits` for this, if any: GPUs that only have device-local
++    // memory have none.
++    static std::optional<uint32_t> chooseMemoryType(
++        const VkPhysicalDeviceMemoryProperties& memoryProperties, uint32_t memoryTypeBits);
++
++    // Returns nothing if there is no suitable memory type or not enough memory.
++    std::optional<Allocation> allocate(const VkMemoryRequirements& requirements);
++    // The images in it must have been destroyed.
++    void free(const Allocation& allocation);
++    // Releases all memory. Call this after the images and before the VkDevice are destroyed. If the
++    // device is lost, its images are never destroyed, and this must not be called either.
++    void clear();
++
++    Usage usage() const;
++
++   private:
++    void releaseBlock(std::list<Block>::iterator block);
++    void logUsage() const;
++
++    VulkanDispatch* const mVk;
++    const VkDevice mDevice;
++    const VkPhysicalDeviceMemoryProperties mMemoryProperties;
++
++    mutable std::mutex mMutex;
++    std::list<Block> mBlocks;
++    Usage mUsage;
++    bool mFailureLogged = false;
++};
++
++struct CompressedSourceHeap::Block {
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkDeviceSize size = 0;
++    uint32_t memoryType = 0;
++    std::map<VkDeviceSize, VkDeviceSize> free;  // offset -> size, never two next to each other
++
++    bool isEmpty() const { return free.size() == 1 && free.begin()->second == size; }
++};
++
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/compressed_source_heap_unittest.cpp b/host/vulkan/emulated_textures/compressed_source_heap_unittest.cpp
+new file mode 100644
+index 0000000..97f7f3c
+--- /dev/null
++++ b/host/vulkan/emulated_textures/compressed_source_heap_unittest.cpp
+@@ -0,0 +1,194 @@
++// Copyright (C) 2026 The Android Open Source Project
++//
++// Licensed under the Apache License, Version 2.0 (the "License");
++// you may not use this file except in compliance with the License.
++// You may obtain a copy of the License at
++//
++// http://www.apache.org/licenses/LICENSE-2.0
++//
++// Unless required by applicable law or agreed to in writing, software
++// distributed under the License is distributed on an "AS IS" BASIS,
++// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++// See the License for the specific language governing permissions and
++// limitations under the License.
++#pragma once
++
++#include "emulated_textures/compressed_source_heap.h"
++
++#include <gtest/gtest.h>
++
++#include <map>
++#include <random>
++#include <vector>
++
++namespace gfxstream {
++namespace host {
++namespace vk {
++namespace {
++
++using Heap = CompressedSourceHeap;
++
++constexpr VkMemoryPropertyFlags kLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++constexpr VkMemoryPropertyFlags kVisible =
++    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
++constexpr VkMemoryPropertyFlags kCached = kVisible | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
++
++// Heap 0 is device-local, heap 1 is system memory.
++VkPhysicalDeviceMemoryProperties properties(
++    const std::vector<std::pair<uint32_t, VkMemoryPropertyFlags>>& types) {
++    VkPhysicalDeviceMemoryProperties result = {};
++    result.memoryHeapCount = 2;
++    result.memoryHeaps[0] = {1ull << 32, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
++    result.memoryHeaps[1] = {1ull << 32, 0};
++    for (const auto& [heap, flags] : types) {
++        result.memoryTypes[result.memoryTypeCount++] = {flags, heap};
++    }
++    return result;
++}
++
++class CompressedSourceHeapTest : public ::testing::Test {
++   protected:
++    void SetUp() override {
++        sMemory.clear();
++        sAllocationsLeft = 1000;
++        mVk.vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info,
++                                  const VkAllocationCallbacks*, VkDeviceMemory* memory) {
++            EXPECT_EQ(1u, info->memoryTypeIndex);
++            if (sAllocationsLeft-- <= 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            *memory = reinterpret_cast<VkDeviceMemory>(++sNextHandle);
++            sMemory[*memory] = info->allocationSize;
++            return VK_SUCCESS;
++        };
++        mVk.vkFreeMemory = [](VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
++            EXPECT_EQ(1u, sMemory.erase(memory));
++        };
++    }
++
++    static VkMemoryRequirements size(VkDeviceSize size, VkDeviceSize alignment = 256) {
++        return {.size = size, .alignment = alignment, .memoryTypeBits = ~0u};
++    }
++
++    VulkanDispatch mVk = {};
++    Heap mHeap{&mVk, VK_NULL_HANDLE, properties({{0, kLocal}, {1, kVisible}})};
++
++    static inline std::map<VkDeviceMemory, VkDeviceSize> sMemory;
++    static inline int sAllocationsLeft = 0;
++    static inline uint64_t sNextHandle = 0;
++};
++
++TEST_F(CompressedSourceHeapTest, ChoosesSystemMemoryThatTheGpuReadsFast) {
++    // AMD
++    const auto amd = properties({{0, kLocal}, {1, kVisible}, {0, kLocal | kVisible}, {1, kCached}});
++    EXPECT_EQ(1u, Heap::chooseMemoryType(amd, 0xf));
++    EXPECT_EQ(3u, Heap::chooseMemoryType(amd, 0xd));
++    EXPECT_EQ(std::nullopt, Heap::chooseMemoryType(amd, 0x5));
++    // NVIDIA: images can't be in memory that the CPU can map.
++    const auto nvidia = properties({{1, 0}, {0, kLocal}, {1, kVisible}, {1, kCached}});
++    EXPECT_EQ(0u, Heap::chooseMemoryType(nvidia, 0x3));
++    EXPECT_EQ(0u, Heap::chooseMemoryType(nvidia, 0xf));
++    // Integrated GPUs with a single heap
++    const auto single = properties({{0, kLocal}, {0, kLocal | kCached}});
++    EXPECT_EQ(std::nullopt, Heap::chooseMemoryType(single, 0x3));
++}
++
++TEST_F(CompressedSourceHeapTest, IgnoresMemoryThatNeedsAFeature) {
++    const auto amd =
++        properties({{1, kVisible | VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD |
++                            VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD},
++                    {1, VK_MEMORY_PROPERTY_PROTECTED_BIT}});
++    EXPECT_EQ(std::nullopt, Heap::chooseMemoryType(amd, 0x3));
++}
++
++TEST_F(CompressedSourceHeapTest, SmallTexturesShareABlock) {
++    std::vector<Heap::Allocation> allocations;
++    for (int i = 0; i < 1000; ++i) allocations.push_back(*mHeap.allocate(size(5000, 4096)));
++    EXPECT_EQ(1u, sMemory.size());
++    EXPECT_EQ(5'000'000u, mHeap.usage().usedBytes);
++    for (const auto& allocation : allocations) mHeap.free(allocation);
++    EXPECT_EQ(0u, mHeap.usage().usedBytes);
++    mHeap.clear();
++    EXPECT_TRUE(sMemory.empty());
++}
++
++TEST_F(CompressedSourceHeapTest, LargeTexturesGetTheirOwnBlock) {
++    const auto large = mHeap.allocate(size(100 << 20, 65536));
++    ASSERT_TRUE(large);
++    EXPECT_EQ(VkDeviceSize{100 << 20}, sMemory.at(large->memory));
++    mHeap.free(*large);
++    EXPECT_TRUE(sMemory.empty());
++}
++
++TEST_F(CompressedSourceHeapTest, KeepsOneEmptyBlock) {
++    std::vector<Heap::Allocation> allocations;
++    for (int i = 0; i < 6; ++i) allocations.push_back(*mHeap.allocate(size(6 << 20)));
++    EXPECT_EQ(3u, sMemory.size());
++    for (const auto& allocation : allocations) mHeap.free(allocation);
++    EXPECT_EQ(1u, sMemory.size());
++    const auto again = mHeap.allocate(size(6 << 20));
++    EXPECT_EQ(1u, sMemory.size());
++    mHeap.free(*again);
++    mHeap.clear();
++}
++
++TEST_F(CompressedSourceHeapTest, ReportsMissingMemory) {
++    sAllocationsLeft = 1;
++    const auto first = mHeap.allocate(size(6 << 20));
++    const auto second = mHeap.allocate(size(6 << 20));
++    ASSERT_TRUE(first && second);
++    EXPECT_FALSE(mHeap.allocate(size(6 << 20)));
++    EXPECT_EQ(2u, mHeap.usage().allocations);
++    // What is free can still be used.
++    EXPECT_TRUE(mHeap.allocate(size(1 << 20)));
++    EXPECT_FALSE(mHeap.allocate({.size = 256, .alignment = 256, .memoryTypeBits = 1}));
++    mHeap.clear();
++}
++
++TEST_F(CompressedSourceHeapTest, RandomAllocationsNeverOverlap) {
++    std::mt19937 random(1154);
++    const auto below = [&](uint32_t n) { return static_cast<uint32_t>(random() % n); };
++    struct Live {
++        Heap::Allocation allocation;
++        VkDeviceSize size;
++    };
++    std::vector<Live> live;
++    std::map<VkDeviceMemory, std::map<VkDeviceSize, VkDeviceSize>> ranges;  // start -> end
++    VkDeviceSize used = 0;
++    for (int i = 0; i < 20000; ++i) {
++        // Grow for a while, then shrink, again and again.
++        if (live.empty() || below(100) < (i / 2000 % 2 ? 35u : 65u)) {
++            const VkDeviceSize bytes = 1 + below(1u << (4 + below(21)));
++            const VkDeviceSize alignment = 1ull << below(19);
++            const auto allocation = mHeap.allocate(size(bytes, alignment));
++            ASSERT_TRUE(allocation);
++            ASSERT_EQ(0u, allocation->offset % alignment);
++            const VkDeviceSize end = allocation->offset + bytes;
++            ASSERT_LE(end, sMemory.at(allocation->memory));
++            auto& block = ranges[allocation->memory];
++            const auto next = block.lower_bound(allocation->offset);
++            ASSERT_TRUE(next == block.end() || end <= next->first);
++            ASSERT_TRUE(next == block.begin() || std::prev(next)->second <= allocation->offset);
++            block[allocation->offset] = end;
++            live.push_back({*allocation, bytes});
++            used += bytes;
++        } else {
++            std::swap(live[below(static_cast<uint32_t>(live.size()))], live.back());
++            const Live last = live.back();
++            live.pop_back();
++            ranges[last.allocation.memory].erase(last.allocation.offset);
++            mHeap.free(last.allocation);
++            used -= last.size;
++        }
++        ASSERT_EQ(used, mHeap.usage().usedBytes);
++        ASSERT_EQ(live.size(), mHeap.usage().allocations);
++        ASSERT_EQ(sMemory.size(), mHeap.usage().blocks);
++    }
++    for (const Live& l : live) mHeap.free(l.allocation);
++    EXPECT_LE(sMemory.size(), 1u);
++    mHeap.clear();
++    EXPECT_TRUE(sMemory.empty());
++}
++
++}  // namespace
++}  // namespace vk
++}  // namespace host
++}  // namespace gfxstream
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+index a9afa97..ba878cb 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
+@@ -509,8 +509,17 @@ VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout() {
+     return mPipelineLayout;
+ }
+ 
++void GpuDecompressionPipelineManager::enableCompressedSourceHeap(
++    const VkPhysicalDeviceMemoryProperties& memoryProperties) {
++    mCompressedSourceHeap = std::make_unique<CompressedSourceHeap>(mVk, mDevice, memoryProperties);
++}
++
+ void GpuDecompressionPipelineManager::clear() {
+     mPipelines.clear();
++    if (mCompressedSourceHeap) {
++        mCompressedSourceHeap->clear();
++        mCompressedSourceHeap.reset();
++    }
+     if (mVk && mDevice) {
+         mVk->vkDestroyDescriptorSetLayout(mDevice, mDescriptorSetLayout, nullptr);
+         mVk->vkDestroyPipelineLayout(mDevice, mPipelineLayout, nullptr);
+diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+index f15431f..758a7ee 100644
+--- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
++++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
+@@ -19,6 +19,7 @@
+ #include <unordered_map>
+ 
+ #include "emulated_textures/astc_bc3_policy.h"
++#include "emulated_textures/compressed_source_heap.h"
+ #include "goldfish_vk_dispatch.h"
+ #include "vulkan/vulkan.h"
+ 
+@@ -116,7 +117,14 @@ class GpuDecompressionPipelineManager {
+     GpuDecompressionPipeline* get(VkFormat compressedFormat, VkImageType imageType,
+                                   AstcDecoder astcDecoder);
+ 
+-    // Erases everything from the cache
++    // MAS local (ModAVD/ModAVD#1154): images that are stored as BC3 or BC7 keep their compressed
++    // data in system memory, if the GPU has a suitable type. Call this before any image is created.
++    void enableCompressedSourceHeap(const VkPhysicalDeviceMemoryProperties& memoryProperties);
++    // Null before enableCompressedSourceHeap(). The heap itself is thread-safe.
++    CompressedSourceHeap* compressedSourceHeap() const { return mCompressedSourceHeap.get(); }
++
++    // Erases everything from the cache, and releases the memory for compressed data. All images of
++    // the device must have been destroyed.
+     void clear();
+ 
+     ~GpuDecompressionPipelineManager();
+@@ -157,6 +165,7 @@ class GpuDecompressionPipelineManager {
+     VkDevice mDevice = VK_NULL_HANDLE;
+     VkDescriptorSetLayout mDescriptorSetLayout = VK_NULL_HANDLE;
+     VkPipelineLayout mPipelineLayout = VK_NULL_HANDLE;
++    std::unique_ptr<CompressedSourceHeap> mCompressedSourceHeap;
+ };
+ 
+ }  // namespace vk
+diff --git a/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp b/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
+index f03f44a..80f1904 100644
+--- a/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
++++ b/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
+@@ -171,6 +171,18 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
+         return texels;
+     }
+ 
++    // Returns the blocks of an image in the TRANSFER_SRC_OPTIMAL layout.
++    std::vector<AstcBlock> readBlocks(const Image& image) {
++        const VkBufferImageCopy region = {.imageSubresource = kColor, .imageExtent = kExtent};
++        const VkCommandBuffer commandBuffer = vkTest.beginCommandBuffer();
++        vk.vkCmdCopyImageToBuffer(commandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                                  buffer, 1, &region);
++        vkTest.submitCommandBuffer(commandBuffer);
++        std::vector<AstcBlock> blocks(blocksX * blocksY);
++        std::memcpy(blocks.data(), mapped, blocks.size() * sizeof(AstcBlock));
++        return blocks;
++    }
++
+     uint32_t below(uint32_t n) { return static_cast<uint32_t>(random() % n); }
+ 
+     // Half of the blocks have one color. The others are noise, which often isn't valid.
+@@ -244,6 +256,31 @@ TEST_P(AstcPartialUpdateTest, LooksLikeAFullUpload) {
+     EXPECT_EQ(different, 0u);
+ }
+ 
++TEST_P(AstcPartialUpdateTest, GuestCanCopyTheCompressedData) {
++    std::vector<AstcBlock> blocks(blocksX * blocksY);
++    for (AstcBlock& block : blocks) block = randomBlock();
++    const Image original = createAstcImage(), copied = createAstcImage();
++    upload(original, blocks, VK_IMAGE_LAYOUT_UNDEFINED, 0, 0, blocksX, blocksY);
++    const std::vector<uint32_t> expected = read(original);
++    EXPECT_EQ(blocks, readBlocks(original));
++
++    const VkImageCopy region = {
++        .srcSubresource = kColor, .dstSubresource = kColor, .extent = kExtent};
++    const VkCommandBuffer commandBuffer = vkTest.beginCommandBuffer();
++    vkTest.transitionImageLayout(commandBuffer, copied.image, VK_IMAGE_LAYOUT_UNDEFINED,
++                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
++    vk.vkCmdCopyImage(commandBuffer, original.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                      copied.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
++    vkTest.transitionImageLayout(commandBuffer, copied.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
++    vkTest.submitCommandBuffer(commandBuffer);
++    // The copy must not depend on the original.
++    destroyImage(original);
++    EXPECT_EQ(expected, read(copied));
++    EXPECT_EQ(blocks, readBlocks(copied));
++    destroyImage(copied);
++}
++
+ }  // namespace
+ }  // namespace testing
+ }  // namespace vk
+diff --git a/host/vulkan/vk_decoder_global_state.cpp b/host/vulkan/vk_decoder_global_state.cpp
+index 104a601..ad1ef71 100644
+--- a/host/vulkan/vk_decoder_global_state.cpp
++++ b/host/vulkan/vk_decoder_global_state.cpp
+@@ -3357,6 +3357,8 @@ class VkDecoderGlobalState::Impl {
+ #endif
+         deviceInfo.decompPipelines =
+             std::make_unique<GpuDecompressionPipelineManager>(dispatch, *pDevice);
++        deviceInfo.decompPipelines->enableCompressedSourceHeap(
++            physicalDeviceInfo.memoryPropertiesHelper->getHostMemoryProperties());
+ 
+         if (mLogging) {
+             GFXSTREAM_INFO("%s: init vulkan dispatch from device (end)", __func__);
+diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
+index 64bf5c7..437ef3a 100644
+--- a/host/vulkan/vk_decoder_global_state_unittest.cpp
++++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
+@@ -5295,6 +5295,236 @@ TEST_F(VkDecoderGlobalStateAstcCopyTest, RandomCopiesInRandomOrder) {
+     }
+ }
+ 
++// The compressed mipmaps are in system memory (ModAVD/ModAVD#1154). The fake driver has one more
++// heap for them, and also keeps track of what is bound where.
++class VkDecoderGlobalStateAstcSourceTest : public VkDecoderGlobalStateAstcCopyTest {
++   protected:
++    static constexpr VkDeviceSize kOutputSize = 4096, kMipSize = 1000, kAlignment = 256;
++
++    struct Binding {
++        VkDeviceMemory memory;
++        VkDeviceSize offset;
++    };
++
++    // The flags of that heap.
++    virtual VkMemoryHeapFlags heapFlags() const { return 0; }
++
++    void onInstanceCreated() override {
++        VkDecoderGlobalStateAstcCopyTest::onInstanceCreated();
++        VulkanDispatch* vk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
++        sGetMemoryProperties = vk->vkGetPhysicalDeviceMemoryProperties;
++        sHeapFlags = heapFlags();
++        vk->vkGetPhysicalDeviceMemoryProperties = [](VkPhysicalDevice physicalDevice,
++                                                     VkPhysicalDeviceMemoryProperties* p) {
++            sGetMemoryProperties(physicalDevice, p);
++            ASSERT_LT(p->memoryHeapCount, static_cast<uint32_t>(VK_MAX_MEMORY_HEAPS));
++            ASSERT_LT(p->memoryTypeCount, static_cast<uint32_t>(VK_MAX_MEMORY_TYPES));
++            // The only type without any property, so it's the preferred one on all hosts.
++            for (uint32_t i = 0; i < p->memoryTypeCount; ++i) {
++                if (!p->memoryTypes[i].propertyFlags || sHeapFlags) {
++                    p->memoryTypes[i].propertyFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
++                }
++            }
++            sSystemType = p->memoryTypeCount;
++            p->memoryTypes[p->memoryTypeCount++] = {.propertyFlags = 0,
++                                                    .heapIndex = p->memoryHeapCount};
++            p->memoryHeaps[p->memoryHeapCount++] = {.size = 1ull << 32, .flags = sHeapFlags};
++        };
++    }
++
++    void SetUp() override {
++        VkDecoderGlobalStateAstcCopyTest::SetUp();
++        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
++        sBindings.clear();
++        sMemory.clear();
++        sFailAllocations = false;
++        sFailBindAfter = -1;
++        VulkanDispatch* vk = dispatch_VkDevice(Boxed<VkDevice>(mBoxedDevice));
++        vk->vkGetImageMemoryRequirements = [](VkDevice, VkImage image, VkMemoryRequirements* reqs) {
++            const bool isOutput = sImages.at(image).format != VK_FORMAT_R32G32B32A32_UINT;
++            *reqs = {.size = isOutput ? kOutputSize : kMipSize,
++                     .alignment = kAlignment,
++                     .memoryTypeBits = ~0u};
++        };
++        vk->vkGetDeviceImageMemoryRequirements =
++            [](VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2* reqs) {
++                reqs->memoryRequirements = {.size = 1, .alignment = 1, .memoryTypeBits = ~0u};
++            };
++        vk->vkAllocateMemory = [](VkDevice, const VkMemoryAllocateInfo* info,
++                                  const VkAllocationCallbacks*, VkDeviceMemory* memory) {
++            EXPECT_EQ(sSystemType, info->memoryTypeIndex);
++            if (sFailAllocations) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            *memory = newHandle<VkDeviceMemory>();
++            sMemory[*memory] = info->allocationSize;
++            return VK_SUCCESS;
++        };
++        vk->vkFreeMemory = [](VkDevice, VkDeviceMemory memory, const VkAllocationCallbacks*) {
++            for (const auto& [image, binding] : sBindings) {
++                EXPECT_NE(memory, binding.memory) << "still has an image";
++            }
++            EXPECT_EQ(1u, sMemory.erase(memory));
++        };
++        vk->vkBindImageMemory = [](VkDevice, VkImage image, VkDeviceMemory memory,
++                                   VkDeviceSize offset) {
++            if (sFailBindAfter >= 0 && sFailBindAfter-- == 0) return VK_ERROR_OUT_OF_HOST_MEMORY;
++            EXPECT_TRUE(sBindings.try_emplace(image, Binding{memory, offset}).second)
++                << "bound twice";
++            return VK_SUCCESS;
++        };
++        vk->vkDestroyImage = [](VkDevice, VkImage image, const VkAllocationCallbacks*) {
++            sBindings.erase(image);
++            if (sImages.erase(image)) sFreeImages.push_back(image);
++        };
++    }
++
++    void TearDown() override {
++        VkDecoderGlobalStateAstcCopyTest::TearDown();
++        EXPECT_TRUE(sMemory.empty());
++    }
++
++    VkDeviceSize requiredSize(VkImage image) {
++        VkMemoryRequirements reqs = {};
++        mState->on_vkGetImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice,
++                                                image, &reqs);
++        return reqs.size;
++    }
++
++    // What the guest needs if the compressed mipmaps are behind the output image.
++    static constexpr VkDeviceSize sizeWithMipmaps(uint32_t mipLevels) {
++        return kOutputSize + (mipLevels - 1) * 1024 + kMipSize;
++    }
++
++    static inline PFN_vkGetPhysicalDeviceMemoryProperties sGetMemoryProperties = nullptr;
++    static inline uint32_t sSystemType = 0;
++    static inline VkMemoryHeapFlags sHeapFlags = 0;
++    static inline std::map<VkImage, Binding> sBindings;
++    static inline std::map<VkDeviceMemory, VkDeviceSize> sMemory;
++    static inline bool sFailAllocations = false;
++    static inline int sFailBindAfter = -1;
++};
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, GuestOnlyBindsTheOutputImage) {
++    const VkImage image = createImage(64, 40, 3);
++    EXPECT_EQ(kOutputSize, requiredSize(image));
++    ASSERT_EQ(1u, sMemory.size());
++    std::set<VkDeviceSize> offsets;
++    for (const VkImage mipmap : mMipmaps[image]) {
++        ASSERT_EQ(1u, sBindings.count(mipmap));
++        EXPECT_EQ(sMemory.begin()->first, sBindings[mipmap].memory);
++        offsets.insert(sBindings[mipmap].offset);
++    }
++    EXPECT_EQ((std::set<VkDeviceSize>{0, 1024, 2048}), offsets);
++    EXPECT_EQ(0u, sBindings.count(image));
++    destroyImage(image);
++}
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, QueryWithoutAnImageGivesTheSameSize) {
++    const VkImageCreateInfo ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = VK_FORMAT_ASTC_5x5_UNORM_BLOCK,
++        .extent = {64, 40, 1},
++        .mipLevels = 3,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++    };
++    const VkDeviceImageMemoryRequirements info = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
++        .pCreateInfo = &ci,
++    };
++    VkMemoryRequirements2 reqs = {.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2};
++    mState->on_vkGetDeviceImageMemoryRequirements(&mPool, kInvalidSnapshotApiCallHandle,
++                                                  mBoxedDevice, &info, &reqs);
++    EXPECT_EQ(kOutputSize, reqs.memoryRequirements.size);
++    EXPECT_TRUE(sBindings.empty());
++}
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, MemoryIsReusedAndReleased) {
++    for (int i = 0; i < 100; ++i) {
++        const VkImage a = createImage(64, 40, 3), b = createImage(64, 40, 3);
++        destroyImage(a);
++        destroyImage(b);
++    }
++    EXPECT_TRUE(sBindings.empty());
++    EXPECT_EQ(1u, sMemory.size());
++    // TearDown() checks that the device doesn't leave anything, not even for this one.
++    createImage(64, 40, 3);
++}
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, FallsBackToTheMemoryOfTheGuest) {
++    sFailAllocations = true;
++    const VkImage image = createImage(64, 40, 3);
++    EXPECT_EQ(sizeWithMipmaps(3), requiredSize(image));
++    EXPECT_TRUE(sBindings.empty());
++    destroyImage(image);
++}
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, ImageIsNotCreatedIfAMipmapCantBeBound) {
++    const VkImageCreateInfo ci = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = VK_FORMAT_ASTC_5x5_UNORM_BLOCK,
++        .extent = {64, 40, 1},
++        .mipLevels = 3,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
++    };
++    sFailBindAfter = 1;
++    VkImage boxed = VK_NULL_HANDLE;
++    EXPECT_EQ(VK_ERROR_OUT_OF_HOST_MEMORY,
++              mState->on_vkCreateImage(&mPool, kInvalidSnapshotApiCallHandle, mBoxedDevice, &ci,
++                                       nullptr, &boxed));
++    EXPECT_TRUE(sBindings.empty());
++    EXPECT_TRUE(sImages.empty());
++}
++
++TEST_F(VkDecoderGlobalStateAstcSourceTest, ImagesWithLayersStayInTheMemoryOfTheGuest) {
++    const VkImage image = createImage(64, 40, 1, 2);
++    EXPECT_EQ(sizeWithMipmaps(1), requiredSize(image));
++    EXPECT_TRUE(sMemory.empty());
++    destroyImage(image);
++}
++
++// submit() checks the image each time.
++TEST_F(VkDecoderGlobalStateAstcSourceTest, UpdatesAndCopiesStillWork) {
++    const VkImage image = createFilledImage(64, 40, 2), other = createFilledImage(64, 40, 2);
++    const VkCommandBuffer update = begin();
++    barrier(update, image, kSampled, kCopyDst);
++    copy(update, image, {region(20, 10, 10, 5)});
++    barrier(update, image, kCopyDst, kCopySrc);
++    barrier(update, other, kSampled, kCopyDst);
++    const VkImageCopy whole = {
++        .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
++        .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1},
++        .extent = {64, 40, 1},
++    };
++    mState->on_vkCmdCopyImage(&mPool, kInvalidSnapshotApiCallHandle, update, image, kCopySrc, other,
++                              kCopyDst, 1, &whole);
++    barrier(update, other, kCopyDst, kSampled);
++    submit(update);
++    EXPECT_EQ(sImages.at(mMipmaps[image][0]).mips[0].blocks,
++              sImages.at(mMipmaps[other][0]).mips[0].blocks);
++    destroyImage(image);
++    destroyImage(other);
++}
++
++// A GPU that only has device-local memory.
++class VkDecoderGlobalStateAstcSourceNoSystemMemoryTest : public VkDecoderGlobalStateAstcSourceTest {
++   protected:
++    VkMemoryHeapFlags heapFlags() const override { return VK_MEMORY_HEAP_DEVICE_LOCAL_BIT; }
++};
++
++TEST_F(VkDecoderGlobalStateAstcSourceNoSystemMemoryTest,
++       CompressedMipmapsAreInTheMemoryOfTheGuest) {
++    const VkImage image = createImage(64, 40, 3);
++    EXPECT_EQ(sizeWithMipmaps(3), requiredSize(image));
++    EXPECT_TRUE(sMemory.empty());
++    EXPECT_TRUE(sBindings.empty());
++    destroyImage(image);
++}
++
+ }  // namespace
+ }  // namespace vk
+ }  // namespace host
+-- 
+2.56.1.windows.2
+
