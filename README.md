@@ -68,7 +68,7 @@ flowchart LR
 | | [ModAVDGfxstream](https://github.com/ModAVD/ModAVDGfxstream)、[ModAVDLibslirp](https://github.com/ModAVD/ModAVDLibslirp) | 图形；用户态网络 | 看编号最大的 `next/release/0.<N>` 分支（[图形](https://github.com/ModAVD/ModAVDGfxstream/branches/all?query=next%2Frelease%2F)、[网络](https://github.com/ModAVD/ModAVDLibslirp/branches/all?query=next%2Frelease%2F)） |
 | | [ModAVDCrashpad](https://github.com/ModAVD/ModAVDCrashpad) | 崩溃处理，编窗口程序时用 | 不再更新 |
 | 第三方镜像和源码 | [ModAVDInstallerX](https://github.com/ModAVD/ModAVDInstallerX)、[ModAVDFFmpeg](https://github.com/ModAVD/ModAVDFFmpeg)、[ModAVDx264](https://github.com/ModAVD/ModAVDx264)、[ModAVD7Zip](https://github.com/ModAVD/ModAVD7Zip)、[ModAVDQt](https://github.com/ModAVD/ModAVDQt) | 随包安装器 InstallerX-Revived 的原样镜像；整包所用第三方库的对应源码 | 只存放，不改动 |
-| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-MilkFrogUI](https://github.com/ModAVD/ModAVD-MilkFrogUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个的测试版，0.59.0 及以前就在整包里，之后的版本在 `-win-x64-full.zip` 包里。Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
+| 社区界面 | [ModAVD-FlutterUI](https://github.com/ModAVD/ModAVD-FlutterUI)、[ModAVD-NuxtUI](https://github.com/ModAVD/ModAVD-NuxtUI)、[ModAVD-Mac-UI](https://github.com/ModAVD/ModAVD-Mac-UI) | 管理器的其他界面。前两个的测试版，0.59.0 及以前就在整包里，之后的版本在 `-win-x64-full.zip` 包里。Mac-UI 用于 Apple Silicon | 社区维护，非官方 |
 | 已停止 | [ModAVDBridge](https://github.com/ModAVD/ModAVDBridge) | 旧的 ARM64 执行桥和启动预读 | 已归档 |
 
 ## 平台
@@ -90,3 +90,19 @@ flowchart LR
 - 问题包里的 `crash` 文件夹含本机路径和 Windows 用户名，不要贴到公开的 issue。带崩溃转储的完整问题包请发邮件到 qiyinxi@foxmail.com。
 - 模拟器不向 Google 上传使用统计和崩溃报告。管理器默认发送匿名使用统计，可以在「设置 → 通用」里关掉。详见[隐私](https://modavd.github.io/guide/privacy)。
 - 交流：QQ 用户群 1075218579、开发群 333980661、[Discord](https://discord.gg/jauZQgGBH2)、[Discussions](https://github.com/ModAVD/ModAVD/discussions)。赞赏：[爱发电](https://ifdian.net/a/qiyinxi)。
+
+## 致谢
+
+ModAVD 是在这些开源项目的基础上做出来的，感谢它们的作者：
+
+- 引擎和窗口：Google 的 [Android Emulator](https://android.googlesource.com/platform/external/qemu) 和 [gfxstream](https://github.com/google/gfxstream)，以及 [QEMU](https://www.qemu.org/)、[libslirp](https://gitlab.freedesktop.org/slirp/libslirp)。
+- 随包组件：[Digitalis](https://github.com/DigitalisX64)（ARM64 转译）、[KernelSU](https://github.com/tiann/KernelSU)、[InstallerX-Revived](https://github.com/wxxsfxyzm/InstallerX-Revived)、[android-app-list](https://github.com/alexeygrigorev/android-app-list)（应用列表桌面由它改来）。
+
+用到的其他项目见 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+也感谢每一位参与的人：
+
+- 提交代码和文档的各位，名单见 GitHub 的贡献者页面：[主仓库](https://github.com/ModAVD/ModAVD/graphs/contributors)、[管理器](https://github.com/ModAVD/ModAVDManager/graphs/contributors)、[Digitalis](https://github.com/ModAVD/ModAVDDigitalis/graphs/contributors)、[文档站](https://github.com/ModAVD/modavd.github.io/graphs/contributors)。
+- 社区界面的作者：[wess09](https://github.com/wess09) 和 [3265204](https://github.com/3265204)（FlutterUI）、[ClozyA](https://github.com/ClozyA)（NuxtUI）、[TrivialHe](https://github.com/TrivialHe)（Mac-UI）。
+- 审查 PR 的 [jinghero](https://github.com/jinghero)。
+- 报问题、发问题包、帮忙测试和赞赏的各位。
