@@ -19,8 +19,9 @@ static bool waitFor(int socket, short events, uint64_t deadline) {
 }
 
 // A bound control socket, a TCP connection to adb, a regular file and a
-// pipe are all invalid. The sole capability is a local one-way data stream.
-static bool dataStream(int fd) {
+// pipe are invalid. Heartbeats are read-only. Optional commits require a
+// distinct, unbound local socketpair and an explicit Attach field.
+static bool dataStream(int fd, bool writable) {
     int type = 0;
     socklen_t size = sizeof(type);
     struct stat st{};
@@ -29,11 +30,13 @@ static bool dataStream(int fd) {
     return !fstat(fd, &st) && S_ISSOCK(st.st_mode) &&
            !getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) && type == SOCK_STREAM &&
            !getpeername(fd, (sockaddr *)&peer, &len) && peer.sun_family == AF_UNIX &&
-           peer.sun_path[0] == 0 && send(fd, "", 0, MSG_DONTWAIT) == -1 && errno == EPIPE &&
+           peer.sun_path[0] == 0 &&
+           (writable ? send(fd, "", 0, MSG_DONTWAIT) == 0 :
+                       (send(fd, "", 0, MSG_DONTWAIT) == -1 && errno == EPIPE)) &&
            !fcntl(fd, F_SETFL, O_NONBLOCK);
 }
 
-static bool readPart(int socket, void *to, size_t size, uint64_t deadline, FD &heartbeat, bool allowFD) {
+static bool readPart(int socket, void *to, size_t size, uint64_t deadline, FD &heartbeat, bool allowFD, FD *ime) {
     auto *dst = (uint8_t *)to;
     while (size) {
         if (!waitFor(socket, POLLIN, deadline))
@@ -60,16 +63,19 @@ static bool readPart(int socket, void *to, size_t size, uint64_t deadline, FD &h
                 continue;
             }
             auto bytes = h->cmsg_len - CMSG_LEN(0);
-            if (bytes != sizeof(int))
+            if (bytes != sizeof(int) && !(ime && bytes == 2 * sizeof(int)))
                 ok = false;
             for (size_t i = 0; i < bytes / sizeof(int); ++i) {
                 int fd;
                 memcpy(&fd, CMSG_DATA(h) + i * sizeof(fd), sizeof(fd));
                 FD received(fd);
-                if (!secureSocket(fd) || !ok || !allowFD || heartbeat.value >= 0 || !dataStream(fd))
+                const bool second = heartbeat.value >= 0;
+                FD *target = second ? ime : &heartbeat;
+                if (!secureSocket(fd) || !ok || !allowFD || !target || target->value >= 0 ||
+                    !dataStream(fd, second))
                     ok = false;
                 else
-                    heartbeat.reset(received.take());
+                    target->reset(received.take());
             }
         }
         if (!ok)
@@ -81,17 +87,36 @@ static bool readPart(int socket, void *to, size_t size, uint64_t deadline, FD &h
     return true;
 }
 
-bool receive(int socket, string &buffer, FD &heartbeat, bool attach) {
+bool receive(int socket, string &buffer, FD &heartbeat, bool attach, FD *ime) {
     uint32_t length;
     auto deadline = now() + 2 * Second;
-    if (!readPart(socket, &length, sizeof(length), deadline, heartbeat, attach) ||
+    if (!readPart(socket, &length, sizeof(length), deadline, heartbeat, attach, ime) ||
         (heartbeat.value >= 0) != attach)
         return false;
     auto n = ntohl(length);
     if (!n || n > MaxPacket)
         return false;
     buffer.resize(n);
-    return readPart(socket, buffer.data(), n, deadline, heartbeat, false);
+    return readPart(socket, buffer.data(), n, deadline, heartbeat, false, nullptr);
+}
+
+// One bounded, ordered commit on a private socketpair. No retry if the
+// receiver may have observed a partial write or if the status was lost.
+int commitText(FD &ime, string_view text) {
+    if (ime.value < 0 || text.empty() || text.size() > 1024)
+        return 76;
+    auto n = htonl(uint32_t(text.size()));
+    iovec buffers[] = {{&n, sizeof(n)}, {const_cast<char *>(text.data()), text.size()}};
+    msghdr packet{};
+    packet.msg_iov = buffers;
+    packet.msg_iovlen = 2;
+    unsigned char status = 0;
+    if (sendmsg(ime.value, &packet, MSG_DONTWAIT) == ssize_t(sizeof(n) + text.size()) &&
+        waitFor(ime.value, POLLIN, now() + 4 * Second) &&
+        recv(ime.value, &status, 1, MSG_DONTWAIT) == 1 && status <= 2)
+        return status == 0 ? 0 : status == 1 ? 77 : 76;
+    ime.reset();
+    return 78;
 }
 
 bool respond(int socket, const string &body) {

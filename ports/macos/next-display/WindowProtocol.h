@@ -46,6 +46,7 @@ struct Request {
     Target target;
     string command, request, clientNonce, nonce;
     string_view token;
+    bool ime = false;
     uint32_t port = 0, pid = 0;
     uint64_t created = 0;
     bool matches(const Request &r) const {
@@ -71,7 +72,7 @@ class Packet {
         string_view key, value;
         bool number;
     };
-    std::array<Field, 12> fields{};
+    std::array<Field, 13> fields{};
     size_t count = 0;
 
     bool take(char c) {
@@ -161,7 +162,8 @@ class Packet {
         if (cmd != "Attach")
             return count == 8;
         r.token = get("grpc_token");
-        return count == 12 && !r.token.empty() && r.token.size() <= MaxToken &&
+        r.ime = get("ime_stream") == "commit-v1";
+        return count == (r.ime ? 13 : 12) && !r.token.empty() && r.token.size() <= MaxToken &&
                number("grpc_port", r.port) && r.port >= 1024 && r.port <= 65535 &&
                number("qemu_pid", r.pid) && r.pid <= INT32_MAX && number("qemu_created", r.created);
     }

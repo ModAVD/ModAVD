@@ -45,10 +45,12 @@ class WindowManifestTests(unittest.TestCase):
     def test_signing_roles(self):
         cli, display = CONTROL["cli_identifier"], CONTROL["display_identifier"]
         self.assertEqual(component.IDENTIFIERS[component.CLI], cli)
+        self.assertEqual(component.IDENTIFIERS[component.GUI], CONTROL["manager_cli_identifier"])
+        self.assertEqual(component.IDENTIFIERS[component.APP], CONTROL["manager_identifier"])
         self.assertEqual(len(set(component.IDENTIFIERS.values())), len(component.IDENTIFIERS))
         self.assertNotIn(display, component.IDENTIFIERS.values())
         docs = (CONTRACT / "README.md").read_text(encoding="utf-8")
-        for role in (cli, display):
+        for role in (*component.IDENTIFIERS.values(), display):
             self.assertIn(role, docs)
 
     def test_engine_profile(self):
@@ -72,14 +74,21 @@ class WindowManifestTests(unittest.TestCase):
         # Read data only. The paired repository tests its own compiled constants.
         source = Path(os.environ["ND_MANAGER_SOURCE"])
         profile = json.loads((source / "internal/displayproto/testdata/window-v1.json").read_bytes())
-        self.assertEqual(profile, {**CONTROL, "engine_build": MANIFEST["engine_build"],
-                                   "window_protocol": MANIFEST["window_protocol"]})
+        expected = {**CONTROL, "engine_build": MANIFEST["engine_build"],
+                    "window_protocol": MANIFEST["window_protocol"]}
+        # The pinned pre-GUI Manager revision implements just the CLI role.
+        if not (source / "internal/macos/installed_display_darwin.go").exists():
+            expected.pop("manager_cli_identifier")
+            expected.pop("manager_identifier")
+            expected.pop("custom_engine_build")
+        self.assertEqual(profile, expected)
         for lang in ("zh", "en"):
             path = source / "docs" / lang / "macos.md"
             with self.subTest(guide=str(path)):
                 guide = path.read_text(encoding="utf-8")
-                for role in ("cli_identifier", "display_identifier"):
-                    self.assertIn(CONTROL[role], guide, str(path))
+                for role in expected:
+                    if role.endswith("_identifier"):
+                        self.assertIn(CONTROL[role], guide, str(path))
 
 
 @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun"), "requires macOS CLT")
@@ -98,6 +107,8 @@ class NextDisplayTests(unittest.TestCase):
             "xcrun", "clang++", "-std=c++17", "-mmacosx-version-min=13",
             "-Wall", "-Wextra", "-Werror", "-I", DISPLAY,
             f'-DND_CLI_ID="{CONTROL["cli_identifier"]}"',
+            f'-DND_MANAGER_CLI_ID="{CONTROL["manager_cli_identifier"]}"',
+            f'-DND_MANAGER_ID="{CONTROL["manager_identifier"]}"',
             f'-DND_DISPLAY_ID="{CONTROL["display_identifier"]}"',
             f'-DND_INPUT_LOCK_PREFIX="{CONTROL["input_lock_prefix"]}"',
             DISPLAY / "LocalEndpoint.cpp", DISPLAY / "WindowWire.cpp", *extra,

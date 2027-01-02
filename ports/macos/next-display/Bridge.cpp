@@ -1,6 +1,6 @@
 #include "Bridge.h"
 #include "FrameRules.h"
-#include "WindowProtocol.h"
+#include "LocalEndpoint.h"
 #include "emulator_controller.grpc.pb.h"
 #include <algorithm>
 #include <cerrno>
@@ -106,7 +106,8 @@ class Client final {
         // N11 reports the release followed by a parenthesized build ID.
         booted = result.ok() && resp.booted() &&
                  (!pinned || (resp.variant() == ec::EmulatorStatus::QEMU &&
-                              resp.version() == ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_ENGINE_BUILD ")"));
+                              (resp.version() == ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_ENGINE_BUILD ")" ||
+                               resp.version() == ND_ENGINE_VERSION " (" ND_ENGINE_VERSION "-" ND_CUSTOM_BUILD ")")));
         return int(result.error_code());
     }
     int key(bool down, int k) {
@@ -119,18 +120,33 @@ class Client final {
         req.set_eventtype(down ? ec::KeyboardEvent::keydown : ec::KeyboardEvent::keyup);
         return int(stub->sendKey(&x, req, &resp).error_code());
     }
-    int touch(Point pt, int pressure) {
+    int touch(const NDContact *points, size_t count) {
         grpc::ClientContext x;
         setup(x, 4);
         ec::TouchEvent req;
         Empty resp;
         req.set_display(0);
-        auto *p = req.add_touches();
-        p->set_identifier(0);
-        p->set_x(pt.x);
-        p->set_y(pt.y);
-        p->set_pressure(pressure);
+        for (size_t i = 0; i < count; ++i) {
+            auto *p = req.add_touches();
+            p->set_identifier(points[i].id);
+            p->set_x(points[i].x);
+            p->set_y(points[i].y);
+            p->set_pressure(points[i].pressure);
+        }
         return int(stub->sendTouch(&x, req, &resp).error_code());
+    }
+    int rotate(int turns) {
+        grpc::ClientContext x;
+        setup(x, 4);
+        ec::PhysicalModelValue req;
+        Empty resp;
+        req.set_target(ec::PhysicalModelValue::ROTATION);
+        req.set_interpolation(ec::PhysicalModelValue::STEP);
+        auto *value = req.mutable_value();
+        value->add_data(0);
+        value->add_data(0);
+        value->add_data(turns == 3 ? -90.0f : 90.0f * turns);
+        return int(stub->setPhysicalModel(&x, req, &resp).error_code());
     }
 
 #ifdef ND_EXPERIMENTAL_CLIPBOARD
@@ -214,6 +230,7 @@ struct Session {
     std::thread thread;
     bool enabled = false;
     bool attached = false;
+    nd::FD ime;
     NDAuthorize gate = nullptr;
     void *authority = nullptr;
     bool allowed(bool release = false) const {
@@ -229,18 +246,22 @@ struct Session {
         return enabled && stats.state == 2 && stats.epoch == epoch &&
                (!geometry || geometry == stats.geometry);
     }
-    bool acceptsTouch(Point p, int pressure, uint64_t epoch, uint64_t geometry) {
+    bool acceptsTouch(const NDContact *points, size_t count, bool release, uint64_t epoch, uint64_t geometry) {
         std::lock_guard<std::mutex> g(lock);
         if (!enabled || stats.epoch != epoch)
             return false;
         // A release belongs to the old geometry, even after rotation or sleep.
-        if (!pressure)
+        if (release)
             return true;
         if (stats.state != 2 || stats.geometry != geometry)
             return false;
         int naturalWidth = panel.x ? panel.x : (rot % 2 ? h : w);
         int naturalHeight = panel.y ? panel.y : (rot % 2 ? w : h);
-        return p.x < naturalWidth && p.y < naturalHeight;
+        for (size_t i = 0; i < count; ++i) {
+            if (points[i].x >= naturalWidth || points[i].y >= naturalHeight)
+                return false;
+        }
+        return true;
     }
     void read(uint64_t epoch) {
         int64_t last = -1;
@@ -478,6 +499,7 @@ extern "C" void nd_set_authorizer(void *c, NDAuthorize gate, void *authority) {
     s.authority = authority;
     s.gate = gate;
 }
+extern "C" void nd_set_ime(void *c, int fd) { ((Session *)c)->ime.reset(fd); }
 extern "C" int nd_start(void *c) { return c ? ((Session *)c)->start() : -1; }
 extern "C" int nd_verify_orientation(void *c, uint64_t epoch, uint64_t geometry) {
     return c && ((Session *)c)->verify_orientation(epoch, geometry) ? 1 : 0;
@@ -533,12 +555,36 @@ extern "C" NDStats nd_stats(void *c) {
 }
 extern "C" int nd_touch(void *c, int32_t x, int32_t y, int32_t pressure, uint64_t epoch,
                         uint64_t geo) {
-    if (!c || x < 0 || x >= 2400 || y < 0 || y >= 2400 || pressure < 0 || pressure > 1024)
+    const NDContact single{0, x, y, pressure};
+    return nd_contacts(c, &single, 1, epoch, geo);
+}
+extern "C" int nd_contacts(void *c, const NDContact *points, size_t count, uint64_t epoch,
+                           uint64_t geo) {
+    if (!c || !points || !count || count > 10)
+        return -1;
+    bool release = true;
+    unsigned used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto &p = points[i];
+        if (p.id < 0 || p.id >= 10 || (used & (1u << p.id)) ||
+            p.x < 0 || p.x >= 2400 || p.y < 0 || p.y >= 2400 ||
+            p.pressure < 0 || p.pressure > 1024)
+            return -1;
+        used |= 1u << p.id;
+        release &= p.pressure == 0;
+    }
+    auto &s = *(Session *)c;
+    if (!s.acceptsTouch(points, count, release, epoch, geo) || !s.allowed(release))
+        return -2;
+    return s.ctrl.touch(points, count);
+}
+extern "C" int nd_rotate(void *c, int32_t turns, uint64_t epoch, uint64_t geo) {
+    if (!c || turns < 0 || turns > 3 || !geo)
         return -1;
     auto &s = *(Session *)c;
-    if (!s.acceptsTouch({x, y}, pressure, epoch, geo) || !s.allowed(!pressure))
+    if (!s.safe(epoch, geo) || !s.allowed())
         return -2;
-    return s.ctrl.touch({x, y}, pressure);
+    return s.ctrl.rotate(turns);
 }
 extern "C" int nd_key(void *c, int32_t code, int32_t down, uint64_t epoch) {
     if (!c || code < 1 || code > 256)
@@ -560,6 +606,11 @@ extern "C" int nd_commit(void *c, const char *utf8, uint64_t epoch) {
     string text(utf8);
     if (std::all_of(text.begin(), text.end(), [](unsigned char x) { return x >= 32 && x <= 126; })) {
         int rc = s.ctrl.typeAscii(text);
+        wipe(text);
+        return rc;
+    }
+    if (s.attached && s.ime.value >= 0) {
+        int rc = s.safe(epoch) && s.allowed() ? nd::commitText(s.ime, text) : -2;
         wipe(text);
         return rc;
     }

@@ -5,6 +5,34 @@ import QuartzCore
 typealias DataRow = [String: Any]
 func clockNow() -> Double { CACurrentMediaTime() }
 func round3(_ x: Double) -> Double { (x * 1000).rounded() / 1000 }
+
+/// Count distinct new frames actually shown by Metal, excluding redraws.
+final class Presentations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch: UInt64 = 0
+    private var times = [Double](repeating: 0, count: 256)
+    private var head = 0
+
+    func record(_ time: Double, epoch incoming: UInt64) {
+        guard time.isFinite, time > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard incoming >= epoch else { return }
+        if epoch != incoming {
+            epoch = incoming
+            times = Array(repeating: 0, count: times.count)
+            head = 0
+        }
+        times[head] = time
+        head = (head + 1) % times.count
+    }
+    func fps(at now: Double, epoch current: UInt64) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        guard current == epoch else { return 0 }
+        return times.reduce(0) { $0 + ($1 > 0 && $1 > now - 1 && $1 <= now ? 1 : 0) }
+    }
+}
 #if ND_TESTING
 func percentile(_ values: [Double], _ p: Double) -> Double {
     let v = values.sorted()

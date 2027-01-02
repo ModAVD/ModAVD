@@ -2,6 +2,10 @@ import AppKit
 import Darwin
 import Foundation
 import QuartzCore
+import UniformTypeIdentifiers
+
+private let preferChinese = Locale.preferredLanguages.first?.lowercased().hasPrefix("zh") ?? false
+func tr(_ zh: String, _ en: String) -> String { preferChinese ? zh : en }
 
 private func notify(_ context: UnsafeMutableRawPointer?) {
     guard let context = context else { return }
@@ -47,6 +51,8 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let dot = NSView()
     let imeButton = NSButton()
     let stack = NSStackView()
+    var detailButtons = [NSButton]()
+    var showFPS = ProcessInfo.processInfo.environment["MODAVD_SHOW_FPS"] == "1"
     let input = DispatchQueue(label: "org.modavd.NextDisplay.input", qos: .userInteractive)
     let control = DispatchQueue(label: "org.modavd.NextDisplay.control", qos: .userInitiated)
     let wake = DispatchSource.makeUserDataAddSource(queue: .main)
@@ -111,8 +117,8 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         if listening { return }
         if !lab && !connectedMode {
-            placeholder.stringValue = "请通过本地测试启动器连接模拟器"
-            showStatus("尚未连接")
+            placeholder.stringValue = tr("请从 ModAVD 启动窗口", "Start this window from ModAVD.")
+            showStatus(tr("尚未连接", "Disconnected"))
             return
         }
         let ptr = Unmanaged.passUnretained(self).toOpaque()
@@ -168,7 +174,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             root.addSubview(v)
             v.translatesAutoresizingMaskIntoConstraints = false
         }
-        placeholder.stringValue = "等待已验证的本地模拟器"
+        placeholder.stringValue = tr("等待已验证的本地模拟器", "Waiting for a verified local emulator")
         placeholder.font = .systemFont(ofSize: 15, weight: .medium)
         placeholder.textColor = .secondaryLabelColor
         hint.isHidden = true
@@ -194,9 +200,13 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stack.orientation = .horizontal
         stack.spacing = 6
         for (name, description, action) in [
-            ("chevron.backward", "返回", #selector(goBack)), ("house", "主屏幕", #selector(home)),
-            ("character.cursor.ibeam", "切换输入法模式  ⌘I", #selector(toggleEdit)),
-            ("arrow.clockwise", "重新连接  ⌘R", #selector(reconnect)),
+            ("chevron.backward", tr("返回", "Back"), #selector(goBack)), ("house", tr("主屏幕", "Home"), #selector(home)),
+            ("speaker.minus", tr("降低音量", "Volume down"), #selector(volumeDown)),
+            ("speaker.plus", tr("提高音量", "Volume up"), #selector(volumeUp)),
+            ("rotate.right", tr("向右旋转设备", "Rotate device right"), #selector(rotateRight)),
+            ("camera", tr("保存截图  ⌘S", "Save screenshot  ⌘S"), #selector(saveFrame)),
+            ("character.cursor.ibeam", tr("切换输入法模式  ⌘I", "Toggle text input  ⌘I"), #selector(toggleEdit)),
+            ("arrow.clockwise", tr("重新连接  ⌘R", "Reconnect  ⌘R"), #selector(reconnect)),
         ] {
             let button = action == #selector(toggleEdit) ? imeButton : NSButton()
             button.title = ""
@@ -213,6 +223,9 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             button.heightAnchor.constraint(equalToConstant: 26).isActive = true
             button.contentTintColor = .labelColor
             stack.addArrangedSubview(button)
+            if [#selector(volumeDown), #selector(volumeUp), #selector(rotateRight), #selector(saveFrame)].contains(action) {
+                detailButtons.append(button)
+            }
         }
         NSLayoutConstraint.activate([
             canvas.topAnchor.constraint(equalTo: root.topAnchor),
@@ -241,9 +254,10 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stack.centerYAnchor.constraint(equalTo: bar.centerYAnchor),
         ])
         buildMenu()
+        adaptToolbar()
         win.center()
         win.makeFirstResponder(canvas)
-        showStatus("正在连接")
+        showStatus(tr("正在连接", "Connecting"))
         if listening {
             win.orderOut(nil)
         } else if testing {
@@ -255,6 +269,11 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.contentView?.layoutSubtreeIfNeeded()
         canvas.resizeSurface()
     }
+    func adaptToolbar() {
+        let compact = win.contentLayoutRect.width < 510
+        for button in detailButtons { button.isHidden = compact }
+    }
+    func windowDidResize(_ notification: Notification) { adaptToolbar() }
     func buildMenu() {
         let root = NSMenu()
         let first = NSMenuItem()
@@ -262,29 +281,43 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let appMenu = NSMenu(title: "NextDisplay")
         first.submenu = appMenu
         appMenu.addItem(
-            withTitle: "隐藏 NextDisplay", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+            withTitle: tr("隐藏 NextDisplay", "Hide NextDisplay"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
         appMenu.addItem(
-            withTitle: "退出 NextDisplay", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+            withTitle: tr("退出 NextDisplay", "Quit NextDisplay"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let cmd = NSMenuItem()
         root.addItem(cmd)
-        let actions = NSMenu(title: "模拟器")
+        let actions = NSMenu(title: tr("模拟器", "Device"))
         cmd.submenu = actions
         for (name, selector, key) in [
-            ("切换文字输入", #selector(toggleEdit), "i"), ("重新连接", #selector(reconnect), "r"),
-            ("返回", #selector(goBack), "["), ("主屏幕", #selector(home), "1"),
+            (tr("切换文字输入", "Toggle Text Input"), #selector(toggleEdit), "i"), (tr("重新连接", "Reconnect"), #selector(reconnect), "r"),
+            (tr("返回", "Back"), #selector(goBack), "["), (tr("主屏幕", "Home"), #selector(home), "1"),
+            (tr("降低音量", "Volume Down"), #selector(volumeDown), "-"),
+            (tr("提高音量", "Volume Up"), #selector(volumeUp), "="),
+            (tr("向右旋转设备", "Rotate Device Right"), #selector(rotateRight), "]"),
+            (tr("保存截图…", "Save Screenshot…"), #selector(saveFrame), "s"),
         ] {
             let item = actions.addItem(withTitle: name, action: selector, keyEquivalent: key)
             item.target = self
         }
+        actions.addItem(.separator())
+        actions.addItem(withTitle: tr("在指针处绑定按键", "Map a Key at the Pointer"),
+                        action: #selector(mapKey), keyEquivalent: "k").target = self
+        actions.addItem(withTitle: tr("清除本窗口的按键映射", "Clear Window Key Mappings"),
+                        action: #selector(clearMappings), keyEquivalent: "").target = self
         let wnd = NSMenuItem()
         root.addItem(wnd)
-        let options = NSMenu(title: "窗口")
+        let options = NSMenu(title: tr("窗口", "Window"))
         wnd.submenu = options
-        options.addItem(withTitle: "适应画面", action: #selector(fitWindow), keyEquivalent: "0").target = self
+        options.addItem(withTitle: tr("适应画面", "Fit to Display"), action: #selector(fitWindow), keyEquivalent: "0").target = self
+        let fps = options.addItem(withTitle: tr("显示窗口帧率", "Show Window FPS"),
+                                  action: #selector(toggleFPS(_:)), keyEquivalent: "f")
+        fps.keyEquivalentModifierMask = [.command, .shift]
+        fps.target = self
+        fps.state = showFPS ? .on : .off
         options.addItem(
-            withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        options.addItem(withTitle: "关闭", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+            withTitle: tr("最小化", "Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        options.addItem(withTitle: tr("关闭", "Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.mainMenu = root
         NSApp.windowsMenu = options
     }
@@ -316,18 +349,14 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         #endif
         canvas.restoreVisibility()
         if changing && !active && frameWait.timedOut(now: clockNow()) {
-            showStatus("等待画面")
+            showStatus(tr("等待画面", "Waiting for frames"))
             if lab || (supervised && firstConnect) { writeReport(["frame_timeout": true]) }
         }
         guard loops % 3 == 0 else { return }
         if canvas.live {
             let v = canvas.viewport
-            #if ND_TESTING
-                let fps = canvas.meter.summary()["current_fps"] as? Int ?? 0
-                info.stringValue = "\(v.width) × \(v.height)   ·   " + (fps == 0 ? "静止" : "\(fps) fps")
-            #else
-                info.stringValue = "\(v.width) × \(v.height)"
-            #endif
+            let size = "\(v.width) × \(v.height)"
+            info.stringValue = showFPS ? size + "   ·   \(canvas.presentations.fps(at: clockNow(), epoch: v.epoch)) fps" : size
         } else {
             info.stringValue = "AppKit  ·  Metal"
         }
@@ -338,7 +367,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let listener {
             let event = nd_listener_event(listener)
             if event.closing != 0 {
-                if event.paused != 0 { showStatus("客体身份已失效，输入已暂停") }
+                if event.paused != 0 { showStatus(tr("客体身份已失效，输入已暂停", "Guest identity changed. Input paused.")) }
                 finish()
                 return
             }
@@ -365,7 +394,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             active = false
             changing = false
             canvas.reset()
-            showStatus("连接已中断")
+            showStatus(tr("连接已中断", "Connection lost"))
             if let listener {
                 nd_listener_frame(listener, 0)
                 finish()
@@ -378,7 +407,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             frameWait.cancel()
             if let listener { nd_listener_frame(listener, 1) }
             guard granted else {
-                showStatus("等待授权")
+                showStatus(tr("等待授权", "Waiting for authorization"))
                 return
             }
             active = true
@@ -387,7 +416,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if changing {
                 changing = false
                 firstAfterConnect = 1000 * (lastRx - requestedAt)
-                showStatus(canvas.isEditing ? "文字输入" : "已连接")
+                showStatus(canvas.isEditing ? tr("文字输入", "Text input") : tr("已连接", "Connected"))
                 if !placedInitialWindow && !testing {
                     placedInitialWindow = true
                     fitWindow()
@@ -404,7 +433,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let listener { nd_listener_frame(listener, 1) }
             active = false
             frameWait.cancel()
-            showStatus("屏幕不活动")
+            showStatus(tr("屏幕不活动", "Display inactive"))
             changing = true
             requestedAt = clockNow()
         }
@@ -457,7 +486,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         canvas.reset()
         changing = true
         requestedAt = clockNow()
-        showStatus("正在连接")
+        showStatus(tr("正在连接", "Connecting"))
         frameWait.cancel()
         opening = true
         let handle = SessionHandle(ptr)
@@ -468,7 +497,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             owner.opening = false
             if code != 0 {
                 owner.changing = false
-                owner.showStatus("认证或连接失败")
+                owner.showStatus(tr("认证或连接失败", "Connection or authentication failed"))
                 if owner.listening { owner.finish() }
                 if owner.lab || (owner.supervised && owner.firstConnect) {
                     writeReport(["connect_error": code])
@@ -491,7 +520,7 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } then: { _ in
             }
             canvas.reset()
-            showStatus("已断开")
+            showStatus(tr("已断开", "Disconnected"))
         }
     #endif
     func ordered(_ epoch: UInt64, _ task: @escaping (UnsafeMutableRawPointer) -> Int32, _ text: Bool = false) {
@@ -517,11 +546,17 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if rc != 0 {
             // Keep the session usable for releases.
             dot.layer?.backgroundColor = NSColor.systemOrange.cgColor
-            label.stringValue = text ? "文字未提交" : "输入暂停"
+            label.stringValue = text ? tr("文字未提交", "Text not sent") : tr("输入暂停", "Input paused")
         }
     }
     func sendTouch(_ x: Int, _ y: Int, _ pressure: Int, _ g: Projection) {
         ordered(g.epoch, { nd_touch($0, Int32(x), Int32(y), Int32(pressure), g.epoch, g.geometry) })
+    }
+    func sendContacts(_ points: [NDContact], _ g: Projection) {
+        guard !points.isEmpty else { return }
+        ordered(g.epoch, { ptr in
+            points.withUnsafeBufferPointer { nd_contacts(ptr, $0.baseAddress, $0.count, g.epoch, g.geometry) }
+        })
     }
     func sendKey(_ code: Int, _ down: Bool, _ epoch: UInt64) {
         ordered(epoch, { nd_key($0, Int32(code), down ? 1 : 0, epoch) })
@@ -539,11 +574,53 @@ final class DisplayApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     @objc func goBack() { tapKey(158) }
     @objc func home() { tapKey(102) }
+    @objc func volumeDown() { tapKey(114) }
+    @objc func volumeUp() { tapKey(115) }
+    @objc func rotateRight() {
+        guard active, canvas.live else { return }
+        canvas.releaseAll()
+        let g = canvas.viewport
+        ordered(g.epoch, { nd_rotate($0, Int32((g.rot + 3) % 4), g.epoch, g.geometry) })
+    }
+    @objc func mapKey() {
+        guard active, canvas.live else { return }
+        if canvas.isEditing { toggleEdit() }
+        canvas.releaseAll()
+        win.makeFirstResponder(canvas)
+        canvas.mappingNext = true
+        canvas.cursorHint?(tr("指向画面并按键绑定，Esc 取消", "Point at a target and press a key. Esc cancels."))
+    }
+    @objc func clearMappings() {
+        canvas.releaseMappings()
+        canvas.keyTargets.removeAll()
+        canvas.updateKeyHints()
+    }
+    @objc func toggleFPS(_ sender: NSMenuItem) {
+        showFPS.toggle()
+        sender.state = showFPS ? .on : .off
+    }
+    @objc func saveFrame() {
+        guard active, canvas.live, !closing, win.attachedSheet == nil else { return }
+        guard let bytes = canvas.snapshot() else {
+            showStatus(tr("截图失败，请重试", "Frame unavailable. Try again."))
+            return
+        }
+        canvas.releaseAll()
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.nameFieldStringValue = "ModAVD-\(Int(Date().timeIntervalSince1970)).png"
+        panel.beginSheetModal(for: win) { [weak self] result in
+            guard result == .OK, let file = panel.url else { return }
+            do { try bytes.write(to: file, options: .atomic) }
+            catch { self?.showStatus(tr("截图保存失败", "Could not save screenshot")) }
+        }
+    }
     @objc func toggleEdit() {
         canvas.releaseAll()
         canvas.isEditing.toggle()
+        canvas.updateKeyHints()
         imeButton.contentTintColor = canvas.isEditing ? .systemMint : .labelColor
-        if active { showStatus(canvas.isEditing ? "文字输入" : "已连接") }
+        if active { showStatus(canvas.isEditing ? tr("文字输入", "Text input") : tr("已连接", "Connected")) }
         win.makeFirstResponder(canvas)
     }
     func windowDidChangeOcclusionState(_ notification: Notification) {

@@ -26,7 +26,12 @@ static void protocol() {
     string attach = intro + R"(,"nonce":"44444444444444444444444444444444","grpc_port":65535,"grpc_token":"synthetic","qemu_pid":2,"qemu_created":123})";
     Request h, r;
     assert(Packet(intro + "}").read(h, true));
-    assert(Packet(attach).read(r, false));
+    assert(Packet(attach).read(r, false) && !r.ime);
+    Request commits;
+    auto extended = attach.substr(0, attach.size() - 1) + R"(,"ime_stream":"commit-v1"})";
+    assert(Packet(extended).read(commits, false) && commits.ime);
+    for (const auto *bad : {R"(,"ime_stream":"rw"})", R"(,"ime_stream":1})", R"(,"extra":"commit-v1"})"})
+        assert(!Packet(attach.substr(0, attach.size() - 1) + bad).read(commits, false));
     for (int port : {0, 1, 1023, 1024, 65535, 65536}) {
         auto withPort = attach;
         withPort.replace(withPort.find("65535"), 5, std::to_string(port));
@@ -96,12 +101,14 @@ static void protocol() {
     assert(!g.heartbeat("changed", 6) && !g.input(6, true));
 }
 
-static void rights(size_t count, bool readonly, bool attach, bool accepted) {
+static void rights(size_t count, bool readonly, bool attach, bool accepted, bool ime = false) {
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     FD out(pair[0]), in(pair[1]);
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     FD source(pair[0]), other(pair[1]);
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    FD textSource(pair[0]), receiver(pair[1]);
     if (readonly)
         assert(!shutdown(source.value, SHUT_WR));
     char payload[] = "\0\0\0\2{}";
@@ -118,15 +125,26 @@ static void rights(size_t count, bool readonly, bool attach, bool accepted) {
         h->cmsg_type = SCM_RIGHTS;
         h->cmsg_len = CMSG_LEN(count * sizeof(int));
         for (size_t i = 0; i < count; ++i)
-            memcpy(CMSG_DATA(h) + i * sizeof(int), &source.value, sizeof(int));
+            memcpy(CMSG_DATA(h) + i * sizeof(int), i && ime ? &textSource.value : &source.value, sizeof(int));
     }
     assert(sendmsg(out.value, &msg, 0) == 6);
     string text;
-    FD stream;
-    assert(receive(in.value, text, stream, attach) == accepted);
+    FD stream, input;
+    assert(receive(in.value, text, stream, attach, ime ? &input : nullptr) == accepted);
     if (!accepted)
         return;
     assert(text == "{}" && (fcntl(stream.value, F_GETFD) & FD_CLOEXEC));
+    if (ime) {
+        assert((fcntl(input.value, F_GETFD) & FD_CLOEXEC) != 0);
+        for (unsigned char code : {0, 1, 2, 3}) {
+            assert(write(receiver.value, &code, 1) == 1);
+            assert(commitText(input, "中文") == (code == 0 ? 0 : code == 1 ? 77 : code == 2 ? 76 : 78));
+            unsigned char raw[10];
+            assert(read(receiver.value, raw, sizeof(raw)) == 10);
+            assert(!memcmp(raw, "\0\0\0\6中文", sizeof(raw)));
+        }
+        assert(input.value < 0 && commitText(input, "x") == 76);
+    }
     int flag = 0;
     socklen_t size = sizeof(flag);
     assert(!getsockopt(stream.value, SOL_SOCKET, SO_NOSIGPIPE, &flag, &size) && flag);
@@ -234,6 +252,8 @@ int main() {
     rights(1, false, true, false);
     rights(0, true, true, false);
     rights(2, true, true, false);
+    rights(2, true, true, true, true);
+    rights(2, false, true, false, true);
     rights(1, true, false, false);
     endpoint();
 }

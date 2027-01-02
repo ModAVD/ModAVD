@@ -46,10 +46,17 @@ extension MetalCanvas: NSTextInputClient {
         touchPoint = nil
     }
     func releaseKey(_ e: NSEvent) {
+        if let finger = heldContacts.removeValue(forKey: e.keyCode) {
+            owner?.sendContacts([finger.released], viewport)
+            updateKeyHints()
+            return
+        }
         if let code = keys.removeValue(forKey: e.keyCode) { owner?.sendKey(code, false, viewport.epoch) }
     }
     func releaseAll() {
         releaseTouch()
+        endGesture()
+        releaseMappings()
         for k in keys.values { owner?.sendKey(k, false, viewport.epoch) }
         keys.removeAll()
         if hasMarkedText() {
@@ -64,6 +71,18 @@ extension MetalCanvas: NSTextInputClient {
             interpretKeyEvents([e])
             return
         }
+        if mappingNext {
+            if !e.isARepeat { assignKey(e) }
+            return
+        }
+        if let target = keyTargets[e.keyCode] {
+            guard !e.isARepeat, heldContacts[e.keyCode] == nil,
+                  let point = target.contact(in: viewport) else { return }
+            heldContacts[e.keyCode] = point
+            owner?.sendContacts([point], viewport)
+            updateKeyHints()
+            return
+        }
         if let code = Self.keysByCode[e.keyCode], !e.isARepeat, keys[e.keyCode] == nil {
             keys[e.keyCode] = code
             owner?.sendKey(code, true, viewport.epoch)
@@ -74,6 +93,7 @@ extension MetalCanvas: NSTextInputClient {
         // AppKit can consume the keyUp of an ordinary key held across a
         // Command shortcut. Keep physical modifiers until their own release.
         if e.modifierFlags.contains(.command) {
+            releaseMappings()
             for (key, code) in keys where modifierDown(key, e.modifierFlags, held: true) == nil {
                 keys.removeValue(forKey: key)
                 owner?.sendKey(code, false, viewport.epoch)

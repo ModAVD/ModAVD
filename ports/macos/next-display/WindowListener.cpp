@@ -98,7 +98,7 @@ struct Listener {
         }
     }
 
-    bool attach(const Request &r, FD &stream, Body &body) {
+    bool attach(const Request &r, FD &stream, FD &ime, Body &body) {
         if (!alive(r.pid, r.created) || !endpoint.lock(r.pid, r.created))
             return false;
         // The view ends at the closing JSON quote in this mutable buffer.
@@ -108,6 +108,8 @@ struct Listener {
         if (!client)
             return false;
         nd_set_authorizer(client, authorize, this);
+        if (r.ime)
+            nd_set_ime(client, ime.take());
         pid = r.pid;
         created = r.created;
         heartbeat.reset(stream.take());
@@ -126,13 +128,13 @@ struct Listener {
             return;
         Request hello, r;
         Body intro, body;
-        FD stream;
+        FD stream, ime;
         if (!receive(fd, intro.text, stream, false) || !Packet(intro.text).read(hello, true))
             return;
         hello.nonce = challenge();
         if (!respond(fd, hello.reply("Challenge")) ||
-            !receive(fd, body.text, stream, hello.command == "Attach") ||
-            !Packet(body.text).read(r, false))
+            !receive(fd, body.text, stream, hello.command == "Attach", &ime) ||
+            !Packet(body.text).read(r, false) || r.ime != (ime.value >= 0))
             return;
         if (!hello.matches(r) || !endpoint.current() ||
             !authenticated(fd, endpoint.manager, peer, true)) {
@@ -146,7 +148,7 @@ struct Listener {
         else if (r.command == "Attach") {
             if (grant.attached)
                 error = "stale_session";
-            else if (!attach(r, stream, body)) {
+            else if (!attach(r, stream, ime, body)) {
                 error = "attach_failed";
                 stop(true);
             }

@@ -8,6 +8,18 @@ func nd_resources() -> NDResources { NDResources() }
 @main
 struct MeterTest {
     static func main() {
+        let counter = Presentations()
+        counter.record(.nan, epoch: 1)
+        counter.record(0, epoch: 1)
+        counter.record(100, epoch: 1)
+        counter.record(100.5, epoch: 1)
+        precondition(counter.fps(at: 100.5, epoch: 1) == 2)
+        precondition(counter.fps(at: 101, epoch: 1) == 1)
+        precondition(counter.fps(at: 101.5, epoch: 1) == 0)
+        counter.record(101.6, epoch: 2)
+        counter.record(101.7, epoch: 1)
+        precondition(counter.fps(at: 101.9, epoch: 1) == 0)
+        precondition(counter.fps(at: 101.9, epoch: 2) == 1)
         let meter = Meter()
         var initial = NDStats()
         initial.epoch = 1

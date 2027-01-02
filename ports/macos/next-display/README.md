@@ -40,9 +40,25 @@ CMake 为配置阶段和 Ninja 生成的构建命令固定归档时间与构建�
 
 ### 独立会话
 
-使用支持 [window_protocol=1](../../../tests/contracts/window/v1/README.md) 的 Manager。由 Manager 在完成无头启动和租约验证后通过 NSWorkspace 拉起窗口。将 `NextDisplay.app` 放在 CLI 同级，设 `MODAVD_NEXT_DISPLAY=NextDisplay.app`。本地 ad-hoc 构建另设 `MODAVD_NEXT_PEER_MANIFEST` 为私有双向签名清单的短标签。正式模式使用同团队 Developer ID 的角色要求。
+使用支持 [window_protocol=1](../../../tests/contracts/window/v1/README.md) 的 Manager。由 Manager 在完成无头启动和租约验证后通过 NSWorkspace 拉起窗口。安装时 `NextDisplay.app`、`ModAVD.app` 与 `tools/` 并列，控制端为 `tools/modavd`、`tools/modavd-manager` 或 Manager 应用。正式模式使用同团队 Developer ID。FlutterUI 只通过本地 HTTP API 请求开窗。
 
-`start <i> --window` 只在授权生效后返回。CLI 退出不影响窗口，再次启动会激活原窗口。`window <i> show|hide|detach` 可显示、隐藏或关闭，关窗保留客体。`stop <i>` 先尝试撤权，再走原有同步关机流程。独立模式只提交可打印 ASCII。
+本地 ad-hoc 安装须先核对来源，确认四个程序都可信，再运行 `python3 -B -I ports/macos/next_display.py --root "$INSTALL"`。更新任一程序后，关闭所有窗口，重新核对来源，加 `--replace` 重新登记。不要随包分发配对文件。单独联调仍可将窗口放在 CLI 同级，设置 `MODAVD_NEXT_DISPLAY=NextDisplay.app` 和 `MODAVD_NEXT_PEER_MANIFEST` 私有双向签名清单短标签。
+
+从外置卷验证程序可能触发 macOS 可移动卷访问确认，导致其他控制端接管超时。可把程序安装到当前用户内置盘上的 `~/Library/Application Support/ModAVD/Manager.noindex/Next`（0700），在仅存数据的工作区创建指向该目录的 `.modavd-manager.noindex` 目录链接。由 FlutterUI 解析链接，或使用内置盘上的 CLI 加 `--root` 指向外置数据。
+
+`start <i> --window` 只在授权生效后返回。CLI 退出不影响窗口，再次启动会激活原窗口。`window <i> show|hide|detach` 可显示、隐藏或关闭，关窗保留客体。`stop <i>` 先尝试撤权，再走原有同步关机流程。配套 Manager 会核对 HostIME APK、验证输入法服务，再把当前会话的专用连接交给窗口。⌘I 切到文字输入后可以直接提交中文。未安装或未获授权时会显示提交失败，保留 ASCII 输入，不读取剪贴板。
+
+### 窗口操作
+
+菜单和状态随系统语言显示中文或英文。窗口变窄时，次要按钮收起，仍可使用“模拟器”菜单。
+
+| 操作 | 方式 |
+| --- | --- |
+| 滑动、缩放 | 滚轮或触控板滚动映射为单指滑动。双指捏合或按住 Option 滚动可缩放。 |
+| 按键映射 | ⌘K 后把指针移至画面中的目标位置，再按英文字母或数字。Esc 取消。最多同时绑定七个键，重复绑定可改位置。映射只保存在当前窗口，文字输入时暂停。 |
+| 音量、旋转 | ⌘− 和 ⌘= 调整音量，⌘] 向右旋转模拟设备。内容是否转向由 Android 和应用决定。 |
+| 截图 | ⌘S 从窗口当前的 RGBA 纹理生成 PNG。确认保存前不会写入文件。截图中没有工具栏、按键提示或桌面。 |
+| 帧率 | ⇧⌘F 在当前窗口切换最近一秒由 Metal 呈现的新帧数。配套 Manager 的 `set <i> --show-window-fps on` 对下次新开窗口生效。静止画面可能是零。 |
 
 ### 原型入口
 
@@ -51,8 +67,8 @@ CMake 为配置阶段和 Ninja 生成的构建命令固定归档时间与构建�
 - 连接时检查 `getStatus`，并要求无凭据和错误凭据的请求都返回未认证。画面通道上限为 12 MiB，控制通道为 1 MiB。
 - 显示器 0 的 RGBA8888 图像从左上角开始，逐行紧密排列。每次重连以新流首帧建立序号基线。窗口按 backing 像素中心采样，剔除黑边后逆旋转到自然面板，顺时针 0°、90°、180°、270° 的枚举依次为 0、3、2、1。
 - 1080 × 1920 使用原像素。若 `getDisplayConfigurations` 确认主面板为 1080 × 2400 或横向等价尺寸，则请求长边不超过 1920 的等比画面，允许缩放后的短边有不足一个像素的取整偏差，按实际返回尺寸呈现，输入还原到原面板。无法确认时请求原像素。单边至多 2400，总像素至多 2,592,000。
-- 鼠标操作单个触点。松手、拖出画面、失焦、几何变化和不活动帧都会释放触点。按下 Command 时释放已按住的普通键，保留仍按下的 Shift、Option 和 Control。⌘R 重连，⌘0 适应画面，⌘[ 返回，⌘1 回主屏幕。
-- ⌘I 切换按键和文字输入。中文预编辑留在本机。默认只提交可打印 ASCII，拒绝其他文字和控制字符，不访问任一端的剪贴板。
+- 鼠标、映射按键和手势共用十个触点。松手、拖出画面、失焦、几何变化和不活动帧都会释放相关触点。按下 Command 时释放已按住的普通键，保留仍按下的 Shift、Option 和 Control。⌘R 重连，⌘0 适应画面，⌘[ 返回，⌘1 回主屏幕。
+- 旧的 `--attach` 测试入口没有配套的 HostIME 通道。⌘I 切换按键和文字输入，预编辑留在本机，默认只提交可打印 ASCII。
 - 只有同时配置 `ND_TESTING=ON` 和 `ND_EXPERIMENTAL_CLIPBOARD=ON` 才编入非 ASCII 剪贴板实验。N11 回读可能错误地返回空串，粘贴及清理可能覆盖客体原有内容。仅在允许丢弃剪贴板的隔离客体显式启用。
 - 关窗只断开客户端。模拟器仍由原启动器在私有 ADB 端口先执行 `shell sync`，再执行 `emu kill`，并核查进程、端口与锁。
 
