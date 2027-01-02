@@ -1,41 +1,38 @@
-From d01ab35cd0788df33002370e4b6c0b0e42b58b42 Mon Sep 17 00:00:00 2001
+From 1742a98d30101ead9d33ffb5cc9252b90e7b18dc Mon Sep 17 00:00:00 2001
 From: qiyinxi <52456734+qiyinxi@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 15:18:22 +0100
-Subject: [PATCH] gfxstream: optionally keep the ASTC data of BC7 images in
- system memory
+Subject: [PATCH] gfxstream: keep the ASTC data of BC7 images in system memory
 
 An ASTC image that is stored as BC3 or BC7 keeps the blocks that the guest
 has uploaded next to the output image, because the guest can copy them out
 of the image again. With 6x6 blocks they are 30 % of the graphics memory of
 such a texture, with 4x4 blocks half of it.
 
-With ANDROID_EMU_VK_ASTC_SOURCE_IN_SYSTEM=1, these compressed mipmaps are
-bound to memory that gfxstream allocates from a heap that isn't
-device-local. The guest then only has to bind memory for the output image.
-Uploads, copies, barriers and the transcoder use the same images as before.
+Bind these compressed mipmaps to memory that gfxstream allocates from a heap
+that isn't device-local. The guest then only has to bind memory for the
+output image. Uploads, copies, barriers and the transcoder use the same
+images as before.
 
 Small textures share blocks of 16 MiB, since drivers may limit the number
 of allocations. If there is no suitable memory type, or not enough memory,
 an image is laid out like before.
 
-It is off by default: on a discrete GPU this moves the data to system
-memory instead of saving it, and it has only been measured on an
-integrated one.
+On a discrete GPU this moves the data to system memory instead of saving it.
 
 Bug: ModAVD/ModAVD#1154
 ---
  host/vulkan/emulated_textures/BUILD.bazel     |   3 +
  .../compressed_image_info.cpp                 |  40 +++
  .../emulated_textures/compressed_image_info.h |  15 ++
- .../compressed_source_heap.cpp                | 187 ++++++++++++++
- .../compressed_source_heap.h                  | 106 ++++++++
+ .../compressed_source_heap.cpp                | 181 ++++++++++++++
+ .../compressed_source_heap.h                  | 102 ++++++++
  .../compressed_source_heap_unittest.cpp       | 194 +++++++++++++++
- .../gpu_decompression_pipeline.cpp            |  10 +
+ .../gpu_decompression_pipeline.cpp            |   9 +
  .../gpu_decompression_pipeline.h              |  11 +-
- .../AstcPartialUpdate_integrationtest.cpp     |  49 +++-
+ .../AstcPartialUpdate_integrationtest.cpp     |  37 +++
  host/vulkan/vk_decoder_global_state.cpp       |   2 +
- .../vk_decoder_global_state_unittest.cpp      | 228 ++++++++++++++++++
- 11 files changed, 843 insertions(+), 2 deletions(-)
+ .../vk_decoder_global_state_unittest.cpp      | 230 ++++++++++++++++++
+ 11 files changed, 823 insertions(+), 1 deletion(-)
  create mode 100644 host/vulkan/emulated_textures/compressed_source_heap.cpp
  create mode 100644 host/vulkan/emulated_textures/compressed_source_heap.h
  create mode 100644 host/vulkan/emulated_textures/compressed_source_heap_unittest.cpp
@@ -141,7 +138,7 @@ index ab8017e..cc7e25e 100644
  
  std::vector<VkImageMemoryBarrier> CompressedImageInfo::getImageBarriers(
 diff --git a/host/vulkan/emulated_textures/compressed_image_info.h b/host/vulkan/emulated_textures/compressed_image_info.h
-index e5315f0..64dc4d2 100644
+index e5315f0..0c8cf73 100644
 --- a/host/vulkan/emulated_textures/compressed_image_info.h
 +++ b/host/vulkan/emulated_textures/compressed_image_info.h
 @@ -19,6 +19,7 @@
@@ -176,7 +173,7 @@ index e5315f0..64dc4d2 100644
      }
  
     private:
-+    // Binds the compressed mipmaps to system memory, if that is enabled for this image and there is
++    // Binds the compressed mipmaps to system memory, if this image is transcoded and there is
 +    // enough of it. Otherwise returns nothing, and none of them is bound. `requirements`: the ones
 +    // of each mipmap.
 +    std::optional<VkResult> bindCompressedMipmapsToSystemMemory(
@@ -198,10 +195,10 @@ index e5315f0..64dc4d2 100644
      // Used to perform CPU decompression of ASTC textures. Null for non-ASTC images.
 diff --git a/host/vulkan/emulated_textures/compressed_source_heap.cpp b/host/vulkan/emulated_textures/compressed_source_heap.cpp
 new file mode 100644
-index 0000000..84a2dd8
+index 0000000..e23d886
 --- /dev/null
 +++ b/host/vulkan/emulated_textures/compressed_source_heap.cpp
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,181 @@
 +// Copyright (C) 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -215,7 +212,6 @@ index 0000000..84a2dd8
 +// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 +// See the License for the specific language governing permissions and
 +// limitations under the License.
-+#pragma once
 +#include "compressed_source_heap.h"
 +
 +#include <algorithm>
@@ -224,15 +220,10 @@ index 0000000..84a2dd8
 +
 +#include "astc_bc3_stats.h"
 +#include "gfxstream/common/logging.h"
-+#include "gfxstream/system/System.h"
 +
 +namespace gfxstream {
 +namespace host {
 +namespace vk {
-+
-+bool compressedSourcesInSystemMemory() {
-+    return gfxstream::base::getEnvironmentVariable("ANDROID_EMU_VK_ASTC_SOURCE_IN_SYSTEM") == "1";
-+}
 +
 +CompressedSourceHeap::CompressedSourceHeap(VulkanDispatch* vk, VkDevice device,
 +                                           const VkPhysicalDeviceMemoryProperties& memoryProperties)
@@ -391,10 +382,10 @@ index 0000000..84a2dd8
 +}  // namespace gfxstream
 diff --git a/host/vulkan/emulated_textures/compressed_source_heap.h b/host/vulkan/emulated_textures/compressed_source_heap.h
 new file mode 100644
-index 0000000..4437df5
+index 0000000..5d237cc
 --- /dev/null
 +++ b/host/vulkan/emulated_textures/compressed_source_heap.h
-@@ -0,0 +1,106 @@
+@@ -0,0 +1,102 @@
 +// Copyright (C) 2026 The Android Open Source Project
 +//
 +// Licensed under the Apache License, Version 2.0 (the "License");
@@ -408,7 +399,6 @@ index 0000000..4437df5
 +// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 +// See the License for the specific language governing permissions and
 +// limitations under the License.
-+#pragma once
 +#pragma once
 +
 +#include <cstdint>
@@ -424,12 +414,9 @@ index 0000000..4437df5
 +namespace host {
 +namespace vk {
 +
-+// MAS local (ModAVD/ModAVD#1154): whether the compressed data of images that are stored as BC3 or
-+// BC7 goes to system memory, from ANDROID_EMU_VK_ASTC_SOURCE_IN_SYSTEM. Off unless it is 1.
-+bool compressedSourcesInSystemMemory();
-+
-+// Memory outside of the device-local heaps for the compressed mipmaps of a VkDevice. The guest can
-+// still copy them, and the transcoder reads them, but only the output images use graphics memory.
++// MAS local (ModAVD/ModAVD#1154): memory outside of the device-local heaps for the compressed
++// mipmaps of the images of a VkDevice that are stored as BC3 or BC7. The guest can still copy them,
++// and the transcoder reads them, but only the output images use graphics memory.
 +//
 +// There can be thousands of small textures and drivers may limit the number of allocations, so this
 +// cuts them out of larger blocks. Only for images with optimal tiling, so bufferImageGranularity
@@ -702,16 +689,15 @@ index 0000000..97f7f3c
 +}  // namespace host
 +}  // namespace gfxstream
 diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
-index a9afa97..4173497 100644
+index a9afa97..ba878cb 100644
 --- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
 +++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.cpp
-@@ -509,8 +509,18 @@ VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout() {
+@@ -509,8 +509,17 @@ VkPipelineLayout GpuDecompressionPipelineManager::getPipelineLayout() {
      return mPipelineLayout;
  }
  
 +void GpuDecompressionPipelineManager::enableCompressedSourceHeap(
 +    const VkPhysicalDeviceMemoryProperties& memoryProperties) {
-+    if (!compressedSourcesInSystemMemory()) return;
 +    mCompressedSourceHeap = std::make_unique<CompressedSourceHeap>(mVk, mDevice, memoryProperties);
 +}
 +
@@ -725,7 +711,7 @@ index a9afa97..4173497 100644
          mVk->vkDestroyDescriptorSetLayout(mDevice, mDescriptorSetLayout, nullptr);
          mVk->vkDestroyPipelineLayout(mDevice, mPipelineLayout, nullptr);
 diff --git a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
-index f15431f..0da274e 100644
+index f15431f..758a7ee 100644
 --- a/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
 +++ b/host/vulkan/emulated_textures/gpu_decompression_pipeline.h
 @@ -19,6 +19,7 @@
@@ -741,10 +727,10 @@ index f15431f..0da274e 100644
                                    AstcDecoder astcDecoder);
  
 -    // Erases everything from the cache
-+    // MAS local (ModAVD/ModAVD#1154): if compressedSourcesInSystemMemory(), images that are stored
-+    // as BC3 or BC7 keep their compressed data there. Call this before any image is created.
++    // MAS local (ModAVD/ModAVD#1154): images that are stored as BC3 or BC7 keep their compressed
++    // data in system memory, if the GPU has a suitable type. Call this before any image is created.
 +    void enableCompressedSourceHeap(const VkPhysicalDeviceMemoryProperties& memoryProperties);
-+    // Null if it isn't enabled. The heap itself is thread-safe.
++    // Null before enableCompressedSourceHeap(). The heap itself is thread-safe.
 +    CompressedSourceHeap* compressedSourceHeap() const { return mCompressedSourceHeap.get(); }
 +
 +    // Erases everything from the cache, and releases the memory for compressed data. All images of
@@ -761,43 +747,10 @@ index f15431f..0da274e 100644
  
  }  // namespace vk
 diff --git a/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp b/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
-index f03f44a..517e7c9 100644
+index f03f44a..80f1904 100644
 --- a/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
 +++ b/host/vulkan/emulated_textures/testing/AstcPartialUpdate_integrationtest.cpp
-@@ -27,6 +27,7 @@
- #include <vector>
- 
- #include "emulated_textures/gpu_decompression_pipeline.h"
-+#include "gfxstream/system/System.h"
- #include "vulkan/testing/VulkanTestHelper.h"
- 
- namespace gfxstream {
-@@ -44,6 +45,7 @@ struct Param {
-     const char* name;
-     VkFormat format;
-     uint32_t blockWidth, blockHeight;
-+    bool sourceInSystemMemory = false;
- };
- 
- class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
-@@ -54,6 +56,8 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
-     };
- 
-     void SetUp() override {
-+        gfxstream::base::setEnvironmentVariable(kSwitch,
-+                                                GetParam().sourceInSystemMemory ? "1" : "");
-         vkTest.failOnValidationErrors(false);
-         vkTest.initialize(
-             {.deviceFeatures = {.textureCompressionASTC_LDR = true}, .forceAstcEmulation = true});
-@@ -73,6 +77,7 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
-         vk.vkUnmapMemory(vkTest.device(), bufferMemory);
-         vk.vkDestroyBuffer(vkTest.device(), buffer, nullptr);
-         vk.vkFreeMemory(vkTest.device(), bufferMemory, nullptr);
-+        gfxstream::base::setEnvironmentVariable(kSwitch, "");
-     }
- 
-     Image createImage(VkFormat format, VkImageUsageFlags usage) {
-@@ -171,6 +176,18 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
+@@ -171,6 +171,18 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
          return texels;
      }
  
@@ -816,28 +769,7 @@ index f03f44a..517e7c9 100644
      uint32_t below(uint32_t n) { return static_cast<uint32_t>(random() % n); }
  
      // Half of the blocks have one color. The others are noise, which often isn't valid.
-@@ -184,6 +201,7 @@ class AstcPartialUpdateTest : public ::testing::TestWithParam<Param> {
-         return block;
-     }
- 
-+    static constexpr const char* kSwitch = "ANDROID_EMU_VK_ASTC_SOURCE_IN_SYSTEM";
-     // Neither is a multiple of a block size or of 8.
-     static constexpr VkExtent3D kExtent = {203, 117, 1};
-     static constexpr VkDeviceSize kBufferSize = kExtent.width * kExtent.height * sizeof(uint32_t);
-@@ -205,7 +223,11 @@ INSTANTIATE_TEST_SUITE_P(
-                       Param{"5x5", VK_FORMAT_ASTC_5x5_UNORM_BLOCK, 5, 5},
-                       Param{"6x6", VK_FORMAT_ASTC_6x6_SRGB_BLOCK, 6, 6},
-                       Param{"8x8", VK_FORMAT_ASTC_8x8_UNORM_BLOCK, 8, 8},
--                      Param{"12x10", VK_FORMAT_ASTC_12x10_SRGB_BLOCK, 12, 10}),
-+                      Param{"12x10", VK_FORMAT_ASTC_12x10_SRGB_BLOCK, 12, 10},
-+                      Param{"4x4_system", VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 4, 4, true},
-+                      Param{"5x5_system", VK_FORMAT_ASTC_5x5_UNORM_BLOCK, 5, 5, true},
-+                      Param{"8x8_system", VK_FORMAT_ASTC_8x8_UNORM_BLOCK, 8, 8, true},
-+                      Param{"12x10_system", VK_FORMAT_ASTC_12x10_SRGB_BLOCK, 12, 10, true}),
-     [](const auto& info) { return std::string(info.param.name); });
- 
- TEST_P(AstcPartialUpdateTest, LooksLikeAFullUpload) {
-@@ -244,6 +266,31 @@ TEST_P(AstcPartialUpdateTest, LooksLikeAFullUpload) {
+@@ -244,6 +256,31 @@ TEST_P(AstcPartialUpdateTest, LooksLikeAFullUpload) {
      EXPECT_EQ(different, 0u);
  }
  
@@ -883,18 +815,17 @@ index 104a601..ad1ef71 100644
          if (mLogging) {
              GFXSTREAM_INFO("%s: init vulkan dispatch from device (end)", __func__);
 diff --git a/host/vulkan/vk_decoder_global_state_unittest.cpp b/host/vulkan/vk_decoder_global_state_unittest.cpp
-index 64bf5c7..26ff32e 100644
+index 64bf5c7..437ef3a 100644
 --- a/host/vulkan/vk_decoder_global_state_unittest.cpp
 +++ b/host/vulkan/vk_decoder_global_state_unittest.cpp
-@@ -5295,6 +5295,234 @@ TEST_F(VkDecoderGlobalStateAstcCopyTest, RandomCopiesInRandomOrder) {
+@@ -5295,6 +5295,236 @@ TEST_F(VkDecoderGlobalStateAstcCopyTest, RandomCopiesInRandomOrder) {
      }
  }
  
-+// The same with the compressed mipmaps in system memory (ModAVD/ModAVD#1154). The fake driver has
-+// one more heap for them, and also keeps track of what is bound where.
++// The compressed mipmaps are in system memory (ModAVD/ModAVD#1154). The fake driver has one more
++// heap for them, and also keeps track of what is bound where.
 +class VkDecoderGlobalStateAstcSourceTest : public VkDecoderGlobalStateAstcCopyTest {
 +   protected:
-+    static constexpr const char* kSwitch = "ANDROID_EMU_VK_ASTC_SOURCE_IN_SYSTEM";
 +    static constexpr VkDeviceSize kOutputSize = 4096, kMipSize = 1000, kAlignment = 256;
 +
 +    struct Binding {
@@ -902,12 +833,14 @@ index 64bf5c7..26ff32e 100644
 +        VkDeviceSize offset;
 +    };
 +
-+    virtual const char* switchValue() const { return "1"; }
++    // The flags of that heap.
++    virtual VkMemoryHeapFlags heapFlags() const { return 0; }
 +
 +    void onInstanceCreated() override {
 +        VkDecoderGlobalStateAstcCopyTest::onInstanceCreated();
 +        VulkanDispatch* vk = dispatch_VkInstance(Boxed<VkInstance>(mBoxedInstance));
 +        sGetMemoryProperties = vk->vkGetPhysicalDeviceMemoryProperties;
++        sHeapFlags = heapFlags();
 +        vk->vkGetPhysicalDeviceMemoryProperties = [](VkPhysicalDevice physicalDevice,
 +                                                     VkPhysicalDeviceMemoryProperties* p) {
 +            sGetMemoryProperties(physicalDevice, p);
@@ -915,19 +848,18 @@ index 64bf5c7..26ff32e 100644
 +            ASSERT_LT(p->memoryTypeCount, static_cast<uint32_t>(VK_MAX_MEMORY_TYPES));
 +            // The only type without any property, so it's the preferred one on all hosts.
 +            for (uint32_t i = 0; i < p->memoryTypeCount; ++i) {
-+                if (!p->memoryTypes[i].propertyFlags) {
-+                    p->memoryTypes[i].propertyFlags = VK_MEMORY_PROPERTY_PROTECTED_BIT;
++                if (!p->memoryTypes[i].propertyFlags || sHeapFlags) {
++                    p->memoryTypes[i].propertyFlags |= VK_MEMORY_PROPERTY_PROTECTED_BIT;
 +                }
 +            }
 +            sSystemType = p->memoryTypeCount;
 +            p->memoryTypes[p->memoryTypeCount++] = {.propertyFlags = 0,
 +                                                    .heapIndex = p->memoryHeapCount};
-+            p->memoryHeaps[p->memoryHeapCount++] = {.size = 1ull << 32, .flags = 0};
++            p->memoryHeaps[p->memoryHeapCount++] = {.size = 1ull << 32, .flags = sHeapFlags};
 +        };
 +    }
 +
 +    void SetUp() override {
-+        gfxstream::base::setEnvironmentVariable(kSwitch, switchValue());
 +        VkDecoderGlobalStateAstcCopyTest::SetUp();
 +        ASSERT_NE(VK_NULL_HANDLE, mBoxedDevice);
 +        sBindings.clear();
@@ -974,7 +906,6 @@ index 64bf5c7..26ff32e 100644
 +
 +    void TearDown() override {
 +        VkDecoderGlobalStateAstcCopyTest::TearDown();
-+        gfxstream::base::setEnvironmentVariable(kSwitch, "");
 +        EXPECT_TRUE(sMemory.empty());
 +    }
 +
@@ -992,6 +923,7 @@ index 64bf5c7..26ff32e 100644
 +
 +    static inline PFN_vkGetPhysicalDeviceMemoryProperties sGetMemoryProperties = nullptr;
 +    static inline uint32_t sSystemType = 0;
++    static inline VkMemoryHeapFlags sHeapFlags = 0;
 +    static inline std::map<VkImage, Binding> sBindings;
 +    static inline std::map<VkDeviceMemory, VkDeviceSize> sMemory;
 +    static inline bool sFailAllocations = false;
@@ -1105,12 +1037,14 @@ index 64bf5c7..26ff32e 100644
 +    destroyImage(other);
 +}
 +
-+class VkDecoderGlobalStateAstcSourceOffTest : public VkDecoderGlobalStateAstcSourceTest {
++// A GPU that only has device-local memory.
++class VkDecoderGlobalStateAstcSourceNoSystemMemoryTest : public VkDecoderGlobalStateAstcSourceTest {
 +   protected:
-+    const char* switchValue() const override { return ""; }
++    VkMemoryHeapFlags heapFlags() const override { return VK_MEMORY_HEAP_DEVICE_LOCAL_BIT; }
 +};
 +
-+TEST_F(VkDecoderGlobalStateAstcSourceOffTest, CompressedMipmapsAreInTheMemoryOfTheGuest) {
++TEST_F(VkDecoderGlobalStateAstcSourceNoSystemMemoryTest,
++       CompressedMipmapsAreInTheMemoryOfTheGuest) {
 +    const VkImage image = createImage(64, 40, 3);
 +    EXPECT_EQ(sizeWithMipmaps(3), requiredSize(image));
 +    EXPECT_TRUE(sMemory.empty());
